@@ -118,7 +118,7 @@ Export the list of surviving versions from your retention catalog, including
 off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
-inventory or absolute), `format` (`aflite`, `afe`, `directory_key` or
+inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key` or
 `native_repository`), and the lowercase `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -145,6 +145,22 @@ audit can reuse its verification under the same unchanged keyring. This
 checks archive wrappers. Use an actual restore to qualify the table data
 and any field keys inside the archive.
 
+Use `managed_afe` for an embedded `.afe` export containing only named
+managed tables. Set `tables` to the complete list of exported names from
+the retention catalog. Run with a compatible `antfly_embedded` SDK and
+native library, `--archive-keyring` for the outer archive, and
+`--managed-options` for the trusted JSON options used by
+`configure_protected_tables`. File and field keyring paths in those options
+are relative to the options file or absolute. Supply the 32-byte operator
+secret through `--managed-operator-secret` as a file path. Set
+`--staging-dir` to private scratch on an encrypted volume. The audit
+verifies the archive digest, restores and cold-opens a private temporary
+database there, checks the exact named table list and authenticates each
+table's file and field key envelopes. The report includes both key IDs,
+the file ID and the policy ID for each table. Missing keys or differing
+table lists make the copy unverified. The audit removes its temporary
+database on normal completion or restore timeout.
+
 ```sh
 python3 scripts/verify_retained_backup_keys.py retention.json \
   --retiring-key old-key --file-keyring /run/keys/db.json \
@@ -154,10 +170,11 @@ python3 scripts/verify_retained_backup_keys.py retention.json \
 
 Run the check under the recovery identity while historical keys are still
 available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
-copies that exceed the default limits. The check invokes the native verifier
-or inspector once per listed copy and binds the report to the inventory's
-SHA-256 digest. Exit 0 means each digest matched and all copies authenticated
-under key IDs outside the retirement list. Exit 1 means at least one verified
+copies that exceed the default limits. The check binds its native evidence
+to the inventory's SHA-256 digest. The managed restore shares the time budget
+with its preceding archive verification. Exit 0 means each digest matched
+and all copies authenticated under key IDs outside the retirement list.
+Exit 1 means at least one verified
 copy still needs a listed retiring key. Exit 2 means the inventory is invalid
 or at least one copy could not be verified. The check revalidates each
 verified file's identity before reporting. A copy that changes during the
@@ -181,14 +198,11 @@ this check. Use an inventory of AFE and signed native repository copies
 for an archive cipher retirement.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
-wrapper, and a directory entry checks the store key envelope. Values inside
-an archive or database can have their own field keys. Before retirement,
-account for those keys, unlisted versions, running databases, volume
-snapshots and object-store encryption separately. A recovery drill should
-exercise access to the protected data inside the restored database. For a
-restored named managed table, `table.key_dependencies(operator_secret=secret)`
-authenticates the child file and field wrapping keys. Record its policy and
-file IDs with the archive version. [Embedded recovery API](../../zig/CAPI.md#encrypted-lite-connections)
+wrapper, and a directory entry checks the store key envelope. Before
+retirement, account for additional field keys, unlisted versions, running
+databases, volume snapshots and object-store encryption. A recovery drill
+should exercise access to protected data inside the restored database.
+[Embedded recovery API](../../zig/CAPI.md#encrypted-lite-connections)
 
 ## Report version 1
 

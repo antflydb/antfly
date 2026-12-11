@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -291,6 +292,114 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         json.loads(capsys.readouterr().out)["copies"][0]["reason"]
         == "archive_cipher_unverified"
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_code", "status"),
+    [
+        ("complete", 1, "requires_key"),
+        ("changed_keyring", 2, "unverified"),
+        ("failed_restore", 2, "unverified"),
+        ("unexpected_tables", 2, "unverified"),
+    ],
+)
+def test_managed_archive_audits_restored_keys_and_cleans_scratch(
+    tmp_path, monkeypatch, capsys, mode, exit_code, status
+):
+    source = tmp_path / "table.afe"
+    source.write_bytes(b"retained ciphertext")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(
+                        ref="copy:1",
+                        path=source.name,
+                        format="managed_afe",
+                        sha256=digest,
+                        tables=["reports"],
+                    )
+                ],
+            )
+        )
+    )
+    options = tmp_path / "options.json"
+    options.write_text(json.dumps(dict(file_keyring="file", field_keyring="field")))
+    for name in ("file", "field", "archive", "operator"):
+        (tmp_path / name).touch()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def scan(command, **kwargs):
+        if command[2] == "--managed-restore-worker":
+            sent_options, tables = json.loads(kwargs["input"])
+            assert tables == ["reports"]
+            assert sent_options["field_keyring"] == str(tmp_path / "field")
+            (Path(command[5]) / "temporary-database").touch()
+            if mode == "failed_restore":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if mode == "changed_keyring":
+                (tmp_path / "field").write_bytes(b"changed")
+            report = (
+                []
+                if mode == "unexpected_tables"
+                else [
+                    dict(
+                        file_id="cd" * 16,
+                        policy_id="ef" * 16,
+                        file_wrapping_key_id="file",
+                        field_wrapping_key_id="retiring",
+                    )
+                ]
+            )
+        else:
+            report = dict(
+                format="afe",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="archive",
+                cipher="aes256-gcm",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--archive-keyring",
+                str(tmp_path / "archive"),
+                "--managed-options",
+                str(options),
+                "--managed-operator-secret",
+                str(tmp_path / "operator"),
+                "--staging-dir",
+                str(scratch),
+                "--retiring-key",
+                "retiring",
+            ]
+        )
+        == exit_code
+    )
+    assert list(scratch.iterdir()) == []
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if exit_code == 1:
+        assert result["wrapping_key_id"] == "archive"
+        assert result["tables"] == [
+            dict(
+                table="reports",
+                file_id="cd" * 16,
+                policy_id="ef" * 16,
+                file_wrapping_key_id="file",
+                field_wrapping_key_id="retiring",
+            )
+        ]
+    else:
+        assert "tables" not in result and "wrapping_key_id" not in result
 
 
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])

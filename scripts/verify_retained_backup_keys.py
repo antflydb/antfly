@@ -23,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -60,6 +61,7 @@ def inventory(raw):
             "aflite",
             "afe",
             "directory_key",
+            "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
@@ -70,6 +72,17 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "managed_afe":
+            tables = copy.get("tables")
+            if (
+                not isinstance(tables, list)
+                or not tables
+                or any(not isinstance(name, str) or not name.strip() for name in tables)
+                or len(set(tables)) != len(tables)
+            ):
+                raise ValueError(
+                    f"managed_afe requires unique table names at index {i}"
+                )
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -81,12 +94,13 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def native_report(command, timeout):
+def native_report(command, timeout, *, request=None):
     if timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
     run = subprocess.run(
         command,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if request is None else None,
+        input=request,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=timeout,
@@ -303,6 +317,93 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
     }
 
 
+def managed_restore(archive, archive_keyring, scratch, operator_path):
+    """Run the SDK inside the verifier's bounded child process."""
+    import antfly_embedded as af
+
+    with Path(operator_path).open("rb") as stream:
+        operator = stream.read(33)
+    if len(operator) != 32:
+        raise ValueError("expected a 32-byte operator secret")
+    options, tables = json.load(sys.stdin)
+    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=operator)
+        initial_tables = set(db.list_tables())
+        if initial_tables.intersection(tables):
+            raise ValueError("expected explicitly named managed tables")
+        db.import_encrypted_file(archive, keyring=archive_keyring, staging_dir=scratch)
+    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=operator)
+        if set(db.list_tables()) != initial_tables.union(tables):
+            raise ValueError("restored table inventory differs")
+        return [
+            db.protected_table(name).key_dependencies(operator_secret=operator)
+            for name in tables
+        ]
+
+
+def recovery_generation(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected a regular recovery configuration file")
+    return path, file_generation(info)
+
+
+def managed_dependencies(copy, args, source, deadline):
+    config = Path(args.managed_options).resolve(strict=True)
+    operator = Path(args.managed_operator_secret).absolute()
+    observed = [recovery_generation(config), recovery_generation(operator)]
+    options = json.loads(config.read_bytes())
+    if not isinstance(options, dict):
+        raise ValueError("expected protected table options")
+    for field in ("file_keyring", "field_keyring"):
+        path = config.parent / options[field]
+        observed.append(recovery_generation(path))
+        options[field] = str(path)
+    tables = sorted(copy["tables"])
+    with tempfile.TemporaryDirectory(
+        prefix="retained-managed-", dir=args.staging_dir
+    ) as scratch:
+        dependencies = native_report(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--managed-restore-worker",
+                source,
+                args.archive_keyring,
+                scratch,
+                operator,
+            ],
+            deadline - time.monotonic(),
+            request=json.dumps([options, tables]).encode(),
+        )
+    if not isinstance(dependencies, list) or len(dependencies) != len(tables):
+        raise ValueError("incomplete managed dependency report")
+    results = []
+    for name, table in zip(tables, dependencies):
+        file_id = table["file_id"]
+        policy_id = table["policy_id"]
+        file_key = table["file_wrapping_key_id"]
+        field_key = table["field_wrapping_key_id"]
+        if any(
+            not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
+            for identity in (file_id, policy_id)
+        ):
+            raise ValueError("invalid managed file or policy identity")
+        if any(not isinstance(key, str) or not key for key in (file_key, field_key)):
+            raise ValueError("invalid managed wrapping key identity")
+        results.append(
+            dict(
+                table=name,
+                file_id=file_id,
+                policy_id=policy_id,
+                file_wrapping_key_id=file_key,
+                field_wrapping_key_id=field_key,
+            )
+        )
+    return results, observed
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -312,9 +413,15 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return verify_native_repository(
             copy, args, source_path, verified_sources, blob_reports
         )
+    managed = fmt == "managed_afe"
+    afe = fmt in ("afe", "managed_afe")
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-    if wants_cipher and fmt != "afe":
+    if wants_cipher and not afe:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
+    if managed and not (
+        args.managed_options and args.managed_operator_secret and args.staging_dir
+    ):
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
     command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -355,6 +462,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_source_type"}
         if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
+        deadline = time.monotonic() + args.timeout
+        observed = [(source_path, file_generation(initial))]
+        if managed:
+            observed.append(recovery_generation(Path(args.archive_keyring)))
         report = native_report(command, args.timeout)
         if file_generation(source_path.stat()) != file_generation(initial):
             return {"status": "unverified", "reason": "source_changed"}
@@ -388,12 +499,36 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    cipher = source.get("cipher") if fmt == "afe" else None
+    cipher = source.get("cipher") if afe else None
     if wants_cipher and cipher not in ARCHIVE_CIPHERS:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
-    verified_sources[copy["ref"]] = [(source_path, file_generation(initial))]
+    keys = [key]
+    managed_report = {}
+    if managed:
+        try:
+            dependencies, recovery_sources = managed_dependencies(
+                copy, args, source_path, deadline
+            )
+            observed.extend(recovery_sources)
+            if not current_generations(observed):
+                return {"status": "unverified", "reason": "source_changed"}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return {"status": "unverified", "reason": "managed_recovery_failed"}
+        for dependency in dependencies:
+            keys.extend(
+                (
+                    dependency["file_wrapping_key_id"],
+                    dependency["field_wrapping_key_id"],
+                )
+            )
+        managed_report = {
+            "scope": "archive_and_managed_table_wrapping_keys",
+            "tables": dependencies,
+        }
+    verified_sources[copy["ref"]] = observed
     result = {
-        **retirement_result(args, [key], [cipher]),
+        **retirement_result(args, keys, [cipher]),
+        **managed_report,
         "wrapping_key_id": key,
         "object_id": object_id,
     }
@@ -435,6 +570,13 @@ def main(argv=None):
         "--directory-keyring", help="authorized directory envelope recovery keyring"
     )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
+    parser.add_argument(
+        "--managed-options", help="trusted JSON protected table recovery options"
+    )
+    parser.add_argument(
+        "--managed-operator-secret",
+        help="path to the 32-byte protected table operator secret",
+    )
     parser.add_argument(
         "--staging-dir", help="protected scratch for physical database inspection"
     )
@@ -496,6 +638,7 @@ def main(argv=None):
             "manifest_policy_generation",
             "verified_object_count",
             "wrappers",
+            "tables",
             "archive_cipher",
             "matched_archive_ciphers",
         ):
@@ -520,4 +663,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--managed-restore-worker":
+        print(json.dumps(managed_restore(*sys.argv[2:])))
+        raise SystemExit(0)
     raise SystemExit(main())

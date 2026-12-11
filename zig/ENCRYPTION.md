@@ -2905,6 +2905,13 @@ Field rotation authenticates the current key envelope, rewraps the same private 
 
 Retain both keys through an ambiguous publication and retry after reopening. The database retains preceding encrypted file generations on disk. An interruption before catalog publication can leave an unreferenced encrypted candidate. Provision space for a complete successor copy and keep the credentials needed by existing readers and backups. Automatic reclamation of predecessor files remains open. The embedded Zig owner also supports writing a new standalone physical snapshot with `copyRewrappedFile`. [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
+Include retained embedded managed-table exports in the key-retirement
+inventory as `managed_afe`. The audit checks the outer wrapper and
+cold-restores each named table on encrypted scratch to authenticate its
+file and field wrappers. An unavailable historical key leaves that copy
+unverified. Reconcile remaining live databases, predecessor files and
+clustered backups separately. [Backup preflight](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+
 #### Replacing the managed field data key
 
 A named protected table in an embedded directory can replace its file and field
