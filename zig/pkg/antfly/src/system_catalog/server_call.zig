@@ -472,7 +472,7 @@ pub const Call = union(enum) {
 
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
-            .managed_table_file => |command| command == .reserve,
+            .managed_table_file => |command| command.requiresAdmin(),
             .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication => true,

@@ -3188,10 +3188,22 @@ stream at the selected Raft receipt. Before making the candidate available
 to the installer, it cold-opens it with both successor providers and checks
 the receipt, including its conditional outcome. Ordinary checkpoint
 recovery uses the receiving owner's configured providers. The explicit
-successor keys are a storage operation. To use it for fleet-wide rotation,
-the metadata owner must authorize the old and successor custody records,
-fence each retiring owner and publish the matching Raft projection together
-with the new primary. The macOS arm64 native test runner with SHA-256
+successor keys are a storage operation. Metadata decoder 307 can reserve
+a rotation for an installed replica of a published managed table. The
+administrator binds the reservation to the digest of the signed installation proof,
+checkpoint term and index, manifest digest, and digest of both successor
+wrapping key IDs. An installed proof remains required when authorizing
+or observing the reservation. Cancellation keeps the sequence in the
+journal so an old request cannot reopen it. Existing provisioning tickets
+carry the installed proof independently of this reservation. On macOS
+arm64 the Raft recovery test runner with SHA-256 prefix `4105be679df3`
+checked the decoder floor, an incorrect predecessor proof and conflicting
+checkpoint, restored the reservation from a snapshot of a published
+cohort, and rejected replay after cancellation.
+Fleet-wide rotation still requires the replica installer to consume this
+authorization, fence the retiring owner and publish the matching Raft
+projection together with the new primary. The macOS arm64 native test
+runner with SHA-256
 prefix `11ab5b1a7f5d` reopened the staged relational primary using only
 the successor wrappers. It verified fresh file and field data keys,
 the original enrollment, row version and committed operation result.

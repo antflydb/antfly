@@ -3914,7 +3914,7 @@ const LocalStandaloneMetadata = struct {
                 return store.managedRaftBootstrapTicketJson(alloc, group_ids.main_metadata_group_id, request);
             },
             .managed_table_file => |command| {
-                if (command == .reserve and !context.setting_admin) return error.Forbidden;
+                if (command.requiresAdmin() and !context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 const group = group_ids.main_metadata_group_id;
                 const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});

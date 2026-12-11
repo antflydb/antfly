@@ -4645,6 +4645,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.managed_file_provision_ticket_version,
             };
             defer parsed.deinit();
+            if (parsed.value.changesRotation()) return metadata_topology_protocol.managed_file_rotation_version;
             return if (parsed.value.plan().cohort_digest != null)
                 metadata_topology_protocol.managed_file_provision_ticket_version
             else
@@ -6086,7 +6087,7 @@ pub fn admitNativePrimary(service: anytype, a: std.mem.Allocator, context: api_o
 }
 
 pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {
-    if (command == .reserve and !context.setting_admin) return error.Forbidden;
+    if (command.requiresAdmin() and !context.setting_admin) return error.Forbidden;
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(bytes);
@@ -6094,6 +6095,7 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
     // Only the administrator opening a reservation can advance the voter
     // floor. A store acknowledgment must find that activation already durable.
+    if (command.changesRotation()) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_rotation_version);
     if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
         metadata_topology_protocol.managed_file_work_page_version
     else

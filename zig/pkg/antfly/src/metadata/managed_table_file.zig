@@ -63,6 +63,16 @@ pub const Acknowledgment = struct {
         return .{ .file = file, .root = try unsigned.sign(signing_root, file.installedDigest()) };
     }
 
+    /// Identify the signed installation evidence without exposing the
+    /// signature representation in the rotation journal.
+    pub fn rotationPredecessorDigest(self: Acknowledgment) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/rotation-predecessor/v1\x00");
+        hash.update(&self.file.installedDigest());
+        hash.update(&self.root.signature);
+        return hash.finalResult();
+    }
+
     pub fn verify(self: Acknowledgment, a: std.mem.Allocator, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation) ![16]u8 {
         if (current.root_generation == 0 or current.reporter_incarnation == 0 or current.replica_id == 0 or
             !std.meta.eql(current.identity, self.root.identity) or self.root.authority != .raft or
@@ -468,20 +478,68 @@ fn validKeyId(id: []const u8) bool {
     return true;
 }
 
+/// Authorize one exact retained checkpoint and set of successor wrappers
+/// for this installed replica. The reservation does not select a new primary.
+pub const Rotation = struct {
+    sequence: u64,
+    predecessor_sha256: [32]u8,
+    cut_term: u64,
+    cut_index: u64,
+    manifest_sha256: [32]u8,
+    wrapping_sha256: [32]u8,
+
+    fn validate(self: Rotation, plan: Plan) !void {
+        if (plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
+            std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
+            std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
+    }
+
+    pub fn wrappingDigest(file_key_id: []const u8, field_key_id: []const u8) ![32]u8 {
+        const Identity = local.common_secret_record.Identity;
+        try (Identity{ .scope = "managed-file", .key = file_key_id, .revision = 1 }).validate();
+        try (Identity{ .scope = "managed-field", .key = field_key_id, .revision = 1 }).validate();
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/rotation-wrappers/v1\x00");
+        hash.update(file_key_id);
+        hash.update(&.{0});
+        hash.update(field_key_id);
+        return hash.finalResult();
+    }
+
+    pub fn requireWrappingKeys(self: Rotation, file_key_id: []const u8, field_key_id: []const u8) !void {
+        const digest = try wrappingDigest(file_key_id, field_key_id);
+        if (!std.crypto.timing_safe.eql([32]u8, digest, self.wrapping_sha256)) return error.Forbidden;
+    }
+};
+
+pub const RotationCommand = struct { plan: Plan, rotation: Rotation };
+const RotationState = struct { request: Rotation, cancelled: bool = false };
+
 pub const Command = union(enum) {
     reserve: Plan,
     acknowledge: struct { plan: Plan, installed: Acknowledgment },
+    authorize_rotation: RotationCommand,
+    cancel_rotation: RotationCommand,
+
+    pub fn changesRotation(self: Command) bool {
+        return self == .authorize_rotation or self == .cancel_rotation;
+    }
+
+    pub fn requiresAdmin(self: Command) bool {
+        return self != .acknowledge;
+    }
 
     pub fn plan(self: Command) Plan {
         return switch (self) {
             .reserve => |value| value,
             .acknowledge => |ack| ack.plan,
+            .authorize_rotation, .cancel_rotation => |rotation| rotation.plan,
         };
     }
 };
 
 pub const Control = union(enum) { preflight: Command, observe: Command };
-pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed } };
+pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled } };
 
 pub const max_command_bytes = 16 * 1024;
 
@@ -491,9 +549,45 @@ pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     defer parsed.deinit();
     const plan = parsed.value.plan();
     try plan.validate();
+    switch (parsed.value) {
+        .authorize_rotation, .cancel_rotation => |request| try request.rotation.validate(plan),
+        else => {},
+    }
 }
 
-pub const Entry = struct { plan: Plan, installed: ?Acknowledgment };
+pub const Entry = struct {
+    plan: Plan,
+    installed: ?Acknowledgment,
+    rotation: ?RotationState = null,
+
+    pub fn jsonStringify(self: Entry, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rotation) |rotation| return stream.write(.{ .plan = self.plan, .installed = self.installed, .rotation = rotation });
+        return stream.write(.{ .plan = self.plan, .installed = self.installed });
+    }
+
+    fn validateRotation(self: Entry) !void {
+        const rotation = self.rotation orelse return;
+        try rotation.request.validate(self.plan);
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
+    }
+
+    /// The bounded journal retains the sequence even after cancellation.
+    pub fn requireRotationTransition(self: Entry, previous: Entry) !void {
+        if (std.meta.eql(self.rotation, previous.rotation)) return;
+        const next = self.rotation orelse return error.StoreRootEnrollmentChanged;
+        if (next.cancelled) {
+            const prior = previous.rotation orelse return error.StoreRootEnrollmentChanged;
+            if (prior.cancelled or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
+        } else {
+            if (previous.rotation) |prior| {
+                if (!prior.cancelled or prior.request.sequence == std.math.maxInt(u64) or next.request.sequence != prior.request.sequence + 1)
+                    return error.StoreRootEnrollmentChanged;
+            } else if (next.request.sequence != 1) return error.StoreRootEnrollmentChanged;
+        }
+        if (!std.meta.eql(self.installed, previous.installed)) return error.StoreRootEnrollmentChanged;
+    }
+};
 
 /// Restore validates the row address, exact reserved owner and any retained
 /// installed signature without relying on a live store or its key providers.
@@ -511,6 +605,7 @@ pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, byt
         try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
         try ack.root.verify(ack.file.installedDigest());
     }
+    try entry.validateRotation();
     return entry;
 }
 
@@ -537,6 +632,21 @@ pub fn requireInstalled(a: std.mem.Allocator, txn: anytype, plan: Plan, current:
     return installed;
 }
 
+pub fn observeRotation(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
+    const plan = command.plan();
+    const request = switch (command) {
+        .authorize_rotation, .cancel_rotation => |intent| intent.rotation,
+        else => unreachable,
+    };
+    if (command == .authorize_rotation) {
+        _ = try requireInstalled(a, txn, plan, current, observed_registration);
+    } else try plan.requirePlacement(current, a, observed_registration);
+    const saved = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
+    defer saved.deinit();
+    const expected: RotationState = .{ .request = request, .cancelled = command == .cancel_rotation };
+    if (!std.meta.eql(saved.value.rotation, @as(?RotationState, expected))) return error.MetadataMutationOutcomeUnknown;
+}
+
 /// Called within the metadata write transaction that resolved current placement
 /// and enrollment. Acknowledgment may only update an existing exact plan.
 pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
@@ -544,16 +654,28 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
     try plan.requirePlacement(current, a, observed_registration);
     var previous = try read(a, txn, plan);
     defer if (previous) |*entry| entry.deinit();
-    const installed: ?Acknowledgment = switch (command) {
-        .reserve => if (previous != null) return else null,
-        .acknowledge => |ack| blk: {
+    var next: Entry = if (previous) |entry| entry.value else .{ .plan = plan, .installed = null };
+    switch (command) {
+        .reserve => if (previous != null) return,
+        .acknowledge => |ack| {
             if (previous == null) return error.StoreRootEnrollmentChanged;
             _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
-            if (previous.?.value.installed) |prior| if (std.meta.eql(prior, ack.installed)) return;
-            break :blk ack.installed;
+            if (std.meta.eql(next.installed, @as(?Acknowledgment, ack.installed))) return;
+            if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
+            next.installed = ack.installed;
         },
-    };
-    const bytes = try std.json.Stringify.valueAlloc(a, Entry{ .plan = plan, .installed = installed }, .{});
+        .authorize_rotation, .cancel_rotation => |request| {
+            const installed = next.installed orelse return error.StoreRootEnrollmentChanged;
+            if (command == .authorize_rotation)
+                _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+            const state: RotationState = .{ .request = request.rotation, .cancelled = command == .cancel_rotation };
+            if (std.meta.eql(next.rotation, @as(?RotationState, state))) return;
+            next.rotation = state;
+            try next.validateRotation();
+            try next.requireRotationTransition(previous.?.value);
+        },
+    }
+    const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
     defer a.free(bytes);
     var buf: [192]u8 = undefined;
     try txn.put(try plan.key(&buf), bytes);
