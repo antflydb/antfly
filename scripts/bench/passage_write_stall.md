@@ -712,7 +712,13 @@ The bounded qualification on `cb19777916` recorded a 2.173 s solo request, with 
 zig build antfly-storage-owner-source-test '-Dstorage-owner-source-test-filter=query joins cold owner recovery'
 ```
 
-It pauses a replacement open, then pauses the serving owner's close. Releasing only the close must allow the serving shard to reopen and answer before the replacement resumes. The test distinguishes waiting on the closing owner from joining the unrelated opener by checking the actual admission result. Its timeout is a deadlock guard.
+For the inner iteration run the actual reservation selector directly, without linking the storage kernel:
+
+```sh
+zig test --dep antfly_platform -Mroot=pkg/antfly/src/api/cold_owner_open.zig -Mantfly_platform=lib/platform/src/root.zig -lc
+```
+
+It checks that all eight admission attempts select teardown while the replacement remains open and that same-path exclusion survives. Both branches passed all five standalone tests. A cached local invocation took 0.126 s. Restoring peer-first priority in a fault-injected control failed the closing-owner case by returning replacement group 9. The linked case pauses a replacement open, then pauses the serving owner's close. Releasing only the close must allow the serving shard to reopen and answer before the replacement resumes. The test distinguishes waiting on the closing owner from joining the unrelated opener by checking the actual admission result. Its timeout is a deadlock guard.
 
 The same qualification recorded 21.685 s finding leaves for 1,024 supplied 768-dimensional vectors, with 2,048 quantized decisions and zero exact child scores. Run the small routing regression by default or opt into its seeded 8,192-row tree and 1,024-vector transaction:
 
@@ -727,3 +733,5 @@ Compare child centroid handle acquisitions, exact scores, routing time and the d
 With the original index still open, the scaled control on `cb19777916` (counter instrumentation only) made 2,048 quantized decisions, computed zero exact scores and acquired 272 child centroid handles. The lazy-loading variant acquired zero. Both returned SHA-256 `b0de1c8eebb13d12efba3537114cb053504ba23cf05b2ab28fd997dbe453001b` for ordered leaf assignments and rankings. Its paired routing times were 44.4/35.3 ms on control and 52.4/52.5 ms with lazy loading during concurrent compilation. This establishes the excess acquisitions and does not establish a latency improvement. Setting `ANTFLY_BENCH_HBC_INSERT_REOPEN=1` closes and reopens the index before routing, clearing process-owned index caches. The operating-system page cache may remain warm.
 
 Retaining the parent's quantized routing data for the batch reduced handle acquisitions from one per decision to one per visited internal node (17). The same 2,048 decisions and all digests matched on both branches. In two control/fixed/fixed/control series, routing after reopening took 37.1/36.8/30.8/237.7 ms and routing immediately after building took 39.1/14.9/9.1/64.3 ms. These clocks cover leaf selection only. Concurrent compilation affected timings, particularly the final reopened control. The zero redundant centroid loads and one parent handle per visited internal node are deterministic regression checks.
+
+On the matched 4-vCPU Linux VM (8 GiB configured), an isolated container per invocation ran the same ReleaseFast control/fixed/fixed/control series. After index reopen the leaf-selection times were 29.71/3.48/3.39/28.55 ms. Immediately after building they were 30.35/4.92/5.09/31.12 ms. All eight matched the placement and ranking digest above. Each control then failed the zero-redundant-load assertion with 272 handles, as intended. Both configurations used the same disk and CPU allocation. This isolates routing cost; it does not measure document visibility, full-corpus replacement, or physical cold reads.
