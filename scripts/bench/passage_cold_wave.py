@@ -16,8 +16,10 @@
 """Score repeated one- or eight-reader cold waves from the matched VM."""
 
 import argparse
+import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 
@@ -97,8 +99,103 @@ def wave(path, oracle=None, width=8, *, warm=False):
     )
 
 
-def compare(control, candidate, oracle=None, width=8, *, check_warm=False):
-    if check_warm and oracle is None:
+def load_db_plan(path, input_receipt):
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    checksums = set()
+    for line in input_receipt.read_text().splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and Path(parts[1].lstrip("*")).name == path.name:
+            checksums.add(parts[0])
+    if checksums != {digest}:
+        raise ValueError("frozen manifest does not match the campaign input receipt")
+    return json.loads(raw)
+
+
+def db_wave(path, plan, width, *, warm=False):
+    """Read a Zig DB receipt whose successful test checked the source digest."""
+    lines = path.read_text().splitlines()
+    phase = str(warm).lower()
+    if sum("1 passed; 0 skipped; 0 failed; 0 leaked." in line for line in lines) != 1:
+        raise ValueError(f"{path}: missing standalone test success")
+    evictions = re.findall(r"passage_page_eviction pages=(\d+)", "\n".join(lines))
+    if len(evictions) != 1 or int(evictions[0]) <= 0:
+        raise ValueError(f"{path}: missing verified eviction")
+
+    def records(tag):
+        result = []
+        for line in lines:
+            if line.startswith(tag + " "):
+                fields = dict(part.split("=", 1) for part in line.split()[1:])
+                if fields["warm"] == phase:
+                    result.append(fields)
+        return result
+
+    def only(tag):
+        rows = records(tag)
+        if len(rows) != 1:
+            raise ValueError(f"{path}: expected one {phase=} {tag}")
+        return rows[0]
+
+    summary = only("PASSAGE_PAGE")
+    rows = records("passage_frozen_query")
+    expected = plan[:width]
+    signature = [
+        (int(row["ordinal"]), int(row["eligible"]), int(row["candidates"]))
+        for row in rows
+    ]
+    if (
+        width not in (1, 8)
+        or len(expected) != width
+        or int(summary["callers"]) != width
+        or int(summary["hits"]) != 100
+        or len({row["ordinal"] for row in expected}) != width
+        or signature
+        != [(row["ordinal"], row["eligible"], row["candidates"]) for row in expected]
+        or any(row["outcome"] != "ok" for row in rows)
+    ):
+        raise ValueError(f"{path}: frozen workload or result mismatch")
+    wave_ns = int(summary["wave_ns"])
+    elapsed = [int(row["from_release_ns"]) for row in rows]
+    if any(
+        not 0 < int(row["db_ns"]) <= end <= wave_ns for row, end in zip(rows, elapsed)
+    ):
+        raise ValueError(f"{path}: invalid request or wave clock")
+    io = only("passage_page_io")
+    reads, size = int(io["reads"]), int(io["bytes"])
+    if (warm and (reads or size)) or (not warm and min(reads, size) <= 0):
+        raise ValueError(f"{path}: invalid cold/warm device signature")
+    peak = int(only("passage_wave_memory")["process_peak_rss_kib"])
+    if peak <= 0:
+        raise ValueError(f"{path}: missing peak RSS")
+    times = [end / 1e9 for end in elapsed]
+    return (
+        frozenset(row["ordinal"] for row in expected),
+        times,
+        dict(
+            correct=width,
+            failures=[],
+            slowest_s=max(times),
+            wave_s=wave_ns / 1e9,
+            physical_reads=reads,
+            physical_bytes=size,
+            peak_rss_kib=peak,
+        ),
+    )
+
+
+def compare(
+    control, candidate, oracle=None, width=8, *, check_warm=False, db_plan=None
+):
+    if db_plan is not None and oracle is not None:
+        raise ValueError("select one receipt format")
+
+    def sample(path, warm=False):
+        if db_plan is not None:
+            return db_wave(path, db_plan, width, warm=warm)
+        return wave(path, oracle, width, warm=warm)
+
+    if check_warm and oracle is None and db_plan is None:
         raise ValueError("--check-warm requires --oracle")
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
@@ -109,13 +206,13 @@ def compare(control, candidate, oracle=None, width=8, *, check_warm=False):
         waves = []
         warm_repeats = []
         for path in paths:
-            ids, elapsed, metrics = wave(path, oracle, width)
+            ids, elapsed, metrics = sample(path)
             if canonical is None:
                 canonical = ids
             elif ids != canonical:
                 raise ValueError("cold waves used different frozen queries")
             if check_warm:
-                warm_ids, _, repeat = wave(path, oracle, width, warm=True)
+                warm_ids, _, repeat = sample(path, warm=True)
                 if warm_ids != ids:
                     raise ValueError(
                         "cold and warm waves used different frozen queries"
@@ -163,6 +260,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--oracle", type=Path, help="source-derived ordinal to ordered digest map"
     )
+    parser.add_argument(
+        "--zig-plan",
+        type=Path,
+        help="frozen manifest used by the standalone Zig DB binary",
+    )
+    parser.add_argument(
+        "--zig-input-receipt",
+        type=Path,
+        help="SHA-256 manifest receipt from the same Zig campaign",
+    )
     parser.add_argument("--width", type=int, choices=(1, 8), default=8)
     parser.add_argument(
         "--check-warm",
@@ -170,6 +277,8 @@ if __name__ == "__main__":
         help="require a complete oracle-checked warm repeat for every cold wave",
     )
     args = parser.parse_args()
+    if bool(args.zig_plan) != bool(args.zig_input_receipt):
+        parser.error("--zig-plan and --zig-input-receipt must be supplied together")
     paths = [p.resolve() for p in args.control + args.candidate]
     if len(set(paths)) != len(paths):
         parser.error("a receipt may be counted only once")
@@ -178,7 +287,10 @@ if __name__ == "__main__":
         args.candidate,
         json.loads(args.oracle.read_text()) if args.oracle else None,
         args.width,
-        check_warm=args.check_warm,
+        check_warm=args.check_warm or args.zig_plan is not None,
+        db_plan=load_db_plan(args.zig_plan, args.zig_input_receipt)
+        if args.zig_plan
+        else None,
     )
     print(json.dumps(result, indent=2))
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):

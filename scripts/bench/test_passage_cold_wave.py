@@ -18,10 +18,42 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from passage_cold_wave import compare
+from passage_cold_wave import compare, db_wave, load_db_plan
 
 
 class ColdWaveTest(unittest.TestCase):
+    def test_standalone_db_wave_checks_io_workload_and_elapsed_time(self):
+        plan = [dict(ordinal=288, eligible=1000, candidates=200)]
+        receipt = """passage_page_eviction pages=100
+passage_page_io reads=4 bytes=16384 warm=false
+passage_frozen_query ordinal=288 eligible=1000 candidates=200 db_ns=80 from_release_ns=100 warm=false outcome=ok
+passage_wave_memory process_peak_rss_kib=42 warm=false
+PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
+1 passed; 0 skipped; 0 failed; 0 leaked.
+"""
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "wave.log"
+            path.write_text(receipt)
+            _, _, stats = db_wave(path, plan, 1)
+            self.assertEqual(stats["physical_reads"], 4)
+            for old, new in (
+                ("pages=100", "pages=0"),
+                ("ordinal=288", "ordinal=0"),
+                ("reads=4", "reads=0"),
+                ("outcome=ok", "outcome=error"),
+                ("wave_ns=102", "wave_ns=99"),
+                ("1 passed", "0 passed"),
+            ):
+                with self.subTest(change=new):
+                    path.write_text(receipt.replace(old, new))
+                    with self.assertRaises(ValueError):
+                        db_wave(path, plan, 1)
+            manifest = Path(temp) / "plan.json"
+            manifest.write_text(json.dumps(plan))
+            path.write_text("0" * 64 + "  plan.json")
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                load_db_plan(manifest, path)
+
     def test_standalone_serving_plan_requires_scoped_oracle_and_exact_range(self):
         from passage_serving_plan import build
 

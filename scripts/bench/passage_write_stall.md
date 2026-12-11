@@ -983,3 +983,13 @@ sh -c '
 ```
 
 On the two local Debug builds containing batch-local block reuse, the paused replacement acknowledged all 1,024 supplied rows while its applied sequence remained at 1. Main completed 54 overlapping known-positive reads. After the last acknowledgement it observed the targeted result at 461 ms, sequence 33 at 487 ms and broad rank one at 507 ms. The v0.3.x build completed 59 overlapping reads and observed those milestones at 472, 509 and 520 ms. Both used the synthetic one-seed fixture and a process allocator on macOS. The retained Linux trial separately measures cold reopen and catch-up on the populated replacement shard.
+
+Score standalone receipts against the same absolute and relative cold gates as the HTTP trial. Save the SHA-256 of the actual frozen input at dispatch and keep it with the campaign receipts. Each Zig test checks its ordered scoped digest internally. The scorer verifies input identity, per-query ordinals and counts, cold eviction, the immediate warm repeat, device I/O, process peak RSS and release-to-completion times. It exits unsuccessfully when any cold latency target or the comparison against control variability fails.
+
+```sh
+python3 scripts/bench/passage_cold_wave.py --width 8 \
+  --zig-plan queries.json --zig-input-receipt input.sha256 \
+  --control control-w8-*-control.log --candidate control-w8-*-fixed.log
+```
+
+For batch-local LSM block reuse, the four default-advice waves per revision on the 1,500-IOPS fixture all matched the ordered source oracle. Single-caller p95 fell from 1.528 s to 1.438 s. Eight-caller p95 fell from 5.408 s to 5.102 s. Every candidate wave finished before the fastest control at each width. At eight callers the physical read counts overlapped (7,445–7,558 control, 7,497–7,559 candidate), and peak RSS was 488–493 MiB across both arms. All eight-caller candidate waves exceeded five seconds. The original qualification container had no Docker read-IOPS or bandwidth cap. Its I/O configuration is a separate comparison.
