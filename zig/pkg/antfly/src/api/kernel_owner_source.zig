@@ -358,6 +358,8 @@ test "query joins cold owner recovery and reads its acknowledged document before
         done: std.Io.Event = .unset,
         entered: std.Io.Event = .unset,
         expired: std.atomic.Value(bool) = .init(false),
+        proof_calls: usize = 0,
+        proof_available: bool = true,
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
         fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -365,9 +367,33 @@ test "query joins cold owner recovery and reads its acknowledged document before
         }
         fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
-            return error.TestUnexpectedResult;
+            var snapshot = try table_catalog.emptyCatalogSource().adminSnapshot();
+            snapshot.status.metadata_group_id = 11;
+            snapshot.tables = @constCast(&tables);
+            snapshot.ranges = @constCast(&ranges);
+            return snapshot;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn expectReport(cache: *runtime_status.TableRuntimeSnapshotCache, reported: usize) !void {
+            const alloc = std.testing.allocator;
+            const snapshot = try admin(undefined);
+            var statuses = try cache.snapshot(alloc, "docs");
+            defer if (statuses) |*list| list.deinit(alloc);
+            const raw = (try @import("indexes.zig").encodeSingleIndex(alloc, &snapshot, "docs", "dense", if (statuses) |*list| list else null)) orelse return error.MissingIndex;
+            defer alloc.free(raw);
+            const Counts = struct { expected_groups: usize, reported_groups: usize, missing_groups: usize };
+            var parsed = try std.json.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), parsed.value.status.expected_groups);
+            try std.testing.expectEqual(reported, parsed.value.status.reported_groups);
+            try std.testing.expectEqual(1 - reported, parsed.value.status.missing_groups);
+        }
+        fn waitReadSafe(ptr: *anyopaque, group: u64, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 2), group);
+            self.proof_calls += 1;
+            if (!self.proof_available) return error.ReadIndexTimeout;
+        }
         fn pause(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.entered.set(std.testing.io);
@@ -391,7 +417,11 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer doc.deinit(a);
         try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
     }
-    var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+    var cache = runtime_status.TableRuntimeSnapshotCache.init(a);
+    defer cache.deinit();
+    const barrier: read_gate.ReadSafetyBarrier = .{ .ptr = &f, .vtable = &.{ .wait_read_safe = Fixture.waitReadSafe } };
+    var reader = Source.init(a, root, catalog, barrier);
+    _ = reader.withRuntimeStatusCache(&cache);
     defer reader.deinit();
     try reader.startApplyControl(io);
     reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
@@ -404,17 +434,36 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer unexpected.deinit(a);
         return error.UnexpectedDocument;
     }
-    const Route = struct {
-        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
-            return Source.lookupGroupLocal(ptr, alloc, 2, table, key, opts, consistency);
-        }
-    };
-    var reads = reader.readSource();
-    var routes = reads.vtable.*;
-    routes.lookup = Route.lookup;
-    reads.vtable = &routes;
-    try @import("httpx_handler.zig").expectRecoveryDocumentIsolation(reads);
+    const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
+    var routed = coordinator.ProvisionedTableReadSource.init(root, catalog, barrier);
+    _ = routed.withLocalReadSource(reader.readSource());
+    const reads = routed.source();
+    const handler = @import("httpx_handler.zig");
+    Source.publishRuntimeStatuses(&reader);
+    try Fixture.expectReport(&cache, 0);
+    try handler.expectRecoveryDocumentIsolation(reads, "?consistency=stale", false);
+    try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
+    try handler.expectRecoveryDocumentIsolation(reads, "", false);
+    try std.testing.expect(f.proof_calls >= 6);
+    try Fixture.expectReport(&cache, 0);
+    const previous_log_level = std.testing.log_level;
+    if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_log_level;
+    f.proof_available = false;
+    try handler.expectRecoveryDocumentIsolation(reads, "", true);
+    try handler.expectRecoveryDocumentIsolation(reads, "?consistency=stale", false);
+    try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
+    try Fixture.expectReport(&cache, 0);
     try std.testing.expect(!f.expired.load(.acquire));
+    f.proof_available = true;
+    f.done.set(io);
+    {
+        var ready = try reader.acquire(2, "docs");
+        defer ready.deinit();
+        reader.refreshMaintenanceStatus(&ready);
+    }
+    try Fixture.expectReport(&cache, 1);
+    try handler.expectRecoveryDocumentIsolation(reads, "", false);
     try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
 }
 
@@ -5492,6 +5541,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         response: client.VersionedResponse = .{},
         found: bool = false,
         scheduled_open: bool = false,
+        consistency: read_gate.ReadConsistency,
     };
 
     fn openForPointRead(self: *ProvisionedKernelOwnerSource, group: u64, owned_table: []u8) void {
@@ -9668,7 +9718,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                     }
                     kernel_error_identity.statusToError(status) catch |err| switch (err) {
                         error.StorageReadTemporarilyUnavailable => {},
-                        else => return err,
+                        else => {
+                            return tracePointError(group_id, point.consistency, "opening_kernel_lookup", err);
+                        },
                     };
                 }
             };
@@ -11278,6 +11330,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             query.effect == null and query.row_request == null and !query.command_control and query.intent_key == null and query.document_revisions == null;
     }
 
+    fn tracePointError(group_id: u64, consistency: read_gate.ReadConsistency, comptime phase: []const u8, err: anyerror) anyerror {
+        if (db_types.write_stall_trace.enabled()) std.log.info("antfly_stall_point group={d} phase={s} consistency={s} err={s} at_ns={d}", .{
+            group_id, phase, @tagName(consistency), @errorName(err), platform_time.monotonicNs(),
+        });
+        return err;
+    }
+
     fn lookupGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -11301,12 +11360,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
             return error.RestoreStagingScopeChanged;
-        try self.prepareLookupRead(group_id, key, opts, consistency);
+        self.prepareLookupRead(group_id, key, opts, consistency) catch |err|
+            return tracePointError(group_id, consistency, "read_barrier", err);
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
         var controls = ReadControls.forLookup(opts);
         controls.durable_catalog = opts.row_policy_receipt != null or raft_lock_resolution;
-        var point: OpeningPointRequest = .{ .json = request_json };
+        var point: OpeningPointRequest = .{ .json = request_json, .consistency = consistency };
         if (controls.recovery == .join and !controls.durable_catalog) controls.point_request = &point;
         // Closed receipt reads observe the persisted Raft cut, just like the
         // other durable-only controls. The CABI requires historical authority
@@ -11322,7 +11382,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.acquirePreparedOwner(group_id, table_name)
         else
             self.acquireWithControls(group_id, table_name, controls) catch |err| {
-                if (err != error.OpeningPointReadCompleted) return err;
+                if (err != error.OpeningPointReadCompleted) return tracePointError(group_id, consistency, "owner_admission", err);
                 defer if (point.found) point.response.deinit();
                 try controls.check();
                 if (!point.found) return null;
@@ -11332,7 +11392,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try controls.check();
         var response = lease.owner().lookupJson(table_name, request_json) catch |err| switch (err) {
             error.NotFound => return null,
-            else => return err,
+            else => return tracePointError(group_id, consistency, "kernel_lookup", err),
         };
         defer response.deinit();
         if (opts.include_primary_digest and !table_reads.integrityLookupMode(opts) and response.expectedContentDigest() == null) return error.InvalidResponse;
