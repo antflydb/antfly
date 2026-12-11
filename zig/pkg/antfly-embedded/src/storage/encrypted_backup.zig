@@ -31,6 +31,20 @@ const prefix_length = cipher_prefix_bytes + 16;
 pub const Cipher = enum(u16) {
     xchacha20_poly1305 = 1,
     aes256_gcm = 2,
+
+    pub fn name(cipher: Cipher) []const u8 {
+        return switch (cipher) {
+            .xchacha20_poly1305 => "xchacha20-poly1305",
+            .aes256_gcm => "aes256-gcm",
+        };
+    }
+
+    pub fn parse(value: []const u8) !Cipher {
+        for (std.enums.values(Cipher)) |cipher| {
+            if (std.mem.eql(u8, value, cipher.name())) return cipher;
+        }
+        return error.UnsupportedBackupEncryption;
+    }
 };
 
 const default_cipher: Cipher = .xchacha20_poly1305;
@@ -42,12 +56,7 @@ const Prefix = [prefix_length]u8;
 
 fn selectWriteCipher(requested: ?Cipher, policy: ?[]const u8) !Cipher {
     const value = policy orelse return requested orelse default_cipher;
-    const required: Cipher = if (std.mem.eql(u8, value, "aes256-gcm"))
-        .aes256_gcm
-    else if (std.mem.eql(u8, value, "xchacha20-poly1305"))
-        .xchacha20_poly1305
-    else
-        return error.InvalidBackupWriteCipherPolicy;
+    const required = Cipher.parse(value) catch return error.InvalidBackupWriteCipherPolicy;
     if (requested) |cipher| if (cipher != required) return error.BackupWriteCipherPolicyMismatch;
     return required;
 }

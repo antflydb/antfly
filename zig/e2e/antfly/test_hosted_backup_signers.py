@@ -328,7 +328,24 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             ref, _ = publish_signed("signed")
 
             if coordinator == "metadata":
-                monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+                enrolled = json.loads(required_policy.read_text())
+                enrolled.update(version=2, write_cipher="aes256-gcm")
+                required_policy.write_text(json.dumps(enrolled))
+                # An earlier process environment can be restored independently
+                # of the deployment-owned publication policy.
+                monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "xchacha20-poly1305")
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                stale_launch = publish("withdrawn-launch-cipher")
+                assert stale_launch.status_code == 503, (
+                    stale_launch.text,
+                    cluster.debug_logs(),
+                )
+                assert "encrypted backup unavailable" in stale_launch.text
+                assert not (repository / "refs" / "withdrawn-launch-cipher").exists()
+
+                monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER")
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path

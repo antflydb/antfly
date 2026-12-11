@@ -1926,6 +1926,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "repository incremental upload streams only blobs absent from exact parent",
             "repository publishes resolves and materializes one complete deduplicated snapshot",
             "backup attestation binds both signers to the repository, policy and manifest",
+            "version two publication policy requires a supported cipher and preserves the recovery identity",
             "backup recovery requires exact retained verifier enrollment",
             "backup signer endpoint rejects redirection, malformed credentials and invalid response lengths",
             "backup signer configuration validates the launch requirement and configuration path",

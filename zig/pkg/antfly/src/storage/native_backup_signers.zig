@@ -17,6 +17,7 @@
 const std = @import("std");
 const httpx = @import("httpx");
 const attestation = @import("backup_manifest_attestation.zig");
+const archive = @import("antfly_local_sources").storage_encrypted_backup;
 
 const content_type = "application/octet-stream";
 const max_token_bytes = 4096;
@@ -29,11 +30,23 @@ pub fn signingRequiredFromEnvironment(environment: *const std.process.Environ.Ma
     return error.InvalidBackupSignerConfiguration;
 }
 
-pub fn requiredPolicyFromEnvironment(alloc: std.mem.Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?attestation.PolicyPin {
+pub fn requiredPolicyFromEnvironment(alloc: std.mem.Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?attestation.PublicationPolicy {
     const path = environment.get("ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY") orelse return null;
     if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupSignerConfiguration;
-    const policy = try attestation.loadPolicy(alloc, io, path);
-    return policy.pin();
+    return try attestation.PublicationPolicy.load(alloc, io, path);
+}
+
+fn selectPublicationCipher(policy: ?attestation.PublicationPolicy, launch: ?archive.Cipher) !?archive.Cipher {
+    const enrolled = policy orelse return launch;
+    const cipher = enrolled.write_cipher orelse return launch;
+    if (launch) |requested| {
+        if (requested != cipher) return error.InvalidBackupWriteCipherPolicy;
+    }
+    return cipher;
+}
+
+pub fn requiredWriteCipher(policy: ?attestation.PublicationPolicy) !?archive.Cipher {
+    return selectPublicationCipher(policy, try archive.requiredWriteCipher());
 }
 
 pub fn requireSigning(required: bool, pin: ?attestation.PolicyPin, configured: ?*const attestation.Policy) !void {
@@ -265,8 +278,15 @@ test "backup signer requires the independently pinned repository generation and 
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
     try environment.put("ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY", path);
-    const pin = (try requiredPolicyFromEnvironment(a, io, &environment)).?;
+    const required = (try requiredPolicyFromEnvironment(a, io, &environment)).?;
+    const pin = required.signers;
     try std.testing.expectEqual(policy.pin(), pin);
+    try std.testing.expectEqual(@as(?archive.Cipher, null), required.write_cipher);
+    try std.testing.expectEqual(@as(?archive.Cipher, .xchacha20_poly1305), try selectPublicationCipher(required, .xchacha20_poly1305));
+    const enrolled: attestation.PublicationPolicy = .{ .signers = pin, .write_cipher = .aes256_gcm };
+    try std.testing.expectEqual(@as(?archive.Cipher, .aes256_gcm), try selectPublicationCipher(enrolled, null));
+    try std.testing.expectEqual(@as(?archive.Cipher, .aes256_gcm), try selectPublicationCipher(enrolled, .aes256_gcm));
+    try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectPublicationCipher(enrolled, .xchacha20_poly1305));
     try requireSigning(false, null, null);
     try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(true, null, null));
     try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(false, pin, null));

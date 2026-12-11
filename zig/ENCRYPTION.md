@@ -1535,6 +1535,23 @@ Older writers need their repository write permissions withdrawn before cutover.
 The policy covers AFE payloads. Lite pages, directory primaries and external
 key wrapping have their own cipher controls.
 
+For hosted native backups, provision the file named by
+`ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` from the deployment control
+plane. Keep it outside the data, repository and restore configuration
+paths. To enroll a cipher, copy the current signer policy to that
+independently managed path, set its `version` to `2`, and add
+`"write_cipher": "aes256-gcm"`. Keep the same repository ID, signer
+generation and verifier keys. Signer and recovery verifier files remain
+version 1. A version 2 publication policy requires a supported cipher.
+
+Quiesce earlier writers and withdraw their repository write permissions.
+Then replace the policy file atomically and restart every process that
+coordinates or captures native backups under the new policy. A coordinator using
+the enrolled policy refuses shard captures in the withdrawn suite. An
+absent process cipher setting uses the enrolled value, and a conflicting
+one prevents publication. Both encrypted catalog and shard writes use
+the enrolled cipher. Historical reads use their original recovery policy.
+
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
 CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
 that would use the withdrawn suite and verified the new and migrated

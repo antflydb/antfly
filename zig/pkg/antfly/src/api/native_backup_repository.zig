@@ -154,6 +154,7 @@ pub const Coordinator = struct {
     staging_root: []const u8,
     catalog_keyring_path: []const u8,
     signers: ?ManifestSigners = null,
+    required_cipher: ?local.storage_encrypted_backup.Cipher = null,
 
     /// Returns the immutable manifest digest after the create-only ref commits.
     pub fn publish(self: Coordinator, alloc: Allocator, table: []const u8, backup_id: []const u8, input: Context) ![64]u8 {
@@ -163,7 +164,6 @@ pub const Coordinator = struct {
         const time = @import("antfly_platform").time;
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
         try context.ensureActive();
-        const required_cipher = try local.storage_encrypted_backup.requiredWriteCipher();
         const ref_path = try repository.refPathAlloc(alloc, backup_id);
         defer alloc.free(ref_path);
         if (try self.backend.contains(self.backend.context, ref_path)) return error.BackupAlreadyExists;
@@ -190,7 +190,7 @@ pub const Coordinator = struct {
             try context.ensureActive();
             const name = try std.fmt.allocPrint(a, "shard-{d}.afe", .{range.group_id});
             const destination = try std.fs.path.join(a, &.{ directory, name });
-            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, required_cipher, context);
+            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, self.required_cipher, context);
             shard.* = .{
                 .group_id = range.group_id,
                 .start_key_base64 = try base64(a, range.start_key),
@@ -325,7 +325,7 @@ pub const Coordinator = struct {
         var writer = file.writer(self.io, &buffer);
         var hashing = std.Io.Writer.Hashed(Sha256).initHasher(&writer.interface, .init(.{}), &.{});
         var keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = self.io, .path = self.catalog_keyring_path };
-        var sealer = try local.storage_encrypted_backup.Sealer.init(a, self.io, keys.provider(), "", &hashing.writer);
+        var sealer = try local.storage_encrypted_backup.Sealer.initWithCipher(a, self.io, keys.provider(), self.required_cipher, "", &hashing.writer);
         defer sealer.deinit(a);
         try std.json.Stringify.value(catalog, .{}, &sealer.interface);
         try context.ensureActive();

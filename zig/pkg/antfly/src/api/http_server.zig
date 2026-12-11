@@ -1976,7 +1976,7 @@ pub const ApiHttpServerConfig = struct {
     native_backup_manifest_signing: ?@import("native_backup_repository.zig").ManifestSigning = null,
     native_backup_manifest_signer_endpoints: ?*@import("native_backup_repository.zig").HostedSignerConfiguration = null,
     require_native_backup_manifest_signing: bool = false,
-    required_native_backup_manifest_policy: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin = null,
+    required_native_backup_publication_policy: ?@import("../storage/backup_manifest_attestation.zig").PublicationPolicy = null,
     /// Trusted recovery configuration. Its owner outlives the API server.
     native_restore_manifest_verifier: ?*@import("../storage/backup_manifest_attestation.zig").RecoveryPolicy = null,
     native_restore_keyring_file: ?[]const u8 = null,
@@ -6088,11 +6088,14 @@ pub const ApiHttpServer = struct {
         const inline_signing = self.cfg.native_backup_manifest_signing;
         const signer_endpoints = self.cfg.native_backup_manifest_signer_endpoints;
         if (inline_signing != null and signer_endpoints != null) return error.InvalidBackupSignerConfiguration;
-        try @import("../storage/native_backup_signers.zig").requireSigning(
+        const backup_signing = @import("../storage/native_backup_signers.zig");
+        const required = self.cfg.required_native_backup_publication_policy;
+        try backup_signing.requireSigning(
             self.cfg.require_native_backup_manifest_signing,
-            self.cfg.required_native_backup_manifest_policy,
+            if (required) |policy| policy.signers else null,
             if (signer_endpoints) |configured| &configured.policy else if (inline_signing) |configured| configured.authentication.policy else null,
         );
+        const required_cipher = try backup_signing.requiredWriteCipher(required);
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
@@ -6116,6 +6119,7 @@ pub const ApiHttpServer = struct {
             .staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable,
             .signers = if (signing) |configured| configured.signers else null,
             .catalog_keyring_path = keyring_path,
+            .required_cipher = required_cipher,
         };
         return publisher.publish(self.alloc, table, backup_id, try self.boundedBackupRequest(request));
     }
@@ -73155,14 +73159,14 @@ test "native backup repository publishes only complete current encrypted capture
     };
     var required_policy = policy.pin();
     required_policy.generation += 1;
-    server.cfg.required_native_backup_manifest_policy = required_policy;
+    server.cfg.required_native_backup_publication_policy = .{ .signers = required_policy };
     try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expectEqual(@as(usize, 0), signers.mldsa_calls);
     try std.testing.expectEqual(@as(usize, 0), signers.slhdsa_calls);
     try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
 
-    server.cfg.required_native_backup_manifest_policy = policy.pin();
+    server.cfg.required_native_backup_publication_policy = .{ .signers = policy.pin() };
     try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
     signers.available = true;

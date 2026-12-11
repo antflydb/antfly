@@ -119,7 +119,7 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
         }
         if (command != .rewrap and std.mem.eql(u8, arg, "--cipher")) {
             if (cipher != null) return error.DuplicateArgument;
-            cipher = try parseBackupCipher(try nextRequired(args));
+            cipher = try encrypted.Cipher.parse(try nextRequired(args));
             continue;
         }
         const dest = if (std.mem.eql(u8, arg, "--input")) &input else if (std.mem.eql(u8, arg, "--out")) &output else if (std.mem.eql(u8, arg, "--keyring")) &keyring else if (command != .encrypt and std.mem.eql(u8, arg, "--new-keyring")) &new_keyring else return error.UnknownArgument;
@@ -135,20 +135,6 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
         .rekey => try encrypted.rekeyWithCipher(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired, cipher),
     }
     try cli.output.acknowledge("backup");
-}
-
-fn backupCipherName(cipher: encrypted.Cipher) []const u8 {
-    return switch (cipher) {
-        .aes256_gcm => "aes256-gcm",
-        .xchacha20_poly1305 => "xchacha20-poly1305",
-    };
-}
-
-fn parseBackupCipher(name: []const u8) !encrypted.Cipher {
-    for (std.enums.values(encrypted.Cipher)) |cipher| {
-        if (std.mem.eql(u8, name, backupCipherName(cipher))) return cipher;
-    }
-    return error.UnsupportedBackupEncryption;
 }
 
 /// Offline inspection has no server client, restore target or admission side effects.
@@ -184,7 +170,7 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
         .size_bytes = result.size_bytes,
         .sha256 = result.sha256[0..],
         .stream_id = result.archive.stream_id[0..],
-        .cipher = backupCipherName(result.archive.cipher),
+        .cipher = result.archive.cipher.name(),
         .wrapping_key_id = result.archive.wrapping_key_id,
         .manifest_bytes = result.archive.manifest_bytes,
         .payload_bytes = result.archive.payload_bytes,
@@ -831,7 +817,7 @@ fn parseBackupArgs(args: *std.process.Args.Iterator) !BackupArgs {
             out.keyring = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--cipher")) {
             if (out.cipher != null) return error.DuplicateArgument;
-            out.cipher = try parseBackupCipher(try nextRequired(args));
+            out.cipher = try encrypted.Cipher.parse(try nextRequired(args));
         } else if (std.mem.eql(u8, arg, "--out")) {
             out.bundle_out = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--export-existing")) {

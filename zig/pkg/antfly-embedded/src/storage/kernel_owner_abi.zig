@@ -3074,6 +3074,7 @@ pub extern fn antfly_storage_owner_backup_json(
 
 pub extern fn antfly_native_primary_backup_pin(owner: ?*anyopaque, request: *const NativePrimaryBackupPinRequest, out: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_native_primary_backup_write_afe(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest, artifact: *NativePrimaryBackupArtifact) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_write_afe_with_cipher(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest, cipher: u16, artifact: *NativePrimaryBackupArtifact) callconv(.c) Status;
 pub extern fn antfly_native_primary_backup_release(pin: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_storage_owner_backup_pin_control_json(

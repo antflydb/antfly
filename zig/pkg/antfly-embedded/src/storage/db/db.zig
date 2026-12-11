@@ -27659,7 +27659,7 @@ pub const DB = struct {
             sha256: [32]u8,
         };
 
-        pub fn writeEncryptedFile(self: *OrderedPrimaryBackup, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !Artifact {
+        pub fn writeEncryptedFile(self: *OrderedPrimaryBackup, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cipher: ?@import("../encrypted_backup.zig").Cipher, cancellation: types.CancellationToken) !Artifact {
             const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &self.lease };
             const guarded = checkpoint.token();
             try guarded.check();
@@ -27669,7 +27669,7 @@ pub const DB = struct {
             var file = staged.file.writer(self.io, &buffer);
             var ciphertext = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&file.interface, .init(.{}), &.{});
             var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = self.io, .path = keyring };
-            var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, self.io, keys.provider(), "", &ciphertext.writer);
+            var archive = try @import("../encrypted_backup.zig").Sealer.initWithCipher(self.alloc, self.io, keys.provider(), cipher, "", &ciphertext.writer);
             defer archive.deinit(self.alloc);
             const restore = @import("../lite/restore_staging.zig");
             var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);

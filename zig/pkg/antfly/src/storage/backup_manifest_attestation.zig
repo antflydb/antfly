@@ -16,6 +16,7 @@
 //! Detached dual signatures over a versioned repository manifest statement.
 
 const std = @import("std");
+const BackupCipher = @import("antfly_local_sources").storage_encrypted_backup.Cipher;
 
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -199,6 +200,35 @@ test "backup recovery requires exact retained verifier enrollment" {
 
 pub const max_policy_bytes = 16 * 1024;
 
+const PolicyDocument = struct {
+    version: u32,
+    repository_id: []const u8,
+    generation: u64,
+    mldsa_public_key: []const u8,
+    slhdsa_public_key: []const u8,
+    write_cipher: ?[]const u8 = null,
+
+    fn decode(document: PolicyDocument) !Policy {
+        if (document.generation == 0) return error.InvalidBackupAttestationPolicy;
+        const repository_id = try decodePolicyHex(32, document.repository_id);
+        if (std.mem.allEqual(u8, &repository_id, 0)) return error.InvalidBackupAttestationPolicy;
+        return .{
+            .repository_id = repository_id,
+            .generation = document.generation,
+            .mldsa_public_key = try decodePolicyHex(MLDSA87.PublicKey.encoded_length, document.mldsa_public_key),
+            .slhdsa_public_key = try decodePolicyHex(64, document.slhdsa_public_key),
+        };
+    }
+
+    fn parse(alloc: std.mem.Allocator, encoded: []const u8) !std.json.Parsed(PolicyDocument) {
+        if (encoded.len == 0 or encoded.len > max_policy_bytes) return error.InvalidBackupAttestationPolicy;
+        return std.json.parseFromSlice(PolicyDocument, alloc, encoded, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidBackupAttestationPolicy,
+        };
+    }
+};
+
 pub fn loadPolicy(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Policy {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_policy_bytes + 1));
     defer alloc.free(bytes);
@@ -206,29 +236,70 @@ pub fn loadPolicy(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Polic
 }
 
 pub fn parsePolicy(alloc: std.mem.Allocator, encoded: []const u8) !Policy {
-    const Document = struct {
-        version: u32,
-        repository_id: []const u8,
-        generation: u64,
-        mldsa_public_key: []const u8,
-        slhdsa_public_key: []const u8,
-    };
-    if (encoded.len == 0 or encoded.len > max_policy_bytes) return error.InvalidBackupAttestationPolicy;
-    const parsed = std.json.parseFromSlice(Document, alloc, encoded, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidBackupAttestationPolicy,
-    };
+    const parsed = try PolicyDocument.parse(alloc, encoded);
     defer parsed.deinit();
     const document = parsed.value;
-    if (document.version != 1 or document.generation == 0) return error.InvalidBackupAttestationPolicy;
-    const repository_id = try decodePolicyHex(32, document.repository_id);
-    if (std.mem.allEqual(u8, &repository_id, 0)) return error.InvalidBackupAttestationPolicy;
-    return .{
-        .repository_id = repository_id,
-        .generation = document.generation,
-        .mldsa_public_key = try decodePolicyHex(MLDSA87.PublicKey.encoded_length, document.mldsa_public_key),
-        .slhdsa_public_key = try decodePolicyHex(64, document.slhdsa_public_key),
+    if (document.version != 1 or document.write_cipher != null) return error.InvalidBackupAttestationPolicy;
+    return document.decode();
+}
+
+/// This launch policy lives outside repository contents and restore state.
+/// Its encryption requirement applies to fresh ciphertext only.
+pub const PublicationPolicy = struct {
+    signers: PolicyPin,
+    write_cipher: ?BackupCipher = null,
+
+    pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !PublicationPolicy {
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_policy_bytes + 1));
+        defer alloc.free(encoded);
+        return parse(alloc, encoded);
+    }
+
+    fn parse(alloc: std.mem.Allocator, encoded: []const u8) !PublicationPolicy {
+        const parsed = try PolicyDocument.parse(alloc, encoded);
+        defer parsed.deinit();
+        const document = parsed.value;
+        const write_cipher: ?BackupCipher = switch (document.version) {
+            1 => if (document.write_cipher == null) null else return error.InvalidBackupAttestationPolicy,
+            2 => BackupCipher.parse(document.write_cipher orelse return error.InvalidBackupAttestationPolicy) catch
+                return error.InvalidBackupAttestationPolicy,
+            else => return error.InvalidBackupAttestationPolicy,
+        };
+        const policy = try document.decode();
+        return .{ .signers = policy.pin(), .write_cipher = write_cipher };
+    }
+};
+
+test "version two publication policy requires a supported cipher and preserves the recovery identity" {
+    const a = std.testing.allocator;
+    const repository_id = std.fmt.bytesToHex(@as([32]u8, @splat(1)), .lower);
+    const mldsa = std.fmt.bytesToHex(@as([MLDSA87.PublicKey.encoded_length]u8, @splat(2)), .lower);
+    const slhdsa = std.fmt.bytesToHex(@as([64]u8, @splat(3)), .lower);
+    var document: PolicyDocument = .{
+        .version = 1,
+        .repository_id = &repository_id,
+        .generation = 4,
+        .mldsa_public_key = &mldsa,
+        .slhdsa_public_key = &slhdsa,
     };
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    const historical = try std.json.Stringify.valueAlloc(a, document, options);
+    defer a.free(historical);
+    const pin = (try parsePolicy(a, historical)).pin();
+    try std.testing.expectEqual(PublicationPolicy{ .signers = pin }, try PublicationPolicy.parse(a, historical));
+    document.version = 2;
+    const missing = try std.json.Stringify.valueAlloc(a, document, options);
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, PublicationPolicy.parse(a, missing));
+    document.write_cipher = "aes256";
+    const invalid = try std.json.Stringify.valueAlloc(a, document, options);
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, PublicationPolicy.parse(a, invalid));
+    document.write_cipher = "aes256-gcm";
+    const enrolled = try std.json.Stringify.valueAlloc(a, document, options);
+    defer a.free(enrolled);
+    try std.testing.expectEqual(PublicationPolicy{ .signers = pin, .write_cipher = .aes256_gcm }, try PublicationPolicy.parse(a, enrolled));
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, parsePolicy(a, enrolled));
 }
 
 fn decodePolicyHex(comptime size: usize, hex: []const u8) ![size]u8 {

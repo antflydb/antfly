@@ -1307,7 +1307,7 @@ pub fn runFromIterator(
             .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
             .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
-            .required_native_backup_manifest_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
+            .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
             .native_restore_keyring_file = cli.native_restore_keyring_file,
             .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),

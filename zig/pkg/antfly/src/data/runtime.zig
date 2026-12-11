@@ -7004,6 +7004,7 @@ pub const ManagedRaftRanges = struct {
         backup_id: []const u8,
         path: []const u8,
         wrapping_keyring_path: []const u8,
+        cipher: ?@import("antfly_local_sources").storage_encrypted_backup.Cipher = null,
     };
 
     const NativeBackupCut = struct {
@@ -7055,14 +7056,18 @@ pub const ManagedRaftRanges = struct {
                         return @intFromBool(token.isCancelled());
                     }
                 };
-                const artifact = try qualified.pin.write(&.{
+                const write: @import("kernel_owner_abi").NativePrimaryBackupWriteRequest = .{
                     .backup_id = .fromSlice(destination.backup_id),
                     .output_path = .fromSlice(destination.path),
                     .wrapping_keyring_path = .fromSlice(destination.wrapping_keyring_path),
                     .execution_deadline_ns = context.deadline_ns orelse std.math.maxInt(u64),
                     .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
                     .cancellation_fn = Callback.cancelled,
-                });
+                };
+                const artifact = if (destination.cipher) |cipher|
+                    try qualified.pin.writeWithCipher(&write, cipher)
+                else
+                    try qualified.pin.write(&write);
                 var attempt: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(destination.backup_id, &attempt, .{});
                 const document = qualified.cut.document;
@@ -12530,7 +12535,9 @@ pub const DataServer = struct {
         if (!self.store_registration_confirmed) return error.ReadUnavailable;
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const identity = try self.schemaRecoveryIdentity();
-        return exportNativePrimaryBackup(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, minimum_index, destination, context);
+        var selected = destination;
+        selected.cipher = try @import("../storage/native_backup_signers.zig").requiredWriteCipher(self.api_server_cfg.required_native_backup_publication_policy);
+        return exportNativePrimaryBackup(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, minimum_index, selected, context);
     }
 
     fn captureNativePrimaryBackup(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_backup_transfer.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../api/native_backup_transfer.zig").Capture {
@@ -46091,7 +46098,7 @@ pub fn runFromIterator(
         .api_server_cfg = .{
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
             .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
-            .required_native_backup_manifest_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
+            .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
             .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,

@@ -1895,6 +1895,12 @@ pub const Replica = struct {
             return artifact;
         }
 
+        pub fn writeWithCipher(self: NativeBackupPin, args: *const kernel_abi.NativePrimaryBackupWriteRequest, cipher: @import("antfly_local_sources").storage_encrypted_backup.Cipher) !kernel_abi.NativePrimaryBackupArtifact {
+            var artifact: kernel_abi.NativePrimaryBackupArtifact = .{};
+            try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_write_afe_with_cipher(self.handle, args, @backingInt(cipher), &artifact));
+            return artifact;
+        }
+
         pub fn deinit(self: NativeBackupPin) void {
             kernel_abi.antfly_native_primary_backup_release(self.handle);
         }
@@ -4612,14 +4618,15 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
             .wrapping_keyring_path = .fromSlice(wrapping),
             .execution_deadline_ns = 0,
         };
-        try std.testing.expectError(error.Timeout, pin.write(&backup));
+        try std.testing.expectError(error.Timeout, pin.writeWithCipher(&backup, .aes256_gcm));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
         backup.execution_deadline_ns = std.math.maxInt(u64);
-        const artifact = try pin.write(&backup);
+        const artifact = try pin.writeWithCipher(&backup, .aes256_gcm);
         pin.deinit();
         pinned = false;
         const wire = try tmp.dir.readFileAlloc(io, "native-shard.afe", a, .limited(16 * 1024 * 1024));
         defer a.free(wire);
+        try std.testing.expectEqual(.aes256_gcm, try local.storage_encrypted_backup.declaredCipher(wire));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
         try std.testing.expectEqual(@as(u64, wire.len), artifact.size_bytes);

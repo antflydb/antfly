@@ -8732,7 +8732,19 @@ pub fn nativePrimaryBackupRelease(raw: ?*anyopaque) callconv(.c) void {
     pin.alloc.destroy(pin);
 }
 
+const NativeBackupCipher = @import("antfly_local_sources").storage_encrypted_backup.Cipher;
+
 pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest, out: *kernel_owner_abi.NativePrimaryBackupArtifact) callconv(.c) kernel_owner_abi.Status {
+    return writeNativePrimaryBackup(raw, request, null, out);
+}
+
+pub fn nativePrimaryBackupWriteAfeWithCipher(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest, cipher: u16, out: *kernel_owner_abi.NativePrimaryBackupArtifact) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
+    const selected = std.enums.fromInt(NativeBackupCipher, cipher) orelse return .invalid_argument;
+    return writeNativePrimaryBackup(raw, request, selected, out);
+}
+
+fn writeNativePrimaryBackup(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest, cipher: ?NativeBackupCipher, out: *kernel_owner_abi.NativePrimaryBackupArtifact) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const pin: *NativePrimaryBackupHandle = @ptrCast(@alignCast(raw orelse return .invalid_argument));
@@ -8755,7 +8767,7 @@ pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owne
         .cancellation = .{ .ptr = request, .is_cancelled_fn = cancellation.isCancelled },
     };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const artifact = pin.snapshot.writeEncryptedFile(pin.table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), control.token()) catch |err|
+    const artifact = pin.snapshot.writeEncryptedFile(pin.table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), cipher, control.token()) catch |err|
         return storageOwnerStatusFromError(err);
     out.* = .{ .size_bytes = artifact.size_bytes, .sha256 = artifact.sha256 };
     return .ok;
