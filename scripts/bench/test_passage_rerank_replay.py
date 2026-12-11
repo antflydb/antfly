@@ -17,12 +17,25 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from passage_packed_comparison import below_all_controls
 from passage_posting_waves import waves
 
 from passage_rerank_replay import OPENING_ARRIVALS_NS, parse_wave
 
 
 class ReplayCounterTest(unittest.TestCase):
+    def test_packed_gate_requires_disjoint_repeat_ranges(self):
+        def rows(values):
+            return [
+                {"arm": arm, "cold": {"reads": value}}
+                for arm, value in zip(("shared", "packed", "packed", "shared"), values)
+            ]
+
+        self.assertTrue(below_all_controls(rows([11, 9, 8, 10]), "reads"))
+        self.assertFalse(below_all_controls(rows([11, 5, 10, 10]), "reads"))
+        with self.assertRaises(ValueError):
+            below_all_controls(rows([11, 9, 8]), "reads")
+
     def test_first_device_activity_and_invalid_receipts(self):
         wave = ["WAVE warm=false ns=3", "BEFORE"]
         query = "QUERY ordinal=0 ns=2"
