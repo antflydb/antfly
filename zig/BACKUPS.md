@@ -458,7 +458,10 @@ CLI and earlier server also passed all four replacement-volume drills on
 encrypted APFS, recovering portable and native backups after both rewrap
 and rekey. The rebuilt CLI and server containing the catalog encoding fix
 (`c06b1fd9c5`) subsequently passed the cold restart and all four replacement
-drills together on macOS arm64.
+drills together on macOS arm64. The integrated arm64 package with SHA-256
+prefix `7abef20537fa` passed the same no-scratch recovery and all four
+encrypted APFS replacement drills. These runs used the same packaged
+executable for the CLI, original server and recovery server.
 [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
