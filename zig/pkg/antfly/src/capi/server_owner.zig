@@ -3191,6 +3191,25 @@ pub fn metadataApplyStoreProjection(
                     handle.store.nativePrimaryPublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_restore_range_control => |input| {
+                    handle.store.nativeRestoreRangeControl(group_id, input.bytes, input.observe) catch |err| break :blk switch (err) {
+                        error.InvalidNativePrimaryReadiness => .invalid_argument,
+                        else => storageOwnerStatusFromError(err),
+                    };
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .native_restore_publication_plan => |input| {
+                    const publication = handle.store.nativeRestorePublicationPlan(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, publication);
+                },
+                .native_restore_publication_control => |input| {
+                    handle.store.nativeRestorePublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .observe_native_restore_publication => |input| {
+                    const publication = handle.store.observeNativeRestorePublication(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, publication);
+                },
                 .native_primary_retirement_control => |input| {
                     handle.store.nativePrimaryRetirementControl(group_id, input.publication, input.observe) catch |err| {
                         if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
@@ -3211,6 +3230,13 @@ pub fn metadataApplyStoreProjection(
                 },
                 .native_primary_drained_store_control => |control| {
                     handle.store.nativePrimaryDrainedStoreControl(group_id, control.bytes, control.observe) catch |err| {
+                        if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
+                        break :blk storageOwnerStatusFromError(err);
+                    };
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .native_canceled_restore_drained_control => |control| {
+                    handle.store.nativeCanceledRestoreDrainedControl(group_id, control.bytes, control.observe) catch |err| {
                         if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
                         break :blk storageOwnerStatusFromError(err);
                     };
@@ -3241,6 +3267,18 @@ pub fn metadataApplyStoreProjection(
                 },
                 .native_primary_retirement_route => |data_group| {
                     const value = handle.store.nativePrimaryRetirementRouteJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .native_primary_canceled_restore_work => |after| {
+                    const value = handle.store.nextCanceledRestoreWork(a, group_id, after) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .native_primary_canceled_restore_range => |data_group| {
+                    const value = handle.store.nativeCanceledRestoreRangeJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .native_primary_canceled_restore_mount => |data_group| {
+                    const value = handle.store.nativeCanceledRestoreMountCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .native_primary_point_route => |lookup| {
@@ -3307,8 +3345,16 @@ pub fn metadataApplyStoreProjection(
                     };
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_primary_writer_resume_cut => |data_group| {
+                    const value = handle.store.nativePrimaryWriterResumeCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_primary_writer_cut => |data_group| {
                     const value = handle.store.nativePrimaryWriterCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .native_primary_canceled_restore_reclaim_cut => |query| {
+                    const value = handle.store.nativeCanceledRestoreReclaimCutJson(a, group_id, query) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .native_primary_reclaim_cut => |query| {
@@ -4088,6 +4134,24 @@ pub fn nativePrimaryOpen(
     request: *const kernel_owner_abi.NativePrimaryOpenRequest,
     out_owner: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
+    return openNativePrimary(request, null, out_owner);
+}
+
+pub fn nativePrimaryResume(
+    request: *const kernel_owner_abi.NativePrimaryResumeRequest,
+    out_owner: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    out_owner.* = null;
+    if (request.writer.primary.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (std.mem.allEqual(u8, &request.restore_plan_digest, 0)) return .invalid_argument;
+    return openNativePrimary(&request.writer, request.restore_plan_digest, out_owner);
+}
+
+fn openNativePrimary(
+    request: *const kernel_owner_abi.NativePrimaryOpenRequest,
+    restore_plan: ?[32]u8,
+    out_owner: *?*anyopaque,
+) kernel_owner_abi.Status {
     out_owner.* = null;
     const primary = &request.primary;
     if (primary.version != kernel_owner_abi.abi_version) return .invalid_abi;
@@ -4108,7 +4172,7 @@ pub fn nativePrimaryOpen(
         .identity_range_id = primary.range_id,
         .historical_raft_apply = 1,
         .catalog_mode = .durable_only,
-    }, primary, out_owner);
+    }, primary, restore_plan, out_owner);
 }
 
 pub fn dataApplyStoreOpenScoped(
@@ -5328,12 +5392,13 @@ pub fn storageOwnerOpen(
     request: *const kernel_owner_abi.OpenRequest,
     out_owner: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return storageOwnerOpenImpl(request, null, out_owner);
+    return storageOwnerOpenImpl(request, null, null, out_owner);
 }
 
 fn storageOwnerOpenImpl(
     request: *const kernel_owner_abi.OpenRequest,
     primary: ?*const kernel_owner_abi.NativePrimaryPrepareRequest,
+    native_restore_plan: ?[32]u8,
     out_owner: *?*anyopaque,
 ) kernel_owner_abi.Status {
     out_owner.* = null;
@@ -5653,6 +5718,7 @@ fn storageOwnerOpenImpl(
         .storage_owner_transaction_recovery = recovery,
         .storage_owner_runtime_hooks = runtime_hooks,
         .storage_owner_native_primary_keys = primary_keys,
+        .storage_owner_native_restore_plan = native_restore_plan,
         .server_cleanup = cleanupServerHandle,
         .server_context_release = releaseServerContext,
         .storage_owner_target_observer = request.target_observer,
@@ -5682,8 +5748,11 @@ fn storageOwnerOpenImpl(
     if (durable_catalog) {
         // DB.open loaded the actual row/layout/index state. Compact committed
         // controls carry no public descriptor and authorize no reconciliation.
-        if (handle.db.local_execution.restore_staging_required.load(.acquire))
+        if (native_restore_plan) |plan| {
+            refreshNativeRestoreCheckpoint(handle, plan) catch |err| return nativePrimaryStatus(err);
+        } else if (handle.db.local_execution.restore_staging_required.load(.acquire)) {
             return storageOwnerStatusFromError(error.RestoreStagingScopeChanged);
+        }
         if (handle.db.local_execution.initial_child_hidden.load(.acquire))
             return storageOwnerStatusFromError(error.InitialChildNotPublished);
         if (request.owner_catalog_deferred_out) |out| out.* = 1;
@@ -9289,6 +9358,36 @@ pub fn replicatedBatchStorageKernelJson(
     return .ok;
 }
 
+fn requireNativeRestoreScope(handle: *const Handle, plan: [32]u8, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !void {
+    if (!std.crypto.timing_safe.eql([32]u8, plan, scope.plan_digest) or
+        !std.mem.eql(u8, plan[0..16], &scope.plan_id) or !scope.target_namespace.eql(handle.db.core.identity_namespace))
+        return error.RestoreStagingScopeChanged;
+}
+
+fn refreshNativeRestoreCheckpoint(handle: *Handle, plan: [32]u8) !void {
+    if (try handle.db.readRestoreStagingBootstrap(handle.alloc)) |value| {
+        var bootstrap = value;
+        bootstrap.deinit();
+        return error.RestoreStagingScopeChanged;
+    }
+    if (try handle.db.restoreStagingStatus(handle.alloc)) |value| {
+        var progress = value;
+        defer progress.deinit();
+        try requireNativeRestoreScope(handle, plan, progress.value.scope);
+        switch (progress.value.phase) {
+            .importing => {},
+            .imported => {
+                // The data owner's published-route check remains the serving
+                // gate. This marker now serves only as replay evidence.
+                handle.db.local_execution.restore_staging_required.store(false, .release);
+            },
+            else => return error.RestoreStagingScopeChanged,
+        }
+    } else if (handle.db.local_execution.restore_staging_required.load(.acquire)) {
+        return error.RestoreStagingScopeChanged;
+    }
+}
+
 pub fn replicatedBatchStorageKernelJsonAtRaftEntry(
     handle: *Handle,
     request_json: capi.Slice,
@@ -9321,6 +9420,19 @@ pub fn replicatedBatchStorageKernelJsonAtRaftEntry(
     }
     if (owned.req.relational_index_maintenance) |command| if (command.owner_group_id != handle.storage_owner_group_id) return storageOwnerStatusFromError(error.PreparedGenerationChanged);
 
+    const native_import_complete = native: {
+        if (handle.storage_owner_native_primary_keys == null) break :native false;
+        const staging = owned.req.restore_staging orelse break :native false;
+        const plan = handle.storage_owner_native_restore_plan orelse return storageOwnerStatusFromError(error.RestoreStagingScopeChanged);
+        switch (staging) {
+            .begin => |scope| {
+                requireNativeRestoreScope(handle, plan, scope) catch |err| return nativePrimaryStatus(err);
+                break :native false;
+            },
+            .import_page => |page| break :native page.timestamps.len == 0,
+            else => return storageOwnerStatusFromError(error.RestoreStagingScopeChanged),
+        }
+    };
     @import("../storage/server_db_adapter.zig").applyStorageKernelReplicatedBatchAtRaftEntry(
         handle.alloc,
         &handle.db,
@@ -9329,6 +9441,8 @@ pub fn replicatedBatchStorageKernelJsonAtRaftEntry(
         owned.req,
         raft_entry,
     ) catch |err| return storageOwnerStatusFromError(err);
+    if (native_import_complete)
+        refreshNativeRestoreCheckpoint(handle, handle.storage_owner_native_restore_plan.?) catch |err| return nativePrimaryStatus(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
         return storageOwnerStatusFromError(err);
     out_buf.* = .{
@@ -10979,6 +11093,18 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
         return;
     }
     if (db.core.identity_namespace.table_id != request.table_id) return error.RestoreStagingScopeChanged;
+    if (request.operation == .read_native_progress) {
+        const staging = @import("antfly_local_sources").storage_db_restore_staging;
+        if (std.mem.allEqual(u8, &request.scope, 0)) return error.InvalidRestoreStagingCommand;
+        const raw = (try db.core.getStoreValue(alloc, staging.key)) orelse return;
+        errdefer alloc.free(raw);
+        const progress = try staging.Progress.decode(alloc, raw);
+        defer progress.deinit();
+        if (!std.crypto.timing_safe.eql(staging.Digest, request.scope, progress.value.scope.digest()))
+            return error.RestoreStagingScopeChanged;
+        out_result.* = .{ .ptr = raw.ptr, .len = @intCast(raw.len) };
+        return;
+    }
     if (request.operation == .capture_public_snapshot) return captureOwnerSeedSnapshot(alloc, db, request);
     var bootstrap = (try db.readRestoreStagingBootstrap(alloc)) orelse {
         if (request.operation == .capture_snapshot) return error.RestoreStagingScopeChanged;
@@ -10998,7 +11124,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
             try captureOwnerSeedSnapshot(alloc, db, request);
         },
         .capture_public_snapshot => unreachable,
-        .read_initial_child => unreachable,
+        .read_initial_child, .read_native_progress => unreachable,
         .inspect_native_root, .replace_native_empty => unreachable,
         .cancel_initial_child_retirement => unreachable,
     }
@@ -11082,6 +11208,9 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
     }
     if (asHandle(owner_ptr)) |handle| {
         if (handle.storage_owner_lifetime_recovery) return .invalid_argument;
+        if (request.operation == .read_native_progress and
+            (handle.storage_owner_native_primary_keys == null or storageOwnerTableName(handle, request.table_name) == null))
+            return .invalid_argument;
         hiddenRestoreJson(handle.alloc, &handle.db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
         return .ok;
     }
@@ -11188,6 +11317,116 @@ pub fn storageOwnerPipelineMetricsJson(context: ?*anyopaque, version: u32, out_j
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, snapshot, .{}) catch |err| return kernel_error_identity.statusFromError(err);
     out_json.* = .{ .ptr = bytes.ptr, .len = bytes.len };
     return .ok;
+}
+
+test "native restore progress returns the exact scoped ordered import marker" {
+    const a = std.testing.allocator;
+    const local = @import("antfly_local_sources");
+    const staging = local.storage_db_restore_staging;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-progress", .{tmp.sub_path});
+    defer a.free(path);
+    const destination: local.storage_db_doc_identity.Namespace = .{ .table_id = 7, .shard_id = 20, .range_id = 11 };
+    var db = try db_mod.DB.open(a, path, .{
+        .identity_namespace = destination,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    const schema = try local.storage_schema.serializeSchema(a, db.core.schema orelse .{});
+    defer a.free(schema);
+    const replay = @import("../api/native_restore_replay.zig");
+    const transcript = @import("../api/native_restore_transcript.zig");
+    const rows = [_]replay.Put{.{ .key = "doc", .json = "{}", .version = 7, .ttl_source_ns = 42 }};
+    const page: replay.Request = .{
+        .expected = .{
+            .request = .{ .source = .{ .table_id = 4, .manifest_sha256 = @splat(5) }, .table_id = destination.table_id, .ordinal = 0 },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .reservation = @splat(6),
+            .transition_generation = 1,
+            .group_id = destination.shard_id,
+            .range_id = destination.range_id,
+            .plan = @splat(7),
+        },
+        .rows = &rows,
+        .archive = .{
+            .source_group_id = 10,
+            .source_range_id = 12,
+            .ciphertext_sha256 = @splat(3),
+            .row_count = 1,
+            .version_floor = 17,
+            .logical_digest = transcript.append(transcript.empty, rows[0].digest()),
+            .start = .{},
+            .next = .{ .object = 1 },
+        },
+    };
+    try page.validate();
+    const scope = page.archive.?.scope(page.expected, staging.digest(schema));
+    var request: kernel_owner_abi.HiddenRestoreRequest = .{
+        .operation = .read_native_progress,
+        .table_id = destination.table_id,
+        .scope = scope.digest(),
+    };
+    var before: kernel_owner_abi.OwnedBytes = .{};
+    try hiddenRestoreJson(a, &db, &request, &before);
+    try std.testing.expectEqual(@as(u64, 0), before.len);
+    try db.beginRestoreStaging(a, scope);
+    try hiddenRestoreJson(a, &db, &request, &before);
+    defer a.free(@constCast(before.slice()));
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const writes: []const db_mod.types.BatchWrite = &.{.{ .key = "doc", .value = "{}" }};
+    var changed = page;
+    changed.rows = &.{.{ .key = "doc", .json = "{\"changed\":true}", .version = 7, .ttl_source_ns = 42 }};
+    try std.testing.expectError(error.CatalogGenerationChanged, changed.admitPage(scratch.allocator(), before.slice(), scope, writes, .{ .term = 1, .index = 1 }));
+    const proposed = try page.admitPage(scratch.allocator(), before.slice(), scope, writes, .{ .term = 1, .index = 1 });
+    try std.testing.expect(proposed == .batch);
+    const batch = proposed.batch;
+    try db.applyOrderedCommittedMutation(batch, .{ .term = 1, .index = 1 }, false);
+    var after: kernel_owner_abi.OwnedBytes = .{};
+    try hiddenRestoreJson(a, &db, &request, &after);
+    defer a.free(@constCast(after.slice()));
+    try std.testing.expectEqualSlices(u8, batch.restore_staging.?.import_page.next, after.slice());
+    const repeated = try page.admitPage(scratch.allocator(), after.slice(), scope, writes, .{ .term = 2, .index = 4 });
+    try std.testing.expect(repeated == .repeated);
+    try std.testing.expectEqual(@as(u64, 1), repeated.repeated.term);
+    try std.testing.expectEqual(@as(u64, 1), repeated.repeated.index);
+    try std.testing.expectError(error.CatalogGenerationChanged, changed.admitPage(scratch.allocator(), after.slice(), scope, writes, .{ .term = 2, .index = 4 }));
+    const ttl_key = try local.storage_internal_keys.ttlKeyAlloc(a, "doc");
+    defer a.free(ttl_key);
+    const stored = (try db.core.getStoreValue(a, ttl_key)) orelse return error.TestUnexpectedResult;
+    defer a.free(stored);
+    try std.testing.expectEqual(@as(usize, 24), stored.len);
+    try std.testing.expectEqual(@as(u64, 7), std.mem.readInt(u64, stored[0..8], .little));
+    try std.testing.expectEqual(@as(i128, 42), std.mem.readInt(i128, stored[8..24], .little));
+    const watermark = (try db.core.getStoreValue(a, local.storage_ttl.document_version_watermark_key)) orelse return error.TestUnexpectedResult;
+    defer a.free(watermark);
+    try std.testing.expectEqual(@as(usize, 8), watermark.len);
+    try std.testing.expectEqual(@as(u64, 17), std.mem.readInt(u64, watermark[0..8], .little));
+    var finish = page;
+    finish.rows = &.{};
+    finish.archive.?.start = finish.archive.?.next;
+    finish.archive.?.complete = true;
+    try finish.validate();
+    try std.testing.expectError(error.CatalogGenerationChanged, finish.admitPage(scratch.allocator(), before.slice(), scope, &.{}, .{ .term = 1, .index = 2 }));
+    const terminal = try finish.admitPage(scratch.allocator(), after.slice(), scope, &.{}, .{ .term = 1, .index = 2 });
+    try std.testing.expect(terminal == .batch);
+    try db.applyOrderedCommittedMutation(terminal.batch, .{ .term = 1, .index = 2 }, false);
+    var completed: kernel_owner_abi.OwnedBytes = .{};
+    try hiddenRestoreJson(a, &db, &request, &completed);
+    defer a.free(@constCast(completed.slice()));
+    var verified = try staging.Progress.decode(a, completed.slice());
+    defer verified.deinit();
+    try std.testing.expectEqual(staging.Phase.imported, verified.value.phase);
+    const repeated_finish = try finish.admitPage(scratch.allocator(), completed.slice(), scope, &.{}, .{ .term = 2, .index = 3 });
+    try std.testing.expect(repeated_finish == .repeated);
+    try std.testing.expectEqual(@as(u64, 2), repeated_finish.repeated.index);
+    request.scope[0] ^= 1;
+    var unrelated: kernel_owner_abi.OwnedBytes = .{};
+    try std.testing.expectError(error.RestoreStagingScopeChanged, hiddenRestoreJson(a, &db, &request, &unrelated));
 }
 
 test "managed table reservation crosses the storage owner JSON projection" {

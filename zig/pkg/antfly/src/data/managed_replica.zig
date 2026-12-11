@@ -1338,11 +1338,16 @@ pub const Replica = struct {
         const path = try std.fs.path.join(a, &.{ layout.root_dir, NativePrimary.leaf });
         defer a.free(path);
         var handle: ?*anyopaque = null;
-        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_open(&.{
+        const request: kernel_abi.NativePrimaryOpenRequest = .{
             .primary = nativePrimaryRequest(node, mapped.storage, path, keys.keyring_path, native, false),
             .table_name = .fromSlice(table),
             .lsm_root_generation = mapped.storage.record.metadata_version,
-        }, &handle));
+        };
+        const status = if (cut.restore_plan_digest) |restore_plan|
+            kernel_abi.antfly_native_primary_resume(&.{ .writer = request, .restore_plan_digest = restore_plan }, &handle)
+        else
+            kernel_abi.antfly_native_primary_open(&request, &handle);
+        try kernel_errors.statusToError(status);
         const owner = handle orelse return error.StorageKernelFailure;
         errdefer kernel_abi.antfly_storage_owner_close(owner);
         if (replica.wal.store.conf_state.voters.len == 0 and
@@ -1466,6 +1471,28 @@ pub const Replica = struct {
         const bounds = self.native_writer.?.bounds;
         if (!std.mem.eql(u8, bounds.start, route.range.start_key) or !std.mem.eql(u8, bounds.end, route.range.end_key orelse ""))
             return error.CatalogGenerationChanged;
+    }
+
+    /// Call with a current Raft read barrier or under leader serialization
+    /// after applying through the position used to prepare the next page.
+    pub fn readNativeRestoreProgress(self: *const Replica, a: std.mem.Allocator, route: native_birth.RestoreRoute, scope: [32]u8) !?[]u8 {
+        try self.requireNativeRestoreRange(route);
+        const writer = &self.native_writer.?;
+        var progress: kernel_abi.OwnedBytes = .{};
+        defer NativeWriter.destroyBuffer(&progress);
+        try kernel_errors.statusToError(kernel_abi.antfly_storage_owner_hidden_restore_json(writer.handle, &.{
+            .operation = .read_native_progress,
+            .table_name = .fromSlice(writer.table),
+            .table_id = route.request.table_id,
+            .scope = scope,
+        }, &progress));
+        if (progress.len == 0) return null;
+        return try a.dupe(u8, progress.slice());
+    }
+
+    pub fn nativeRestoreSchemaDigest(self: *const Replica, a: std.mem.Allocator) ![32]u8 {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        return native_birth.restoreSchemaDigest(a, writer.schema);
     }
 
     fn requireNativeDocumentPlacement(self: *const Replica, authority: Authority, table_id: u64, group_id: u64, range_id: u64, plan: native_readiness.Digest, table: []const u8) !void {
@@ -1648,12 +1675,29 @@ pub const Replica = struct {
             .data_group = group,
             .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
         });
+        try reclaimNativeDirectory(a, io, node, group, cut.record.fence.intent, .{ .released = cut });
+    }
+
+    pub fn reclaimCanceledNative(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, cut: native_birth.CanceledRestoreRange.ReclaimCut) !void {
+        const root = try local.storage_db_root_identity.load(a, io, node.replica_root_dir);
+        const group = cut.request.data_group;
+        try cut.validate(authority, .{
+            .data_group = group,
+            .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
+        });
+        try reclaimNativeDirectory(a, io, node, group, cut.intent, .{ .canceled = cut });
+    }
+
+    fn reclaimNativeDirectory(a: std.mem.Allocator, io: std.Io, node: Node, group: u64, intent: [32]u8, cut: union(enum) {
+        released: native_birth.Retirement.ReclaimCut,
+        canceled: native_birth.CanceledRestoreRange.ReclaimCut,
+    }) !void {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
         defer layout.deinit(a);
         const parent = std.fs.path.dirname(layout.root_dir).?;
         const live = std.fs.path.basename(layout.root_dir);
         var retired_buf: [160]u8 = undefined;
-        const retired = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-{s}", .{ live, &std.fmt.bytesToHex(cut.record.fence.intent, .lower) });
+        const retired = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-{s}", .{ live, &std.fmt.bytesToHex(intent, .lower) });
 
         var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -1664,7 +1708,10 @@ pub const Replica = struct {
         if (try hasPath(io, parent, live, .directory)) {
             if (staged or !try hasPath(io, layout.root_dir, NativePrimary.leaf, .directory))
                 return error.InvalidReplicaState;
-            try verifyReclaimableNative(a, io, node, layout, cut);
+            switch (cut) {
+                .released => |released| try verifyReclaimableNative(a, io, node, layout, released),
+                .canceled => |canceled| try verifyReclaimableCanceledNative(a, io, node, canceled),
+            }
             try dir.renamePreserve(live, dir, retired, io);
         }
         try fs_paths.syncDirPortable(io, parent);
@@ -1705,6 +1752,41 @@ pub const Replica = struct {
         if (!std.meta.eql(receipt, NativeRetirement{ .term = cut.record.fence.term, .index = cut.record.fence.index, .intent = cut.record.fence.intent }) or
             opened.wal.durableCompletedAppliedIndex() < receipt.index)
             return error.CatalogGenerationChanged;
+    }
+
+    fn verifyReclaimableCanceledNative(a: std.mem.Allocator, io: std.Io, node: Node, cut: native_birth.CanceledRestoreRange.ReclaimCut) !void {
+        const group = cut.request.data_group;
+        const version = cut.cancellation.transition_generation + 1;
+        const placement: StoragePlacement = .{
+            .authority = cut.cancellation.authority,
+            .metadata_epoch = version,
+            .store_id = node.store_id,
+            .root_incarnation = cut.request.target.root_incarnation,
+            .record = .{ .group_id = group, .replica_id = cut.replica_id, .local_node_id = node.node_id, .metadata_version = version, .bootstrap_mode = .empty },
+            .serving_state = .retiring,
+            .namespace = .{ .table_id = cut.cancellation.table_id, .shard_id = group, .range_id = cut.range_id },
+            .policy_id = .{ .bytes = cut.cancellation.destination_policy_id },
+        };
+        var opened = try openBoundPlacement(a, io, node, placement, null, .{
+            .range = .{ .start = cut.start_key, .end = cut.end_key orelse "" },
+            .schema_json = cut.schema_json,
+            .require_existing = true,
+        });
+        defer opened.deinit();
+        if (cut.fence) |fence| {
+            const receipt = (try opened.recoverNativeRetirement(a, group, fence.plan)) orelse return error.StorageOwnerAdmissionPending;
+            if (!std.meta.eql(receipt, NativeRetirement{ .term = fence.fence.term, .index = fence.fence.index, .intent = fence.fence.intent }) or
+                opened.wal.durableCompletedAppliedIndex() < receipt.index)
+                return error.CatalogGenerationChanged;
+            return;
+        }
+        const store = &opened.wal.store;
+        const conf = store.conf_state;
+        if (try store.storage().lastIndex() != 0 or store.compactedIndex() != 0 or !store.hard_state.eql(.{}) or
+            conf.voters.len != 0 or conf.learners.len != 0 or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or conf.auto_leave or
+            opened.wal.durable_snapshot.index != 0 or opened.wal.durableCompletedAppliedIndex() != 0 or
+            try opened.projection.latestBatch(group) != null)
+            return error.InvalidReplicaState;
     }
 
     pub fn encodeNativeRetirementProposal(self: *const Replica, a: std.mem.Allocator, intent: NativeRetirement.Intent) ![]u8 {
@@ -1781,6 +1863,48 @@ pub const Replica = struct {
         return .{
             .position = position,
             .proof = try plan.signMounted(node.node_id, node.store_id, signer.root, &signer.pq, .{ .nonce = request.nonce, .position = position }),
+        };
+    }
+
+    /// The caller holds the native Raft serialization lock.
+    pub fn nativeRestoreCompletionBinding(self: *Replica, a: std.mem.Allocator, route: native_birth.RestoreRoute, archive: @import("../api/native_restore_replay.zig").ArchivePage) !native_readiness.RestoreCompletionBinding {
+        try self.requireNativeRestoreRange(route);
+        const scope = archive.scope(route.binding(), try self.nativeRestoreSchemaDigest(a));
+        const scope_digest = scope.digest();
+        const bytes = (try self.readNativeRestoreProgress(a, route, scope_digest)) orelse return error.ReadUnavailable;
+        defer a.free(bytes);
+        var progress = try local.storage_db_restore_staging_contract.Progress.decode(a, bytes);
+        defer progress.deinit();
+        if (progress.value.phase != .imported) return error.ReadUnavailable;
+        if (progress.value.rows != archive.row_count or !std.crypto.timing_safe.eql([32]u8, progress.value.logical_digest, archive.logical_digest))
+            return error.CatalogGenerationChanged;
+        const position = try @import("../api/native_restore_replay.zig").completionCursorReceipt(progress.value.cursor, archive.next);
+        if (try self.wal.store.storage().term(position.index) != position.term) return error.ReadUnavailable;
+        // A follower can apply the final page through a commit-only Ready.
+        // Flush its local applied watermark before signing the completion.
+        if (!try self.wal.ensureDurablyAppliedThrough(self.wal.durable_hard_state.current_term, position.index))
+            return error.ReadUnavailable;
+        return .{
+            .reservation = route.reservation,
+            .manifest_sha256 = route.request.source.manifest_sha256,
+            .shard_sha256 = archive.ciphertext_sha256,
+            .scope = scope_digest,
+            .logical_digest = progress.value.logical_digest,
+            .rows = progress.value.rows,
+            .version_floor = archive.version_floor,
+            .term = position.term,
+            .index = position.index,
+        };
+    }
+
+    pub fn signNativeRestoreCompletion(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, route: native_birth.RestoreRoute, binding: native_readiness.RestoreCompletionBinding) !native_readiness.RestoreCompletionReceipt {
+        try self.requireNativeRestoreRange(route);
+        const writer = &self.native_writer.?;
+        var signer = try NativeReadinessSigner.load(a, io, node);
+        defer signer.deinit();
+        return .{
+            .binding = binding,
+            .proof = try writer.plan.signRestoreCompletion(node.node_id, node.store_id, signer.root, &signer.pq, binding),
         };
     }
 
@@ -3350,6 +3474,32 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         defer decoded.deinit();
         try std.testing.expectEqualDeep(pristine, decoded.value);
 
+        var completion: native_readiness.RestoreCompletionBinding = .{
+            .reservation = @splat(5),
+            .manifest_sha256 = @splat(6),
+            .shard_sha256 = @splat(7),
+            .scope = @splat(8),
+            .logical_digest = @splat(9),
+            .rows = 12,
+            .version_floor = 14,
+            .term = 2,
+            .index = 16,
+        };
+        var completion_receipts: [3]native_readiness.Receipt = undefined;
+        for (executor.nodes, &completion_receipts) |node, *receipt| {
+            var signer = try Replica.NativeReadinessSigner.load(a, io, node);
+            defer signer.deinit();
+            receipt.* = try plan.signRestoreCompletion(node.node_id, node.store_id, signer.root, &signer.pq, completion);
+        }
+        try plan.verifyRestoreCompletion(a, &enrollments, completion, &completion_receipts);
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyRestoreCompletion(a, &enrollments, completion, &receipts));
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyRestoreCompletion(a, &enrollments, completion, completion_receipts[0..2]));
+        completion.rows += 1;
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyRestoreCompletion(a, &enrollments, completion, &completion_receipts));
+        completion.rows -= 1;
+        completion.shard_sha256[0] ^= 1;
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyRestoreCompletion(a, &enrollments, completion, &completion_receipts));
+
         // The group plan survives a reordered catalog and unrelated changes, but
         // an ABA re-admission of the same assignment increments its version.
         cut.status.metadata_epoch += 1;
@@ -3493,12 +3643,14 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
             .endpoints = &.{},
         };
         try host.replica.validateNativeRestoreBatch(a, restore_route, req);
+        try std.testing.expectEqual(@as(?[]u8, null), try host.replica.readNativeRestoreProgress(a, restore_route, @splat(7)));
         var stale = restore_route;
         stale.range.end_key = "z";
         try std.testing.expectError(error.CatalogGenerationChanged, host.replica.validateNativeRestoreBatch(a, stale, req));
         stale = restore_route;
         stale.request.table_id += 1;
         try std.testing.expectError(error.CatalogGenerationChanged, host.replica.validateNativeRestoreBatch(a, stale, req));
+        try std.testing.expectError(error.CatalogGenerationChanged, host.replica.readNativeRestoreProgress(a, stale, @splat(7)));
         var accepted: ?u64 = null;
         try host.proposeNativeBatch(req, &accepted, null);
         index = accepted orelse return error.TestUnexpectedResult;

@@ -166,7 +166,7 @@ class ManifestSigner:
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("coordinator", ["data", "metadata"])
-def test_hosted_native_backup_publishes_two_signatures(
+def test_hosted_native_backup_round_trips_with_two_signatures(
     tmp_path, monkeypatch, coordinator
 ):
     library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
@@ -210,6 +210,8 @@ def test_hosted_native_backup_publishes_two_signatures(
             )
         )
         monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
+        monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(policy))
+        monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library)
         cluster = ManagedEnrollmentCluster(
             binary, root_parent=tmp_path, native_backup=True
         )
@@ -252,8 +254,8 @@ def test_hosted_native_backup_publishes_two_signatures(
             )
             assert row.status_code == 201, (row.text, cluster.debug_logs())
 
-            def read():
-                reply = requests.get(table + "/documents/row", auth=auth, timeout=5)
+            def read(endpoint=table):
+                reply = requests.get(endpoint + "/documents/row", auth=auth, timeout=5)
                 if reply.status_code in (404, 503):
                     return None
                 assert reply.status_code == 200, (reply.text, cluster.debug_logs())
@@ -312,6 +314,75 @@ def test_hosted_native_backup_publishes_two_signatures(
                 timeout=20,
             )
             assert json.loads(reply.stdout)["backup_id"] == "signed"
+
+            destination_name = "/databases/default/namespaces/public/tables/restored"
+            destination_key = secrets.token_hex(16)
+            _write_keyring(cluster.primary_keyrings / f"{destination_key}.json")
+
+            def metadata_url():
+                leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+                return (
+                    None if leader is None else cluster.metadata_public_urls[leader - 1]
+                )
+
+            def admit_restore():
+                owner = metadata_url()
+                if owner is None:
+                    return None
+                response = requests.post(
+                    owner + destination_name + "/restore",
+                    auth=auth,
+                    json={
+                        "backup_id": "signed",
+                        "location": repository.as_uri(),
+                        "connection": BACKUP_CONNECTION,
+                        "destination_primary_key_policy_id": destination_key,
+                    },
+                    headers={"Idempotency-Key": "restore-published-signatures"},
+                    timeout=18,
+                )
+                if response.status_code == 503:
+                    return None
+                assert response.status_code == 202, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response.json()
+
+            job = wait_until(admit_restore, timeout_s=65)
+            assert job is not None, cluster.debug_logs()
+
+            last_restore = job
+
+            def observe_restore():
+                nonlocal last_restore
+                owner = metadata_url()
+                if owner is None:
+                    return None
+                response = requests.get(
+                    owner + f"/restore/jobs/{job['job_id']}", auth=auth, timeout=8
+                )
+                if response.status_code in (404, 503):
+                    return None
+                response.raise_for_status()
+                state = response.json()
+                last_restore = state
+                assert state["phase"] not in ("failed", "cancelled"), (
+                    state,
+                    cluster.debug_logs(),
+                )
+                return state if state["phase"] == "succeeded" else None
+
+            restored = wait_until(observe_restore, timeout_s=100)
+            assert restored is not None, (last_restore, cluster.debug_logs())
+            assert restored["result"] == {
+                "restore": "committed",
+                "durability": "durable",
+            }
+            destination = cluster.data_api_urls[0] + destination_name
+            assert wait_until(lambda: read(destination), timeout_s=30) == {
+                "value": 7
+            }, cluster.debug_logs()
             failed = False
         finally:
             cluster.stop(test_failed=failed)

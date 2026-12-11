@@ -502,6 +502,68 @@ def check_review_regressions(binary):
             )
 
 
+def check_encrypted_restore_request(binary):
+    policy = "1234567890abcdef1234567890abcdef"
+    accepted = {
+        "job_id": "42",
+        "attempt_id": 0,
+        "scope": "table",
+        "table_name": "docs",
+        "backup_id": "daily",
+        "phase": "queued",
+        "cancel_requested": False,
+        "durability_pending_table_count": 0,
+        "published_table_count": 0,
+        "completed_table_count": 0,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }
+    for flag in ([], ["--destination-primary-key-policy-id", policy]):
+        with server(accepted, 202) as (url, calls):
+            result, _ = invoke(
+                binary,
+                [
+                    "restore",
+                    "--table",
+                    "docs",
+                    "--backup-id",
+                    "daily",
+                    "--connection",
+                    "reader",
+                    "--location",
+                    "file:///backups",
+                    "--idempotency-key",
+                    "restore-docs",
+                    *flag,
+                ],
+                environment(url),
+            )
+        require(result.returncode == 0, f"restore admission failed: {result.stderr!r}")
+        require(len(calls) == 1, f"unexpected restore requests: {len(calls)}")
+        path, headers, encoded = calls[0]
+        expected = {
+            "backup_id": "daily",
+            "connection": "reader",
+            "location": "file:///backups",
+        }
+        if flag:
+            expected["destination_primary_key_policy_id"] = policy
+        require(
+            path == "/db/v1/tables/docs/restore", f"unexpected restore path: {path}"
+        )
+        require(
+            {key.lower(): value for key, value in headers.items()}.get(
+                "idempotency-key"
+            )
+            == "restore-docs",
+            "restore changed idempotency",
+        )
+        require(
+            json.loads(encoded) == expected,
+            "restore changed the destination key policy",
+        )
+
+
 def run(binary):
     report = []
     # Token counts are measured only when a tokenizer is installed. Never use a
@@ -1162,6 +1224,7 @@ def run(binary):
 
     check_sync_publication_errors(binary)
     check_review_regressions(binary)
+    check_encrypted_restore_request(binary)
 
     child = subprocess.Popen(
         [binary, "--agent", "capabilities"],

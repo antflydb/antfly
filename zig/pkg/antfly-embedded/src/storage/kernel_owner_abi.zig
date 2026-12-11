@@ -468,6 +468,12 @@ pub const NativePrimaryOpenRequest = extern struct {
     lsm_root_generation: u64,
 };
 
+/// Reopen a native writer under the restore plan from its admitted metadata cut.
+pub const NativePrimaryResumeRequest = extern struct {
+    writer: NativePrimaryOpenRequest,
+    restore_plan_digest: [32]u8,
+};
+
 /// Separate symbol and request keep previously compiled owners from accepting
 /// a projected store while silently discarding its transfer authority.
 pub const ScopedDataApplyOpenRequest = extern struct {
@@ -1802,7 +1808,18 @@ pub const HASeedOperation = enum(u32) {
 /// Private owner discovery is physical metadata, not public catalog routing.
 pub const HiddenRestoreRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6 },
+    operation: enum(u32) {
+        read_bootstrap = 0,
+        capture_snapshot = 1,
+        capture_public_snapshot = 2,
+        read_initial_child = 3,
+        cancel_initial_child_retirement = 4,
+        inspect_native_root = 5,
+        replace_native_empty = 6,
+        /// Returns the exact stored restore cursor bytes for a live encrypted
+        /// native primary, or an empty buffer before admission.
+        read_native_progress = 7,
+    },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
@@ -2528,6 +2545,11 @@ pub extern fn antfly_data_apply_store_open_managed(
 pub extern fn antfly_native_primary_prepare(
     request: *const NativePrimaryPrepareRequest,
 ) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_resume(
+    request: *const NativePrimaryResumeRequest,
+    out_owner: *?*anyopaque,
+) Status;
 
 pub extern fn antfly_native_primary_open(
     request: *const NativePrimaryOpenRequest,

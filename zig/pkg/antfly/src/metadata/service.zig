@@ -4076,6 +4076,19 @@ fn jobStateDecoderVersion(key: []const u8) u16 {
 }
 
 fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
+    switch (command) {
+        .create_restore_job, .upsert_restore_job => |record| {
+            const inputs = @import("../api/restore_job_inputs.zig");
+            if (try inputs.nativeBackupVersion(a, record.value)) |version| {
+                if (version == inputs.signed_native_backup_job_version)
+                    return metadata_topology_protocol.signed_native_backup_restore_version;
+                // New submissions preserve terminal cleanup. Raft can still
+                // replay the historical writes from the previous floor.
+                return metadata_topology_protocol.native_primary_restore_cleanup_version;
+            }
+        },
+        else => {},
+    }
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresSqlExtension(command.apply_system_catalog)) return metadata_topology_protocol.sql_extension_version;
@@ -4587,6 +4600,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
         .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
+        .confirm_native_canceled_restore_drained_voter => return metadata_topology_protocol.native_primary_restore_cleanup_version,
+        .confirm_native_restore_range, .publish_native_restore_table => return metadata_topology_protocol.native_primary_restore_verification_version,
         .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
         .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
         .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
@@ -4600,8 +4615,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.native_primary_restore_reservation_version,
             };
             defer decoded.deinit();
-            return if (decoded.value.restore_source != null)
-                metadata_topology_protocol.native_primary_restore_reservation_version
+            return if (decoded.value.restore_source) |source|
+                if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
             else
                 metadata_topology_protocol.native_primary_birth_version;
         },
@@ -5367,8 +5382,8 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
     defer a.free(table.indexes_json);
-    const version = if (request.restore_source != null)
-        metadata_topology_protocol.native_primary_restore_reservation_version
+    const version = if (request.restore_source) |source|
+        if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
     else if (request.protect_public_name)
         metadata_topology_protocol.native_primary_public_create_version
     else
@@ -5525,24 +5540,102 @@ fn confirmNativePrimaryMount(service: anytype, a: std.mem.Allocator, context: ap
     return store.nativePrimaryMountControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
-/// Make all native point routes visible at one metadata Raft position.
-pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
+pub fn confirmNativeRestoreRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, evidence: @import("native_primary_birth.zig").RestoreRangeCompletion) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
+    try evidence.validate();
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_publication_version);
+    const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    defer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_verification_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const group = service.metadata_group_id;
-    const publication = try store.nativePrimaryPublicationPlan(group, table_id);
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
-        try store.nativePrimaryPublicationControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .publish_native_primary_routes = publication });
+        try store.nativeRestoreRangeControl(group, bytes, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_restore_range = bytes });
     };
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativePrimaryPublicationControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
+    store.nativeRestoreRangeControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+    return a.dupe(u8, "{}");
+}
+
+pub fn confirmNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, proof: @import("native_primary_birth.zig").CanceledRestoreRange.DrainProof) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try recordNativeCanceledRestoreDrainedVoter(service, a, context, proof);
+    return a.dupe(u8, "{}");
+}
+
+fn recordNativeCanceledRestoreDrainedVoter(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, proof: @import("native_primary_birth.zig").CanceledRestoreRange.DrainProof) !void {
+    try proof.request.validate();
+    const bytes = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_cleanup_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        if (store.nativeCanceledRestoreDrainedControl(group, bytes, true)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {},
+            else => return err,
+        }
+        try store.nativeCanceledRestoreDrainedControl(group, bytes, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_canceled_restore_drained_voter = bytes });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.nativeCanceledRestoreDrainedControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+}
+
+/// Make all native point routes visible at one metadata Raft position.
+pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
+    return publishNativeTable(service, a, input, table_id, null);
+}
+
+pub fn publishNativeRestoreTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("native_primary_birth.zig").RestorePublicationRequest) ![]u8 {
+    return publishNativeTable(service, a, input, request.table_id, request.source);
+}
+
+fn publishNativeTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64, restore_source: ?@import("native_primary_birth.zig").RestoreSource) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try ensureDurableDecoderActivation(service, context, if (restore_source != null)
+        metadata_topology_protocol.native_primary_restore_verification_version
+    else
+        metadata_topology_protocol.native_primary_publication_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const publication = if (restore_source) |source|
+        try store.nativeRestorePublicationPlan(group, .{ .table_id = table_id, .source = source })
+    else
+        try store.nativePrimaryPublicationPlan(group, table_id);
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        if (restore_source != null)
+            try store.nativeRestorePublicationControl(group, publication, false)
+        else
+            try store.nativePrimaryPublicationControl(group, publication, false);
+        break :blk try proposeCatalogWithContext(service, context, if (restore_source != null)
+            .{ .publish_native_restore_table = .{ .publication = publication, .completed_at_ms = platform_clock.Clock.real().nowRealtimeMs() } }
+        else
+            .{ .publish_native_primary_routes = publication });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    const observed = if (restore_source != null)
+        store.nativeRestorePublicationControl(group, publication, true)
+    else
+        store.nativePrimaryPublicationControl(group, publication, true);
+    observed catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
@@ -5599,10 +5692,20 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
     }
     const bytes = try store.nativePrimaryRetirementRouteJson(a, group, data_group);
     defer a.free(bytes);
-    const route = try std.json.parseFromSlice(?@import("native_primary_birth.zig").Retirement.Route, a, bytes, .{});
+    const birth = @import("native_primary_birth.zig");
+    const route = try std.json.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
     defer route.deinit();
-    const scope = route.value orelse return error.CatalogGenerationChanged;
-    if (scope.point.group_id != data_group) return error.CatalogGenerationChanged;
+    var canceled_route: ?std.json.Parsed(?birth.CanceledRestoreRange) = null;
+    defer if (canceled_route) |parsed| parsed.deinit();
+    const scope = if (route.value) |published| published.fenceScope() else canceled: {
+        const canceled_bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
+        defer a.free(canceled_bytes);
+        const parsed = try std.json.parseFromSlice(?birth.CanceledRestoreRange, a, canceled_bytes, .{ .allocate = .alloc_always });
+        canceled_route = parsed;
+        const range = parsed.value orelse return error.CatalogGenerationChanged;
+        break :canceled try range.fenceScope();
+    };
+    if (scope.group_id != data_group) return error.CatalogGenerationChanged;
     if (expected_intent) |expected| {
         if (!std.crypto.timing_safe.eql([32]u8, expected, scope.intent)) return error.CatalogGenerationChanged;
     } else {
@@ -5625,7 +5728,7 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
     try service.ensureLinearizableReadWithContext(context);
     try store.verifyNativePrimaryRetirementSupport(a, group, proof);
     const leader = proof.binding.mount.position.leader_id;
-    for (scope.point.endpoints) |endpoint| {
+    for (scope.endpoints) |endpoint| {
         if (endpoint.target.node_id != leader) continue;
         const uri = endpoint.api_url orelse return error.StoreRootEnrollmentChanged;
         try context.ensureActive();
@@ -5663,6 +5766,55 @@ fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, cont
         return receipt;
     }
     return error.StoreRootEnrollmentChanged;
+}
+
+/// Fence a canceled admitted range and retire its outstanding local owners.
+/// Each acknowledgement commits independently so a retry skips completed voters.
+pub fn advanceNativeCanceledRestoreRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
+    const coordinator = @import("managed_cohort_coordinator.zig");
+    const context = try coordinator.setupDeadline(input);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const bytes = try store.nativeCanceledRestoreRangeJson(a, group, data_group);
+    defer a.free(bytes);
+    if (bytes.len > Scope.max_encoded_bytes) return error.CatalogCommandTooLarge;
+    const parsed = try std.json.parseFromSlice(?Scope, a, bytes, .{});
+    defer parsed.deinit();
+    const scope = parsed.value orelse return error.CatalogGenerationChanged;
+    if (scope.admitted_plan != null and scope.fenced == null) {
+        context.markSQLSubmission();
+        _ = try fenceNativePrimaryRangeForIntent(service, a, context, data_group, scope.intent);
+    }
+    if (scope.pending_store_ids.len == 0) return a.dupe(u8, bytes);
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
+    const transport: coordinator.ReplicaTransport = .{
+        .executor = try managedCohortHttpExecutor(service, &local),
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    };
+    var nonce: [32]u8 = undefined;
+    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
+    for (scope.endpoints) |endpoint| {
+        if (std.mem.indexOfScalar(u64, scope.pending_store_ids, endpoint.target.store_id) == null) continue;
+        const uri = endpoint.api_url orelse continue;
+        context.ensureActive() catch break;
+        const request: Scope.DrainRequest = .{ .group_id = data_group, .target = endpoint.target, .intent = scope.intent, .nonce = nonce };
+        context.markSQLSubmission();
+        const receipt = transport.drainNativeCanceledRestore(a, context, uri, request) catch |err| switch (err) {
+            error.OutOfMemory => return error.MetadataMutationOutcomeUnknown,
+            else => continue,
+        };
+        recordNativeCanceledRestoreDrainedVoter(service, a, context, .{ .request = request, .receipt = receipt }) catch |err| switch (err) {
+            error.OutOfMemory => return error.MetadataMutationOutcomeUnknown,
+            else => continue,
+        };
+    }
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    return store.nativeCanceledRestoreRangeJson(a, group, data_group) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 /// Advance the exact table publication once under a single request budget.
@@ -5871,6 +6023,19 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expect(advance.requiresAdministrativeGrant() and advance.isMutation() and advance.tracksSQLSubmission());
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_retirement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_native_primary_retirement = undefined }));
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_fenced_range_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_primary_fenced_range = "{}" }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_verification_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_restore_range = "{}" }));
+    const cleanup: @TypeOf(call) = .{ .advance_native_canceled_restore_range = 31 };
+    try std.testing.expect(cleanup.requiresAdministrativeGrant() and cleanup.isMutation() and cleanup.tracksSQLSubmission());
+    const native_job: metadata_storage.TransitionCommand = .{ .create_restore_job = .{
+        .key = "\x00\x00__api_restore_jobs__:0000000000000001",
+        .value = "{\"source_kind\":\"native_encrypted_table\"}",
+    } };
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, native_job));
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
+    var signed_native_job = native_job;
+    signed_native_job.create_restore_job.value = "{\"format_version\":8,\"source_kind\":\"native_encrypted_table\"}";
+    try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, signed_native_job));
+    try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
     const restore_wire = try std.json.Stringify.valueAlloc(a, .{
@@ -6063,7 +6228,7 @@ pub fn ensureCatalogRestoreDecoderWithContext(service: anytype, context: api_ope
 
 /// Capability observation alone does not install the apply-side barrier. Own
 /// and observe its durable receipt before admitting the user's guarded write.
-fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
+pub fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
     const readiness = try service.ensureTableTopologyProtocolReadyWithContext(context, required_version);
     const activation: metadata_topology_protocol.Activation = .{
         .version = readiness.required_version,
@@ -6848,6 +7013,71 @@ fn runResolverNamespaceRound(service: anytype) !void {
     };
     try service.proposeTransitionCommand(.{ .compare_and_replace_table = .{ .expected = table, .replacement = table } });
 }
+
+const CanceledNativeRestoreCleanup = struct {
+    const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
+
+    lane: std.Io.Mutex = .init,
+    next_scan_ns: u64 = 0,
+    after: ?Scope.WorkCursor = null,
+
+    fn run(self: *CanceledNativeRestoreCleanup, svc: anytype) void {
+        if (svc.internal_service_secret == null or svc.internal_service_issuer == null or !self.lane.tryLock()) return;
+        defer self.lane.unlock(std.Options.debug_io);
+        const now = platform_time.monotonicNs();
+        if (now < self.next_scan_ns) return;
+        self.next_scan_ns = now +| std.time.ns_per_s;
+        if (!svc.runtime_mutex.tryLock()) return;
+        const host = if (@TypeOf(svc.*) == MetadataHttpService) svc.raft.host.http_host.host else svc.raft.host.host;
+        const leader = host.isLocalLeader(svc.metadata_group_id);
+        svc.unlockRuntime();
+        if (!leader) {
+            self.after = null;
+            return;
+        }
+        const store = svc.projectedStore() orelse return;
+        const candidate = store.nextCanceledRestoreWork(svc.alloc, svc.metadata_group_id, self.after) catch |err| {
+            std.log.warn("canceled restore cleanup scan failed: {s}", .{@errorName(err)});
+            return;
+        };
+        const work = candidate orelse {
+            self.after = null;
+            return;
+        };
+        // Advance the cursor even when a reserved voter is down so pending
+        // ranges elsewhere in the repository can finish.
+        self.after = work.cursor;
+        const context: api_operation.RequestContext = .{
+            .deadline_ns = now +| 2 * std.time.ns_per_s,
+            .setting_admin = true,
+            .principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" },
+        };
+        const bytes = advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group) catch |err| switch (err) {
+            error.NotLeader,
+            error.Canceled,
+            error.Cancelled,
+            error.DeadlineExceeded,
+            error.MetadataMutationOutcomeUnknown,
+            error.MetadataUnavailable,
+            error.ReadUnavailable,
+            error.StorageOwnerAdmissionPending,
+            error.StoreRootEnrollmentChanged,
+            error.CatalogGenerationChanged,
+            => return,
+            else => {
+                std.log.warn("canceled restore cleanup deferred group={d} err={s}", .{ work.data_group, @errorName(err) });
+                return;
+            },
+        };
+        defer svc.alloc.free(bytes);
+        const Status = struct { pending_store_ids: []const u64 };
+        const result = std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true }) catch return;
+        defer result.deinit();
+        if (result.value) |state| {
+            if (state.pending_store_ids.len == 0) self.next_scan_ns = 0;
+        }
+    }
+};
 
 const ChangefeedExpiry = struct {
     const feed = @import("changefeed_control.zig");
@@ -8420,6 +8650,7 @@ pub const MetadataService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
+    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
     changefeed_expiry: ChangefeedExpiry = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     // Coordinate proposal progress across in-process callers just as the HTTP
@@ -10005,6 +10236,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
+        self.canceled_native_restore_cleanup.run(self);
         self.changefeed_expiry.run(self);
         if (!self.observe_local_replica_root) return;
         const backfill_markers = try self.refreshStoreStatusBackfillMarkersForRound();
@@ -10044,6 +10276,7 @@ pub const MetadataService = struct {
         if (!try self.ensureMetadataIncarnation()) return;
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
+        self.canceled_native_restore_cleanup.run(self);
         self.changefeed_expiry.run(self);
         if (!self.observe_local_replica_root) return;
 
@@ -11334,6 +11567,7 @@ pub const MetadataHttpService = struct {
     cdc_job_owner_id: u64 = 0,
     reconcile_lease: metadata_reconcile_lease.State,
     relation_reconciliation_worker: relation_worker.Worker = .{},
+    canceled_native_restore_cleanup: CanceledNativeRestoreCleanup = .{},
     changefeed_expiry: ChangefeedExpiry = .{},
     relation_publication_preparation: RelationPublicationPreparation = .{},
     runtime_mutex: std.Io.Mutex = .init,
@@ -15003,6 +15237,7 @@ pub const MetadataHttpService = struct {
         if (raft_diagnostics_snapshot.last_runtime_round) |round| logMetadataRaftRoundDiagnostics(round);
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
+        self.canceled_native_restore_cleanup.run(self);
         self.changefeed_expiry.run(self);
         if (skip_local_replica_root or !self.observe_local_replica_root) return;
 
@@ -15109,6 +15344,7 @@ pub const MetadataHttpService = struct {
         self.refreshProbeReady();
         try runRelationReconciliationRound(self);
         try runResolverNamespaceRound(self);
+        self.canceled_native_restore_cleanup.run(self);
         self.changefeed_expiry.run(self);
         if (!self.observe_local_replica_root) return;
 

@@ -13054,6 +13054,8 @@ export interface components {
             destination_routine_id: string;
         };
         RestoreRequest: {
+            /** @description Restore an encrypted native document backup into a new table in default.public using this operator-configured destination key policy. The job pins the published backup generation and rejects a destination already reserved for a different restore. */
+            destination_primary_key_policy_id?: string;
             /**
              * @description Explicit immutable routine identity handoff for trigger attachments.
              *     Cross-catalog restores require a mapping for every referenced trigger
@@ -38025,6 +38027,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             /** @description The backup contains durable destinations that cannot be bound to this credential type */
             422: {
@@ -41044,7 +41054,17 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            503: components["responses"]["RestoreAdmissionUnavailable"];
         };
     };
     lookupNamespaceTableDocument: {

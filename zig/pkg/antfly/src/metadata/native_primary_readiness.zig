@@ -27,12 +27,14 @@ const proof_context = "antfly/native-primary-readiness/receipt/v1";
 const mount_context = "antfly/native-primary-readiness/mount/v1";
 const retirement_support_context = "antfly/native-primary-retirement/support/v1";
 const retirement_applied_context = "antfly/native-primary-retirement/applied/v1";
+const restore_completion_context = "antfly/native-primary-restore/completion/v1";
 
 const Purpose = union(enum) {
     prepare,
     mount: MountBinding,
     retirement_support: RetirementSupportBinding,
     retirement_applied: RetirementAppliedBinding,
+    restore_completion: RestoreCompletionBinding,
 
     fn signatureContext(self: Purpose) []const u8 {
         return switch (self) {
@@ -40,6 +42,7 @@ const Purpose = union(enum) {
             .mount => mount_context,
             .retirement_support => retirement_support_context,
             .retirement_applied => retirement_applied_context,
+            .restore_completion => restore_completion_context,
         };
     }
 };
@@ -143,6 +146,11 @@ pub const Plan = struct {
         return self.signProof(node_id, store_id, root, pq, .{ .retirement_applied = binding });
     }
 
+    pub fn signRestoreCompletion(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, binding: RestoreCompletionBinding) !Receipt {
+        try binding.validate();
+        return self.signProof(node_id, store_id, root, pq, .{ .restore_completion = binding });
+    }
+
     fn signProof(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, purpose: Purpose) !Receipt {
         const member = self.memberForNode(node_id) orelse return error.InvalidNativePrimaryReadiness;
         if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
@@ -176,6 +184,11 @@ pub const Plan = struct {
         try proof.validate();
         if (!std.crypto.timing_safe.eql(Digest, self.digest, proof.plan)) return error.InvalidNativePrimaryReadiness;
         _ = try self.verifyRoster(a, reader, proof.receipts, .{ .retirement_applied = proof.binding });
+    }
+
+    pub fn verifyRestoreCompletion(self: *const Plan, a: std.mem.Allocator, reader: anytype, binding: RestoreCompletionBinding, receipts: []const Receipt) !void {
+        try binding.validate();
+        _ = try self.verifyRoster(a, reader, receipts, .{ .restore_completion = binding });
     }
 
     /// The plan binds every classical root. This digest additionally binds
@@ -254,6 +267,16 @@ pub const Plan = struct {
                 hashInt(&hash, u64, binding.fence.index);
                 break :blk null;
             },
+            .restore_completion => |binding| blk: {
+                hash.update(&binding.reservation);
+                hash.update(&binding.manifest_sha256);
+                hash.update(&binding.shard_sha256);
+                hash.update(&binding.scope);
+                hash.update(&binding.logical_digest);
+                for ([_]u64{ binding.rows, binding.version_floor, binding.term, binding.index }) |value|
+                    hashInt(&hash, u64, value);
+                break :blk null;
+            },
         };
         if (mount) |binding| {
             hash.update(&binding.nonce);
@@ -263,6 +286,34 @@ pub const Plan = struct {
         }
         return hash.finalResult();
     }
+};
+
+/// The plan in the signed message identifies the exact destination range
+/// and enrolled voter. This binding identifies its completed archive and
+/// the durable Raft entry that marked the imported scope.
+pub const RestoreCompletionBinding = struct {
+    reservation: Digest,
+    manifest_sha256: [32]u8,
+    shard_sha256: [32]u8,
+    scope: [32]u8,
+    logical_digest: [32]u8,
+    rows: u64,
+    version_floor: u64,
+    term: u64,
+    index: u64,
+
+    pub fn validate(self: RestoreCompletionBinding) !void {
+        if (self.term == 0 or self.index == 0 or
+            std.mem.allEqual(u8, &self.reservation, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
+            std.mem.allEqual(u8, &self.shard_sha256, 0) or std.mem.allEqual(u8, &self.scope, 0) or
+            ((self.rows == 0) != std.mem.allEqual(u8, &self.logical_digest, 0)))
+            return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const RestoreCompletionReceipt = struct {
+    binding: RestoreCompletionBinding,
+    proof: Receipt,
 };
 
 pub const max_prepare_request_bytes = 1024;

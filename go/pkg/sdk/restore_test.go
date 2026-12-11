@@ -94,10 +94,19 @@ func TestClusterRestoreCarriesConnectionAndExposesDurableJobLifecycle(t *testing
 }
 
 func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
+	const policyID = "1234567890abcdef1234567890abcdef"
 	const job = `{"job_id":"42","attempt_id":0,"scope":"table","table_name":"docs","backup_id":"daily","phase":"queued","cancel_requested":false,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, present := r.Header[http.CanonicalHeaderKey("Idempotency-Key")]; present {
 			t.Errorf("Idempotency-Key must be absent when not configured")
+		}
+		var body struct {
+			DestinationPrimaryKeyPolicyID string `json:"destination_primary_key_policy_id"`
+		}
+		if err := stdjson.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode restore body: %v", err)
+		} else if body.DestinationPrimaryKeyPolicyID != policyID {
+			t.Errorf("destination_primary_key_policy_id = %q, want %q", body.DestinationPrimaryKeyPolicyID, policyID)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -110,9 +119,10 @@ func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 		t.Fatalf("NewAntflyClientWithOptions: %v", err)
 	}
 	_, err = client.Restore(context.Background(), "docs", TableRestoreOptions{
-		BackupID:   "daily",
-		Location:   "file:///backups",
-		Connection: "local-backups",
+		BackupID:                      "daily",
+		Location:                      "file:///backups",
+		Connection:                    "local-backups",
+		DestinationPrimaryKeyPolicyID: policyID,
 	})
 	if err != nil {
 		t.Fatalf("Restore: %v", err)

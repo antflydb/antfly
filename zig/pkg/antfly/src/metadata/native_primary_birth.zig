@@ -15,6 +15,7 @@
 
 //! Private metadata for a native encrypted table before serving admission.
 const std = @import("std");
+const local = @import("antfly_local_sources");
 const metadata = @import("api.zig");
 const records = @import("table_manager.zig");
 const primary_placement = @import("managed_primary_placement.zig");
@@ -37,16 +38,73 @@ pub const Target = struct {
 pub const RestoreSource = struct {
     manifest_sha256: [32]u8,
     table_id: u64,
+    job_id: ?u64 = null,
 
     pub fn validate(self: RestoreSource) !void {
-        if (self.table_id == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
+        if (self.table_id == 0 or self.job_id == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
             return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn jsonStringify(self: RestoreSource, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("manifest_sha256");
+        try writer.write(self.manifest_sha256);
+        try writer.objectField("table_id");
+        try writer.write(self.table_id);
+        if (self.job_id) |id| {
+            try writer.objectField("job_id");
+            try writer.write(id);
+        }
+        try writer.endObject();
     }
 };
 
 pub const RestorePlanRequest = struct {
     table: records.TableRecord,
     source: RestoreSource,
+};
+
+pub const RestorePublicationRequest = struct {
+    table_id: u64,
+    source: RestoreSource,
+};
+
+pub const RestorePublicationLookup = struct {
+    name: []const u8,
+    source: RestoreSource,
+    destination_policy_id: [16]u8,
+};
+
+/// The proposer supplies the completion time so every metadata voter
+/// persists the same terminal job record when it publishes the table.
+pub const RestorePublish = struct {
+    publication: Publication,
+    completed_at_ms: u64,
+
+    const encoded_size = Publication.encoded_size + 8;
+
+    pub fn validate(self: RestorePublish) !void {
+        try self.publication.validate();
+        if (self.completed_at_ms == 0 or self.completed_at_ms > std.math.maxInt(i64))
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn encode(self: RestorePublish) [encoded_size]u8 {
+        var bytes: [encoded_size]u8 = undefined;
+        bytes[0..Publication.encoded_size].* = self.publication.encode();
+        std.mem.writeInt(u64, bytes[Publication.encoded_size..][0..8], self.completed_at_ms, .big);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !RestorePublish {
+        if (bytes.len != encoded_size) return error.InvalidNativePrimaryReadiness;
+        const command: RestorePublish = .{
+            .publication = try Publication.decode(bytes[0..Publication.encoded_size]),
+            .completed_at_ms = std.mem.readInt(u64, bytes[Publication.encoded_size..][0..8], .big),
+        };
+        try command.validate();
+        return command;
+    }
 };
 
 pub const RestoreRouteRequest = struct {
@@ -98,6 +156,151 @@ pub const RestoreRoute = struct {
     }
 };
 
+pub const RestoreArchiveShard = struct {
+    source_group_id: u64,
+    source_range_id: u64,
+    ciphertext_sha256: [32]u8,
+    row_count: u64,
+    version_floor: u64,
+    logical_digest: [32]u8,
+
+    pub fn planDigest(reservation: readiness.Digest, admitted_plan: readiness.Digest) [32]u8 {
+        var plan = std.crypto.hash.sha2.Sha256.init(.{});
+        plan.update("antfly/native-restore-range-plan/v1");
+        plan.update(&reservation);
+        plan.update(&admitted_plan);
+        return plan.finalResult();
+    }
+
+    pub fn scope(self: RestoreArchiveShard, binding: RestoreRoute.Binding, schema_digest: [32]u8) local.storage_db_restore_staging_contract.Scope {
+        const plan_digest = planDigest(binding.reservation, binding.plan);
+        var source = std.crypto.hash.sha2.Sha256.init(.{});
+        source.update("antfly/native-restore-range-source/v1");
+        source.update(&binding.request.source.manifest_sha256);
+        source.update(&self.ciphertext_sha256);
+        source.update(&self.logical_digest);
+        for ([_]u64{ binding.request.ordinal, self.row_count, self.version_floor }) |value| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, value, .big);
+            source.update(&bytes);
+        }
+        return .{
+            .plan_id = plan_digest[0..16].*,
+            .plan_digest = plan_digest,
+            .source_artifact_digest = self.ciphertext_sha256,
+            .source_descriptor_digest = source.finalResult(),
+            .source_namespace = .{ .table_id = binding.request.source.table_id, .shard_id = self.source_group_id, .range_id = self.source_range_id },
+            .target_namespace = .{ .table_id = binding.request.table_id, .shard_id = binding.group_id, .range_id = binding.range_id },
+            .target_schema_digest = schema_digest,
+        };
+    }
+
+    pub fn matchesReceipt(self: RestoreArchiveShard, binding: RestoreRoute.Binding, receipt: readiness.RestoreCompletionBinding) bool {
+        return std.mem.eql(u8, &receipt.reservation, &binding.reservation) and
+            std.mem.eql(u8, &receipt.manifest_sha256, &binding.request.source.manifest_sha256) and
+            std.mem.eql(u8, &receipt.shard_sha256, &self.ciphertext_sha256) and
+            std.mem.eql(u8, &receipt.logical_digest, &self.logical_digest) and
+            receipt.rows == self.row_count and receipt.version_floor == self.version_floor;
+    }
+};
+
+pub fn restoreSchemaDigest(a: std.mem.Allocator, parsed: local.schema_mod.ParsedTableSchema) ![32]u8 {
+    const schema = try local.schema_mod.deriveRuntimeTableSchema(a, parsed);
+    defer local.storage_schema.freeSchema(a, schema);
+    const encoded = try local.storage_schema.serializeSchema(a, schema);
+    defer a.free(encoded);
+    return local.storage_db_restore_staging_contract.digest(encoded);
+}
+
+/// One command per range bounds Raft entry size independently of the
+/// number of shards. The caller supplies the current authoritative plan,
+/// schema digest and enrollment reader from the same metadata transaction.
+pub const RestoreRangeCompletion = struct {
+    expected: RestoreRoute.Binding,
+    archive: RestoreArchiveShard,
+    binding: readiness.RestoreCompletionBinding,
+    receipts: []const readiness.Receipt,
+
+    pub const max_encoded_bytes = readiness.max_mount_command_bytes + 1024;
+
+    pub fn deinit(self: *RestoreRangeCompletion, a: std.mem.Allocator) void {
+        a.free(self.receipts);
+        self.* = undefined;
+    }
+
+    pub fn validate(self: RestoreRangeCompletion) !void {
+        try self.expected.request.validate();
+        try self.binding.validate();
+        if (!local.common_group_ids.isDataGroupId(self.expected.group_id) or self.expected.range_id == 0 or
+            !local.common_group_ids.isDataGroupId(self.archive.source_group_id) or self.archive.source_range_id == 0 or
+            self.receipts.len == 0 or self.receipts.len > readiness.max_receipts or
+            !self.archive.matchesReceipt(self.expected, self.binding))
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(RestoreRangeCompletion) {
+        if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidNativePrimaryReadiness;
+        const parsed = std.json.parseFromSlice(RestoreRangeCompletion, a, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+        errdefer parsed.deinit();
+        try parsed.value.validate();
+        return parsed;
+    }
+
+    pub fn verify(self: RestoreRangeCompletion, a: std.mem.Allocator, reader: anytype, current: RestoreRoute.Binding, schema_digest: [32]u8, plan: *const readiness.Plan) !void {
+        try self.validate();
+        if (!std.meta.eql(self.expected, current) or !std.mem.eql(u8, &current.plan, &plan.digest))
+            return error.CatalogGenerationChanged;
+        const scope = self.archive.scope(current, schema_digest).digest();
+        if (!std.mem.eql(u8, &self.binding.scope, &scope)) return error.InvalidNativePrimaryReadiness;
+        try plan.verifyRestoreCompletion(a, reader, self.binding, self.receipts);
+    }
+};
+
+/// A compact record of a proof accepted by metadata Raft. Enrollment is
+/// retained so publication can detect rotations without replaying signatures.
+pub const VerifiedRestoreRange = struct {
+    expected: RestoreRoute.Binding,
+    archive: RestoreArchiveShard,
+    binding: readiness.RestoreCompletionBinding,
+    enrollment: readiness.Digest,
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !VerifiedRestoreRange {
+        if (bytes.len == 0 or bytes.len > 4096) return error.InvalidNativePrimaryReadiness;
+        const parsed = try std.json.parseFromSlice(VerifiedRestoreRange, a, bytes, .{});
+        defer parsed.deinit();
+        const value = parsed.value;
+        try value.expected.request.validate();
+        try value.binding.validate();
+        if (std.mem.allEqual(u8, &value.enrollment, 0) or !value.archive.matchesReceipt(value.expected, value.binding))
+            return error.InvalidNativePrimaryReadiness;
+        return value;
+    }
+
+    pub fn publicationDigest(self: VerifiedRestoreRange, mount: readiness.MountRecord) readiness.Digest {
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-restore-published-range/v1\x00");
+        hash.update(&mount.digest());
+        hash.update(&self.binding.scope);
+        for ([_]u64{ self.binding.term, self.binding.index }) |position| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, position, .big);
+            hash.update(&encoded);
+        }
+        return hash.finalResult();
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_restore_verified:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64, ordinal: u32) ![]const u8 {
+        const head = try VerifiedRestoreRange.prefix(buf, group);
+        const suffix = try std.fmt.bufPrint(buf[head.len..], "{d}:{d}", .{ table_id, ordinal });
+        return buf[0 .. head.len + suffix.len];
+    }
+};
+
 pub const Reserve = struct {
     authority: primary_placement.Authority,
     table: records.TableRecord,
@@ -107,7 +310,8 @@ pub const Reserve = struct {
     restore_source: ?RestoreSource = null,
 
     pub fn requiredVersion(self: Reserve) u16 {
-        return if (self.restore_source != null) protocol.native_primary_restore_reservation_version else protocol.native_primary_birth_version;
+        const source = self.restore_source orelse return protocol.native_primary_birth_version;
+        return if (source.job_id != null) protocol.native_primary_restore_verification_version else protocol.native_primary_restore_reservation_version;
     }
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Reserve) {
@@ -311,6 +515,327 @@ pub const Publication = struct {
     pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
         return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_publication:{d}:{d}", .{ group, table_id });
     }
+};
+
+/// Retains the exact hidden owner identity after the public job history
+/// expires. Cleanup must still fence and drain the reserved voters.
+pub const CanceledRestore = struct {
+    authority: primary_placement.Authority,
+    table_id: u64,
+    transition_generation: u64,
+    reservation: readiness.Digest,
+    source: RestoreSource,
+    destination_policy_id: [16]u8,
+
+    pub const Released = struct {
+        table_id: u64,
+        successor_table_id: u64,
+        reservation: readiness.Digest,
+
+        pub const encoded_size = 16 + @sizeOf(readiness.Digest);
+
+        pub fn successor(canceled: CanceledRestore) u64 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("antfly/native-primary-canceled-restore/successor/v1\x00");
+            hash.update(&canceled.reservation);
+            const digest = hash.finalResult();
+            return std.mem.readInt(u64, digest[0..8], .big);
+        }
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_released:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_released:{d}:{d}", .{ group, table_id });
+        }
+
+        pub fn encode(self: Released) [encoded_size]u8 {
+            var bytes: [encoded_size]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
+            std.mem.writeInt(u64, bytes[8..16], self.successor_table_id, .big);
+            bytes[16..encoded_size].* = self.reservation;
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8) !Released {
+            if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+            const released: Released = .{
+                .table_id = std.mem.readInt(u64, bytes[0..8], .big),
+                .successor_table_id = std.mem.readInt(u64, bytes[8..16], .big),
+                .reservation = bytes[16..encoded_size].*,
+            };
+            if (released.table_id == 0 or released.successor_table_id == 0 or released.table_id == released.successor_table_id or
+                std.mem.allEqual(u8, &released.reservation, 0))
+                return error.InvalidCatalogRecord;
+            return released;
+        }
+    };
+
+    pub fn fromHeader(header: Header) !CanceledRestore {
+        const source = header.restore_source orelse return error.InvalidCatalogRecord;
+        if (source.job_id == null) return error.InvalidCatalogRecord;
+        try source.validate();
+        const policy = header.table.storage.primary_key_policy_id orelse return error.InvalidCatalogRecord;
+        return .{
+            .authority = header.authority,
+            .table_id = header.table.table_id,
+            .transition_generation = header.transition_generation,
+            .reservation = header.reservation,
+            .source = source,
+            .destination_policy_id = policy.bytes,
+        };
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore:{d}:{d}", .{ group, table_id });
+    }
+};
+
+/// The cleanup coordinator selects one reserved range at a time. An
+/// admitted range requires an ordered fence even if mount confirmation
+/// never reached metadata. Every cleanup includes the reserved roots.
+pub const CanceledRestoreRange = struct {
+    cancellation: CanceledRestore,
+    group_id: u64,
+    range_id: u64,
+    endpoints: []const PointRoute.Endpoint,
+    admitted_plan: ?readiness.Digest,
+    mount_floor: ?readiness.MountPosition,
+    fenced: ?Retirement.FencedRange,
+    pending_store_ids: []const u64 = &.{},
+    ordinal: u32 = 0,
+    intent: [32]u8,
+
+    pub const max_encoded_bytes = 32 * 1024;
+    pub const drain_context = "antfly/native-primary-canceled-restore/drained-v1";
+
+    pub const DrainRequest = struct {
+        group_id: u64,
+        target: Target,
+        intent: [32]u8,
+        nonce: [32]u8,
+
+        pub const max_encoded_bytes = 2048;
+
+        pub fn validate(self: DrainRequest) !void {
+            if (!local.common_group_ids.isDataGroupId(self.group_id) or std.mem.allEqual(u8, &self.nonce, 0) or
+                std.mem.allEqual(u8, &self.intent, 0)) return error.InvalidNativePrimaryReadiness;
+            try validateTargets(&.{self.target}, 1);
+        }
+    };
+
+    pub const DrainPort = struct {
+        ptr: *anyopaque,
+        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, local.api_operation.RequestContext) anyerror!readiness.Receipt,
+    };
+
+    pub const DrainProof = struct {
+        request: DrainRequest,
+        receipt: readiness.Receipt,
+
+        pub const max_encoded_bytes = DrainRequest.max_encoded_bytes + readiness.max_receipt_bytes + 128;
+
+        pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(DrainProof) {
+            if (bytes.len == 0 or bytes.len > @This().max_encoded_bytes) return error.CatalogCommandTooLarge;
+            const parsed = std.json.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+            errdefer parsed.deinit();
+            try parsed.value.request.validate();
+            if (parsed.value.request.target.node_id != parsed.value.receipt.node_id) return error.InvalidNativePrimaryReadiness;
+            return parsed;
+        }
+    };
+
+    pub const DrainedVoter = struct {
+        group_id: u64,
+        target: Target,
+        intent: [32]u8,
+
+        pub const encoded_size = 72;
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_drained:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, data_group: u64, store_id: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_drained:{d}:{d}:{d}", .{ group, data_group, store_id });
+        }
+
+        pub fn encode(self: DrainedVoter) [encoded_size]u8 {
+            var bytes: [encoded_size]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], self.group_id, .big);
+            std.mem.writeInt(u64, bytes[8..16], self.target.node_id, .big);
+            std.mem.writeInt(u64, bytes[16..24], self.target.store_id, .big);
+            std.mem.writeInt(u128, bytes[24..40], self.target.root_incarnation, .big);
+            bytes[40..72].* = self.intent;
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8) !DrainedVoter {
+            if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+            const record: DrainedVoter = .{
+                .group_id = std.mem.readInt(u64, bytes[0..8], .big),
+                .target = .{
+                    .node_id = std.mem.readInt(u64, bytes[8..16], .big),
+                    .store_id = std.mem.readInt(u64, bytes[16..24], .big),
+                    .root_incarnation = std.mem.readInt(u128, bytes[24..40], .big),
+                },
+                .intent = bytes[40..72].*,
+            };
+            if (!local.common_group_ids.isDataGroupId(record.group_id) or std.mem.allEqual(u8, &record.intent, 0))
+                return error.InvalidCatalogRecord;
+            validateTargets(&.{record.target}, 1) catch return error.InvalidCatalogRecord;
+            return record;
+        }
+    };
+
+    pub const WorkCursor = struct { table_id: u64, ordinal: u32 };
+    pub const WorkItem = struct { cursor: WorkCursor, data_group: u64 };
+
+    /// A bounded inventory of canceled ranges that still have live custody.
+    /// Keep historical cancellation and acknowledgement rows outside the
+    /// maintenance queue so a completed restore adds no polling cost.
+    pub const Pending = struct {
+        const count = protocol.max_initial_ranges;
+        pub const encoded_size = (count + 7) / 8;
+        bits: [encoded_size]u8 = @splat(0),
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_pending:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore_pending:{d}:{x:0>16}", .{ group, table_id });
+        }
+
+        pub fn decode(bytes: []const u8) !Pending {
+            if (bytes.len != encoded_size or std.mem.allEqual(u8, bytes, 0)) return error.InvalidCatalogRecord;
+            return .{ .bits = bytes[0..encoded_size].* };
+        }
+
+        pub fn set(self: *Pending, ordinal: u32) void {
+            std.debug.assert(ordinal < count);
+            self.bits[ordinal / 8] |= @as(u8, 1) << @as(u3, @truncate(ordinal));
+        }
+
+        pub fn clear(self: *Pending, ordinal: u32) void {
+            std.debug.assert(ordinal < count);
+            self.bits[ordinal / 8] &= ~(@as(u8, 1) << @as(u3, @truncate(ordinal)));
+        }
+
+        pub fn next(self: Pending, start: u32) ?u32 {
+            if (start >= count) return null;
+            var index = start / 8;
+            var word = self.bits[index] & (@as(u8, 255) << @as(u3, @truncate(start)));
+            while (word == 0) {
+                index += 1;
+                if (index == encoded_size) return null;
+                word = self.bits[index];
+            }
+            return index * 8 + @ctz(word);
+        }
+    };
+
+    pub const ReclaimCut = struct {
+        cancellation: CanceledRestore,
+        request: Retirement.ReclaimRequest,
+        range_id: u64,
+        replica_id: u64,
+        start_key: []const u8,
+        end_key: ?[]const u8,
+        schema_json: []const u8,
+        intent: [32]u8,
+        fence: ?Retirement.FencedRange,
+
+        pub fn validate(self: ReclaimCut, authority: primary_placement.Authority, request: Retirement.ReclaimRequest) !void {
+            try request.validate();
+            try self.cancellation.source.validate();
+            if (!std.meta.eql(self.request, request) or !std.meta.eql(self.cancellation.authority, authority) or
+                self.cancellation.source.job_id == null or self.cancellation.table_id == 0 or
+                self.cancellation.transition_generation == std.math.maxInt(u64) or self.range_id == 0 or self.replica_id == 0 or
+                std.mem.allEqual(u8, &self.cancellation.reservation, 0) or std.mem.allEqual(u8, &self.cancellation.destination_policy_id, 0) or
+                self.schema_json.len == 0)
+                return error.CatalogGenerationChanged;
+            if (self.fence) |record| {
+                try record.fence.validate();
+                if (record.table_id != self.cancellation.table_id or record.data_group != request.data_group or
+                    std.mem.allEqual(u8, &record.plan, 0) or !std.crypto.timing_safe.eql([32]u8, record.fence.intent, self.intent))
+                    return error.CatalogGenerationChanged;
+            }
+            const plan = if (self.fence) |record| record.plan else null;
+            const expected = cleanupIntent(self.cancellation, request.data_group, self.range_id, plan);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, self.intent))
+                return error.CatalogGenerationChanged;
+        }
+    };
+
+    pub fn drainMessage(self: CanceledRestoreRange, request: DrainRequest, pq_key_id: [32]u8) !readiness.Digest {
+        try request.validate();
+        if (request.group_id != self.group_id or !std.crypto.timing_safe.eql([32]u8, self.intent, request.intent))
+            return error.CatalogGenerationChanged;
+        for (self.endpoints) |endpoint| {
+            if (std.meta.eql(endpoint.target, request.target)) break;
+        } else return error.StoreRootEnrollmentChanged;
+        if (self.admitted_plan) |admission| {
+            const fence = self.fenced orelse return error.StorageOwnerAdmissionPending;
+            try fence.fence.validate();
+            if (fence.table_id != self.cancellation.table_id or fence.data_group != self.group_id or
+                !std.crypto.timing_safe.eql(readiness.Digest, fence.plan, admission) or
+                !std.crypto.timing_safe.eql([32]u8, fence.fence.intent, self.intent))
+                return error.CatalogGenerationChanged;
+        } else if (self.fenced != null) return error.CatalogGenerationChanged;
+
+        var hash = Sha384.init(.{});
+        hash.update(drain_context ++ "\x00");
+        hash.update(&request.intent);
+        var identity: [32]u8 = undefined;
+        std.mem.writeInt(u64, identity[0..8], request.target.node_id, .big);
+        std.mem.writeInt(u64, identity[8..16], request.target.store_id, .big);
+        std.mem.writeInt(u128, identity[16..32], request.target.root_incarnation, .big);
+        hash.update(&identity);
+        hash.update(&request.nonce);
+        hash.update(&pq_key_id);
+        if (self.fenced) |fence| hash.update(&fence.encode());
+        return hash.finalResult();
+    }
+
+    pub fn fenceScope(self: CanceledRestoreRange) !FenceScope {
+        return .{
+            .group_id = self.group_id,
+            .plan = self.admitted_plan orelse return error.StorageOwnerAdmissionPending,
+            .intent = self.intent,
+            .endpoints = self.endpoints,
+        };
+    }
+
+    pub fn cleanupIntent(cancellation: CanceledRestore, data_group: u64, range_id: u64, admitted_plan: ?readiness.Digest) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/native-primary-canceled-restore/v1\x00");
+        // The canonical reservation binds the metadata authority, table
+        // generation, archived source, destination policy and voter roots.
+        hash.update(&cancellation.reservation);
+        var numbers: [16]u8 = undefined;
+        std.mem.writeInt(u64, numbers[0..8], data_group, .big);
+        std.mem.writeInt(u64, numbers[8..16], range_id, .big);
+        hash.update(&numbers);
+        if (admitted_plan) |digest| {
+            hash.update(&.{1});
+            hash.update(&digest);
+        } else hash.update(&.{0});
+        return hash.finalResult();
+    }
+};
+
+pub const FenceScope = struct {
+    group_id: u64,
+    plan: readiness.Digest,
+    intent: [32]u8,
+    endpoints: []const PointRoute.Endpoint,
 };
 
 /// Metadata retains the original publication while its ranges retire. The
@@ -630,6 +1155,10 @@ pub const Retirement = struct {
         intent: [32]u8,
 
         pub const max_encoded_bytes = PointRoute.max_encoded_bytes + 256;
+
+        pub fn fenceScope(self: Route) FenceScope {
+            return .{ .group_id = self.point.group_id, .plan = self.point.plan, .intent = self.intent, .endpoints = self.point.endpoints };
+        }
     };
 };
 
@@ -777,17 +1306,22 @@ pub const PreparationCut = struct {
     /// Set by the metadata reader only if this cut reproduces a committed
     /// range admission. This is independent of serving publication.
     admitted_plan: ?readiness.Digest = null,
+    restore_plan_digest: ?[32]u8 = null,
 
     pub fn jsonStringify(self: PreparationCut, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(PreparationCut).@"struct".field_names) |field| {
-            if (comptime !std.mem.eql(u8, field, "admitted_plan")) {
+            if (comptime !std.mem.eql(u8, field, "admitted_plan") and !std.mem.eql(u8, field, "restore_plan_digest")) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
         }
         if (self.admitted_plan) |plan| {
             try writer.objectField("admitted_plan");
+            try writer.write(plan);
+        }
+        if (self.restore_plan_digest) |plan| {
+            try writer.objectField("restore_plan_digest");
             try writer.write(plan);
         }
         try writer.endObject();

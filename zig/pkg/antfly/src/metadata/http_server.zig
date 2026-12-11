@@ -2431,9 +2431,9 @@ pub const MetadataHttpServer = struct {
         // exception. A supplied token is verified by the host middleware even
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
-        if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut) and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+        if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut or input == .native_primary_canceled_restore_mount) and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("native primary preparation requires an authenticated service");
-        if ((input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_retirement_route or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing) and
+        if ((input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_retirement_route or input == .native_primary_canceled_restore_range or input == .advance_native_canceled_restore_range or input == .confirm_native_canceled_restore_drained_voter or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing) and
             ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("native primary metadata requires an authenticated service");
         if ((input == .managed_table_file or input == .managed_file_work_page or

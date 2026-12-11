@@ -103,6 +103,7 @@ const mappings = [_]Mapping{
     .{ .status = .unsupported_node_filter_query, .err = error.UnsupportedNodeFilterQuery },
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
     .{ .status = .native_primary_retired, .err = error.NativePrimaryRetired },
+    .{ .status = .restore_job_fenced, .err = error.RestoreJobFenced },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
     .{ .status = .read_request_failed, .err = error.ReadRequestFailed },
@@ -1700,6 +1701,13 @@ test "storage owner lease admission retains its independent stable identity" {
     const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
     try validateFailureEnvelope(value, &failure, abi.abi_version);
     try std.testing.expectEqualStrings(@errorName(err), failure.errorName());
+}
+
+test "encrypted restore cancellation survives the metadata owner boundary" {
+    const err = error.RestoreJobFenced;
+    const value = statusFromError(err);
+    try std.testing.expectEqual(@as(u32, 1160), @backingInt(value));
+    try std.testing.expectError(err, statusToError(value));
 }
 
 test "unsupported graph node filter survives the storage boundary" {

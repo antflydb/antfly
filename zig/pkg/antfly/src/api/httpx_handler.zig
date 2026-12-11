@@ -2007,10 +2007,15 @@ pub const AntflyApiHandler = struct {
         else
             try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
         const replay = @import("native_restore_replay.zig");
-        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
-            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay))
-        else
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.postWithBodyLimit(replay.completion_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.postWithBodyLimit(replay.progress_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        } else {
             try server.post(replay.path, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.post(replay.completion_path, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.post(replay.progress_path, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        }
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
@@ -2036,6 +2041,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_drain, retirement_drain_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain))
         else
             try server.post(internal_routes.native_primary_retirement_drain, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain));
+        const canceled_drain_limit = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_canceled_restore_drain, canceled_drain_limit, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain))
+        else
+            try server.post(internal_routes.native_primary_canceled_restore_drain, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain));
         const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
@@ -5025,6 +5035,31 @@ pub const AntflyApiHandler = struct {
         return ctx.json(receipt);
     }
 
+    fn internalNativeCanceledRestoreDrain(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const Request = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest;
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_canceled_restore_drain orelse return textResponse(ctx, 503, "native restore drain unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore drain request required");
+        if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native restore drain request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore drain request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore drain request");
+        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
     fn internalNativePrimaryRetirementFence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const wire = @import("../metadata/native_primary_readiness.zig");
         const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
@@ -5170,6 +5205,50 @@ pub const AntflyApiHandler = struct {
         return reply;
     }
 
+    fn internalNativeRestoreCompletion(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, false);
+    }
+
+    fn internalNativeRestoreProgress(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, true);
+    }
+
+    fn internalNativeRestoreRead(self: *AntflyApiHandler, ctx: *httpx.Context, comptime progress_only: bool) !httpx.Response {
+        const replay = @import("native_restore_replay.zig");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader("Cache-Control", "no-store");
+        @import("../request_deadline.zig").tighten(ctx, replay.timeout_ms);
+        const port = (if (progress_only) self.api_server.cfg.native_restore_progress else self.api_server.cfg.native_restore_completion) orelse
+            return textResponse(ctx, 503, "native restore status unavailable");
+        const keys = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "restore authority unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "restore authority grant required");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore status request required");
+        if (body.len > replay.max_completion_request_bytes) return textResponse(ctx, 413, "native restore status request exceeds byte limit");
+        authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid restore authority grant");
+        const Request = if (progress_only) replay.ProgressRequest else replay.CompletionRequest;
+        var parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore status request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore status request");
+        const context = operationContext(ctx, null);
+        const result = (if (progress_only)
+            port.read(ctx.allocator, parsed.value, context)
+        else
+            port.attest(ctx.allocator, parsed.value, context)) catch |err| switch (err) {
+            error.StorageOwnerAdmissionPending, error.RuntimeBoundaryFailure, error.MetadataUnavailable => return textResponse(ctx, 503, "native restore status unavailable"),
+            error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(result);
+    }
+
     fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const point = @import("native_point_operations.zig");
         const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
@@ -5188,7 +5267,9 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         const document = (port.read(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
-            error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            // A stale voter can lack the catalog needed to qualify its read.
+            // Only a qualified owner can determine whether the row is absent.
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         }) orelse return textResponse(ctx, 404, "row not found");
         var version_buffer: [32]u8 = undefined;
@@ -5295,7 +5376,7 @@ pub const AntflyApiHandler = struct {
             error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument, error.InvalidBatchRequest => 400,
             error.ProtectedFieldTooLarge, error.ManagedPrivateValueTooLarge => 413,
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
-            error.NativePrimaryRetired, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
             else => return err,
         };
@@ -13008,12 +13089,26 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
-        defer ctx.allocator.free(decoded_table_name);
         const body_data = (try ctx.body()) orelse "";
-        var resp = try self.api_server.handlePublicTableRestore(
+        const parsed = backups_api.parseRestoreRequest(ctx.allocator, body_data) catch return jsonErrorResponse(ctx, 400, "invalid restore request");
+        defer parsed.deinit();
+        const decoded_table_name = if (parsed.value.destination_primary_key_policy_id != null) native_name: {
+            const name = (try decodePathParamOrBadRequest(ctx, table_name)) orelse return ctx.text("invalid path parameter");
+            var keep_name = false;
+            defer if (!keep_name) ctx.allocator.free(name);
+            const route = try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path));
+            defer if (route) |value| value.deinit(ctx.allocator);
+            const target = if (route) |value| try value.target() else try system_catalog.Target.literal(name);
+            if (!target.isDefault()) {
+                return jsonErrorResponse(ctx, 400, "encrypted document restore requires the default database and public namespace");
+            }
+            keep_name = true;
+            break :native_name name;
+        } else (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
+        defer ctx.allocator.free(decoded_table_name);
+        var resp = try self.api_server.handleParsedPublicTableRestore(
             decoded_table_name,
-            body_data,
+            parsed.value,
             ctx.header("idempotency-key"),
             authenticated_identity,
         );
@@ -23897,7 +23992,10 @@ test "HTTP public native encrypted lookup and batch follow the admitted voters a
             var parsed = try std.json.parseFromSlice(point.Request, allocator, request.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(route.binding(), parsed.value.expected);
-            if (first) return .{ .status = 503, .body = try allocator.dupe(u8, "NotLeader") };
+            if (first) {
+                const status_code: u16 = if (self.calls % 4 == 1) 500 else 503;
+                return .{ .status = status_code, .body = try allocator.dupe(u8, "owner unavailable") };
+            }
             if (self.missing) return .{ .status = 404, .body = try allocator.dupe(u8, "row not found") };
             const body = try allocator.dupe(u8, "{\"balance\":9007199254740993,\"secret\":7,\"_artifacts\":{\"unverified\":42}}");
             errdefer allocator.free(body);
@@ -30904,12 +31002,14 @@ test "native primary point read requires a service credential and returns the st
     const point = @import("native_point_operations.zig");
     const Fixture = struct {
         calls: usize = 0,
+        catalog_available: bool = true,
 
         fn read(ptr: *anyopaque, allocator: std.mem.Allocator, request: point.Request, _: operation_contract.RequestContext) !?point.Row {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             try std.testing.expectEqualStrings("accounts", request.lookup.table);
             try std.testing.expectEqual(@as(u64, 31), request.expected.group_id);
+            if (!self.catalog_available) return error.CatalogNotFound;
             return .{ .json = try allocator.dupe(u8, "{\"value\":1}"), .version = 42 };
         }
     };
@@ -30937,7 +31037,8 @@ test "native primary point read requires a service credential and returns the st
         },
     }, .{});
     defer a.free(body);
-    for ([_]u16{ 401, 200 }, 0..) |expected_status, index| {
+    for ([_]u16{ 401, 503, 200 }, 0..) |expected_status, index| {
+        fixture.catalog_available = expected_status != 503;
         var request = try httpx.Request.init(a, .POST, "http://localhost" ++ point.read_path);
         defer request.deinit();
         request.body = body;
@@ -30947,12 +31048,13 @@ test "native primary point read requires a service credential and returns the st
         var reply = try handler.internalNativePointRead(&ctx);
         defer reply.deinit();
         try std.testing.expectEqual(expected_status, reply.status.code);
+        if (expected_status == 503) try std.testing.expectEqualStrings("CatalogNotFound", reply.body.?);
         if (expected_status == 200) {
             try std.testing.expectEqualStrings("42", reply.headers.get("X-Antfly-Version").?);
             try std.testing.expectEqualStrings("{\"value\":1}", reply.body.?);
         }
     }
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
 }
 
 test "native primary point write separates preproposal failure from ambiguous and committed outcomes" {

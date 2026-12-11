@@ -470,12 +470,15 @@ func (c *AntflyClient) Backup(ctx context.Context, tableName, backupID, location
 }
 
 // TableRestoreOptions identifies a table backup and the connection authorized
-// to read it. IdempotencyKey is optional; an empty value omits the header.
+// to read it. An empty IdempotencyKey omits the header.
 type TableRestoreOptions struct {
 	BackupID       string
 	Location       string
 	Connection     string
 	IdempotencyKey string
+	// DestinationPrimaryKeyPolicyID selects the destination key policy for
+	// an encrypted native document backup.
+	DestinationPrimaryKeyPolicyID string
 }
 
 // Restore starts a durable asynchronous table restore.
@@ -494,9 +497,10 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 	}
 
 	req := oapi.RestoreRequest{
-		BackupId:   options.BackupID,
-		Location:   options.Location,
-		Connection: options.Connection,
+		BackupId:                      options.BackupID,
+		Location:                      options.Location,
+		Connection:                    options.Connection,
+		DestinationPrimaryKeyPolicyId: options.DestinationPrimaryKeyPolicyID,
 	}
 
 	var params *oapi.RestoreTableParams

@@ -385,6 +385,7 @@ const RestoreArgs = struct {
     staging_dir: ?[]const u8 = null,
     connection: ?[]const u8 = null,
     idempotency_key: ?[]const u8 = null,
+    destination_primary_key_policy_id: ?[]const u8 = null,
     wait: bool = false,
     wait_timeout_ms: u64 = default_restore_wait_timeout_ms,
 };
@@ -685,6 +686,8 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     validateRestoreArgs(opts) catch |err| switch (err) {
         error.RestoreLocationRequired => cli.argumentError("--location is required", .{}),
         error.RestoreInputModeUnsupported => cli.argumentError("--input restore targets one table; omit --mode", .{}),
+        error.RestoreDestinationKeyPolicyRequiresTable => cli.argumentError("--destination-primary-key-policy-id requires --table and a published backup", .{}),
+        error.InvalidRestoreDestinationKeyPolicy => cli.argumentError("--destination-primary-key-policy-id must be a nonzero 32-character lowercase hexadecimal ID", .{}),
         else => cli.argumentError("invalid restore arguments", .{}),
     };
 
@@ -706,7 +709,12 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     const bid = opts.backup_id orelse cli.argumentError("--backup-id is required", .{});
 
     if (opts.table_name) |tbl| {
-        var resp = try client.restoreTableWithOptions(tbl, .{ .backup_id = bid, .location = opts.location, .connection = connection }, .{ .idempotency_key = opts.idempotency_key });
+        var resp = try client.restoreTableWithOptions(tbl, .{
+            .backup_id = bid,
+            .location = opts.location,
+            .connection = connection,
+            .destination_primary_key_policy_id = opts.destination_primary_key_policy_id,
+        }, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
         try writeRestoreResponse(allocator, io, client, &resp, opts.wait, opts.wait_timeout_ms);
         return;
@@ -872,6 +880,9 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
             out.url = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--idempotency-key")) {
             out.idempotency_key = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--destination-primary-key-policy-id")) {
+            if (out.destination_primary_key_policy_id != null) return error.DuplicateArgument;
+            out.destination_primary_key_policy_id = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--wait")) {
             out.wait = true;
         } else if (std.mem.eql(u8, arg, "--wait-timeout")) {
@@ -927,6 +938,13 @@ fn validateRestoreArgs(opts: RestoreArgs) !void {
         if (opts.tables_str != null or opts.table_name == null) return error.InvalidRestoreInputTarget;
         if (opts.restore_mode != null) return error.RestoreInputModeUnsupported;
         if (!isPortableRestoreInputPath(input)) return error.InvalidRestoreInputPath;
+    }
+    if (opts.destination_primary_key_policy_id) |value| {
+        if (opts.table_name == null or opts.input_path != null or opts.restore_mode != null)
+            return error.RestoreDestinationKeyPolicyRequiresTable;
+        const id = @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse(value) catch
+            return error.InvalidRestoreDestinationKeyPolicy;
+        if (std.mem.allEqual(u8, &id.bytes, 0)) return error.InvalidRestoreDestinationKeyPolicy;
     }
     if (!opts.location_explicit) return error.RestoreLocationRequired;
 }
@@ -997,7 +1015,7 @@ fn printBackupUsage() void {
 
 pub const restore_usage =
     \\usage:
-    \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
+    \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--destination-primary-key-policy-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--mode <mode>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--keyring FILE] [--staging-dir DIR] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\
@@ -1256,6 +1274,25 @@ test "restore polling response classification resets ambiguity after recovery" {
     // Explicitly transient statuses also break an ambiguous streak.
     try std.testing.expectEqual(.retry, state.observe(503, false));
     try std.testing.expectEqual(.retry, state.observe(404, false));
+}
+
+test "restore cli accepts a destination key policy only for published table backups" {
+    const policy_id = "1234567890abcdef1234567890abcdef";
+    var argv = [_][*:0]const u8{ "--table", "docs", "--backup-id", "daily", "--location", "file:///backups", "--connection", "reader", "--destination-primary-key-policy-id", policy_id };
+    var iter = std.process.Args.Iterator.init(.{ .vector = &argv });
+    const opts = try parseRestoreArgs(&iter);
+    try validateRestoreArgs(opts);
+    try std.testing.expectEqualStrings(policy_id, opts.destination_primary_key_policy_id.?);
+
+    var invalid = opts;
+    invalid.destination_primary_key_policy_id = "00000000000000000000000000000000";
+    try std.testing.expectError(error.InvalidRestoreDestinationKeyPolicy, validateRestoreArgs(invalid));
+    invalid = opts;
+    invalid.input_path = "backup.afe";
+    try std.testing.expectError(error.RestoreDestinationKeyPolicyRequiresTable, validateRestoreArgs(invalid));
+    invalid = opts;
+    invalid.table_name = null;
+    try std.testing.expectError(error.RestoreDestinationKeyPolicyRequiresTable, validateRestoreArgs(invalid));
 }
 
 test "restore cli parser rejects unknown arguments" {

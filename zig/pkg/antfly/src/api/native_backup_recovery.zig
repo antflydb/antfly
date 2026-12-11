@@ -17,6 +17,7 @@ const std = @import("std");
 const transfer = @import("native_backup_transfer.zig");
 const native = @import("native_backup_repository.zig");
 const replay = @import("native_restore_replay.zig");
+const transcript = @import("native_restore_transcript.zig");
 const repository = @import("../storage/backup_repository.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const local = @import("antfly_local_sources");
@@ -38,6 +39,27 @@ pub const Shard = struct {
     ciphertext_path: []const u8,
     range: birth.BackupPlan.Range,
     receipt: birth.BackupReceipt,
+    verified: VerifiedRows = .{},
+
+    pub fn archivePage(self: Shard, start: replay.Position, next: replay.Position, complete: bool) replay.ArchivePage {
+        return .{
+            .source_group_id = self.range.group_id,
+            .source_range_id = self.range.range_id,
+            .ciphertext_sha256 = self.receipt.artifact_sha256,
+            .row_count = self.verified.count,
+            .version_floor = self.verified.version_floor,
+            .logical_digest = self.verified.logical_digest,
+            .start = start,
+            .next = next,
+            .complete = complete,
+        };
+    }
+};
+
+pub const VerifiedRows = struct {
+    count: u64 = 0,
+    version_floor: u64 = 0,
+    logical_digest: transcript.Digest = transcript.empty,
 };
 
 /// The scratch generation owns only verified ciphertext. Catalog metadata is
@@ -49,9 +71,10 @@ pub const Prepared = struct {
     manifest_sha256: [64]u8,
     catalog: native.Catalog,
     shards: []const Shard,
+    restore_job_id: ?u64 = null,
 
     pub fn restoreSource(self: *const Prepared) !birth.RestoreSource {
-        var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = self.catalog.plan.table.table_id };
+        var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = self.catalog.plan.table.table_id, .job_id = self.restore_job_id };
         _ = try std.fmt.hexToBytes(&source.manifest_sha256, &self.manifest_sha256);
         try source.validate();
         return source;
@@ -98,7 +121,7 @@ pub const Prepared = struct {
 
     /// Read only the verified shard generation. Plaintext is borrowed from
     /// the authenticated block and erased before moving to the next block.
-    pub fn visitReplayBatches(self: *const Prepared, alloc: Allocator, ordinal: u32, shard_keyring: []const u8, context: Context, sink: anytype) !void {
+    pub fn visitReplayBatches(self: *const Prepared, alloc: Allocator, ordinal: u32, shard_keyring: []const u8, start: replay.Position, context: Context, sink: anytype) !void {
         if (ordinal >= self.shards.len) return error.InvalidBackupRequest;
         try context.ensureActive();
         const shard = self.shards[ordinal];
@@ -107,37 +130,41 @@ pub const Prepared = struct {
         if (!try file.tryLock(self.io, .shared)) return error.WriterLocked;
         defer file.unlock(self.io);
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = self.io, .path = shard_keyring };
-        var view = try afe.IndexedFile.initUnderSharedLock(alloc, self.io, file, keyring.provider(), shard.receipt.artifact_size_bytes, max_portable_bytes, context.cancellation);
+        var view = try afe.IndexedFile.initVerifiedCiphertextUnderSharedLock(alloc, self.io, file, keyring.provider(), .{
+            .size_bytes = shard.receipt.artifact_size_bytes,
+            .sha256 = shard.receipt.artifact_sha256,
+        }, max_portable_bytes, context.cancellation);
         defer view.deinit();
-        try requireReplayCiphertext(self.io, file, shard.receipt, context);
+        try context.ensureActive();
         const Visitor = struct {
             alloc: Allocator,
             context: Context,
             writer: @TypeOf(sink),
 
-            fn visit(state: @This(), payload: []const u8) anyerror!void {
+            fn visit(state: @This(), position: replay.Position, payload: []const u8) anyerror!void {
                 try state.context.ensureActive();
                 const rows = try codec.decodeDocumentBatchBorrowed(state.alloc, payload);
                 defer state.alloc.free(rows);
+                if (position.row > rows.len) return error.InvalidBackupReplayPosition;
                 var batch: [replay.max_rows]replay.Put = undefined;
                 var count: usize = 0;
                 var bytes: usize = 0;
-                for (rows) |row| {
+                for (rows[position.row..], position.row..) |row, index| {
                     try requireReplayableDocument(row);
                     const size = row.key.len + row.value.len;
                     if (count == batch.len or (count != 0 and bytes + size > 512 * 1024)) {
-                        try state.writer.write(batch[0..count]);
+                        try state.writer.write(batch[0..count], .{ .object = position.object, .row = @intCast(index) });
                         count = 0;
                         bytes = 0;
                     }
-                    batch[count] = .{ .key = row.key, .json = row.value };
+                    batch[count] = .{ .key = row.key, .json = row.value, .version = row.timestamp_ns, .ttl_source_ns = row.ttl_source_ns };
                     count += 1;
                     bytes += size;
                 }
-                if (count != 0) try state.writer.write(batch[0..count]);
+                if (count != 0) try state.writer.write(batch[0..count], .{ .object = position.object + 1 });
             }
         };
-        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, context.cancellation, Visitor{ .alloc = alloc, .context = context, .writer = sink }, Visitor.visit);
+        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, start, context.cancellation, Visitor{ .alloc = alloc, .context = context, .writer = sink }, Visitor.visit);
         try context.ensureActive();
     }
 
@@ -148,28 +175,9 @@ pub const Prepared = struct {
     }
 };
 
-fn requireReplayCiphertext(io: std.Io, file: std.Io.File, receipt: birth.BackupReceipt, context: Context) !void {
-    const stat = try file.stat(io);
-    if (stat.kind != .file or stat.size != receipt.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
-    var digest = std.crypto.hash.sha2.Sha256.init(.{});
-    var buffer: [64 * 1024]u8 = undefined;
-    var position: u64 = 0;
-    while (position < receipt.artifact_size_bytes) {
-        try context.ensureActive();
-        const count: usize = @intCast(@min(buffer.len, receipt.artifact_size_bytes - position));
-        if (try file.readPositionalAll(io, buffer[0..count], position) != count)
-            return error.BackupArtifactIntegrityMismatch;
-        digest.update(buffer[0..count]);
-        position += count;
-    }
-    if (!std.mem.eql(u8, &digest.finalResult(), &receipt.artifact_sha256))
-        return error.BackupArtifactIntegrityMismatch;
-}
-
 fn requireReplayableDocument(row: codec.DocumentEntry) !void {
-    // The reserved native document schema has no TTL. This logical copy
-    // writes new row versions in the destination namespace. Source sidecars
-    // are valid archive metadata even for a table without expiration.
+    // This restore preserves the archived row version and optional TTL
+    // source sidecar in the destination namespace.
     if (row.value_flags & ~codec.doc_value_flag_ttl_source != 0)
         return error.UnsupportedBackupFormat;
 }
@@ -178,11 +186,48 @@ pub fn prepare(alloc: Allocator, io: std.Io, backend: repository.Backend, stagin
     try context.ensureActive();
     var snapshot = try repository.resolveSnapshot(alloc, backend, backup_id);
     defer snapshot.deinit();
-    const manifest = snapshot.manifest.value;
+    return prepareManifest(alloc, io, backend, staging_root, backup_id, snapshot.ref.value.manifest_sha256[0..64].*, snapshot.manifest.value, keyrings, context);
+}
+
+pub const SourcePin = struct {
+    source: birth.RestoreSource,
+    manifest_policy: ?repository.manifest_attestation.PolicyPin = null,
+};
+
+pub fn pinSource(alloc: Allocator, backend: repository.Backend, backup_id: []const u8) !SourcePin {
+    var snapshot = try repository.resolveSnapshot(alloc, backend, backup_id);
+    defer snapshot.deinit();
+    return pinResolvedSnapshot(snapshot);
+}
+
+pub fn pinResolvedSnapshot(snapshot: repository.ResolvedSnapshot) !SourcePin {
+    try requireSupportedManifest(snapshot.manifest.value);
+    var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = snapshot.manifest.value.table_id };
+    _ = try std.fmt.hexToBytes(&source.manifest_sha256, snapshot.ref.value.manifest_sha256);
+    try source.validate();
+    return .{ .source = source, .manifest_policy = snapshot.manifest_pin.policy };
+}
+
+pub fn preparePinned(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, source_pin: SourcePin, keyrings: Keyrings, context: Context) !Prepared {
+    try context.ensureActive();
+    const source = source_pin.source;
+    try source.validate();
+    const digest = std.fmt.bytesToHex(source.manifest_sha256, .lower);
+    const pinned = try repository.resolvePinnedManifest(alloc, backend, backup_id, .{ .sha256 = digest, .policy = source_pin.manifest_policy });
+    defer pinned.deinit();
+    if (pinned.value.table_id != source.table_id) return error.BackupIntegrityFailure;
+    return prepareManifest(alloc, io, backend, staging_root, backup_id, digest, pinned.value, keyrings, context);
+}
+
+fn requireSupportedManifest(manifest: repository.Manifest) !void {
     if (manifest.representation != .portable or manifest.mode != .full or manifest.compression != .none or manifest.encryption != null or
         !std.mem.eql(u8, manifest.compatibility.storage_engine, native.representation))
         return error.UnsupportedBackupFormat;
+}
 
+fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, manifest_sha256: [64]u8, manifest: repository.Manifest, keyrings: Keyrings, context: Context) !Prepared {
+    try context.ensureActive();
+    try requireSupportedManifest(manifest);
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -217,17 +262,17 @@ pub fn prepare(alloc: Allocator, io: std.Io, backend: repository.Backend, stagin
         shard.* = .{ .ciphertext_path = try std.fs.path.join(a, &.{ directory, name }), .range = range, .receipt = receipt };
     }
 
-    for (shards) |shard| {
+    for (shards) |*shard| {
         const name = std.fs.path.basename(shard.ciphertext_path);
         const object = findObject(manifest, name).?;
         try materialize(alloc, io, backend, object, shard.ciphertext_path, context);
-        try verifyShard(alloc, io, catalog, shard, keyrings.shards, context);
+        shard.verified = try verifyShard(alloc, io, catalog, shard.*, keyrings.shards, context);
     }
     return .{
         .io = io,
         .arena = arena,
         .directory = directory,
-        .manifest_sha256 = snapshot.ref.value.manifest_sha256[0..64].*,
+        .manifest_sha256 = manifest_sha256,
         .catalog = catalog,
         .shards = shards,
     };
@@ -294,13 +339,16 @@ fn materialize(alloc: Allocator, io: std.Io, backend: repository.Backend, object
     try context.ensureActive();
 }
 
-fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, keyring_path: []const u8, context: Context) !void {
+fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, keyring_path: []const u8, context: Context) !VerifiedRows {
     const file = try std.Io.Dir.openFileAbsolute(io, shard.ciphertext_path, .{ .follow_symlinks = false });
     defer file.close(io);
     if (!try file.tryLock(io, .shared)) return error.WriterLocked;
     defer file.unlock(io);
     var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
-    var view = try afe.IndexedFile.initUnderSharedLock(a, io, file, keyring.provider(), shard.receipt.artifact_size_bytes, max_portable_bytes, context.cancellation);
+    var view = try afe.IndexedFile.initVerifiedCiphertextUnderSharedLock(a, io, file, keyring.provider(), .{
+        .size_bytes = shard.receipt.artifact_size_bytes,
+        .sha256 = shard.receipt.artifact_sha256,
+    }, max_portable_bytes, context.cancellation);
     defer view.deinit();
     if (view.manifest.bytes.len != 0) return error.BackupIntegrityFailure;
     {
@@ -319,9 +367,12 @@ fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, 
             return error.BackupIntegrityFailure;
     }
     var verifier: ShardVerifier = .{ .alloc = a, .range = shard.range, .table_id = catalog.plan.table.table_id };
+    defer if (verifier.last_key) |key| a.free(key);
     _ = try portable.inspectEncryptedPortableBlocks(a, &view, .{ .cancellation = context.cancellation }, &verifier, ShardVerifier.visit);
     if (!verifier.saw_namespace) return error.BackupIntegrityFailure;
     try context.ensureActive();
+    verifier.verified.version_floor = @max(verifier.verified.version_floor, verifier.watermark orelse 0);
+    return verifier.verified;
 }
 
 const ShardVerifier = struct {
@@ -329,6 +380,9 @@ const ShardVerifier = struct {
     range: birth.BackupPlan.Range,
     table_id: u64,
     saw_namespace: bool = false,
+    last_key: ?[]u8 = null,
+    watermark: ?u64 = null,
+    verified: VerifiedRows = .{},
 
     fn visit(self: *ShardVerifier, kind: codec.BlockType, bytes: []const u8) !void {
         switch (kind) {
@@ -346,14 +400,36 @@ const ShardVerifier = struct {
                     self.saw_namespace = true;
                 }
             },
+            .metadata_batch => {
+                var entries = try codec.KeyValueBatchReader.init(bytes);
+                while (try entries.next()) |entry| {
+                    if (!std.mem.eql(u8, entry.key, local.storage_ttl.document_version_watermark_key)) continue;
+                    if (self.watermark != null or entry.value.len != 8) return error.BackupIntegrityFailure;
+                    self.watermark = std.mem.readInt(u64, entry.value[0..8], .little);
+                }
+            },
             .document_batch => {
                 const rows = try codec.decodeDocumentBatchBorrowed(self.alloc, bytes);
                 defer self.alloc.free(rows);
+                var previous: ?[]const u8 = self.last_key;
                 for (rows) |row| {
                     try requireReplayableDocument(row);
                     if (std.mem.lessThan(u8, row.key, self.range.start_key) or
                         (self.range.end_key != null and !std.mem.lessThan(u8, row.key, self.range.end_key.?)))
                         return error.BackupIntegrityFailure;
+                    if (previous) |key| {
+                        if (!std.mem.lessThan(u8, key, row.key)) return error.BackupIntegrityFailure;
+                    }
+                    previous = row.key;
+                    self.verified.version_floor = @max(self.verified.version_floor, row.timestamp_ns);
+                    const logical_row: transcript.Row = .{ .key = row.key, .json = row.value, .version = row.timestamp_ns, .ttl_source_ns = row.ttl_source_ns };
+                    self.verified.logical_digest = transcript.append(self.verified.logical_digest, logical_row.digest());
+                }
+                self.verified.count = std.math.add(u64, self.verified.count, rows.len) catch return error.BackupIntegrityFailure;
+                if (rows.len != 0) {
+                    const key = try self.alloc.dupe(u8, rows[rows.len - 1].key);
+                    if (self.last_key) |old| self.alloc.free(old);
+                    self.last_key = key;
                 }
             },
             else => {},

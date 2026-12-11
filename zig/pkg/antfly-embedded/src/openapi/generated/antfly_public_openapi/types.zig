@@ -14273,6 +14273,8 @@ pub const RestoreJobList = struct {
 };
 
 pub const RestoreRequest = struct {
+    /// Restore an encrypted native document backup into a new table in default.public using this operator-configured destination key policy. The job pins the published backup generation and rejects a destination already reserved for a different restore.
+    destination_primary_key_policy_id: ?[]const u8 = null,
     /// Explicit immutable routine identity handoff for trigger attachments. Cross-catalog restores require a mapping for every referenced trigger function. Destination functions must already exist and be authorized compatible zero-argument trigger functions. Routine bodies and names are never imported or rebound by this operation. Mappings are part of the durable job and its idempotency identity.
     routine_mappings: ?[]const RestoreRoutineMapping = null,
     /// Identifier of the published backup to restore.
@@ -14284,6 +14286,7 @@ pub const RestoreRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "destination_primary_key_policy_id", "destination_primary_key_policy_id", true },
         .{ "routine_mappings", "routine_mappings", true },
         .{ "backup_id", "backup_id", false },
         .{ "location", "location", false },
@@ -14300,6 +14303,10 @@ pub const RestoreRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.destination_primary_key_policy_id) |value| {
+            try jw.objectField("destination_primary_key_policy_id");
+            try jw.write(value);
+        }
         if (self.routine_mappings) |value| {
             try jw.objectField("routine_mappings");
             try jw.write(value);

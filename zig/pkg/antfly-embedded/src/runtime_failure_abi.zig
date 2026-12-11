@@ -1111,6 +1111,7 @@ pub const Status = enum(u32) {
     invalid_checkpoint_proof_policy = 1157,
     checkpoint_proof_downgrade = 1158,
     native_primary_retired = 1159,
+    restore_job_fenced = 1160,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

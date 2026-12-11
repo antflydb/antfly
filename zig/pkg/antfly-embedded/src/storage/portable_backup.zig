@@ -3287,30 +3287,56 @@ pub fn validateEncryptedPortableWithLimits(alloc: Allocator, source: *@import("e
     try source.checkUnchanged();
 }
 
+/// The next logical AFB2 object and the row to read within it.
+pub const DocumentReplayPosition = struct {
+    object: u32 = 0,
+    row: u32 = 0,
+};
+
 /// Visit the document blocks of the same authenticated generation that
 /// passed a full portable inspection. The caller holds the source lock and
 /// establishes generation identity before using this replay pass.
 pub fn visitVerifiedEncryptedPortableDocuments(
     alloc: Allocator,
     source: *@import("encrypted_backup.zig").IndexedFile,
+    start: DocumentReplayPosition,
     cancellation: @import("antfly_cancellation").CancellationToken,
     context: anytype,
-    comptime visit: fn (@TypeOf(context), []const u8) anyerror!void,
+    comptime visit: fn (@TypeOf(context), DocumentReplayPosition, []const u8) anyerror!void,
 ) !void {
     try cancellation.check();
     try source.checkUnchanged();
     var raw = backup_codec.FileReader.initEncrypted(source);
     var reader = try PortableArchiveReader(backup_codec.FileReader).init(&raw);
     defer reader.deinit(alloc);
-    while (reader.hasRemaining()) {
+    if (reader.header.format_version != backup_codec.format_version) return error.UnsupportedBackupFormat;
+    const manifest_block = try reader.readBlock(alloc);
+    defer {
+        std.crypto.secureZero(u8, @constCast(manifest_block.payload));
+        alloc.free(manifest_block.payload);
+    }
+    const objects = reader.manifest.?.value.objects;
+    const document_role = @tagName(backup_codec.BlockType.document_batch);
+    if (start.object > objects.len or
+        (start.row != 0 and (start.object == objects.len or !std.mem.eql(u8, objects[start.object].role, document_role))))
+        return error.InvalidBackupReplayPosition;
+
+    for (objects[start.object..], start.object..) |descriptor, object| {
         try cancellation.check();
+        if (!std.mem.eql(u8, descriptor.role, document_role)) continue;
+        // The earlier full inspection verified this immutable generation.
+        // Seek by the authenticated footer instead of decoding earlier data.
+        reader.next_ordinal = @intCast(object);
         const block = try reader.readBlock(alloc);
         defer {
             // The file reader owns this allocation.
             std.crypto.secureZero(u8, @constCast(block.payload));
             alloc.free(block.payload);
         }
-        if (block.block_type == .document_batch) try visit(context, block.payload);
+        try visit(context, .{
+            .object = @intCast(object),
+            .row = if (object == start.object) start.row else 0,
+        }, block.payload);
     }
     try source.checkUnchanged();
     try cancellation.check();

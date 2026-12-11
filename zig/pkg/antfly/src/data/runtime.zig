@@ -4959,15 +4959,31 @@ const NativePrimarySweep = struct {
 
     fn reconcile(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, max_bytes: usize, context: Context) !bool {
         if (ranges.nativePlanDigest(group) != null) return true;
-        const bytes = source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group }) catch |err| switch (err) {
-            error.NativePrimaryRetired => return reclaim(ranges, cfg, authority, source, group, context),
+        var cleanup_mount = false;
+        const writer_cut: anyerror![]u8 = source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_resume_cut = group }) catch |err| switch (err) {
+            error.UnsupportedOperation => source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group }),
+            else => err,
+        };
+        const bytes = writer_cut catch |err| switch (err) {
+            error.NativePrimaryRetired => return reclaim(ranges, cfg, authority, source, group, context, false),
+            error.RestoreJobFenced => canceled: {
+                cleanup_mount = true;
+                break :canceled source.systemCatalog(ranges.alloc, context, .{ .native_primary_canceled_restore_mount = group }) catch |cleanup_err| switch (cleanup_err) {
+                    error.NativePrimaryRetired => return reclaim(ranges, cfg, authority, source, group, context, true),
+                    error.UnsupportedOperation => return true,
+                    else => return cleanup_err,
+                };
+            },
             else => return err,
         };
         defer ranges.alloc.free(bytes);
         if (bytes.len > birth.max_cut_bytes) return error.InvalidNativePrimaryReadiness;
         var parsed = try std.json.parseFromSlice(?birth.PreparationCut, ranges.alloc, bytes, .{});
         defer parsed.deinit();
-        const cut = if (parsed.value) |*value| value else return false;
+        const cut = if (parsed.value) |*value| value else {
+            if (cleanup_mount) return reclaim(ranges, cfg, authority, source, group, context, true);
+            return false;
+        };
         if (cut.admitted_plan == null) return false;
         if (cut.range.group_id != group or !std.meta.eql(cut.authority, authority))
             return error.InvalidNativePrimaryReadiness;
@@ -4976,22 +4992,38 @@ const NativePrimarySweep = struct {
         return true;
     }
 
-    fn reclaim(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, context: Context) !bool {
+    fn reclaim(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, context: Context, canceled_only: bool) !bool {
         const node = try cfg.controlledReplicaNode();
         const root = try @import("antfly_local_sources").storage_db_root_identity.load(ranges.alloc, ranges.io, node.replica_root_dir);
         const query: birth.Retirement.ReclaimRequest = .{
             .data_group = group,
             .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
         };
-        const bytes = try source.systemCatalog(ranges.alloc, context, .{ .native_primary_reclaim_cut = query });
+        if (!canceled_only) {
+            const bytes = try source.systemCatalog(ranges.alloc, context, .{ .native_primary_reclaim_cut = query });
+            defer ranges.alloc.free(bytes);
+            if (bytes.len > birth.Retirement.ReclaimCut.max_encoded_bytes) return error.CatalogCommandTooLarge;
+            const parsed = try std.json.parseFromSlice(?birth.Retirement.ReclaimCut, ranges.alloc, bytes, .{});
+            defer parsed.deinit();
+            if (parsed.value) |cut| {
+                try cut.validate(authority, query);
+                try context.ensureActive();
+                try replica.Replica.reclaimReleasedNative(ranges.alloc, ranges.io, node, authority, cut);
+                return true;
+            }
+        }
+        const bytes = source.systemCatalog(ranges.alloc, context, .{ .native_primary_canceled_restore_reclaim_cut = query }) catch |err| switch (err) {
+            error.UnsupportedOperation => return false,
+            else => return err,
+        };
         defer ranges.alloc.free(bytes);
-        if (bytes.len > birth.Retirement.ReclaimCut.max_encoded_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(?birth.Retirement.ReclaimCut, ranges.alloc, bytes, .{});
+        if (bytes.len > birth.max_cut_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(?birth.CanceledRestoreRange.ReclaimCut, ranges.alloc, bytes, .{});
         defer parsed.deinit();
         const cut = parsed.value orelse return false;
         try cut.validate(authority, query);
         try context.ensureActive();
-        try replica.Replica.reclaimReleasedNative(ranges.alloc, ranges.io, node, authority, cut);
+        try replica.Replica.reclaimCanceledNative(ranges.alloc, ranges.io, node, authority, cut);
         return true;
     }
 
@@ -5477,20 +5509,38 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         reads: usize = 0,
         route: ?native_birth.PointRoute = null,
         retirement_route: ?native_birth.Retirement.Route = null,
+        canceled_range: ?native_birth.CanceledRestoreRange = null,
         verify_retirement: bool = false,
         writer_retired: bool = false,
+        writer_cancelled: bool = false,
+        cleanup_mount_reads: usize = 0,
+        resume_reads: usize = 0,
+        resume_supported: bool = false,
         drain_scope: ?native_birth.Retirement.DrainScope = null,
         reclaim_cut: ?native_birth.Retirement.ReclaimCut = null,
+        canceled_reclaim: ?native_birth.CanceledRestoreRange.ReclaimCut = null,
         fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
             return error.UnexpectedStatusRead;
         }
         fn catalog(ptr: *anyopaque, allocator: std.mem.Allocator, _: antfly.public_api.operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (call) {
-                .native_primary_writer_cut => |selected| {
+                .native_primary_writer_cut, .native_primary_writer_resume_cut => |selected| {
                     try std.testing.expectEqual(@as(u64, group), selected);
+                    if (call == .native_primary_writer_resume_cut) {
+                        self.resume_reads += 1;
+                        if (!self.resume_supported) return error.UnsupportedOperation;
+                    }
                     self.reads += 1;
                     if (self.writer_retired) return error.NativePrimaryRetired;
+                    if (self.writer_cancelled) return error.RestoreJobFenced;
+                    return std.json.Stringify.valueAlloc(allocator, self.cut.*, .{});
+                },
+                .native_primary_canceled_restore_mount => |selected| {
+                    try std.testing.expectEqual(@as(u64, group), selected);
+                    try std.testing.expect(self.writer_cancelled);
+                    self.cleanup_mount_reads += 1;
+                    if (self.cut.admitted_plan == null) return allocator.dupe(u8, "null");
                     return std.json.Stringify.valueAlloc(allocator, self.cut.*, .{});
                 },
                 .native_primary_point_route => |lookup| {
@@ -5506,10 +5556,18 @@ test "native primary startup sweep mounts only a locally prepared admitted range
                     try std.testing.expectEqual(@as(u64, group), selected);
                     return std.json.Stringify.valueAlloc(allocator, self.retirement_route, .{});
                 },
+                .native_primary_canceled_restore_range => |selected| {
+                    try std.testing.expectEqual(@as(u64, group), selected);
+                    return std.json.Stringify.valueAlloc(allocator, self.canceled_range, .{});
+                },
                 .native_primary_drain_scope => |drain| {
                     const scope = self.drain_scope orelse return error.StorageOwnerAdmissionPending;
                     try std.testing.expectEqual(scope.request, drain);
                     return std.json.Stringify.valueAlloc(allocator, scope, .{});
+                },
+                .native_primary_canceled_restore_reclaim_cut => |query| {
+                    if (self.canceled_reclaim) |reclaim| try std.testing.expectEqual(reclaim.request, query);
+                    return std.json.Stringify.valueAlloc(allocator, self.canceled_reclaim, .{});
                 },
                 .native_primary_reclaim_cut => |query| {
                     const scope = self.drain_scope orelse return error.UnexpectedStatusRead;
@@ -5551,8 +5609,14 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     var plan = try readiness.Plan.fromCatalog(a, authority, &snapshot, group);
     defer plan.deinit(a);
     cut.admitted_plan = plan.digest;
+    try std.testing.expectEqual(@as(usize, 1), fixture.resume_reads);
+    fixture.resume_supported = true;
+    fixture.writer_cancelled = true;
     try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    fixture.writer_cancelled = false;
     try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+    try std.testing.expectEqual(@as(usize, 1), fixture.cleanup_mount_reads);
+    try std.testing.expectEqual(@as(usize, 2), fixture.resume_reads);
     try std.testing.expectEqual(plan.digest, ranges.nativePlanDigest(group).?);
     try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
     try sweep.refresh(a, io, node);
@@ -5637,10 +5701,43 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     }};
     var support_request: readiness.RetirementSupportRequest = .{ .placement = request.placement, .nonce = @splat(0x64), .intent = retirement_intent };
     try std.testing.expectError(error.CatalogGenerationChanged, DataServer.attestNativeRetirementSupport(&ranges, source, a, node, authority, support_request, .{}));
+    const cancellation: native_birth.CanceledRestore = .{
+        .authority = authority,
+        .table_id = route.publication.table_id,
+        .transition_generation = route.publication.transition_generation,
+        .reservation = route.publication.reservation,
+        .source = .{ .manifest_sha256 = @splat(0x72), .table_id = 5, .job_id = 1 },
+        .destination_policy_id = cut.table.storage.primary_key_policy_id.?.bytes,
+    };
+    const canceled_intent = native_birth.CanceledRestoreRange.cleanupIntent(cancellation, group, route.range_id, route.plan);
+    fixture.canceled_range = .{
+        .cancellation = cancellation,
+        .group_id = group,
+        .range_id = route.range_id,
+        .endpoints = retirement_scope.point.endpoints,
+        .admitted_plan = route.plan,
+        .mount_floor = null,
+        .fenced = null,
+        .intent = canceled_intent,
+    };
+    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.attestNativeRetirementSupport(&ranges, source, a, node, authority, support_request, .{}));
+    var canceled_request = support_request;
+    canceled_request.intent = canceled_intent;
+    const canceled_support = try DataServer.attestNativeRetirementSupport(&ranges, source, a, node, authority, canceled_request, .{});
+    try std.testing.expectEqual(observation.position, canceled_support.position);
+    const canceled_target = retirement_scope.point.endpoints[0].target;
+    const drain = native_birth.CanceledRestoreRange.DrainRequest{
+        .group_id = group,
+        .target = canceled_target,
+        .intent = canceled_intent,
+        .nonce = @splat(0x5a),
+    };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, DataServer.drainCanceledNativeRestore(&ranges, source, a, authority, canceled_target, drain, @splat(0x3c), .{}));
+    fixture.canceled_range = null;
     fixture.retirement_route = retirement_scope;
     support_request.intent[0] ^= 1;
     try std.testing.expectError(error.CatalogGenerationChanged, DataServer.attestNativeRetirementSupport(&ranges, source, a, node, authority, support_request, .{}));
-    const support = try coordinator.collectRetirementSupport(a, .{}, transport, retirement_scope, support_request.nonce);
+    const support = try coordinator.collectRetirementSupport(a, .{}, transport, retirement_scope.fenceScope(), support_request.nonce);
     defer a.free(support.receipts);
     try std.testing.expectEqual(@as(usize, 2), executor.calls);
     try std.testing.expectEqual(retirement_intent, support.binding.intent);
@@ -5788,7 +5885,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     applied_request.binding.fence.index += 1;
     try std.testing.expectError(error.CatalogGenerationChanged, DataServer.attestNativeRetirementApplied(&ranges, source, a, node, authority, applied_request, .{}));
     applied_request.binding.fence = fenced;
-    const applied_proof = try coordinator.collectRetirementApplied(a, .{}, transport, retirement_scope, applied_request.binding);
+    const applied_proof = try coordinator.collectRetirementApplied(a, .{}, transport, retirement_scope.fenceScope(), applied_request.binding);
     defer a.free(applied_proof.receipts);
     try std.testing.expectEqual(node.node_id, applied_proof.receipts[0].node_id);
     try std.testing.expectEqual(fenced, applied_proof.binding.fence);
@@ -5881,6 +5978,66 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try cwd.access(io, sibling, .{});
     try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
     try std.testing.expect(ranges.nativePlanDigest(group) == null);
+
+    // A prepared but never admitted owner needs no Raft fence. The exact
+    // cleanup cut must still authorize removal of its encrypted directory.
+    cut.admitted_plan = null;
+    fixture.writer_retired = false;
+    fixture.writer_cancelled = true;
+    {
+        const prepared_snapshot = cut.snapshot();
+        var prepared = try cfg.openControlledNativeReplica(a, io, authority, &prepared_snapshot, group);
+        prepared.deinit();
+    }
+    try std.testing.expect(!try NativePrimarySweep.reconcile(&ranges, cfg, authority, source, group, 16 * 1024 * 1024, .{}));
+    try cwd.access(io, layout.root_dir, .{});
+    const canceled: native_birth.CanceledRestore = .{
+        .authority = authority,
+        .table_id = cut.table.table_id,
+        .transition_generation = cut.epoch - 1,
+        .reservation = @splat(0xb7),
+        .source = .{ .table_id = 72, .job_id = 64, .manifest_sha256 = @splat(0x51) },
+        .destination_policy_id = cut.table.storage.primary_key_policy_id.?.bytes,
+    };
+    var early_reclaim: native_birth.CanceledRestoreRange.ReclaimCut = .{
+        .cancellation = canceled,
+        .request = reclaim_cut.request,
+        .range_id = cut.range.range_id,
+        .replica_id = 1,
+        .start_key = cut.range.start_key,
+        .end_key = cut.range.end_key,
+        .schema_json = @import("antfly_local_sources").api_local_tables.effectiveSchemaJson(cut.table.schema_json),
+        .intent = native_birth.CanceledRestoreRange.cleanupIntent(canceled, group, cut.range.range_id, null),
+        .fence = null,
+    };
+    early_reclaim.intent[0] ^= 1;
+    fixture.canceled_reclaim = early_reclaim;
+    try std.testing.expectError(error.CatalogGenerationChanged, NativePrimarySweep.reconcile(&ranges, cfg, authority, source, group, 16 * 1024 * 1024, .{}));
+    try cwd.access(io, layout.root_dir, .{});
+    early_reclaim.intent[0] ^= 1;
+    fixture.canceled_reclaim = early_reclaim;
+    const policy_file = "00112233445566778899aabbccddeeff.json";
+    const offline_policy = "offline-policy.json";
+    try tmp.dir.renamePreserve(policy_file, tmp.dir, offline_policy, io);
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, NativePrimarySweep.reconcile(&ranges, cfg, authority, source, group, 16 * 1024 * 1024, .{}));
+    try cwd.access(io, layout.root_dir, .{});
+
+    try tmp.dir.renamePreserve(offline_policy, tmp.dir, policy_file, io);
+    try std.testing.expect(try NativePrimarySweep.reconcile(&ranges, cfg, authority, source, group, 16 * 1024 * 1024, .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, layout.root_dir, .{}));
+
+    // Model a crash after the authenticated rename and a partial deletion.
+    // The retained cut still identifies this isolated directory.
+    const staged_cancel = try std.fmt.allocPrint(a, "{s}/.node-{d}.native-retired-{s}", .{ parent, node.node_id, &std.fmt.bytesToHex(early_reclaim.intent, .lower) });
+    defer a.free(staged_cancel);
+    try cwd.createDir(io, staged_cancel, .default_dir);
+    try tmp.dir.renamePreserve(policy_file, tmp.dir, offline_policy, io);
+    try sweep.refresh(a, io, node);
+    try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, staged_cancel, .{}));
+    try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
+    try cwd.access(io, sibling, .{});
 }
 
 test "native primary preparation rejects invalid selectors before reading the catalog" {
@@ -6632,7 +6789,56 @@ pub const ManagedRaftRanges = struct {
         return self.proposeNativeWriteLocked(mount, route.group_id, route.mounted.term, batch);
     }
 
-    fn beginNativeRestoreWrite(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !PendingNativeWrite {
+    const NativeRestoreWrite = union(enum) {
+        pending: struct { write: PendingNativeWrite, initialized: bool },
+        repeated: @import("../api/native_point_operations.zig").WriteReceipt,
+    };
+
+    fn readNativeRestoreCheckpoint(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, archive: @import("../metadata/native_primary_birth.zig").RestoreArchiveShard, context: antfly.public_api.operation.RequestContext) !@import("../api/native_restore_replay.zig").Progress {
+        const replay = @import("../api/native_restore_replay.zig");
+        const group = route.range.group_id;
+        const budget = @min((try context.remainingTimeoutMs()) orelse replay.timeout_ms, replay.timeout_ms);
+        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+        var pending = request: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.native_mounts.get(group) orelse return error.ReadUnavailable;
+            try mount.host.replica.requireNativeRestoreRange(route);
+            if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+            break :request try self.beginHostRead(mount.host, group, mount.owner_epoch, route.mounted.index);
+        };
+        defer self.cancelRead(pending);
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            try context.ensureActive();
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                const mount = self.native_mounts.get(group) orelse return error.NotLeader;
+                const replica = &mount.host.replica;
+                try replica.requireNativeRestoreRange(route);
+                if (try self.qualifyHostRead(mount.host, mount.owner_epoch, &pending)) |barrier| {
+                    if (try replica.wal.ensureDurablyAppliedThrough(barrier.term, barrier.applied_index)) {
+                        const scope = archive.scope(route.binding(), try replica.nativeRestoreSchemaDigest(a));
+                        try scope.validate();
+                        const bytes = (try replica.readNativeRestoreProgress(a, route, scope.digest())) orelse return .{};
+                        defer a.free(bytes);
+                        const decoded = try @import("antfly_local_sources").storage_db_restore_staging_contract.Progress.decode(a, bytes);
+                        defer decoded.deinit();
+                        const progress = try replay.Progress.fromCheckpoint(decoded.value, archive);
+                        if (progress.completion orelse progress.last) |receipt| {
+                            if (receipt.term > barrier.term or receipt.index > replica.wal.durableCompletedAppliedIndex())
+                                return error.ReadUnavailable;
+                        }
+                        return progress;
+                    }
+                }
+            }
+            try self.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.ReadUnavailable;
+    }
+
+    fn beginNativeRestoreWrite(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, request: @import("../api/native_restore_replay.zig").Request, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !NativeRestoreWrite {
         const group = route.range.group_id;
         const mount = current: {
             try self.mutex.lock(self.io);
@@ -6647,7 +6853,44 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try context.ensureActive();
-        return self.proposeNativeWriteLocked(mount, group, route.mounted.term, batch);
+        if (self.native_mounts.get(group) != mount or !mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.NotLeader;
+        // A second page must not derive its CAS from the same cursor while
+        // an earlier page is still in the Raft log or pending durable apply.
+        if (status.applied_index != status.last_index or
+            mount.host.replica.wal.durableCompletedAppliedIndex() < status.last_index)
+            return error.ReadUnavailable;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const owned = scratch.allocator();
+        const archive = request.archive orelse {
+            if (try mount.host.replica.readNativeRestoreProgress(owned, route, @splat(0xff)) != null)
+                return error.CatalogGenerationChanged;
+            return .{ .pending = .{ .write = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, batch), .initialized = true } };
+        };
+        const scope = archive.scope(route.binding(), try mount.host.replica.nativeRestoreSchemaDigest(owned));
+        try scope.validate();
+        if (try mount.host.replica.readNativeRestoreProgress(owned, route, scope.digest())) |current| {
+            const receipt: @import("../api/native_point_operations.zig").WriteReceipt = .{
+                .term = status.hard.current_term,
+                .index = try std.math.add(u64, status.last_index, 1),
+            };
+            switch (try request.admitPage(owned, current, scope, batch.writes, receipt)) {
+                .repeated => |prior| {
+                    if (prior.term > status.hard.current_term or prior.index > status.applied_index)
+                        return error.CatalogGenerationChanged;
+                    return .{ .repeated = prior };
+                },
+                .batch => |page| {
+                    const pending = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, page);
+                    if (!std.meta.eql(pending.receipt, receipt)) return error.RaftBatchWriteOutcomeUnknown;
+                    return .{ .pending = .{ .write = pending, .initialized = true } };
+                },
+            }
+        }
+        if (!std.meta.eql(archive.start, @import("../api/native_restore_replay.zig").Position{}))
+            return error.CatalogGenerationChanged;
+        return .{ .pending = .{ .write = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, .{ .restore_staging = .{ .begin = scope } }), .initialized = false } };
     }
 
     fn proposeNativeWriteLocked(self: *ManagedRaftRanges, mount: *NativeRaftMount, group: u64, mounted_term: u64, batch: antfly.db.types.BatchRequest) !PendingNativeWrite {
@@ -11787,8 +12030,10 @@ pub const DataServer = struct {
         const floor = try requireNativeRetirementRoute(source, a, authority, request.placement, request.intent, context);
         const sample = try ranges.sampleNativeMount(node, authority, request.placement);
         defer ranges.releaseNativeMount(sample.mount);
-        if (sample.position.term < floor.term or sample.position.index < floor.index)
-            return error.ReadUnavailable;
+        if (floor) |position| {
+            if (sample.position.term < position.term or sample.position.index < position.index)
+                return error.ReadUnavailable;
+        }
         try context.ensureActive();
         return sample.mount.host.replica.signNativeRetirementSupport(a, ranges.io, node, request, sample.position);
     }
@@ -11809,7 +12054,7 @@ pub const DataServer = struct {
         return mount.host.replica.signNativeRetirementApplied(a, ranges.io, node, request);
     }
 
-    fn requireNativeRetirementRoute(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, placement: @import("../metadata/native_primary_readiness.zig").PrepareRequest, intent: [32]u8, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").MountPosition {
+    fn requireNativeRetirementRoute(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, placement: @import("../metadata/native_primary_readiness.zig").PrepareRequest, intent: [32]u8, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").MountPosition {
         const birth = @import("../metadata/native_primary_birth.zig");
         const readiness = @import("../metadata/native_primary_readiness.zig");
         try context.ensureActive();
@@ -11818,12 +12063,26 @@ pub const DataServer = struct {
         if (bytes.len > birth.Retirement.Route.max_encoded_bytes) return error.CatalogCommandTooLarge;
         const parsed = try std.json.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
         defer parsed.deinit();
-        const scope = parsed.value orelse return error.CatalogGenerationChanged;
-        if (scope.point.group_id != placement.data_group or !std.meta.eql(authority, scope.point.authority) or
-            !std.crypto.timing_safe.eql(readiness.Digest, scope.point.plan, placement.plan) or
-            !std.crypto.timing_safe.eql([32]u8, scope.intent, intent))
+        if (parsed.value) |scope| {
+            if (scope.point.group_id != placement.data_group or !std.meta.eql(authority, scope.point.authority) or
+                !std.crypto.timing_safe.eql(readiness.Digest, scope.point.plan, placement.plan) or
+                !std.crypto.timing_safe.eql([32]u8, scope.intent, intent))
+                return error.CatalogGenerationChanged;
+            return scope.point.mounted;
+        }
+
+        const canceled_bytes = try source.systemCatalog(a, context, .{ .native_primary_canceled_restore_range = placement.data_group });
+        defer a.free(canceled_bytes);
+        if (canceled_bytes.len > birth.CanceledRestoreRange.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const canceled = try std.json.parseFromSlice(?birth.CanceledRestoreRange, a, canceled_bytes, .{});
+        defer canceled.deinit();
+        const range = canceled.value orelse return error.CatalogGenerationChanged;
+        const fence = try range.fenceScope();
+        if (fence.group_id != placement.data_group or !std.meta.eql(authority, range.cancellation.authority) or
+            !std.crypto.timing_safe.eql(readiness.Digest, fence.plan, placement.plan) or
+            !std.crypto.timing_safe.eql([32]u8, fence.intent, intent))
             return error.CatalogGenerationChanged;
-        return scope.point.mounted;
+        return range.mount_floor;
     }
 
     fn nativePrimaryRetirementDrainOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
@@ -11883,6 +12142,52 @@ pub const DataServer = struct {
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const setup = try self.managedReplicaSetup();
         return submitNativeRetirementFence(ranges, self.status_source, a, setup.node.node_id, setup.authority, proof, context);
+    }
+
+    fn nativeCanceledRestoreDrainOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = try self.managedReplicaSetup();
+        try self.native_primary_control.lock(setup.io);
+        defer self.native_primary_control.unlock(setup.io);
+        self.native_primary_discovery_dirty = true;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const birth = @import("../metadata/native_primary_birth.zig");
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        var identity = try signing.load(a, setup.io, setup.node.replica_root_dir);
+        defer std.crypto.secureZero(u8, &identity.seed);
+        var pq = (try signing.loadPqIdentity(a, setup.io, setup.node.replica_root_dir, identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const message = try drainCanceledNativeRestore(ranges, self.status_source, a, setup.authority, .{
+            .node_id = setup.node.node_id,
+            .store_id = setup.node.store_id,
+            .root_incarnation = identity.root_incarnation,
+        }, request, pq.key_id, context);
+        return readiness.Receipt.sign(setup.node.node_id, identity, &pq, message, birth.CanceledRestoreRange.drain_context);
+    }
+
+    /// Drain only the reserved voter named by the authenticated metadata
+    /// scope. The control lock serializes this with cold cleanup mounting.
+    fn drainCanceledNativeRestore(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, local: @import("../metadata/native_primary_birth.zig").Target, request: @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest, pq_key_id: [32]u8, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Digest {
+        const Scope = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange;
+        try request.validate();
+        if (!std.meta.eql(local, request.target)) return error.StoreRootEnrollmentChanged;
+        try context.ensureActive();
+        const bytes = try source.systemCatalog(a, context, .{ .native_primary_canceled_restore_range = request.group_id });
+        defer a.free(bytes);
+        if (bytes.len > Scope.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(?Scope, a, bytes, .{});
+        defer parsed.deinit();
+        const scope = parsed.value orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(authority, scope.cancellation.authority)) return error.CatalogGenerationChanged;
+        const message = try scope.drainMessage(request, pq_key_id);
+        try context.ensureActive();
+        if (scope.fenced) |record| {
+            try ranges.drainNative(authority, record);
+        } else if (ranges.nativePlanDigest(request.group_id) != null) {
+            return error.CatalogGenerationChanged;
+        }
+        return message;
     }
 
     fn submitNativeRetirementFence(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, node_id: u64, authority: @import("managed_replica.zig").Authority, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
@@ -12021,31 +12326,85 @@ pub const DataServer = struct {
     }
 
     fn nativeRestoreReplayOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
-        const birth = @import("../metadata/native_primary_birth.zig");
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
         try context.ensureActive();
         if (!self.store_registration_confirmed) return error.ReadUnavailable;
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        const identity = try self.schemaRecoveryIdentity();
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        const writes = try a.alloc(antfly.db.types.BatchWrite, request.rows.len);
+        defer a.free(writes);
+        for (writes, request.rows) |*write, row| write.* = .{ .key = row.key, .value = row.json };
+        const replay = @import("../api/native_restore_replay.zig");
+        for (0..2) |_| {
+            switch (try ranges.beginNativeRestoreWrite(a, route.value, request, .{ .writes = writes }, context)) {
+                .repeated => |receipt| return receipt,
+                .pending => |pending| {
+                    const receipt = try ranges.waitNativeWrite(pending.write, context, replay.timeout_ms);
+                    if (pending.initialized) return receipt;
+                },
+            }
+        }
+        return error.RaftBatchWriteOutcomeUnknown;
+    }
+
+    fn resolveNativeRestoreOwnerRoute(self: *DataServer, a: std.mem.Allocator, expected: @import("../metadata/native_primary_birth.zig").RestoreRoute.Binding, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(@import("../metadata/native_primary_birth.zig").RestoreRoute) {
+        const birth = @import("../metadata/native_primary_birth.zig");
+        const identity = self.schemaRecoveryIdentity() catch |err| switch (err) {
+            error.MetadataUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
         const authority: @import("managed_replica.zig").Authority = .{
             .metadata_group_id = identity.metadata_group_id,
             .metadata_incarnation = identity.metadata_incarnation,
         };
-        if (!std.meta.eql(authority, request.expected.authority)) return error.CatalogGenerationChanged;
+        if (!std.meta.eql(authority, expected.authority)) return error.CatalogGenerationChanged;
         var lookup_context = context;
         lookup_context.setting_admin = true;
-        const bytes = try self.status_source.systemCatalog(a, lookup_context, .{ .native_primary_restore_route = request.expected.request });
+        const bytes = try self.status_source.systemCatalog(a, lookup_context, .{ .native_primary_restore_route = expected.request });
         defer a.free(bytes);
         if (bytes.len > birth.RestoreRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(birth.RestoreRoute, a, bytes, .{});
-        defer parsed.deinit();
-        if (!std.meta.eql(parsed.value.binding(), request.expected)) return error.CatalogGenerationChanged;
-        const writes = try a.alloc(antfly.db.types.BatchWrite, request.rows.len);
-        defer a.free(writes);
-        for (writes, request.rows) |*write, row| write.* = .{ .key = row.key, .value = row.json };
-        const pending = try ranges.beginNativeRestoreWrite(a, parsed.value, .{ .writes = writes }, context);
-        return ranges.waitNativeWrite(pending, context, @import("../api/native_restore_replay.zig").timeout_ms);
+        const parsed = try std.json.parseFromSlice(birth.RestoreRoute, a, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        if (!std.meta.eql(parsed.value.binding(), expected)) return error.CatalogGenerationChanged;
+        return parsed;
+    }
+
+    fn nativeRestoreCompletionOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").CompletionRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").RestoreCompletionReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        try context.ensureActive();
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = self.managedReplicaSetup() catch |err| switch (err) {
+            error.MetadataUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
+        if (setup.node.node_id != request.node_id or setup.node.store_id != request.store_id)
+            return error.CatalogGenerationChanged;
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        const sampled = snapshot: {
+            try ranges.mutex.lock(ranges.io);
+            defer ranges.mutex.unlock(ranges.io);
+            const mount = ranges.native_mounts.get(route.value.range.group_id) orelse return error.ReadUnavailable;
+            const binding = try mount.host.replica.nativeRestoreCompletionBinding(a, route.value, request.archive);
+            mount.borrowers += 1;
+            break :snapshot .{ .mount = mount, .binding = binding };
+        };
+        defer ranges.releaseNativeMount(sampled.mount);
+        const receipt = try sampled.mount.host.replica.signNativeRestoreCompletion(a, ranges.io, setup.node, route.value, sampled.binding);
+        try context.ensureActive();
+        return receipt;
+    }
+
+    fn nativeRestoreProgressOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").ProgressRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_restore_replay.zig").Progress {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        return ranges.readNativeRestoreCheckpoint(a, route.value, request.archive, context);
     }
 
     fn nativePointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_point_operations.zig").WriteRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
@@ -12873,6 +13232,10 @@ pub const DataServer = struct {
             .{ .ptr = self, .drain = nativePrimaryRetirementDrainOperation }
         else
             null;
+        api_server_cfg.native_primary_canceled_restore_drain = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .drain = nativeCanceledRestoreDrainOperation }
+        else
+            null;
         api_server_cfg.native_primary_retirement_applied = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .attest = nativePrimaryRetirementAppliedOperation }
         else
@@ -12899,6 +13262,14 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_restore_replay = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .apply_fn = nativeRestoreReplayOperation }
+        else
+            null;
+        api_server_cfg.native_restore_completion = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .attest_fn = nativeRestoreCompletionOperation }
+        else
+            null;
+        api_server_cfg.native_restore_progress = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .read_fn = nativeRestoreProgressOperation }
         else
             null;
         api_server_cfg.native_backup = if (self.data_raft != null and self.primary_key_registry.directory != null and self.native_backup_keyring_file != null)
@@ -41667,6 +42038,7 @@ const RemoteMetadataSource = struct {
         while (true) {
             const first = self.metadataApiIndexForAttempt(0);
             var terminal_error: ?anyerror = null;
+            var writer_resume_unsupported = false;
             for (0..self.base_uris.len) |attempt| {
                 try request.ensureActive();
                 const remaining_ns = deadline -| self.awakeNs();
@@ -41685,8 +42057,16 @@ const RemoteMetadataSource = struct {
                         error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return err,
                         else => {},
                     };
+                    if (input == .native_primary_writer_resume_cut) switch (err) {
+                        error.UnsupportedOperation => {
+                            writer_resume_unsupported = true;
+                            continue;
+                        },
+                        error.Forbidden => return err,
+                        else => {},
+                    };
                     switch (err) {
-                        error.InvalidCatalogName, error.CatalogNotFound, error.CheckpointActivationChanged, error.CatalogGenerationChanged, error.NativePrimaryRetired, error.GenerationPublicationNotFound, error.GenerationPublicationChanged, error.InvalidGenerationPublication, error.UnsupportedNativeIndexOwner, error.CatalogPublicationProofPending, error.CatalogCommandTooLarge, error.OutOfMemory, error.Cancelled, error.Canceled => return err,
+                        error.InvalidCatalogName, error.CatalogNotFound, error.CheckpointActivationChanged, error.CatalogGenerationChanged, error.NativePrimaryRetired, error.RestoreJobFenced, error.GenerationPublicationNotFound, error.GenerationPublicationChanged, error.InvalidGenerationPublication, error.UnsupportedNativeIndexOwner, error.CatalogPublicationProofPending, error.CatalogCommandTooLarge, error.OutOfMemory, error.Cancelled, error.Canceled => return err,
                         // A failed connection or handshake has no catalog
                         // response. Keep trying the configured peers within
                         // the same read deadline and identity checks.
@@ -41712,6 +42092,10 @@ const RemoteMetadataSource = struct {
                 return read.body;
             }
             if (terminal_error) |err| return err;
+            // An old metadata peer cannot hide an available scoped cut.
+            // Choose the legacy selector only after trying the configured
+            // peers and receiving an explicit unsupported response.
+            if (writer_resume_unsupported) return error.UnsupportedOperation;
             // Reads can safely cross an election, unlike ambiguous mutations.
             // Keep one absolute budget and a short cancellation-bounded pause.
             try request.ensureActive();
@@ -45239,6 +45623,8 @@ pub fn runFromIterator(
     antfly.common.listener_security.warnIfUnauthenticated("data", cli.bind_host orelse "127.0.0.1", cli.bind_port orelse 0, effective_auth_enabled);
     var native_backup_signers = try @import("../storage/native_backup_signers.zig").Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_backup_signers) |*signers| signers.deinit();
+    var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_restore_verifier) |*verifier| verifier.deinit();
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
         .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .native_backup_keyring_file = cli.native_backup_keyring_file,
@@ -45264,6 +45650,10 @@ pub fn runFromIterator(
         } else null,
         .api_server_cfg = .{
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
+            .native_restore_manifest_authentication = if (native_restore_verifier) |*verifier|
+                .{ .policy = &verifier.policy, .verifier = verifier.provider.verifier() }
+            else
+                null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,
@@ -50252,6 +50642,61 @@ fn consumerTests() type {
             fake = .{ .unavailable = std.math.maxInt(usize), .cancel = &cancellation };
             try std.testing.expectError(error.Canceled, source.readSystemCatalog(alloc, .{ .cancellation = cancellation.token() }, .snapshot));
             try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        }
+
+        test "system catalog native writer resume prefers a scoped peer and preserves explicit rejections" {
+            const a = std.testing.allocator;
+            const Http = antfly.common.http;
+            const Fake = struct {
+                mode: enum { mixed, legacy, forbidden, canceled },
+                calls: usize = 0,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(std.mem.indexOf(u8, req.body, "native_primary_writer_resume_cut") != null);
+                    const first = std.mem.startsWith(u8, req.uri, "http://old.invalid/");
+                    if (first and self.mode == .forbidden) return .{ .status = 403 };
+                    if (first or self.mode == .legacy)
+                        return .{ .status = 400, .body = try alloc.dupe(u8, "invalid catalog request") };
+                    if (self.mode == .canceled)
+                        return .{ .status = 409, .body = try alloc.dupe(u8, "RestoreJobFenced") };
+                    const headers = try alloc.alloc(Http.Header, 2);
+                    var initialized: usize = 0;
+                    errdefer {
+                        for (headers[0..initialized]) |header| {
+                            alloc.free(header.name);
+                            alloc.free(header.value);
+                        }
+                        alloc.free(headers);
+                    }
+                    for (headers, [_][]const u8{ "x-antfly-catalog-metadata-group", "x-antfly-catalog-metadata-incarnation" }, [_][]const u8{ "9", "11111111111111111111111111111111" }) |*header, name, value| {
+                        const copy = try alloc.dupe(u8, name);
+                        errdefer alloc.free(copy);
+                        header.* = .{ .name = copy, .value = try alloc.dupe(u8, value) };
+                        initialized += 1;
+                    }
+                    return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, "null") };
+                }
+            };
+            const Mode = @FieldType(Fake, "mode");
+            for ([_]Mode{ .mixed, .legacy, .forbidden, .canceled }) |mode| {
+                var fake: Fake = .{ .mode = mode };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://old.invalid", "http://next.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+                defer source.deinit();
+                const result = source.readSystemCatalog(a, .{}, .{ .native_primary_writer_resume_cut = 31 });
+                switch (mode) {
+                    .mixed => {
+                        const bytes = try result;
+                        defer a.free(bytes);
+                        try std.testing.expectEqualStrings("null", bytes);
+                    },
+                    .legacy => try std.testing.expectError(error.UnsupportedOperation, result),
+                    .forbidden => try std.testing.expectError(error.Forbidden, result),
+                    .canceled => try std.testing.expectError(error.RestoreJobFenced, result),
+                }
+                try std.testing.expectEqual(@as(usize, if (mode == .forbidden) 1 else 2), fake.calls);
+            }
         }
 
         test "system catalog remote recovery preserves plain fallback budget after selector rejection" {

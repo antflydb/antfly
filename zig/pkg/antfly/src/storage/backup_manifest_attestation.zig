@@ -75,6 +75,33 @@ pub const Policy = struct {
     }
 };
 
+/// A recovery process loads verifier configuration from its trusted host
+/// environment before handling any requests. An incomplete configuration is
+/// a startup error.
+pub const RecoveryPolicy = struct {
+    policy: Policy,
+    provider: OpenSslVerifier,
+
+    pub fn fromEnvironment(alloc: std.mem.Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?RecoveryPolicy {
+        const policy_file = environment.get("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY");
+        const library_path = environment.get("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY");
+        if (policy_file == null and library_path == null) return null;
+        const path = policy_file orelse return error.InvalidBackupAttestationPolicy;
+        const library = library_path orelse return error.InvalidBackupAttestationPolicy;
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupAttestationPolicy;
+        const policy = try loadPolicy(alloc, io, path);
+        _ = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch return error.InvalidBackupAttestationPolicy;
+        var provider = try OpenSslVerifier.open(library);
+        errdefer provider.close();
+        try provider.requirePublicKey(&policy.slhdsa_public_key);
+        return .{ .policy = policy, .provider = provider };
+    }
+
+    pub fn deinit(self: *RecoveryPolicy) void {
+        self.provider.close();
+    }
+};
+
 pub const max_policy_bytes = 16 * 1024;
 
 pub fn loadPolicy(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Policy {
@@ -179,6 +206,12 @@ pub const OpenSslVerifier = struct {
         self.* = undefined;
     }
 
+    fn requirePublicKey(self: *OpenSslVerifier, public_key: *const [64]u8) !void {
+        const key = self.new_key(null, algorithm, null, public_key, public_key.len) orelse
+            return error.BackupAttestationProviderUnavailable;
+        self.free_key(key);
+    }
+
     pub fn verifier(self: *OpenSslVerifier) SlhDsaSha2_256sVerifier {
         return .{ .context = self, .verify = verifySlh };
     }
@@ -273,6 +306,14 @@ test "backup attestation binds both signers to the repository, policy and manife
         .slhdsa_public_key = @splat(2),
     };
     const a = std.testing.allocator;
+    var environment = std.process.Environ.Map.init(a);
+    defer environment.deinit();
+    try std.testing.expect((try RecoveryPolicy.fromEnvironment(a, std.testing.io, &environment)) == null);
+    try environment.put("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", "relative.json");
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, RecoveryPolicy.fromEnvironment(a, std.testing.io, &environment));
+    try environment.put("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", "/trusted/libcrypto.so");
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, RecoveryPolicy.fromEnvironment(a, std.testing.io, &environment));
+
     const repository_hex = std.fmt.bytesToHex(policy.repository_id, .lower);
     const mldsa_hex = std.fmt.bytesToHex(policy.mldsa_public_key, .lower);
     const slhdsa_hex = std.fmt.bytesToHex(policy.slhdsa_public_key, .lower);
