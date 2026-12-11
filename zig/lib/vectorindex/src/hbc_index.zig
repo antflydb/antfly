@@ -9464,8 +9464,10 @@ fn rebuildOversizedLeafAsSubtree(
     defer self.alloc.free(key_views);
     const values = try self.alloc.alloc(?[]const u8, count);
     defer self.alloc.free(values);
+    const metadata_start = now_fn();
     try getMetadataManySortedInTxnWithScratch(self, txn, leaf.members, metadata, lookups, key_views, values);
 
+    self.write_profile.bulk_leaf_metadata_lookup_ns += elapsed_fn(metadata_start);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, count);
     defer self.alloc.free(inputs);
     for (leaf.members, 0..) |member_id, i| {
@@ -9497,7 +9499,9 @@ fn rebuildOversizedLeafAsSubtree(
         .partitioned_indexes = partitioned_indexes,
     };
 
+    const subtree_start = now_fn();
     var built = try buildBulkSubtreeRecursive(self, txn, inputs, indexes, &scratch, leaf.parent, leaf.level);
+    self.write_profile.bulk_leaf_subtree_build_ns += elapsed_fn(subtree_start);
     defer built.deinit(self.alloc);
 
     const finalize_start = now_fn();
