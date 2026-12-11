@@ -1519,3 +1519,24 @@ during the wave. These rounded lower bounds allow variation. Each receipt
 reports all three times. A different slow caller, a stalled client or a long
 admission wait alone cannot establish reproduction of this rerank symptom.
 The candidate retains the separate absolute latency and correctness gates.
+
+A third historical public start checked a separately selected searchable row
+on the same replacement index with the same tenant key. All 110 probes for
+that row matched its projection while the acknowledged marker had 107 empty
+dense responses before its first verified hit at 68.45 s.
+
+Two more starts on the same pre-write snapshot compared the default dense
+replay item limit with 256 items per window. Both started at 8485/8560.
+Times are from the probe origin to the end of the first verified marker
+request and the first sample at target, respectively.
+
+| Historical replay window | First marker hit | First sample at 8560 | Verified previously searchable row |
+| --- | ---: | ---: | ---: |
+| Default (25,000 items) | 33.25 s | 38.00 s | 61/61 |
+| 256 items | 109.19 s | 109.19 s | 167/167 |
+
+The default logged one 9,600-vector shared mutation. With the 256-item cap
+the applied sequence advanced through intermediate values while the marker
+remained absent. Smaller publications made progress observable but delayed
+this marker and completion in this pair. These are one historical start
+per arm without new writes. They give no basis for reducing the default.
