@@ -354,6 +354,12 @@ test "query joins cold owner recovery and reads its acknowledged document before
     _ = reader.withRuntimeStatusCache(&cache);
     defer reader.deinit();
     try reader.startApplyControl(io);
+    const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
+    var routed = coordinator.ProvisionedTableReadSource.init(root, catalog, barrier);
+    _ = routed.withLocalReadSource(reader.readSource());
+    var probe: @import("httpx_handler.zig").RecoveryDocumentProbe = undefined;
+    try probe.init(routed.source());
+    defer probe.deinit();
     reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
     defer f.done.set(io);
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
@@ -364,24 +370,23 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer unexpected.deinit(a);
         return error.UnexpectedDocument;
     }
-    const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
-    var routed = coordinator.ProvisionedTableReadSource.init(root, catalog, barrier);
-    _ = routed.withLocalReadSource(reader.readSource());
-    const reads = routed.source();
-    const handler = @import("httpx_handler.zig");
-    Source.publishRuntimeStatuses(&reader);
-    try Fixture.expectReport(&cache, 0);
-    try handler.expectRecoveryDocumentIsolation(reads, "?consistency=stale", false);
-    try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
-    try handler.expectRecoveryDocumentIsolation(reads, "", false);
-    try std.testing.expect(f.proof_calls >= 6);
-    try Fixture.expectReport(&cache, 0);
     const previous_log_level = std.testing.log_level;
     if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
     defer std.testing.log_level = previous_log_level;
+    Source.publishRuntimeStatuses(&reader);
+    try Fixture.expectReport(&cache, 0);
+    try probe.check("?consistency=stale", false);
+    try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
+    try probe.check("", false);
+    try std.testing.expect(f.proof_calls >= 6);
+    try Fixture.expectReport(&cache, 0);
     f.proof_available = false;
-    try handler.expectRecoveryDocumentIsolation(reads, "", true);
-    try handler.expectRecoveryDocumentIsolation(reads, "?consistency=stale", false);
+    const previous_calls = f.proof_calls;
+    try probe.check("", true);
+    try std.testing.expect(f.proof_calls >= previous_calls + 6);
+    const failed_calls = f.proof_calls;
+    try probe.check("?consistency=stale", false);
+    try std.testing.expectEqual(failed_calls, f.proof_calls);
     try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
     try Fixture.expectReport(&cache, 0);
     try std.testing.expect(!f.expired.load(.acquire));
@@ -393,7 +398,8 @@ test "query joins cold owner recovery and reads its acknowledged document before
         reader.refreshMaintenanceStatus(&ready);
     }
     try Fixture.expectReport(&cache, 1);
-    try handler.expectRecoveryDocumentIsolation(reads, "", false);
+    try probe.check("", false);
+    try probe.check("?consistency=stale", false);
     try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
 }
 
