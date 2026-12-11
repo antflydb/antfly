@@ -1342,12 +1342,37 @@ in all four control/candidate/candidate/control runs. Local insert times were
 623/627/625/614 ms. This experiment used a reopened index with the OS page
 cache available. The prototype was discarded.
 
-For standalone cold waves, the scorer also reports `db_open_before_wave`
-when the executable recorded it. This is a one-time DB open on the evicted
-shard, outside the staggered arrivals. In the first eligible shared-recovery
-control of the six-start comparison, open took 88.27 s and 8,939 device reads.
-The slowest dispatched query then took 47.42 s, and the wave completed in
-47.72 s with 7,891 further reads. All eight ordered scoped rankings matched
-the oracle cold and warm. The warm maximum was 14.2 ms with zero device reads.
-These observations are from one start; the repeated control gate is scored
-across independent starts.
+#### Shared-recovery eight-caller opening
+
+The scorer reports `db_open_before_wave` separately from scheduled request
+latency. In control/adjacent/adjacent/control order, the same standalone binary
+read the same frozen shard with the original arrival offsets, verified primary
+eviction, public profiling mix, and a historical replacement sharing the
+300-read-IOPS device limit. A startup with zero live groups was excluded
+before the four timed starts.
+
+| Observation | Control starts | Adjacent-read starts |
+|---|---:|---:|
+| Open before dispatch (s) | 88.27, 76.02 | 67.32, 52.18 |
+| Slowest dispatched DB request (s) | 47.42, 33.70 | 29.90, 32.99 |
+| Eight-request wave (s) | 47.72, 33.80 | 30.41, 33.28 |
+| Cold wave device reads | 7,891, 7,963 | 7,192, 7,260 |
+| Ordinal zero leaf lookup (s) | 12.71, 7.47 | 4.36, 6.05 |
+| Ordinal zero rerank metadata (s) | 13.09, 9.29 | 10.89, 11.32 |
+
+All 64 cold and warm responses matched the scoped oracle. Warm waves issued
+zero device reads; maximum warm service across all starts was 46 ms.
+Both candidate waves finished below both control waves with similar bytes
+read (112.8–113.1 MB across arms) and peak process RSS (480–482 MiB).
+Cold candidate p95 was 32.99 s. The second control missed the 40 s tail
+threshold, and the candidate missed both absolute latency targets.
+Replacement device counters bracket open and both query waves; they cannot
+attribute the difference between controls to I/O during an individual query.
+
+For a subsequent shared-device trial, bind-mount the recovery container's
+cgroup `io.stat` read-only into the benchmark and set
+`ANTFLY_BENCH_RECOVERY_IO_STAT` to its mount path. The Zig fixture samples
+the selected `ANTFLY_BENCH_DENSE_IO_DEVICE` immediately before releasing
+the callers and after joining them. The scorer reports this delta under
+`concurrent_recovery_io` for cold and warm waves. The peer must have an
+accounted device row before the wave. Missing peer measurements are null.
