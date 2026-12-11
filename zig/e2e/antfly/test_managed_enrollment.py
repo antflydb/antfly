@@ -343,11 +343,16 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.debug_logs()
         )
 
-    def cold_restart_data_voters(self):
+    def cold_restart_data_voters(
+        self, *, before_start: Callable[[], None] | None = None
+    ) -> None:
         for process in self.data_procs:
             process.kill()
-        for index, process in enumerate(self.data_procs):
+        for process in self.data_procs:
             process.wait(timeout=10)
+        if before_start is not None:
+            before_start()
+        for index in range(len(self.data_procs)):
             self.restart_crashed_node(metadata=False, index=index)
 
     def checkpoint_data_leader(
@@ -1162,6 +1167,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     checkpoint_table_id
                 )
                 group = int(activation_request["data_group"])
+                checkpoint_audit = None
                 if checkpoint_compaction:
 
                     @contextmanager
@@ -1195,6 +1201,22 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         open_writer,
                         exercise_transfer=checkpoint_compaction == "transfer",
                     )
+                    if checkpoint_compaction == "local":
+                        route = self.catalog_read(
+                            {
+                                "managed_table_point_route": {
+                                    "target": {"table": "enrolled_records"},
+                                    "key_hex": b"visit-a".hex(),
+                                    "require_serving": True,
+                                }
+                            }
+                        )
+                        assert route is not None, self.debug_logs()
+
+                        def checkpoint_audit():
+                            _audit_ordinary_checkpoint(
+                                self, route, artifact, compacted_voter
+                            )
                 else:
                     metadata_leader = self.current_metadata_leader()
                     self.metadata_procs[metadata_leader - 1].kill()
@@ -1240,7 +1262,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     finally:
                         self.restart_crashed_node(metadata=False, index=donor - 4)
                     later_keys = ("checkpoint-failover",)
-                self.cold_restart_data_voters()
+                self.cold_restart_data_voters(before_start=checkpoint_audit)
 
                 def reopened_document():
                     result = session.get(document, timeout=5)
@@ -3623,15 +3645,123 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
 
 
+def _retained_record_key(path):
+    # The native verifier authenticates the record against this reported owner.
+    data = path.read_bytes()
+    assert data[:4] == b"AFSE"
+    scope_size, key_size = struct.unpack_from("<HH", data, 16)
+    pos = 54 + scope_size
+    return data[pos : pos + key_size].decode("ascii")
+
+
+def _retained_tree_pin(root, members, domain):
+    digest = hashlib.sha256(domain + b"\x00")
+    files = [
+        path
+        for path in members
+        if path.is_file() and not path.name.endswith((".lock", ".aflite-lock"))
+    ]
+    for member in sorted(files, key=lambda path: path.relative_to(root).as_posix()):
+        relative = member.relative_to(root).as_posix().encode()
+        with member.open("rb") as content:
+            content_digest = hashlib.file_digest(content, "sha256").digest()
+        digest.update(struct.pack(">IQ", len(relative), member.stat().st_size))
+        digest.update(relative)
+        digest.update(content_digest)
+    return len(files), digest.hexdigest()
+
+
+def _audit_ordinary_checkpoint(cluster, route, artifact, donor):
+    replica = artifact.parent.parent
+    retained = cluster.root / "retained-ordinary-compaction"
+    trees = ("raft-log", "managed-apply", "snapshots")
+    for tree in trees:
+        shutil.copytree(replica / tree, retained / tree)
+
+    binding = route["range"]
+    namespace = binding["namespace"]
+    policy = _binary_hex(route["primary_policy"])
+    scope = hashlib.sha256(
+        b"antfly/portable-raft-snapshot-key-policy/v1"
+        + bytes.fromhex(_binary_hex(binding["metadata_incarnation"]))
+        + bytes.fromhex(policy)
+        + struct.pack(
+            ">QQ", int(binding["metadata_group_id"]), int(binding["group_id"])
+        )
+        + b"physical-namespace/v1"
+        + struct.pack(
+            ">QQQ",
+            int(namespace["table_id"]),
+            int(namespace["shard_id"]),
+            int(namespace["range_id"]),
+        )
+    ).hexdigest()[:32]
+    _, index, term = artifact.stem.split("-")
+    member = artifact.relative_to(replica).as_posix()
+    descriptor = {
+        "group": int(binding["group_id"]),
+        "wal_owner": _retained_record_key(
+            retained / "raft-log/state-wal/directory.key"
+        ),
+        "apply_scope": _retained_record_key(
+            retained / "managed-apply/data-apply-store/directory.key"
+        ).split("/")[-2],
+        "cohort": _binary_hex(route["cohort_digest"]),
+        "scope": scope,
+        "snapshots": [
+            {
+                "path": member,
+                "cut": {"index": int(index), "term": int(term), "donor": donor},
+            }
+        ],
+    }
+    command = [
+        cluster.binary,
+        "storage",
+        "verify-raft-ordinary-state",
+        retained,
+        cluster.primary_keyrings / f"{policy}.json",
+        cluster.snapshot_keyrings / f"{policy}.json",
+    ]
+
+    def verify(expected):
+        return subprocess.run(
+            command,
+            input=json.dumps(expected).encode(),
+            capture_output=True,
+            timeout=30,
+        )
+
+    report = verify(descriptor)
+    assert report.returncode == 0, report.stderr.decode(errors="replace")
+    observed = json.loads(report.stdout)
+    assert observed["descriptor"] == descriptor
+    assert (observed["files"], observed["sha256"]) == _retained_tree_pin(
+        retained,
+        retained.rglob("*"),
+        b"antfly/raft/retained-ordinary-state/v1",
+    )
+    snapshot_wrappers = {
+        wrapper["role"]: wrapper["wrapping_key_id"]
+        for wrapper in observed["wrappers"]
+        if wrapper["path"] == member
+    }
+    assert snapshot_wrappers == dict.fromkeys(
+        ("snapshot", "manifest", "projection", "primary"), "test"
+    )
+    absent = verify({**descriptor, "scope": None, "cohort": None, "snapshots": []})
+    assert absent.returncode != 0 and not absent.stdout
+    with (retained / member).open("r+b") as handle:
+        handle.seek(-1, os.SEEK_END)
+        byte = handle.read(1)
+        handle.seek(-1, os.SEEK_END)
+        handle.write(bytes([byte[0] ^ 1]))
+    damaged = verify(descriptor)
+    assert damaged.returncode != 0 and not damaged.stdout
+
+
 def _audit_retained_rotation(cluster, replica, group, target, policy):
-    def record_key(path):
-        # Use the fixture's published identities for this interoperability
-        # check. Native verifier tests exercise independently pinned mismatches.
-        data = path.read_bytes()
-        assert data[:4] == b"AFSE"
-        scope_size, key_size = struct.unpack_from("<HH", data, 16)
-        pos = 54 + scope_size
-        return data[pos : pos + key_size].decode("ascii")
+    record_key = _retained_record_key
 
     selection = replica / "cohort-selection.afse"
     group_label, enrollment, cohort, enrolled_file = record_key(selection).split("/")
@@ -3744,22 +3874,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "primary": "test",
     }
 
-    def tree_pin(root, members, domain):
-        digest = hashlib.sha256(domain + b"\x00")
-        files = [
-            path
-            for path in members
-            if path.is_file() and not path.name.endswith((".lock", ".aflite-lock"))
-        ]
-        for member in sorted(files, key=lambda path: path.relative_to(root).as_posix()):
-            relative = member.relative_to(root).as_posix().encode()
-            data = member.read_bytes()
-            digest.update(struct.pack(">IQ", len(relative), len(data)))
-            digest.update(relative)
-            digest.update(hashlib.sha256(data).digest())
-        return len(files), digest.hexdigest()
-
-    assert (physical["files"], physical["sha256"]) == tree_pin(
+    assert (physical["files"], physical["sha256"]) == _retained_tree_pin(
         generation,
         generation.rglob("*"),
         b"antfly/raft/retained-physical-generation/v1",
@@ -3807,7 +3922,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         descriptor=ordinary_descriptor,
     )
     assert ordinary_state["descriptor"] == ordinary_descriptor
-    assert (ordinary_state["files"], ordinary_state["sha256"]) == tree_pin(
+    assert (ordinary_state["files"], ordinary_state["sha256"]) == _retained_tree_pin(
         replica,
         (
             path

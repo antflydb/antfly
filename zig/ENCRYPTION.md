@@ -3541,12 +3541,22 @@ six-process rotation drill. It authenticated both wrapping keys in the
 original managed primary and matched an independent digest of the
 original Raft log, managed apply and snapshot subtrees. The original
 consensus WAL and both apply owners still required the predecessor key.
-That fixture had no ordinary snapshots. Verify populated snapshot
-inventories and retained generations outside the supported layout
-separately. Repeat the rotation drill across platforms, larger fleets
-and rolling versions.
+That fixture had no ordinary snapshots.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
+
+The same stripped package passed the six-process strict post-quantum TLS
+compaction drill in 447.33 seconds with HAProxy 3.2.28 and OpenSSL 3.5.9.
+The audit copied the stopped ordinary replica's Raft log, managed apply
+and snapshot subtrees, then matched an independent digest of those bytes.
+It authenticated the populated checkpoint's snapshot, manifest,
+projection and primary wrappers. Omitting the checkpoint from the
+inventory or corrupting the copy's ciphertext produced no audit report.
+The original replica reopened the retained checkpoint and served writes
+from before and after compaction. Snapshots retained outside the
+supported layout, larger fleets and rolling versions remain to be
+qualified. [Packaged compaction drill](e2e/antfly/test_managed_enrollment.py)
+
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation
