@@ -14,7 +14,15 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 - A page that needs something the grammar does not allow is a reason to change
   `DESIGN.md` first. Raise it with the person who asked. Do not make an exception on the
   page.
-- Before hand-rolling a control, check `@antfly/design-system`.
+- A page is built from the design system's components. `PRIMITIVES.md` beside
+  `DESIGN.md` is the table from a need to the component that meets it, with its import
+  path. `pnpm --filter antfarm lint` runs the design-system check, which fails a raw
+  control, a field built by hand, an inline color or pixel size, a color written in
+  code, and a clicked `div`. An exception is a comment that names the rule and gives a
+  reason: `// design-system: allow <rule> because <reason>`.
+- The model tool pages that are not yet rebuilt on the templates are listed as `legacy`
+  in `design-system-lint.config.mjs` and are not checked. A page leaves the list when it
+  is rebuilt.
 
 ## Routes and navigation
 

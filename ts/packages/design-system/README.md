@@ -712,6 +712,54 @@ several samples without their lines, a reset that does not name what it resets, 
 sample" given as an action, a conversation layout whose result is not an exchange, a
 kept run without the line that sums up its request, a page view named "Raw" beside `raw`.
 
+### The design-system check
+
+[`PRIMITIVES.md`](PRIMITIVES.md) is the table from a need to the component that meets
+it, with its import path and when not to use it. The design-system check reads a
+workspace's TSX with the TypeScript compiler and fails on what the table replaces: a raw
+control (`input`, `button`, `table`, `pre`, `details` and the rest), a `Label` and a
+control wrapped by hand in place of `FormField`, a color or a fixed pixel size in a
+`style` prop, a color written in code instead of a theme token, and a `div` or `span`
+with `onClick` and no `role`. Each message names the component to use. `PRIMITIVES.md`
+lists exactly what each rule allows.
+
+The table and the rules are one file, `primitives.json`. `PRIMITIVES.md` and the
+messages are both made from it: after a change to it, run `node
+scripts/lint-design-system.mjs --write-table` from `ts/`.
+
+In this repository the check runs as `lint:design-system` in Antfarm, in this package
+(on `src/console`) and in the playground (on the workbench examples), and each
+package's `lint` runs it. A workspace names what it checks in
+`design-system-lint.config.mjs` beside its `package.json`:
+
+```js
+export default {
+  // Files and directories to read, relative to this file.
+  include: ["src"],
+  // Paths never read.
+  exclude: ["src/generated"],
+  // Pages left out until they are rebuilt. The check prints this list on every run.
+  legacy: ["src/pages/OldPage.tsx"],
+};
+```
+
+Tests, stories and type declarations are never read. Another workspace runs the same
+check on its own paths by giving its configuration to the script in this repository;
+the script loads TypeScript from its own workspace, or from the directory it is run in:
+
+```bash
+node path/to/antfly/ts/scripts/lint-design-system.mjs --config design-system-lint.config.mjs
+```
+
+An exception is a comment on the line, or on the line above it, that names the rule and
+gives the reason in words: `// design-system: allow raw-element because <reason>`. A
+comment without a reason, or one that matches nothing, fails. Run the check with
+`--suppressions` to list the exceptions in force.
+
+The check's own tests are `scripts/lint-design-system.test.mjs`, with a fixture for each
+rule that fails, one that passes, one suppressed with a reason and one with a bare
+suppression. This package's `test` runs them.
+
 ### Tests
 
 The package is tested with Vitest and Testing Library: `pnpm --filter

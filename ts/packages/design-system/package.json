@@ -112,7 +112,8 @@
     "test:watch": "vitest",
     "dev": "pnpm run build:styles --watch",
     "clean": "rm -rf dist",
-    "lint": "biome lint src"
+    "lint": "biome lint src && pnpm run lint:design-system",
+    "lint:design-system": "node ../../scripts/lint-design-system.mjs"
   },
   "dependencies": {
     "@shadcn/react": "^0.3.1",

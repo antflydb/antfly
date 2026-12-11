@@ -28,6 +28,11 @@ for each page type, in `@antfly/design-system/console`:
 A template owns its layout and accepts only its own sections, and it throws when a page
 breaks a rule it can check. The rules a template cannot check are still rules.
 
+Inside its template, a page is built from the design system's components: the
+design-system check fails a raw control, a field built by hand or a color written in
+place of a theme token, and [`PRIMITIVES.md`](PRIMITIVES.md) is the table of which
+component each need takes.
+
 ## Nouns
 
 Every screen is about exactly one noun. The exceptions are an entry page and a workbench,
