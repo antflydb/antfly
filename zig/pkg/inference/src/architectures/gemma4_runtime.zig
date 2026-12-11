@@ -373,8 +373,7 @@ pub fn fillLayerSpecsCached(
     }
     cache.valid = false;
     if (cache.layers.len < layer_count) {
-        if (cache.layers.len > 0) allocator.free(cache.layers);
-        cache.layers = try allocator.alloc(contracts.DecoderRuntimeLayerSpec, layer_count);
+        cache.layers = try allocator.realloc(cache.layers, layer_count);
     }
     const layers = try fillLayerSpecs(
         cb,
@@ -390,6 +389,25 @@ pub fn fillLayerSpecsCached(
     cache.config_fingerprint = config_fingerprint;
     cache.valid = true;
     return layers;
+}
+
+test "gemma4 layer spec fingerprint cache remains reusable after failed growth" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const allocator = failing.allocator();
+    var cache: gpt_arch.Gemma4LayerSpecCache = .{};
+    defer cache.deinit(allocator);
+    const cb: ops.ComputeBackend = undefined; // No output-scale lookup in this test.
+    var config: gpt_mod.Config = .{ .family = .gemma, .hidden_size = 256, .num_attention_heads = 4, .num_key_value_heads = 2, .num_hidden_layers = 1 };
+    _ = try fillLayerSpecsCached(&cb, allocator, config, 1, &.{}, false, &cache);
+    const original = cache.layers.ptr;
+    config.num_hidden_layers = 2;
+    try std.testing.expectError(error.OutOfMemory, fillLayerSpecsCached(&cb, allocator, config, 2, &.{}, false, &cache));
+    try std.testing.expect(!cache.valid);
+    try std.testing.expectEqual(original, cache.layers.ptr);
+    config.num_hidden_layers = 1;
+    const reused = try fillLayerSpecsCached(&cb, allocator, config, 1, &.{}, false, &cache);
+    try std.testing.expectEqual(@as(usize, 1), reused.len);
+    try std.testing.expect(cache.valid);
 }
 
 test "gemma4 layer spec fingerprint changes with spec shaping fields" {
