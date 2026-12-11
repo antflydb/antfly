@@ -73042,7 +73042,11 @@ test "native backup repository publishes only complete current encrypted capture
             .updated_at_ms = 1,
             .expires_at_ms = 2,
         };
-        try server.executeStoredNativeBackupRestore(completed_job, .{ .source = pinned_source, .destination_policy_id = @splat(7) });
+        try server.executeStoredNativeBackupRestore(completed_job, .{
+            .source = pinned_source.source,
+            .destination_policy_id = @splat(7),
+            .manifest_policy = pinned_source.manifest_policy,
+        });
         const invalid_cursor: replay.Position = .{ .object = partial.object, .row = 3 };
         try std.testing.expectError(error.InvalidBackupReplayPosition, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, invalid_cursor, .{ .setting_admin = true }));
         fixture.wrong_restore_bounds = true;
