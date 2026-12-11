@@ -1112,6 +1112,18 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
                 "--keyring",
                 writer_key,
             )
+            original_evidence = json.loads(
+                cli(
+                    source,
+                    "backup",
+                    "verify",
+                    "--input",
+                    original,
+                    "--keyring",
+                    writer_key,
+                ).stdout
+            )
+            assert original_evidence["wrapping_key_id"] == "writer"
             cli(
                 source,
                 "backup",
@@ -1132,6 +1144,29 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
             encrypted_image("replacement") as target,
             node_on_volume(target, server_binary, monkeypatch) as (node, repo),
         ):
+            retained_evidence = json.loads(
+                cli(
+                    target,
+                    "backup",
+                    "verify",
+                    "--input",
+                    retained,
+                    "--keyring",
+                    recovery_key,
+                ).stdout
+            )
+            assert retained_evidence["wrapping_key_id"] == "recovery"
+            assert retained_evidence["cipher"] == original_evidence["cipher"]
+            if required_cipher := os.environ.get("ANTFLY_BACKUP_WRITE_CIPHER"):
+                assert retained_evidence["cipher"] == required_cipher
+            with retained.open("rb") as ciphertext:
+                assert (
+                    retained_evidence["sha256"]
+                    == hashlib.file_digest(ciphertext, "sha256").hexdigest()
+                )
+            assert (
+                retained_evidence["stream_id"] == original_evidence["stream_id"]
+            ) == (rotation == "rewrap")
 
             def restore(*credentials, archive=retained, check=True):
                 return cli(

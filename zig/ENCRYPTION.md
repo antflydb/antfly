@@ -425,6 +425,18 @@ removed the rotated archive and its recovery key after restoration,
 restarted Antfly on the replacement volume, and read the exact restored
 value. [Replacement-volume recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
+With `ANTFLY_BACKUP_WRITE_CIPHER=aes256-gcm`, all four native and portable
+rewrap and data-key rotation cases passed on replacement encrypted APFS
+volumes in 154.17 seconds. After removing the source volume, the verifier
+authenticated the retained archive under the recovery wrapping key and
+confirmed its AES-256-GCM suite and ciphertext digest. Rewrap preserved the
+stream identity. Data-key rotation produced a new one. Each case rejected
+bad credentials and damaged archives, then read the restored value after
+removing the archive and recovery key and restarting the server. The macOS
+arm64 package SHA-256 was
+`20d6d198278e18c490ed527ac0306b5618945ebfc20ee0a737f85f61a790a98b`.
+[Replacement-volume recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
 ### Using an AWS KMS wrapping key
 
 The Lite file and portable archive keyring parameters accept a symmetric AWS
