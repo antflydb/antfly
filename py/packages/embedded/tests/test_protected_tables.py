@@ -882,21 +882,32 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         result = table.rekey_field(**{**request, "max_rows": 8})
         assert result["complete"] and result["rows_copied"] == 3 and result["file_id"] != original["file_id"]
         assert table.rekey_field(**request) == result
-        assert table.key_dependencies(operator_secret=secret) == {
+        successor = {
             **original,
             "file_id": result["file_id"],
             "file_wrapping_key_id": "new",
             "field_wrapping_key_id": "new",
         }
+        assert table.key_dependencies(operator_secret=secret) == successor
         db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
 
     deploy("new", ["new"])
     shutil.rmtree(path)
-    with af.open(tmp_path / "prior", storage=af.Storage.DIRECTORY) as db:
+    prior = tmp_path / "prior"
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             db.import_encrypted_file(prior_archive, keyring=archive_key)
         assert "reports" not in db.list_tables()
+    deploy("old", ["old"])
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(prior_archive, keyring=archive_key)
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret) == original
+    deploy("new", ["new"])
     restored = tmp_path / "restored"
     with af.open(restored, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -909,6 +920,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert table.rekey_field(**request) == result
         assert table.policy()["policy"] == policy
         assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
+        assert table.key_dependencies(operator_secret=secret) == successor
         if multiple_columns:
             assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
                 {"visits": 1},

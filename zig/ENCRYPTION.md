@@ -2935,6 +2935,12 @@ the predecessor wrappers. They removed the successor archive and its
 archive key after import, then reopened the restored directory and checked
 exact values using the successor file and field wrappers. The cases cover
 one or multiple `bytea` columns and include AES-256-GCM file profiles.
+With only the successor keys available, the corresponding predecessor
+archives stayed unpublished. A cold restore with the retained historical
+keys authenticated both predecessor wrapping key IDs. The successor
+restores authenticated both replacement IDs after the archive and its key
+were removed. Record these dependencies for each retained archive before
+withdrawing either wrapping key.
 
 A cold integrity check and both wrapping-key checks precede the catalog switch.
 A completed retry returns the committed file ID and row count. Before publication,
