@@ -112,14 +112,27 @@ const SECTION_PAGES: Record<string, TablePage> = {
   reprocess: "reprocess",
 };
 
-/** `/data/playground/{tool}?table=` named the pages that now sit under a table. */
-const DATA_PLAYGROUND_PAGES: Record<string, TablePage> = {
-  chat: "ask",
-  rag: "answerPipeline",
-  evals: "evals",
-  embed: "exploreEmbeddings",
-  rerank: "exploreReranking",
-  chunk: "exploreChunking",
+/**
+ * Old addresses of the pages that now sit under a table. An old address
+ * named its table with `?table=`, when it named one.
+ */
+const TABLE_PAGE_MOVES: Record<string, TablePage> = {
+  "/data/playground/chat": "ask",
+  "/data/playground/rag": "answerPipeline",
+  "/data/playground/evals": "evals",
+  "/data/playground/embed": "exploreEmbeddings",
+  "/data/playground/rerank": "exploreReranking",
+  "/data/playground/chunk": "exploreChunking",
+  "/retrieval": "search",
+  "/retrieval/search": "search",
+  "/retrieval/ask": "ask",
+  "/retrieval/evaluate": "evals",
+  "/retrieval/graph": "graphIndex",
+  "/ingest": "uploadDocuments",
+  "/ingest/upload": "uploadDocuments",
+  "/ingest/manual": "addDocument",
+  "/ingest/artifacts": "artifacts",
+  "/ingest/reprocess": "reprocess",
 };
 
 /** Old instance addresses that moved without changing what they need. */
@@ -134,7 +147,22 @@ const MOVED: Record<string, string> = {
   "/inference/playground/embed": TOOLS.embed,
   "/inference/playground/read": TOOLS.read,
   "/inference/playground/transcribe": TOOLS.transcribe,
+  // Rewriting is done by a model of the Models list, and has no tool of its own.
+  "/inference/playground/rewrite": MODELS_PATH,
 };
+
+/**
+ * On Tables, the page of a table that an old address asked for, when the
+ * address named no table. Tables says which page it is and opens it for the
+ * table chosen. Any other address drops it.
+ */
+export const OPEN_TABLE_PAGE_PARAM = "open";
+
+/** The table page Tables was asked to open, or null for none or an unknown one. */
+export function tablePageToOpen(params: URLSearchParams): TablePage | null {
+  const page = params.get(OPEN_TABLE_PAGE_PARAM);
+  return page && Object.hasOwn(TABLE_PAGES, page) ? (page as TablePage) : null;
+}
 
 function withSearch(path: string, params: URLSearchParams): string {
   const search = params.toString();
@@ -150,18 +178,21 @@ export function movedAddress(pathname: string, search: string): string | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
   const params = new URLSearchParams(search);
 
-  const moved = MOVED[path];
+  const moved = Object.hasOwn(MOVED, path) ? MOVED[path] : undefined;
   if (moved) return withSearch(moved, params);
 
-  const playground = path.match(/^\/data\/playground\/([^/]+)$/);
-  if (playground) {
-    const page = DATA_PLAYGROUND_PAGES[playground[1] ?? ""];
+  const page = Object.hasOwn(TABLE_PAGE_MOVES, path) ? TABLE_PAGE_MOVES[path] : undefined;
+  if (page) {
     const table = params.get("table");
-    // Without a table there is nothing to open the page under.
-    if (!page || !table) return TABLES_PATH;
+    // Without a table, Tables asks for one and opens the page for it.
+    if (!table)
+      return withSearch(TABLES_PATH, new URLSearchParams({ [OPEN_TABLE_PAGE_PARAM]: page }));
     params.delete("table");
     return withSearch(tablePagePath(table, page), params);
   }
+
+  // Any other old playground had no page of its own under a table.
+  if (/^\/data\/playground\/[^/]+$/.test(path)) return TABLES_PATH;
 
   const route = parseTableRoute(path);
   if (route && route.rest === "" && params.has("section")) {

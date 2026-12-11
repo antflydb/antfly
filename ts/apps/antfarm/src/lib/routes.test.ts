@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { movedAddress, parseTableRoute, tablePagePath, tablePath } from "./routes";
+import { movedAddress, parseTableRoute, tablePagePath, tablePageToOpen, tablePath } from "./routes";
 
 describe("addresses", () => {
   it("encodes a table name in its address and reads it back", () => {
@@ -68,31 +68,45 @@ describe("old addresses", () => {
     );
   });
 
-  it("sends a table page with no table to Tables", () => {
-    expect(movedAddress("/data/playground/chat", "")).toBe("/");
-    expect(movedAddress("/data/playground/evals", "?index=semantic")).toBe("/");
+  it("sends a table page with no table to Tables, naming the page to open", () => {
+    expect(movedAddress("/data/playground/chat", "")).toBe("/?open=ask");
+    expect(movedAddress("/data/playground/evals", "?index=semantic")).toBe("/?open=evals");
+    expect(movedAddress("/retrieval/graph", "")).toBe("/?open=graphIndex");
+    expect(movedAddress("/ingest", "")).toBe("/?open=uploadDocuments");
+    expect(movedAddress("/data/playground/unknown", "")).toBe("/");
+  });
+
+  it.each([
+    ["/retrieval", "/tables/docs/search"],
+    ["/retrieval/search", "/tables/docs/search"],
+    ["/retrieval/ask", "/tables/docs/ask"],
+    ["/retrieval/evaluate", "/tables/docs/evals"],
+    ["/retrieval/graph", "/tables/docs/graph-index"],
+    ["/ingest", "/tables/docs/documents/upload"],
+    ["/ingest/upload", "/tables/docs/documents/upload"],
+    ["/ingest/manual", "/tables/docs/documents/new"],
+    ["/ingest/artifacts", "/tables/docs/artifacts"],
+    ["/ingest/reprocess", "/tables/docs/reprocess/new"],
+  ])("%s?table=docs leads to %s", (pathname, expected) => {
+    expect(movedAddress(pathname, "?table=docs")).toBe(expected);
+  });
+
+  it("sends the old rewrite tool to Models", () => {
+    expect(movedAddress("/inference/playground/rewrite", "")).toBe("/models");
+  });
+
+  it("reads only a known page to open", () => {
+    expect(tablePageToOpen(new URLSearchParams("open=ask"))).toBe("ask");
+    expect(tablePageToOpen(new URLSearchParams("open=toString"))).toBeNull();
+    expect(tablePageToOpen(new URLSearchParams("open=__proto__"))).toBeNull();
+    expect(tablePageToOpen(new URLSearchParams(""))).toBeNull();
   });
 
   it("sends an unknown section to the table's Overview", () => {
     expect(movedAddress("/tables/docs", "?section=nothing")).toBe("/tables/docs");
   });
 
-  it("has no new address for a removed route or a current one", () => {
-    for (const removed of [
-      "/inference/playground/rewrite",
-      "/retrieval",
-      "/retrieval/search",
-      "/retrieval/ask",
-      "/retrieval/evaluate",
-      "/retrieval/graph",
-      "/ingest",
-      "/ingest/upload",
-      "/ingest/manual",
-      "/ingest/artifacts",
-      "/ingest/reprocess",
-    ]) {
-      expect(movedAddress(removed, "")).toBeNull();
-    }
+  it("has no new address for a current one", () => {
     expect(movedAddress("/tables/docs/search", "?index=semantic")).toBeNull();
     expect(movedAddress("/secrets", "")).toBeNull();
   });

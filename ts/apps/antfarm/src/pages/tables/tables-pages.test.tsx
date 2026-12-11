@@ -180,6 +180,56 @@ describe("Tables", () => {
   });
 });
 
+describe("Tables, for an old address", () => {
+  it("shows the schema versions under a rebuilding table's status", async () => {
+    fakeTablesServer({
+      orders: {
+        schema: ARTICLE_SCHEMA,
+        documents: [{ id: 1 }],
+        migration: { state: "rebuilding", read_schema: { version: 1 } },
+      },
+    });
+    renderConsole(ROUTES, "/");
+    await screen.findByRole("link", { name: "orders" });
+    const orders = rowOf("orders");
+    expect(within(orders).getByText("Rebuilding")).toBeTruthy();
+    expect(within(orders).getByText("v1 to v2")).toBeTruthy();
+  });
+
+  it("offers the name filter past five tables", async () => {
+    fakeTablesServer({ a: {}, b: {}, c: {}, d: {}, e: {} });
+    const five = renderConsole(ROUTES, "/");
+    await screen.findByRole("link", { name: "a" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.queryByLabelText("Name")).toBeNull();
+    five.unmount();
+    fakeTablesServer({ a: {}, b: {}, c: {}, d: {}, e: {}, f: {} });
+    renderConsole(ROUTES, "/");
+    await screen.findByRole("link", { name: "f" });
+    expect(screen.getByLabelText("Name")).toBeTruthy();
+  });
+
+  it("asks for a table and opens the page an old address named for it", async () => {
+    fakeTablesServer({ orders: {} });
+    renderConsole(ROUTES, "/?open=ask");
+    await screen.findByRole("link", { name: "orders" });
+    expect(screen.getByText("Choose a table to open its Ask page.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "orders" }).getAttribute("href")).toBe(
+      "/tables/orders/ask"
+    );
+  });
+
+  it("ignores a page it does not know", async () => {
+    fakeTablesServer({ orders: {} });
+    renderConsole(ROUTES, "/?open=nothing");
+    await screen.findByRole("link", { name: "orders" });
+    expect(screen.queryByText(/Choose a table/)).toBeNull();
+    expect(screen.getByRole("link", { name: "orders" }).getAttribute("href")).toBe(
+      "/tables/orders"
+    );
+  });
+});
+
 describe("Create table", () => {
   it("shows what is wrong when the button is pressed on an empty form, and moves focus there", async () => {
     const server = fakeTablesServer();

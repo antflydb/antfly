@@ -216,6 +216,22 @@ export function tableNav(table: string): NavGroup[] {
   ];
 }
 
+/** The pages of a table that are reached from a page's actions, and not from the sidebar. */
+const ACTION_PAGE_LABELS: Partial<Record<TablePage, string>> = {
+  uploadDocuments: "Upload documents",
+  addDocument: "Add document",
+  reprocess: "Reprocess table",
+  createIndex: "Create index",
+};
+
+/** The name of a page of a table, as the sidebar or the page's action names it. */
+export function tablePageLabel(page: TablePage): string {
+  const item = tableNav("")
+    .flatMap((group) => group.items)
+    .find((candidate) => candidate.id === `table-${page}`);
+  return item?.label ?? ACTION_PAGE_LABELS[page] ?? "Overview";
+}
+
 function under(pathname: string, prefix: string): boolean {
   if (prefix === "/") return pathname === "/";
   return pathname === prefix || pathname.startsWith(`${prefix}/`);

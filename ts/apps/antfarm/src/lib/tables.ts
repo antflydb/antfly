@@ -164,6 +164,14 @@ export function tableStatus(
   return { kind: "ok", label: "Ready" };
 }
 
+/** The schema versions a table is rebuilt between, under its Rebuilding status: "v1 to v2". */
+export function tableRebuildingVersions(table: Pick<Table, "migration" | "schema">): string | null {
+  const from = table.migration?.read_schema?.version;
+  const to = table.schema?.version;
+  if (typeof from !== "number" || typeof to !== "number") return null;
+  return `v${from} to v${to}`;
+}
+
 /** The order the Status column sorts by: what needs attention first. */
 export function tableStatusRank(status: StatusValue): number {
   return ["Setup needed", "Rebuilding", "Empty", "Ready"].indexOf(status.label);

@@ -1,4 +1,4 @@
-import { Skeleton } from "@antfly/design-system";
+import { Alert, AlertDescription, Skeleton } from "@antfly/design-system";
 import {
   type Column,
   formatBytes,
@@ -15,6 +15,8 @@ import {
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/use-auth";
 import { useDocumentCounts, useTables } from "@/hooks/use-tables";
+import { tablePageLabel } from "@/lib/navigation";
+import { tablePagePath, tablePageToOpen } from "@/lib/routes";
 import {
   CREATE_TABLE_PATH,
   createTableUnavailable,
@@ -23,19 +25,24 @@ import {
   tableErrorMessage,
   tableIndexSummary,
   tablePath,
+  tableRebuildingVersions,
   tableSize,
   tableStatus,
   tableStatusRank,
 } from "@/lib/tables";
 
-/** The list is paged, and can be filtered, only when it is longer than this. */
+/** The list is paged only when it is longer than this. */
 const PAGE_SIZE = 20;
+/** The list can be filtered by name once it holds more tables than this. */
+const FILTER_FROM = 5;
 
 /** Tables: the tables of this instance, as a list. It is the first page of the app. */
 export function TablesPage() {
   const { hasPermission } = useAuth();
   const [searchParams] = useSearchParams();
   const tables = useTables();
+  // An old address that named no table asks for one here, and opens its page for the table chosen.
+  const toOpen = tablePageToOpen(searchParams);
   // The list holds no counts, so each table is asked how many documents it holds.
   const counts = useDocumentCounts(tables.tables);
 
@@ -100,12 +107,23 @@ export function TablesPage() {
             : undefined
         }
         filters={
-          tables.tables.length > PAGE_SIZE || filter.active ? (
-            <ListFilter
-              label="Name"
-              value={filter.text}
-              hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
-            />
+          toOpen || tables.tables.length > FILTER_FROM || filter.active ? (
+            <>
+              {toOpen ? (
+                <Alert className="basis-full">
+                  <AlertDescription>
+                    Choose a table to open its {tablePageLabel(toOpen)} page.
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+              {tables.tables.length > FILTER_FROM || filter.active ? (
+                <ListFilter
+                  label="Name"
+                  value={filter.text}
+                  hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
+                />
+              ) : null}
+            </>
           ) : undefined
         }
         filtered={filter.active}
@@ -117,10 +135,11 @@ export function TablesPage() {
           label="Tables"
           rows={rows}
           rowKey={(table) => table.name}
-          href={(table) => tablePath(table.name)}
+          href={(table) => (toOpen ? tablePagePath(table.name, toOpen) : tablePath(table.name))}
           name={(table) => table.name}
           nameDetail={(table) => table.description || null}
           status={(table) => tableStatus(table, counts.get(table.name))}
+          statusDetail={tableRebuildingVersions}
           columns={columns}
           sort={sorted.sort}
         />
