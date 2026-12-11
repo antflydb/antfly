@@ -351,7 +351,8 @@ directory was moved away and succeeded when it was restored. The same
 check passed when the configured path was on a disposable encrypted APFS
 volume that was detached and reattached while the server stayed online.
 Both routes removed their spill files after use, and the detached
-mountpoint stayed empty.
+mountpoint stayed empty. Both cases passed on the integrated macOS arm64
+package with SHA-256 prefix `7abef20537fa`.
 [SQL spill regression](e2e/antfly/test_encrypted_volume_recovery.py)
 
 ### Exercise failover with an encrypted data volume offline
@@ -1478,6 +1479,11 @@ another eligible replica from the same route.
 Older writers need their repository write permissions withdrawn before cutover.
 The policy covers AFE payloads. Lite pages, directory primaries and external
 key wrapping have their own cipher controls.
+
+The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
+CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
+that would use the withdrawn suite and verified the new and migrated
+AES-256-GCM archives. An invalid policy also prevented publication.
 
 To migrate retained ciphertext without writing a plaintext archive, use
 `antfly backup rekey` with the target cipher. An ordinary rekey preserves
