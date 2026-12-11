@@ -1909,6 +1909,7 @@ pub const ApiHttpServerConfig = struct {
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
     require_replication_bootstrap_mldsa87: bool = false,
+    require_initial_child_mldsa87: bool = false,
     hot_standby_admin_executor: ?hot_standby_http_operation.Executor = null,
     /// Dedicated HA administration credential. This is intentionally separate
     /// from native user authentication and other internal admin surfaces.
@@ -7755,6 +7756,7 @@ pub const ApiHttpServer = struct {
                     .child_table_name = value.child_table_name,
                     .child_group_id = child.group_id,
                     .action = child.action,
+                    .request_mldsa87 = child.action != .cancel and (value.request_mldsa87 or self.cfg.require_initial_child_mldsa87),
                 };
                 const receipt = try self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context);
                 try receipt.validate(request);
@@ -33103,6 +33105,7 @@ fn restoreJobStartErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contex
         error.AsyncRestoreUnavailable => try contextualJsonErrorResponse(alloc, 503, "asynchronous restore worker unavailable"),
         error.TableTopologyProtocolUpgradeRequired => try contextualJsonErrorResponse(alloc, 503, "pinned restore jobs require compatible failover peers"),
         error.RestoreJobPersistenceUnavailable => try contextualJsonErrorResponse(alloc, 503, "durable restore store unavailable"),
+        error.NativeRestoreManifestRequired => try contextualJsonErrorResponse(alloc, 503, "native restores require a configured backup manifest verifier"),
         error.RestoreJobCapacityExceeded => try contextualJsonErrorResponse(alloc, 503, "restore job history is at capacity"),
         error.RestoreJobRecordTooLarge, error.TooManyRestoreTables => try contextualJsonErrorResponse(alloc, 400, "restore request is too large"),
         error.RestoreNewAdmissionGuarded => try contextualJsonErrorResponse(alloc, 501, "independent portable foreign-key restore is unavailable; use a sealed, dependency-complete cluster backup and restore"),

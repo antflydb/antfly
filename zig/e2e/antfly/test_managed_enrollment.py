@@ -1919,6 +1919,7 @@ def test_native_encrypted_document_lifecycle(
             idempotency_key="encrypted-document-restore",
             *,
             expected_status=202,
+            expected_error=None,
         ):
             nonlocal last_admission
             leader = cluster.metadata_leader_id_once(request_timeout_s=2)
@@ -1933,7 +1934,10 @@ def test_native_encrypted_document_lifecycle(
                 timeout=18,
             )
             last_admission = (response.status_code, response.text[:200])
-            if response.status_code == 503:
+            if response.status_code == 503 and (
+                expected_status != 503
+                or (expected_error is not None and expected_error not in response.text)
+            ):
                 return None
             assert response.status_code == expected_status, (
                 response.text,
@@ -2060,6 +2064,21 @@ def test_native_encrypted_document_lifecycle(
                 missing_policy_attempt = assert_blocked_after_restart(
                     before_restart["attempt_id"]
                 )
+                downgrade_name = name + "_unsigned_downgrade"
+                retained_leases = set((repository / "leases").glob("restore-*"))
+                refused = wait_until(
+                    lambda: admit_public_restore(
+                        downgrade_name,
+                        {**public_request, "backup_id": "data"},
+                        "unsigned-after-verifier-loss",
+                        expected_status=503,
+                        expected_error="native restores require a configured backup manifest verifier",
+                    ),
+                    timeout_s=35,
+                )
+                assert refused is not None, (last_admission, cluster.debug_logs())
+                assert "job_id" not in refused
+                assert set((repository / "leases").glob("restore-*")) == retained_leases
                 assert rotated_policy is not None
                 monkeypatch.setenv(
                     "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(rotated_policy)

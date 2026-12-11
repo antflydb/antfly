@@ -1335,7 +1335,7 @@ fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []co
     const native = try inputs.nativeBackupVersion(alloc, value);
     const required_version = if (native) |version|
         if (version == inputs.signed_native_backup_job_version)
-            protocol.signed_native_backup_restore_version
+            protocol.native_restore_manifest_required_version
         else
             protocol.native_primary_restore_verification_version
     else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))
@@ -1347,14 +1347,19 @@ fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []co
     svc.lockCatalogMutation();
     defer svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const unsigned_native = native == inputs.native_backup_job_version;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id))
+        return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.NativeRestoreManifestRequired;
     // Absence is not an admission proof: an earlier proposal can still apply.
     // Both proposals use the same key and the Raft transaction claims it once.
     _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
         .{ .create_restore_job = .{ .key = key, .value = value } },
         leadership_term,
     );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.RestoreJobCommitNotApplied;
+    if (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) |committed| return committed;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id)) return error.NativeRestoreManifestRequired;
+    return error.RestoreJobCommitNotApplied;
 }
 
 fn metadataRestoreJobCreateWithStaging(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, leadership_term: u64) ![]u8 {
