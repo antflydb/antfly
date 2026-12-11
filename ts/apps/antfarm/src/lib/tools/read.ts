@@ -312,7 +312,7 @@ export async function runReadTool(
   images: ReadImage[],
   signal?: AbortSignal
 ): Promise<ReadRun> {
-  const run = await timedRun<ReadAsked, ReadResponse>(
+  const run = await timedRun<Record<string, unknown>, ReadResponse>(
     inference,
     asked.path,
     readBody(asked, images),

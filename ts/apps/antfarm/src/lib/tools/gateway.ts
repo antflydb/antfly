@@ -353,8 +353,11 @@ export const GATEWAY_AUDIO_LIMIT = 64 << 20;
 
 /** A response larger than the page shows. */
 export class GatewayLimitError extends Error {
-  constructor(readonly kind: "text" | "audio") {
+  readonly kind: "text" | "audio";
+
+  constructor(kind: "text" | "audio") {
     super(kind === "text" ? "Response exceeded 2 MiB" : "Audio exceeded 64 MiB");
+    this.kind = kind;
     this.name = "GatewayLimitError";
   }
 }
@@ -526,12 +529,11 @@ async function gatewayFailure(response: Response): Promise<GatewayRefusal> {
 
 /** A request the gateway refused or failed. */
 export class GatewayRefusal extends ApiRequestError {
-  constructor(
-    status: number,
-    body: unknown,
-    readonly requestId: string | null
-  ) {
+  readonly requestId: string | null;
+
+  constructor(status: number, body: unknown, requestId: string | null) {
     super(`HTTP ${status}`, status, body);
+    this.requestId = requestId;
     this.name = "GatewayRefusal";
   }
 }
