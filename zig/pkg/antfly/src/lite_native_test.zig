@@ -37,6 +37,7 @@ test {
     _ = @import("antfly_local_sources").storage_lite_secret_store;
     _ = @import("antfly_local_sources").storage_lite_paths;
     _ = @import("antfly_local_sources").storage_lite_restore_staging;
+    _ = @import("antfly_local_sources").storage_portable_wal;
     // Force the crash-consistency sweep (not otherwise reachable: it is a
     // pure test file production code never imports) into lite-storage-test's
     // compiled selection, same as write_amplification_bench_test.zig already
