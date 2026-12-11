@@ -3,8 +3,8 @@ import {
   ConfirmDialog,
   Danger,
   DangerAction,
-  DetailPageNotFound,
   SettingsPage,
+  SettingsPageAbsent,
   SettingsSection,
 } from "@antfly/design-system/console";
 import { useState } from "react";
@@ -115,8 +115,8 @@ export function SecretSettingsPage() {
   if (page.state === "standing") return page.stand;
   if (!secretIsStoredHere(page.secret)) {
     return (
-      <DetailPageNotFound
-        title="No settings for this secret"
+      <SettingsPageAbsent
+        noun="secret"
         message="Only a secret this server stores has settings. This one comes from the environment or an outside source."
         back={{ label: "Back to the secret", href: secretPath(page.secret.key) }}
       />

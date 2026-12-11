@@ -270,6 +270,9 @@ Parts a page or a shell uses beside its template:
   page published through its template. At phone width it shows the current page alone.
 - **`DetailPage`'s `titleCopy`** puts the copy control beside the title, for an object
   whose name is its identifier. Such a page passes no identity line for the name.
+- **`SettingsPageAbsent`** stands at the settings address of an object that has no
+  settings: "No settings for this {noun}", one sentence saying why, and the way back to
+  the object.
 
 ### Connect your router
 

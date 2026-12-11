@@ -148,7 +148,9 @@ Changing how an existing object behaves.
   page.
 - Settings live on the object's Settings page and nowhere else. Every noun with
   changeable properties has one, at `{detail}/settings`, reached by a "Settings" button
-  in the detail header.
+  in the detail header. An object that cannot be changed here (a secret set in the
+  environment) has no "Settings" button, and its settings address says so in one sentence,
+  with the way back to the object.
 - The danger section is the last section.
 
 ### Catalog

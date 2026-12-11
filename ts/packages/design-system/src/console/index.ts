@@ -71,6 +71,8 @@ export {
   Related,
   type RelatedProps,
   type SectionState,
+  SettingsPageAbsent,
+  type SettingsPageAbsentProps,
   timeRangeLabel,
 } from "./detail-page";
 export {

@@ -340,6 +340,30 @@ export function DetailPageNotFound({
   );
 }
 
+export interface SettingsPageAbsentProps {
+  /** The noun, lower case: "secret". The page is titled "No settings for this secret". */
+  noun: string;
+  /** One sentence saying why this object has no settings. */
+  message: string;
+  /** The way back to the object: "Back to the secret". */
+  back: { label: string; href: string };
+}
+
+/**
+ * A settings address on an object that has no settings: the object exists,
+ * and nothing about it can be changed here. One sentence says why, with the
+ * way back to the object.
+ */
+export function SettingsPageAbsent({
+  noun,
+  message,
+  back,
+}: SettingsPageAbsentProps): React.JSX.Element {
+  return (
+    <DetailPageNotFound title={`No settings for this ${noun}`} message={message} back={back} />
+  );
+}
+
 export interface DetailAlertProps {
   /** "error" for something that failed, "info" for a state the person should know about. */
   kind?: "error" | "info";
