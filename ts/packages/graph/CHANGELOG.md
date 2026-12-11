@@ -16,3 +16,11 @@
   runs the force layout again or fits the view again. The nodes keep their places, and
   only what they show changes. The layout runs again when the data, the size, the layout
   options, the node size or the type colors change.
+
+### Search
+
+- The search field is named "Search nodes" and its clear button "Clear search" for
+  assistive technology. The clear button is the design system's `Button`, so it shows the
+  design system's focus ring and hover color.
+- The legend swatches and node colors are set through a CSS custom property, and draw the
+  same colors as before.
