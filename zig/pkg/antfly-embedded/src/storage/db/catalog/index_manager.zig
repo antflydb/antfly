@@ -53122,6 +53122,8 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     defer alloc.free(vectors);
     var records: [count]vector_block_store_mod.BatchRecord = undefined;
     const direct = getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
+    const source_deltas = if (getenv("ANTFLY_BENCH_SPLIT_SOURCE_DELTAS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else 0;
+    if (source_deltas > 22 or (direct and source_deltas != 0)) return error.InvalidSplitHistory;
     var digests: [count][32]u8 = undefined;
     const source_records = try alloc.alloc(vector_block_store_mod.BatchRecord, count);
     defer alloc.free(source_records);
@@ -53172,6 +53174,28 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         defer builder.deinit();
         try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(128, 64 * 1024));
     }
+    // Keep every requested payload in the base. Each subsequent checkpoint adds
+    // unrelated digest keys, exercising negative probes across the source history.
+    if (source_deltas != 0) {
+        const extra = try alloc.dupe([768]f32, vectors);
+        defer alloc.free(extra);
+        for (0..source_deltas) |n| {
+            const sequence = n + 2;
+            for (extra, source_records, &digests) |*v, *record, *digest| {
+                v[1] = @floatFromInt(sequence);
+                std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(v), digest, .{});
+                record.* = .{ .kind = .upsert, .key = digest, .source_sequence = sequence, .revision = sequence, .vector = v };
+            }
+            {
+                var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), payload_root);
+                defer writer.deinit();
+                try writer.appendBatch(sequence, source_records, sequence, .{});
+            }
+            var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            defer builder.deinit();
+            try std.testing.expect(try builder.checkpointWalToDeltaWithPolicy(true, true));
+        }
+    }
     {
         const generation = generation: {
             var opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
@@ -53181,7 +53205,18 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         errdefer generation.release();
         if (!direct) {
             generation.source_snapshot = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
-            generation.opened.external_payloads = &generation.source_snapshot.?;
+            const source = &generation.source_snapshot.?;
+            if (source_deltas != 0) {
+                const manifest = source.store.manifest.?;
+                try std.testing.expectEqual(source_deltas, manifest.latest_generation - manifest.base_generation);
+                const filtered = getenv("ANTFLY_BENCH_SPLIT_FILTER_SOURCE") != null;
+                if (filtered) {
+                    try source.prepareSourceSegmentCatalog(null);
+                    try std.testing.expect(source.shared_catalog.?.membership != null);
+                }
+                std.debug.print("split_matrix_history source_deltas={d} segments={d} filtered={}\n", .{ source_deltas, source.readers.len, filtered });
+            }
+            generation.opened.external_payloads = source;
         }
         manager.installVectorBlockGeneration(generation);
     }
