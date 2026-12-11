@@ -4,12 +4,12 @@
 import type { Connection } from "@antfly/sdk";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { modelsOfConnections } from "@/lib/models";
 import {
   liveModelSuggestions,
   useConnectedModels,
   useConnectionsWithModels,
 } from "./use-connections";
-import { transformConnectionModels } from "./use-inference-registry";
 
 const { listConnections, apiUrlRef, client } = vi.hoisted(() => {
   const listConnections = vi.fn();
@@ -202,7 +202,7 @@ describe("useConnectedModels compatibility", () => {
       provider.inference?.configured_model_types?.filter((kind) => kind === "generator")
     ).toHaveLength(1);
     // The same shared taxonomy feeds the visible Models catalog.
-    const catalog = transformConnectionModels([provider]);
+    const catalog = modelsOfConnections([provider]);
     expect(catalog.map(({ type, source }) => [type, source])).toEqual(
       expect.arrayContaining([
         ["decider", "owner/decider"],

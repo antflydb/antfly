@@ -24,7 +24,6 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 }
 
 const routes = [
-  ["/models", "Models & Instances"],
   ["/tools/chunk", "Chunking Playground"],
   ["/tools/extract", "Extraction Playground"],
   ["/tools/rerank", "Reranking Playground"],
@@ -347,83 +346,6 @@ test.describe("AI workflow routes", () => {
     }
   });
 
-  test("models can be warmed and released through lifecycle controls", async ({ page }) => {
-    let loaded = false;
-    const actions: string[] = [];
-    const instance = {
-      id: "instance-1",
-      model: "mock-embed",
-      tasks: ["embedder"],
-      state: "loaded",
-      active_handles: 0,
-      startup_managed: false,
-      unloadable: true,
-      backend: "mock",
-      residency_mode: "backend_managed",
-      idle_ms: 0,
-    };
-    await page.route("**/ai/v1/models/instances", async (route) => {
-      if (route.request().method() === "POST") {
-        loaded = true;
-        actions.push("load");
-        await route.fulfill({ json: instance });
-      } else {
-        await route.fulfill({ json: { object: "list", data: loaded ? [instance] : [] } });
-      }
-    });
-    await page.route("**/ai/v1/models/instances/instance-1", async (route) => {
-      expect(route.request().method()).toBe("DELETE");
-      loaded = false;
-      actions.push("unload");
-      await route.fulfill({ json: { outcome: "unloaded" } });
-    });
-
-    await page.goto("/models");
-    await page.getByRole("button", { name: "View details for mock-embed", exact: true }).click();
-    await page.getByRole("button", { name: "Load model" }).click();
-    await expect(page.getByRole("button", { name: "Unload" })).toBeVisible();
-    await page.getByRole("button", { name: "Unload" }).click();
-    await expect(page.getByRole("button", { name: "Load model" })).toBeVisible();
-    expect(actions).toEqual(["load", "unload"]);
-  });
-
-  test("loading instances stay labeled Loading while they have load waiters", async ({ page }) => {
-    await page.route("**/ai/v1/models/instances", (route) =>
-      route.fulfill({
-        json: {
-          object: "list",
-          data: [
-            {
-              id: "loading-1",
-              model: "mock-embed",
-              tasks: ["embedder"],
-              state: "loading",
-              active_handles: 1,
-              startup_managed: false,
-              unloadable: false,
-              unload_blocked_reason: "loading",
-              residency_mode: "backend_managed",
-              idle_ms: 0,
-            },
-          ],
-        },
-      })
-    );
-    await page.goto("/models");
-    await page.getByRole("button", { name: "View details for mock-embed", exact: true }).click();
-    const details = page.getByRole("dialog");
-    await expect(details.getByText("Loading", { exact: true })).toHaveCount(2);
-    await expect(details.getByRole("button", { name: "Unload", exact: true })).toBeDisabled();
-  });
-
-  test("built-in chunking does not offer model lifecycle actions", async ({ page }) => {
-    await page.goto("/models");
-    await page.getByRole("button", { name: "View details for fixed" }).click();
-    await expect(page.getByText("Built-in · Available")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Load model" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Unload" })).toHaveCount(0);
-  });
-
   test("direct playgrounds honor second-model and connection deep links", async ({ page }) => {
     const deepLinks = [
       ["/tools/chunk", "mock-semantic-chunker-second"],
@@ -467,53 +389,6 @@ test.describe("AI workflow routes", () => {
     ).toBeVisible();
     expect(new URL(page.url()).searchParams.get("model")).toBe("mock-semantic-chunker-second");
   });
-
-  test("Models opens the selected model in its connection-aware playground", async ({ page }) => {
-    await page.goto("/models");
-    await page.getByRole("button", { name: "View details for mock-reader-second" }).click();
-    await page.getByRole("button", { name: "Open in Playground" }).click();
-    await expect(page).toHaveURL(/\/tools\/read/);
-    const url = new URL(page.url());
-    expect(url.searchParams.get("model")).toBe("mock-reader-second");
-    expect(url.searchParams.get("connection")).toBe("local-inference");
-    await expect(page.getByText("mock-reader-second", { exact: true }).first()).toBeVisible();
-  });
-
-  for (const provider of ["antfly", "openrouter"] as const) {
-    test(`Models download guidance follows the provider (${provider})`, async ({ page }) => {
-      await page.route("**/db/v1/connections?**", (route) =>
-        route.fulfill({
-          json: {
-            connections: [
-              {
-                ...connections.connections[0],
-                inference: {
-                  provider,
-                  models: { generators: [{ name: "acme/chat" }] },
-                },
-              },
-            ],
-          },
-        })
-      );
-      await page.route("https://huggingface.co/api/models/**", (route) =>
-        route.fulfill({ json: { downloads: 0, likes: 0 } })
-      );
-      await page.goto("/models");
-      await page.getByRole("button", { name: "View details for acme/chat" }).click();
-      if (provider === "antfly") {
-        await expect(
-          page.getByText("antfly inference pull acme/chat", { exact: true })
-        ).toBeVisible();
-      } else {
-        await expect(page.getByText(/Manage this model through Local inference/)).toBeVisible();
-        await expect(
-          page.getByText("antfly inference pull acme/chat", { exact: true })
-        ).toHaveCount(0);
-        await expect(page.getByText("Download variant", { exact: true })).toHaveCount(0);
-      }
-    });
-  }
 
   test("Apple OCR uses native controls and preserves text regions", async ({ page }) => {
     await page.route("**/ai/v1/_antfarm/readers", (route) =>

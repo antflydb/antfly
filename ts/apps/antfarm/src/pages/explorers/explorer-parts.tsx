@@ -1,21 +1,12 @@
-import {
-  Input,
-  Label,
-  Progress,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@antfly/design-system";
+import { Progress } from "@antfly/design-system";
 import {
   WorkbenchPage,
   WorkbenchPageSkeleton,
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { type ReactNode, useMemo } from "react";
+import { ChoiceField } from "@/components/fields";
 import { useIndexes } from "@/hooks/use-indexes";
 import { explorerErrorMessage, FULL_TEXT, FULL_TEXT_LABEL } from "@/lib/explorers";
 import { type SearchIndex, vectorIndexes } from "@/lib/search";
@@ -24,94 +15,6 @@ import { tableCrumb, useTablePage } from "../tables/use-table-page";
 
 /** The value the index select gives the choice that names no vector index. */
 const FULL_TEXT_VALUE = "__full_text__";
-
-export function TextField({
-  label,
-  help,
-  value,
-  onChange,
-  numeric = false,
-  suggestions,
-}: {
-  label: string;
-  help?: string;
-  value: string;
-  onChange: (value: string) => void;
-  numeric?: boolean;
-  /** Values the field offers as it is typed in. Any other value can be typed. */
-  suggestions?: string[];
-}) {
-  const id = useId();
-  const helpId = useId();
-  const listId = useId();
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        id={id}
-        autoComplete="off"
-        autoCapitalize="none"
-        spellCheck={false}
-        inputMode={numeric ? "numeric" : undefined}
-        list={suggestions && suggestions.length > 0 ? listId : undefined}
-        aria-describedby={help ? helpId : undefined}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-      {suggestions && suggestions.length > 0 ? (
-        <datalist id={listId}>
-          {suggestions.map((suggestion) => (
-            <option key={suggestion} value={suggestion} />
-          ))}
-        </datalist>
-      ) : null}
-      {help ? (
-        <p id={helpId} className="text-xs text-muted-foreground">
-          {help}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-export function ChoiceField({
-  label,
-  help,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  help?: string;
-  value: string;
-  options: ReadonlyArray<{ value: string; label: string }>;
-  onChange: (value: string) => void;
-}) {
-  const id = useId();
-  const helpId = useId();
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
-      <Select value={value} onValueChange={onChange}>
-        <SelectTrigger id={id} className="w-full" aria-describedby={help ? helpId : undefined}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map((option) => (
-            <SelectItem key={option.value} value={option.value}>
-              {option.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {help ? (
-        <p id={helpId} className="text-xs text-muted-foreground">
-          {help}
-        </p>
-      ) : null}
-    </div>
-  );
-}
 
 /** The index a search of an explorer reads: a vector index, or a full-text search where one is allowed. */
 export function IndexField({
@@ -169,78 +72,6 @@ export function DocumentCell({
       ) : null}
     </div>
   );
-}
-
-/**
- * The form of a workbench whose address holds the request that was run. The
- * form follows the address: arriving at another request, by a link or the
- * back button, shows that request. The chosen view stays in the address
- * beside the request.
- */
-export function useAddressForm<Form>({
-  path,
-  read,
-  write,
-  initial,
-}: {
-  /** The address of the page with no request in it. */
-  path: string;
-  read: (params: URLSearchParams) => Form | null;
-  write: (form: Form) => URLSearchParams;
-  initial: () => Form;
-}) {
-  const [params] = useSearchParams();
-  const navigate = useNavigate();
-  const addressKey = useMemo(() => {
-    const request = new URLSearchParams(params);
-    request.delete("view");
-    return request.toString();
-  }, [params]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
-  const ran = useMemo(() => read(params), [addressKey]);
-  const [form, setForm] = useState<Form>(() => ran ?? initial());
-  // The address this page wrote itself holds what is already shown.
-  const written = useRef(addressKey);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the form follows the address, and nothing else
-  useEffect(() => {
-    if (written.current === addressKey) return;
-    written.current = addressKey;
-    setForm(ran ?? initial());
-  }, [addressKey]);
-
-  const view = params.get("view");
-  const href = (request: string, chosen: string | null) => {
-    const next = new URLSearchParams(request);
-    if (chosen) next.set("view", chosen);
-    const text = next.toString();
-    return text ? `${path}?${text}` : path;
-  };
-
-  return {
-    params,
-    form,
-    setForm,
-    /** The request the address holds, or null when it holds none. */
-    ran,
-    /** Runs what the form holds: the address takes the request, or the same request is asked again. */
-    submit: (refetch: () => void) => {
-      const key = write(form).toString();
-      if (ran && key === addressKey) {
-        refetch();
-        return;
-      }
-      written.current = key;
-      navigate(href(key, view), { preventScrollReset: true });
-    },
-    /** Empties the form and the address. */
-    reset: () => {
-      written.current = "";
-      setForm(initial());
-      navigate(path, { preventScrollReset: true });
-    },
-    /** The address of this request drawn in a view. The first view is not named. */
-    viewHref: (chosen: string, first: string) => href(addressKey, chosen === first ? null : chosen),
-  };
 }
 
 /**

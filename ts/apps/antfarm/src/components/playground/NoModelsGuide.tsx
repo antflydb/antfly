@@ -11,14 +11,8 @@ import {
 import { Check, Copy, ExternalLink, PackageSearch } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import {
-  type ExtractorCapability,
-  getDownloadCommand,
-  getModelsByType,
-  getModelsWithCapability,
-  type ModelType,
-} from "@/data/inference-models";
-import { useInferenceRegistry } from "@/hooks/use-inference-registry";
+import { useModels } from "@/hooks/use-models";
+import { downloadCommand, type ModelType } from "@/lib/models";
 import { MODELS_PATH } from "@/lib/routes";
 
 function CopyCommandButton({ command }: { command: string }) {
@@ -48,7 +42,7 @@ function CopyCommandButton({ command }: { command: string }) {
 
 interface NoModelsGuideProps {
   modelType: ModelType;
-  requiredCapability?: ExtractorCapability;
+  requiredCapability?: string;
   typeName: string;
   /** Use muted palette instead of amber (for playgrounds with a fallback mode) */
   soft?: boolean;
@@ -60,15 +54,15 @@ export function NoModelsGuide({
   typeName,
   soft = false,
 }: NoModelsGuideProps) {
-  const { models, loading } = useInferenceRegistry();
+  const { models, isLoading: loading } = useModels();
 
   // Don't flash while loading
   if (loading) return null;
 
   // Get recommended models from the registry
-  let recommended = getModelsByType(models, modelType);
+  let recommended = models.filter((model) => model.type === modelType);
   if (requiredCapability) {
-    recommended = getModelsWithCapability(recommended, requiredCapability);
+    recommended = recommended.filter((model) => model.capabilities?.includes(requiredCapability));
   }
 
   // Show up to 2 recommendations
@@ -99,7 +93,7 @@ export function NoModelsGuide({
           {suggestions.length > 0 && (
             <ItemGroup className="mt-3 gap-2">
               {suggestions.map((model) => {
-                const command = model.allowDownloads ? getDownloadCommand(model) : "";
+                const command = downloadCommand(model) ?? "";
                 return (
                   <Item
                     key={model.id}

@@ -51,8 +51,14 @@ export const GRAPHS_PATH = "/graphs";
 export const GRAPH_QUERY_PATH = "/graph-query";
 export const MODELS_PATH = "/models";
 export const RUNTIME_PROFILE_PATH = "/runtime-profile";
+export const RUNTIME_PROFILE_SETTINGS_PATH = "/runtime-profile/settings";
 export const GATEWAY_PATH = "/gateway";
 export const CONNECTIONS_PATH = "/connections";
+
+/** One connection, by its ID. */
+export function connectionPath(connection: string): string {
+  return `${CONNECTIONS_PATH}/${encodeURIComponent(connection)}`;
+}
 export const CLUSTER_PATH = "/cluster";
 export const USERS_PATH = "/users";
 export const SECRETS_PATH = "/secrets";

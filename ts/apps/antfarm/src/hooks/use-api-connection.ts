@@ -39,3 +39,18 @@ export function useInferenceConnection(): ApiConnection {
     return { apiUrl: address, authorization: sameServer ? authorization : undefined };
   }, [apiUrl, address, authorization]);
 }
+
+/**
+ * The inference server of this instance: the address its models are listed
+ * at and its instances are loaded at, whichever connection runs the tools.
+ */
+export function useLocalInferenceConnection(): ApiConnection {
+  const { apiUrl, inferenceApiUrl } = useApiConfig();
+  const { authorization } = useApiConnection();
+  return useMemo(() => {
+    const address = `${inferenceApiUrl.replace(/\/+$/, "")}/ai/v1`;
+    const root = apiRoot(apiUrl);
+    const sameServer = root === "" ? address.startsWith("/") : address.startsWith(`${root}/`);
+    return { apiUrl: address, authorization: sameServer ? authorization : undefined };
+  }, [apiUrl, inferenceApiUrl, authorization]);
+}

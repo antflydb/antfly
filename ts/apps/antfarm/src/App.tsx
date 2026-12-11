@@ -27,6 +27,7 @@ import {
   movedAddress,
   PREFERENCES_PATH,
   RUNTIME_PROFILE_PATH,
+  RUNTIME_PROFILE_SETTINGS_PATH,
   SECRETS_PATH,
   SQL_PATH,
   TABLE_PAGES,
@@ -70,13 +71,16 @@ import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
 import { IndexesPage } from "./pages/indexes/IndexesPage";
 import { IndexPage } from "./pages/indexes/IndexPage";
 import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
-import ModelsPage from "./pages/ModelsPage";
+import { ModelPage } from "./pages/models/ModelPage";
+import { ModelsPage } from "./pages/models/ModelsPage";
 import { PreferencesPage } from "./pages/PreferencesPage";
 import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
 import { PrivacyPage } from "./pages/privacy/PrivacyPage";
 import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
+import { RuntimeProfilePage } from "./pages/runtime-profile/RuntimeProfilePage";
+import { RuntimeProfileSettingsPage } from "./pages/runtime-profile/RuntimeProfileSettingsPage";
 import { SignInPage } from "./pages/SignInPage";
 import { SearchComponentPage } from "./pages/search/SearchComponentPage";
 import { SearchPage } from "./pages/search/SearchPage";
@@ -307,7 +311,12 @@ function AppContent() {
                   {isProductEnabled("inference") && (
                     <>
                       <Route path={MODELS_PATH} element={<ModelsPage />} />
-                      <Route path={RUNTIME_PROFILE_PATH} element={<ModelsPage />} />
+                      <Route path={`${MODELS_PATH}/:modelId`} element={<ModelPage />} />
+                      <Route path={RUNTIME_PROFILE_PATH} element={<RuntimeProfilePage />} />
+                      <Route
+                        path={RUNTIME_PROFILE_SETTINGS_PATH}
+                        element={<RuntimeProfileSettingsPage />}
+                      />
                       <Route path={GATEWAY_PATH} element={<InferenceGatewayPage />} />
                       <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
                       <Route path={TOOLS.extract} element={<ExtractionPlaygroundPage />} />

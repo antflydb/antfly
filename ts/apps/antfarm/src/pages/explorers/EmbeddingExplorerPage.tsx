@@ -6,6 +6,8 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import { useMemo } from "react";
+import { TextField } from "@/components/fields";
+import { useAddressForm } from "@/hooks/use-address-form";
 import { useSearch } from "@/hooks/use-search";
 import {
   defaultEmbeddingForm,
@@ -31,14 +33,7 @@ import {
 import { createIndexPath } from "@/lib/indexes";
 import { type SearchIndex, searchHits } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
-import {
-  DocumentCell,
-  ExplorerPage,
-  IndexField,
-  ScoreCell,
-  TextField,
-  useAddressForm,
-} from "./explorer-parts";
+import { DocumentCell, ExplorerPage, IndexField, ScoreCell } from "./explorer-parts";
 
 const RUN = "Run search";
 

@@ -6,6 +6,8 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import { useId, useMemo } from "react";
+import { ChoiceField, TextField } from "@/components/fields";
+import { useAddressForm } from "@/hooks/use-address-form";
 import { useSelectedInferenceModelNames } from "@/hooks/use-connections";
 import { useChunking } from "@/hooks/use-explorers";
 import {
@@ -33,7 +35,7 @@ import {
 } from "@/lib/explorers";
 import type { SearchIndex } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
-import { ChoiceField, ExplorerPage, IndexField, TextField, useAddressForm } from "./explorer-parts";
+import { ExplorerPage, IndexField } from "./explorer-parts";
 
 const RUN = "Chunk documents";
 

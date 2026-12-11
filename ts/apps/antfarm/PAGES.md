@@ -779,35 +779,57 @@ the server does not run models for the console, a run says so in its error.
 
 ### Models (`/models`, List)
 
-- **Columns:** Name (source beneath), Status (Ready, Configured, Not downloaded), Type,
-  Connection, Size.
-- **Filters:** search, Type, Connection.
+- **Columns:** Name (the name the connection knows the model by beneath, when the model
+  is shown under another), Status (Ready, Configured, Not downloaded), Type, Connection.
+  All four sort.
+- **Filters:** Name (which also matches the connection's name for the model), Type,
+  Connection. They are kept in the address. With one type chosen, the description says
+  what a model of that type does.
 - **Empty:** "No models yet. Models come from this instance's connections and from
   `antfly inference pull`."
 - The header has no create button: a model is added from the command line.
 
 ### Model (`/models/{model}`, Detail)
 
+The address names a model by its type, its connection and its name.
+
 - **Header:** name; status; identity line: source, copyable. Primary action: "Load
-  model". Menu: "Try model" (opens the tool for its type, or the gateway), "View on
-  Hugging Face". Load and unload are absent for a provider's model.
-- **Facts:** Type, Connection, Size, Capabilities, Hardware targets.
-- **Related, Instances:** ID, Status, Task. Row action: "Unload instance", with a
-  confirmation, disabled with its reason when the instance is in use or started with the
-  server.
-- **Related, Variants:** Variant, Quantization, Size, Recommended. Under it, the command
-  that downloads a variant, as a code block with copy.
+  model", for a model of this server's inference server that has no instance. Menu: "Try
+  model" (opens the tool for its type with the model and its connection chosen, or the
+  gateway), "View on Hugging Face". Where "Load model" is absent the header says why in
+  one sentence: a provider loads its own models, the built-in chunking mode loads none,
+  and a server without instance controls loads a model when a request first uses it.
+- **Facts:** Type, Connection (a link to the connection), Capabilities, Inputs, Hardware
+  targets, Architecture, and for a model Hugging Face lists, its downloads and likes
+  there. A fact the connection does not report is left out.
+- **Related, Instances:** ID, Status (Loading, In use, Loaded), Task, Backend, Weights.
+  Row action: "Unload instance", with a confirmation, disabled with its reason when the
+  instance is loading, in use or started with the server. The instances are read again
+  every 5 seconds.
+- **Related, Variants:** Variant, Quantization, What it is, Recommended.
+- **Download command:** the command that downloads the model, in its recommended variant
+  when it has variants, as a code block with copy. It is shown for a model `antfly
+  inference pull` can download.
 
 ### Runtime profile (`/runtime-profile`, Detail; Settings)
 
-The runtime profile is kept in this browser, per connection.
+The runtime profile is kept in this browser, per connection. The connection is in the
+address (`connection`), and the first connection that lists models is shown without it.
 
 - **Header:** "Runtime profile". Action: "Settings".
-- **Facts:** Connection, Device, Chip, Memory.
-- **Charts:** one chart comparing the measured models, with its values as a table.
-- **Settings:** Device (name, chip, cores, memory, bandwidth); Measurements, a repeating
-  group per model (quantization, score, speeds, peak memory, context). Danger: "Clear
-  measurements".
+- **Alert:** "Nothing recorded yet", until a device or a measurement is saved.
+- **Facts:** Connection, Device, Chip, Cores, Memory, Memory bandwidth.
+- **Charts:** one chart comparing the measured models, each measurement as a percentage
+  of its scale, with its values as a table.
+- **Related, Measurements:** the values as they were entered: Model, Quantization,
+  Evaluation score, Decode, Prefill, Peak memory, Tested context, Source.
+- **Related, Other connections:** the other connections that list models. Each opens its
+  own profile.
+- **Settings** (`/runtime-profile/settings`): Device (name, chip, cores, memory,
+  bandwidth), saved with "Save device", which removes the measurements when the device
+  changed, and says so before the button; Measurements, a repeating group per model
+  (model, quantization, score, speeds, peak memory, context, source), saved with "Save
+  measurements". Danger: "Clear measurements", with a confirmation.
 
 ### Inference gateway (`/gateway`, Workbench)
 
