@@ -72,9 +72,13 @@ static void fail(NSString *name) {
 }
 // The packaged CLI can also run unmodified and collect a SHA-256 over all
 // query and physical cache words per layer. Copy at the store boundary before
-// the frame's workspace manager can recycle Q. Hash after generation ends.
+// the frame's workspace manager can recycle Q. Hash each copy when its command
+// buffer completes.
 static id<MTLComputePipelineState> snapshot;
-static NSMutableArray<id<MTLBuffer>> *published;
+static NSMutableArray<NSString *> *published;
+static dispatch_group_t pendingHashes;
+static char commandKey;
+
 static id<MTLBuffer> lastQuery;
 static NSUInteger lastQueryOffset;
 static unsigned lastQueryWords, nativeStores;
@@ -134,7 +138,31 @@ static void snapshotStore(id<MTLComputeCommandEncoder> enc) {
   [enc dispatchThreads:MTLSizeMake(count, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-  [published addObject:out];
+  id<MTLCommandBuffer> cb = objc_getAssociatedObject(enc, &commandKey);
+  if (!cb)
+    fail(@"missing snapshot command buffer");
+  NSUInteger index;
+  @synchronized(published) {
+    index = published.count;
+    [published addObject:@""];
+  }
+  dispatch_group_enter(pendingHashes);
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    if (done.status != MTLCommandBufferStatusCompleted ||
+        out.length > UINT32_MAX)
+      fail(@"incomplete snapshot");
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(out.contents, (CC_LONG)out.length, digest);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (unsigned i = 0; i < sizeof(digest); ++i)
+      snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    @synchronized(published) {
+      published[index] =
+          [NSString stringWithFormat:@"paged_head_snapshot %lu %s",
+                                     (unsigned long)out.length, hex];
+    }
+    dispatch_group_leave(pendingHashes);
+  }];
   lastQuery = nil;
   lastQueryWords = 0;
 }
@@ -286,14 +314,11 @@ static void hook(Class c, SEL sel, id block) {
 }
 __attribute__((destructor)) static void finish(void) {
   if (published) {
-    for (id<MTLBuffer> buffer in published) {
-      unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-      CC_SHA256(buffer.contents, (CC_LONG)buffer.length, digest);
-      fprintf(stderr, "paged_head_snapshot %lu ", (unsigned long)buffer.length);
-      for (unsigned j = 0; j < sizeof(digest); ++j)
-        fprintf(stderr, "%02x", digest[j]);
-      fputc('\n', stderr);
-    }
+    if (dispatch_group_wait(
+            pendingHashes, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)))
+      fail(@"unfinished snapshot command buffer");
+    for (NSString *line in published)
+      fprintf(stderr, "%s\n", line.UTF8String);
     fprintf(stderr, "native_paged_stores=%u\n", nativeStores);
   }
   fprintf(stderr, "prefill_head_groups=%u\n", fusedCount);
@@ -301,6 +326,8 @@ __attribute__((destructor)) static void finish(void) {
     uint32_t *errors = discrepancies.contents;
     fprintf(stderr, "compared_q=%llu compared_each_kv=%llu diff=%u,%u,%u\n",
             comparedQ, comparedKV, errors[0], errors[1], errors[2]);
+    if (!comparedQ || !comparedKV || errors[0] || errors[1] || errors[2])
+      abort();
   }
 }
 __attribute__((constructor)) static void install(void) {
@@ -326,6 +353,7 @@ __attribute__((constructor)) static void install(void) {
       abort();
     if (getenv("QUAL_HEAD_SNAPSHOT")) {
       published = [NSMutableArray new];
+      pendingHashes = dispatch_group_create();
       snapshot = [d newComputePipelineStateWithFunction:
                         [lib newFunctionWithName:@"snapshot_paged_head_words"]
                                                   error:&err];
@@ -362,6 +390,40 @@ __attribute__((constructor)) static void install(void) {
          });
     id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (published) {
+      Class commandClass = object_getClass(cb);
+      SEL simple = @selector(computeCommandEncoder);
+      IMP makeEncoder = class_getMethodImplementation(commandClass, simple);
+      hook(commandClass, simple, ^id(id command) {
+        id result = ((id (*)(id, SEL))makeEncoder)(command, simple);
+        if (result)
+          objc_setAssociatedObject(result, &commandKey, command,
+                                   OBJC_ASSOCIATION_ASSIGN);
+        return result;
+      });
+      SEL typed = @selector(computeCommandEncoderWithDispatchType:);
+      IMP makeTyped = class_getMethodImplementation(commandClass, typed);
+      hook(commandClass, typed, ^id(id command, MTLDispatchType type) {
+        id result =
+            ((id (*)(id, SEL, MTLDispatchType))makeTyped)(command, typed, type);
+        if (result)
+          objc_setAssociatedObject(result, &commandKey, command,
+                                   OBJC_ASSOCIATION_ASSIGN);
+        return result;
+      });
+      SEL described = @selector(computeCommandEncoderWithDescriptor:);
+      IMP makeDescribed =
+          class_getMethodImplementation(commandClass, described);
+      hook(commandClass, described,
+           ^id(id command, MTLComputePassDescriptor *descriptor) {
+             id result = ((id (*)(id, SEL, id))makeDescribed)(
+                 command, described, descriptor);
+             if (result)
+               objc_setAssociatedObject(result, &commandKey, command,
+                                        OBJC_ASSOCIATION_ASSIGN);
+             return result;
+           });
+    }
     Class c = object_getClass(enc);
     [enc endEncoding];
     SEL ps = @selector(setComputePipelineState:),

@@ -1243,11 +1243,30 @@ pub fn trySplitHeadPrefillAttention(cb: *const ops.ComputeBackend, q: CT, k: CT,
     const storage = attention.kv_storage orelse return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const runtime = self.provider_impl.raw_decode_runtime.?;
+    if (kv.pool_id != storage.poolId() or (kv.kv_storage != null and kv.kv_storage != storage) or
+        attention.read_only_kv_owner != null) return null;
+    const store = @import("../../../backends/metal_kv_storage.zig").MetalKvStorage;
+    const write: @import("../../../runtime/kv/storage_runtime.zig").KvSuffixWrite = .{
+        .sequence_id = kv.sequence_id,
+        .layer_index = attention.layer_index,
+        .total_token_count = attention.kv_sequence_len,
+        .suffix_token_count = rows,
+        .position_offset = attention.kv_position_offset,
+        .num_kv_heads = @intCast(kv_heads),
+        .head_dim = @intCast(width),
+        .sliding_window = attention.sliding_window,
+        .max_inflight_tokens = kv.max_inflight_tokens,
+        .allow_swa_ring = kv.allow_swa_ring,
+    };
+    const owner = store.prefillHeadOwner(storage, runtime, write) orelse return null;
     var inputs: [5]MetalTensor = undefined;
     var acquired: usize = 0;
     defer for (inputs[0..acquired]) |*input| self.retireTemporaryWorkspaceValue(input);
     for ([_]CT{ q, k, v, qw, kw }, [_]usize{ rows * heads * width, rows * kv_heads * width, rows * kv_heads * width, width, width }, &inputs) |ct, count, *input| {
-        input.* = try self.ownedDeviceMetalTensorFromCt(ct);
+        input.* = self.ownedDeviceMetalTensorFromCt(ct) catch |err| switch (err) {
+            error.UnsupportedTensorType, error.UnsupportedShape => return null,
+            else => return err,
+        };
         acquired += 1;
         if (!input.isDevice() or input.dtype != .f32 or input.elemCount() != count or input.deviceByteLen() < count * 4 or
             input.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
@@ -1269,37 +1288,23 @@ pub fn trySplitHeadPrefillAttention(cb: *const ops.ComputeBackend, q: CT, k: CT,
         .eps = eps,
         .query_scale = @sqrt(@as(f32, @floatFromInt(width))),
     };
-    const store = @import("../../../backends/metal_kv_storage.zig").MetalKvStorage;
-    if (!try store.tryWritePrefillHeads(storage, runtime, .{
-        .sequence_id = kv.sequence_id,
-        .layer_index = attention.layer_index,
-        .total_token_count = attention.kv_sequence_len,
-        .suffix_token_count = rows,
-        .position_offset = attention.kv_position_offset,
-        .num_kv_heads = @intCast(kv_heads),
-        .head_dim = @intCast(width),
-        .sliding_window = attention.sliding_window,
-        .max_inflight_tokens = kv.max_inflight_tokens,
-        .allow_swa_ring = kv.allow_swa_ring,
-    }, .{ .handle = inputs[1].deviceHandle().?, .byte_offset = inputs[1].deviceByteOffset(), .byte_len = inputs[1].deviceByteLen() }, .{ .handle = inputs[2].deviceHandle().?, .byte_offset = inputs[2].deviceByteOffset(), .byte_len = inputs[2].deviceByteLen() }, &transforms)) return null;
+    const pages = try owner.tryWritePrefillHeads(storage, write, .{ .handle = inputs[1].deviceHandle().?, .byte_offset = inputs[1].deviceByteOffset(), .byte_len = inputs[1].deviceByteLen() }, .{ .handle = inputs[2].deviceHandle().?, .byte_offset = inputs[2].deviceByteOffset(), .byte_len = inputs[2].deviceByteLen() }, &transforms) orelse return null;
+    defer pages.deinit();
 
-    // The suffix is committed. Only its storage owner's paged consumer may read it.
-    const layer = (try pagedKvLayerFromDeviceHookWithPendingSuffix(attention, kv_heads, width, 0)) orelse return error.PreparedPagedAttentionFailed;
-    const offsets = (try self.pagedKvBlockTokenOffsetsForLayer(attention, layer)) orelse return error.PreparedPagedAttentionFailed;
-    defer offsets.deinit(self.allocator);
+    // Use the physical mapping that the writer resolved after copy-on-write,
+    // including reserved tail pages that may be absent from the request.
     const output = (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
         .q = query,
-        .slot = layer.slot,
-        .format = layer.format,
-        .block_token_offsets = offsets.values(),
-        .page_size = @as(usize, layer.page_size_tokens),
-        .kv_tokens = layer.token_count,
-        .key_positions = layer.key_positions,
+        .slot = pages.slot,
+        .format = @as(u32, 3),
+        .block_token_offsets = pages.offsets.values(),
+        .page_size = pages.page_size,
+        .kv_tokens = attention.kv_sequence_len,
         .num_heads = heads,
         .num_kv_heads = kv_heads,
         .head_dim = width,
-        .key_row_bytes = layer.key_row_bytes,
-        .base_key_row_bytes = layer.base_key_row_bytes,
+        .key_row_bytes = pages.layout.key_row_bytes,
+        .base_key_row_bytes = pages.layout.base_key_row_bytes,
         .query_position = attention.total_sequence_len - 1,
         .query_position_offset = attention.total_sequence_len - rows,
         .kv_position_offset = attention.kv_position_offset,

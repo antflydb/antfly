@@ -664,21 +664,45 @@ pub const MetalKvStorage = struct {
         return true;
     }
 
-    pub fn tryWritePrefillHeads(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: *const metal_runtime.PrefillSplitHeads) !bool {
-        const hook = storage.device_write_hook orelse return false;
-        if (hook.vtable != &hook_vtable or storage.storage.config.store_cpu_bytes) return false;
-        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.runtime != runtime or self.format != .f16 or
-            !metal_runtime.antfly_metal_prefill_heads_pages_available(runtime)) return false;
-        if (self.slot_map.get(.{ .sequence_id = write.sequence_id, .layer_index = @intCast(write.layer_index) })) |binding| {
-            if (binding.selected_positions != null or binding.compactable_global) return false;
+    // Consumed synchronously before the next storage operation. Ring tables can
+    // be owned when caching is disabled, so retain the writer's allocator.
+    pub const PrefillPages = struct {
+        offsets: storage_runtime.PageTokenOffsets,
+        allocator: std.mem.Allocator,
+        slot: usize,
+        page_size: usize,
+        layout: RowLayout,
+
+        pub fn deinit(self: PrefillPages) void {
+            self.offsets.deinit(self.allocator);
         }
+    };
+    const HeadWrite = struct { heads: *const metal_runtime.PrefillSplitHeads, pages: *PrefillPages };
+
+    pub fn prefillHeadOwner(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime, write: storage_runtime.KvSuffixWrite) ?*MetalKvStorage {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable or storage.storage.config.store_cpu_bytes) return null;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.runtime != runtime or self.format != .f16 or self.cold_bank != null or
+            write.suffix_token_count > write.total_token_count) return null;
+        if (self.slot_map.get(.{ .sequence_id = write.sequence_id, .layer_index = @intCast(write.layer_index) })) |binding| {
+            if (binding.selected_positions != null or binding.compactable_global or
+                !binding.coversBeforePendingSuffix(write.total_token_count, write.suffix_token_count)) return null;
+        } else if (write.suffix_token_count != write.total_token_count) return null;
+        return self;
+    }
+
+    pub fn tryWritePrefillHeads(self: *MetalKvStorage, storage: *storage_runtime.KvStorageRuntime, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: *const metal_runtime.PrefillSplitHeads) !?PrefillPages {
         const enriched = try storage.prepareDeviceSuffixWrite(write);
-        if (enriched.logical_blocks == null or enriched.sequence_owned_global) return false;
+        if (enriched.logical_blocks == null or enriched.sequence_owned_global) return null;
         const ring = try requestedRingPageCount(enriched.page_size_tokens, enriched.sliding_window, enriched.max_inflight_tokens, enriched.allow_swa_ring);
-        if (ring != 0 and ring * enriched.page_size_tokens < write.suffix_token_count) return false;
-        try self.writeLayerKvSuffixImpl(enriched, k, v, heads);
-        return true;
+        if (ring != 0 and ring * enriched.page_size_tokens < write.suffix_token_count) return null;
+        var pages: PrefillPages = undefined;
+        self.writeLayerKvSuffixImpl(enriched, k, v, .{ .heads = heads, .pages = &pages }) catch |err| switch (err) {
+            error.DeviceWriteFallback => return null,
+            else => return err,
+        };
+        return pages;
     }
 
     fn writeLayerKvSuffix(
@@ -691,7 +715,7 @@ pub const MetalKvStorage = struct {
         return self.writeLayerKvSuffixImpl(write, k, v, null);
     }
 
-    fn writeLayerKvSuffixImpl(self: *MetalKvStorage, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: ?*const metal_runtime.PrefillSplitHeads) !void {
+    fn writeLayerKvSuffixImpl(self: *MetalKvStorage, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: ?HeadWrite) !void {
         try self.requirePreparedLayout(write.layer_index, write.num_kv_heads, write.head_dim);
         const num_kv_heads: u32 = write.num_kv_heads;
         const head_dim: u32 = write.head_dim;
@@ -806,7 +830,8 @@ pub const MetalKvStorage = struct {
                     write.page_size_tokens,
                     ring_page_count,
                 ) catch break :paged -9999;
-            defer block_offsets_result.deinit(self.allocator);
+            var transferred = false;
+            defer if (!transferred) block_offsets_result.deinit(self.allocator);
             const block_offsets = block_offsets_result.values();
             const extent: MappedExtent = if (ring_page_count > 0)
                 .{ .capacity = std.math.mul(usize, ring_page_count, write.page_size_tokens) catch break :paged -9999, .contiguous = false }
@@ -841,8 +866,10 @@ pub const MetalKvStorage = struct {
             const value_offset = std.math.add(usize, v.byte_offset, skipped_bytes) catch break :paged -9999;
             if (heads) |transform| {
                 if (skipped_bytes != 0 or self.format != .f16) return error.InvalidKvShape;
-                const status = metal_runtime.antfly_metal_append_prefill_split_heads(self.runtime, slot, k.handle, key_offset, v.handle, value_offset, write.total_token_count, suffix_count, num_kv_heads, head_dim, write.position_offset, block_offsets.ptr, block_offsets.len, write.page_size_tokens, transform);
+                const status = metal_runtime.antfly_metal_append_prefill_split_heads(self.runtime, slot, k.handle, key_offset, v.handle, value_offset, write.total_token_count, suffix_count, num_kv_heads, head_dim, write.position_offset, block_offsets.ptr, block_offsets.len, write.page_size_tokens, transform.heads);
                 if (status != 0) return error.MetalQkvHeadEncodeFailed;
+                transform.pages.* = .{ .offsets = block_offsets_result, .allocator = self.allocator, .slot = slot, .page_size = write.page_size_tokens, .layout = layout };
+                transferred = true;
                 break :paged 0;
             }
             break :paged metal_runtime.antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
@@ -2644,6 +2671,78 @@ test "Metal paged KV keeps layer-global pages across source sequence release" {
         try std.testing.expectEqualSlices(f32, &expected_v, gathered.v);
     }
     try storage.releaseSequence(derived_id);
+}
+
+test "Metal fused head write exposes physical pages for reserved prefill rows" {
+    if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
+    const raw = metal_runtime.antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer metal_runtime.antfly_metal_decode_runtime_destroy(raw);
+    const previous = metal_runtime.antfly_metal_set_resident_decode_request(true);
+    defer _ = metal_runtime.antfly_metal_set_resident_decode_request(previous);
+
+    const a = std.testing.allocator;
+    const width = 256;
+    const cols = 8 * width;
+    var storage = try storage_runtime.KvStorageRuntime.init(a, .{ .backend = .metal, .dtype = .f16, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 8, .head_dim = width, .store_cpu_bytes = false });
+    defer storage.deinit();
+    const owner = try MetalKvStorage.create(a, raw, .f16, 8, width, 2);
+    storage.setDeviceWriteHook(owner.deviceWriteHook());
+    const sequence = try storage.attachSequence(storage.poolId());
+    try storage.reserveTokenCapacity(sequence, 4);
+    try std.testing.expectEqual(@as(usize, 0), storage.blockTable(sequence).?.blocks.items.len);
+
+    const rows = 3;
+    var input: [rows * 16 * width]f32 = undefined;
+    @memset(&input, 1);
+    const size = @sizeOf(@TypeOf(input));
+    const src = metal_runtime.antfly_metal_buffer_alloc(raw, size, 0) orelse return error.MetalBufferAllocFailed;
+    defer metal_runtime.antfly_metal_buffer_release(src);
+    const dst = metal_runtime.antfly_metal_buffer_alloc(raw, size, 0) orelse return error.MetalBufferAllocFailed;
+    defer metal_runtime.antfly_metal_buffer_release(dst);
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_buffer_upload(raw, src, 0, &input, size));
+    const source = metal_runtime.HeadBufferView{ .handle = src, .offset = 0, .bytes = size };
+    const kv = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = 0, .byte_len = rows * cols * 4 };
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_begin_frame(raw));
+    errdefer _ = metal_runtime.antfly_metal_decode_runtime_cancel_frame(raw);
+    if (!metal_runtime.antfly_metal_prefill_heads_pages_available(raw)) return error.SkipZigTest;
+    const write: storage_runtime.KvSuffixWrite = .{
+        .sequence_id = sequence,
+        .layer_index = 0,
+        .total_token_count = rows,
+        .suffix_token_count = rows,
+        .position_offset = 0,
+        .num_kv_heads = 8,
+        .head_dim = width,
+    };
+    var missing_prefix = write;
+    missing_prefix.total_token_count += 1;
+    try std.testing.expect(MetalKvStorage.prefillHeadOwner(&storage, raw, missing_prefix) == null);
+    try std.testing.expectEqual(owner, MetalKvStorage.prefillHeadOwner(&storage, raw, write).?);
+    const pages = (try owner.tryWritePrefillHeads(&storage, write, kv, kv, &.{
+        .query = source,
+        .query_weight = source,
+        .key_weight = source,
+        .query_output = .{ .handle = dst, .offset = 0, .bytes = size },
+        .rotary_width = width,
+        .position = 0,
+        .theta = 10000,
+        .freq_scale = 1,
+        .eps = 0.000001,
+        .query_scale = 1,
+    })) orelse return error.ExpectedFusedPrefill;
+    defer pages.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_submit_frame(raw));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_decode_runtime_wait_frame(raw));
+    const ids = try storage.logicalBlocksWithReservations(sequence);
+    try std.testing.expectEqual(@as(usize, 2), pages.offsets.values().len);
+    const info = try owner.slotInfo(pages.slot);
+    for (ids, pages.offsets.values()) |id, offset| {
+        try std.testing.expectEqual(id * 2, offset);
+        var value: f16 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.antfly_metal_buffer_download(raw, info.v_handle, @as(usize, offset) * cols * 2, &value, 2));
+        try std.testing.expectEqual(@as(f16, 1), value);
+    }
 }
 
 test "Metal grouped F16 KV append preserves scalar rows, private COW targets and source offsets" {

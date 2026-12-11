@@ -7401,7 +7401,7 @@ fn decoderBlockImpl(
         if (dc.selection_query_capture != null or dc.forward_kv_reuse != null or dc.kv_batch != null or
             (layer + 1 == config.num_hidden_layers and (dc.discard_a4b_prefill_tail or dc.packed_terminal_rows != null))) break :fused null;
         const metal = @import("../ops/metal/families/gemma4.zig");
-        if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or shouldDumpGatedLayer(layer) or
+        if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or debugLastRowEnabled() or shouldDumpGatedLayer(layer) or
             getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ATTENTION_F32") or
             getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION")) break :fused null;
         var weights: [2]CT = undefined;
@@ -7429,14 +7429,14 @@ fn decoderBlockImpl(
     // Gemma 4: apply bare RMS normalization to V (no weight, matching HF v_norm with_scale=False).
     // Use all-ones weight since bare RMS norm is rmsNorm(x, ones, dim, eps).
     const V_normed = blk: {
-        if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V; // Not Gemma 4 or shared KV
+        if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V;
+        defer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
         const v_dim: usize = head_dim;
         if (try cb.reshape2d(V, total * num_kv_heads, v_dim)) |reshaped| {
             defer freeTensorWithCleanup(cb, reshaped, raw_overrides.cleanup);
             if (try cb.rmsNormBare(reshaped, v_dim, config.norm_eps)) |normed_flat| {
                 defer freeTensorWithCleanup(cb, normed_flat, raw_overrides.cleanup);
                 const result = try reshape2dOwnedWithCleanup(cb, allocator, normed_flat, total, kv_dim, decode_context, raw_overrides.cleanup);
-                if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
                 break :blk result;
             }
         }
@@ -7454,15 +7454,13 @@ fn decoderBlockImpl(
             const normed_flat = try cb.rmsNorm(reshaped, ones_ct, v_dim, config.norm_eps);
             defer freeTensorWithCleanup(cb, normed_flat, raw_overrides.cleanup);
             const result = try reshape2dOwnedWithCleanup(cb, allocator, normed_flat, total, kv_dim, decode_context, raw_overrides.cleanup);
-            if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
             break :blk result;
         }
         // CPU fallback (native — rmsNorm handles chunked dim natively).
         const result = try cb.rmsNorm(V, ones_ct, v_dim, config.norm_eps);
-        if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
         break :blk result;
     };
-    defer if (paged_heads == null or !v_omitted) freeTensorWithCleanup(cb, V_normed, raw_overrides.cleanup); // Either V_normed is new (V already freed above), or V_normed == V
+    defer if (V_normed != K) freeTensorWithCleanup(cb, V_normed, raw_overrides.cleanup);
 
     try maybeDebugLayerTensorLastRow(cb, allocator, layer, "q", Q, num_heads * head_dim);
     try maybeDebugLayerTensorLastRow(cb, allocator, layer, "k", K, num_kv_heads * head_dim);

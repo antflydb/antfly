@@ -27171,7 +27171,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .owned = offsets };
     }
 
-    pub fn pagedKvBlockTokenOffsetsForLayer(
+    fn pagedKvBlockTokenOffsetsForLayer(
         self: *MetalCompute,
         attention: ops.AttentionContext,
         layer: runtime_root.kv.storage_runtime.DevicePagedKvLayer,
