@@ -385,7 +385,9 @@ the disk was offline. The macOS arm64 run passed in 69 seconds with the
 Raft bootstrap fix in `70d72bb3c5`. Fixture tests also exercised a live APFS
 detach and reopen after writing a sentinel. Injected failures covered the
 Linux setup and cleanup paths, wrong-key result handling, and rejection of
-unrelated mappings. All 12 fixture tests passed on ARM64 LinuxKit 7.0.14.
+unrelated mappings. All 13 current fixture tests passed on ARM64 LinuxKit
+7.0.14 with a read-only repository mount and device access limited to
+loop and device-mapper nodes.
 The live LUKS2 case verified wrong-key refusal, wrote an ext4 sentinel,
 detached and reopened the mapping, read the sentinel, and removed the mount
 and image. The test keeps the disposable volume key in the dm-crypt target

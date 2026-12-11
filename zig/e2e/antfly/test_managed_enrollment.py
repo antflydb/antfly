@@ -3440,7 +3440,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 artifact, donor, keys = cluster.compact_checkpoint(
                     group, open_writer, exercise_transfer=True, writer_lanes=4
                 )
-                cluster.cold_restart_data_voters()
+                cluster.cold_restart_data_voters(
+                    before_start=lambda: _audit_ordinary_checkpoint(
+                        cluster, route, artifact, donor, retain_copy=True
+                    )
+                )
                 cluster.require_reopened_checkpoint(group, donor, artifact)
                 assert cluster.wait_for_checkpoint_policy(activation) == policy
 
@@ -3509,12 +3513,20 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             fields = [column.name for column in wildcard.description]
             assert "notes" not in fields
             assert wildcard.fetchone()[fields.index("visits")] == 7
-            for unsupported in (
-                "SELECT encode(notes, 'hex') FROM enrolled_records WHERE _id = 'visit-1'",
-                "SELECT visits FROM enrolled_records WHERE _id = 'visit-1' AND notes IS NOT NULL",
-            ):
-                with pytest.raises(psycopg.errors.UndefinedColumn):
-                    select(reader_conn, unsupported)
+            with pytest.raises(psycopg.errors.UndefinedColumn):
+                select(
+                    reader_conn,
+                    "SELECT encode(notes, 'hex') FROM enrolled_records WHERE _id = 'visit-1'",
+                )
+            point_select = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
+            assert select(reader_conn, point_select + " AND visits > 6").fetchall() == [
+                (7,)
+            ]
+            assert (
+                select(reader_conn, point_select + " AND visits < 7").fetchall() == []
+            )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, point_select + " AND notes IS NOT NULL")
             assert select(reader_conn, private_query, prepare=True).fetchall() == [
                 (notes,)
             ]
@@ -3671,7 +3683,7 @@ def _retained_tree_pin(root, members, domain):
     return len(files), digest.hexdigest()
 
 
-def _audit_ordinary_checkpoint(cluster, route, artifact, donor):
+def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=False):
     replica = artifact.parent.parent
     retained = cluster.root / "retained-ordinary-compaction"
     trees = ("raft-log", "managed-apply", "snapshots")
@@ -3698,6 +3710,22 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor):
     ).hexdigest()[:32]
     _, index, term = artifact.stem.split("-")
     member = artifact.relative_to(replica).as_posix()
+    cut = {"index": int(index), "term": int(term), "donor": donor}
+    snapshot_members = [member]
+    retained_snapshots = retained / "snapshots/retained"
+    corrupted_member = retained / member
+    if retain_copy:
+        # Exercise an independent retained copy even if catch-up released its pins.
+        retained_snapshots.mkdir(exist_ok=True)
+        corrupted_member = retained_snapshots / f"{secrets.token_hex(32)}.snap"
+        shutil.copyfile(retained / member, corrupted_member)
+    snapshot_members.extend(
+        path.relative_to(retained).as_posix()
+        for path in sorted(retained_snapshots.glob("*.snap"))
+    )
+    original_bytes = (retained / member).read_bytes()
+    for snapshot in snapshot_members[1:]:
+        assert (retained / snapshot).read_bytes() == original_bytes, snapshot
     descriptor = {
         "group": int(binding["group_id"]),
         "wal_owner": _retained_record_key(
@@ -3708,12 +3736,7 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor):
         ).split("/")[-2],
         "cohort": _binary_hex(route["cohort_digest"]),
         "scope": scope,
-        "snapshots": [
-            {
-                "path": member,
-                "cut": {"index": int(index), "term": int(term), "donor": donor},
-            }
-        ],
+        "snapshots": [{"path": path, "cut": cut} for path in snapshot_members],
     }
     command = [
         cluster.binary,
@@ -3742,16 +3765,22 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor):
         b"antfly/raft/retained-ordinary-state/v1",
     )
     snapshot_wrappers = {
-        wrapper["role"]: wrapper["wrapping_key_id"]
+        (wrapper["path"], wrapper["role"]): wrapper["wrapping_key_id"]
         for wrapper in observed["wrappers"]
-        if wrapper["path"] == member
+        if wrapper["path"].startswith("snapshots/")
     }
-    assert snapshot_wrappers == dict.fromkeys(
-        ("snapshot", "manifest", "projection", "primary"), "test"
-    )
-    absent = verify({**descriptor, "scope": None, "cohort": None, "snapshots": []})
+    assert snapshot_wrappers == {
+        (path, role): "test"
+        for path in snapshot_members
+        for role in ("snapshot", "manifest", "projection", "primary")
+    }
+    omitted = descriptor["snapshots"][:-1]
+    incomplete = {**descriptor, "snapshots": omitted}
+    if not omitted:
+        incomplete.update(scope=None, cohort=None)
+    absent = verify(incomplete)
     assert absent.returncode != 0 and not absent.stdout
-    with (retained / member).open("r+b") as handle:
+    with corrupted_member.open("r+b") as handle:
         handle.seek(-1, os.SEEK_END)
         byte = handle.read(1)
         handle.seek(-1, os.SEEK_END)
