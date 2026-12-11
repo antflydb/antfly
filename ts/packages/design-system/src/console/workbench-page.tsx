@@ -241,8 +241,16 @@ export function WorkbenchResult({
         aside={aside}
       />
       {body}
-      {/* The live region is here before its words change, so the change is announced. */}
-      <div role="status" aria-live="polite" data-slot="workbench-announcement">
+      {/*
+        The live region is here before its words change, so the change is
+        announced. It takes no room unless it shows the sentence.
+      */}
+      <div
+        role="status"
+        aria-live="polite"
+        className={!running && !error && empty ? undefined : "sr-only"}
+        data-slot="workbench-announcement"
+      >
         {running || error ? null : empty ? (
           <p className="text-sm text-muted-foreground">{empty}</p>
         ) : hasResult ? (
