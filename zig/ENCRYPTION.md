@@ -279,6 +279,12 @@ without the matching archive key left the target unpublished. Both
 archives and restored files passed the plaintext marker check, and
 the restore scratch directory was empty afterward.
 
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+completed the same cold handoff and two-way archive recovery with
+package `20d6d198278e`. The same run passed the archive and Lite writer
+cipher policy tests, including reopening historical ciphertext. The
+three cases passed in 12.05 seconds.
+
 The contention benchmark accepts `--previous-library PATH` with at least two
 workers. The older build seeds the file, alternating workers load each build
 and both builds verify the last acknowledged value for every written key
@@ -1592,6 +1598,14 @@ AES backup was published in 18.915 seconds. Its verified recovery took
 outages. The same run recovered the historical signed backup and rejected
 damage to either required signature before creating a restore job.
 [Hosted backup qualification](e2e/antfly/test_hosted_backup_signers.py)
+
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+passed five recovery regressions in 150.74 seconds. Both hosted
+backup roles completed dual-signature recovery. The suite also verified
+predecessor startup refusal, six-process wrapping-key rotation and
+portable restore with scratch unavailable.
+[Rotation test](e2e/antfly/test_managed_enrollment.py) ·
+[Portable restore test](e2e/antfly/test_encrypted_volume_recovery.py)
 
 The predecessor macOS arm64 package with SHA-256 prefix `20d6d198278e`
 opened its metadata API with a version 1 policy. When launched with the
@@ -3814,6 +3828,11 @@ Clients can state these PostgreSQL defaults explicitly with
 `s2k-mode=3,disable-mdc=0`. Encryption rejects `s2k-mode=0`, `s2k-mode=1`
 and `disable-mdc=1`.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
+
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+passed the PostgreSQL 18.7 interoperability test and standalone encrypted
+Lite recovery through pgwire. Both tests passed in 7.85 seconds.
+[Encrypted Lite pgwire test](e2e/antfly/test_lite_schema_handoff.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
 
