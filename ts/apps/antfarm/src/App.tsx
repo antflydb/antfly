@@ -73,13 +73,13 @@ import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
 import { SignInPage } from "./pages/SignInPage";
-import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
 import { SearchComponentPage } from "./pages/search/SearchComponentPage";
 import { SearchPage } from "./pages/search/SearchPage";
 import { AddSecretPage } from "./pages/secrets/AddSecretPage";
 import { SecretPage } from "./pages/secrets/SecretPage";
 import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
 import { SecretsPage } from "./pages/secrets/SecretsPage";
+import { SqlPage } from "./pages/sql/SqlPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
 import { CreateTablePage } from "./pages/tables/CreateTablePage";
 import { TablePage } from "./pages/tables/TablePage";
@@ -92,15 +92,6 @@ import { UserPage } from "./pages/users/UserPage";
 import { UserPermissionsPage } from "./pages/users/UserPermissionsPage";
 import { UserSettingsPage } from "./pages/users/UserSettingsPage";
 import { UsersPage } from "./pages/users/UsersPage";
-
-function SQLWorkbenchRoute() {
-  const location = useLocation();
-  return (
-    <SQLWorkbenchPage
-      initialStatement={new URLSearchParams(location.search).get("statement") ?? undefined}
-    />
-  );
-}
 
 /** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
 function UnknownRoute() {
@@ -264,7 +255,7 @@ function AppContent() {
                         path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/run`}
                         element={<EvaluatePage />}
                       />
-                      <Route path={SQL_PATH} element={<SQLWorkbenchRoute />} />
+                      <Route path={SQL_PATH} element={<SqlPage />} />
                       <Route path={GRAPHS_PATH} element={<GraphCatalogPage />} />
                       <Route path={GRAPH_QUERY_PATH} element={<GraphCatalogPage />} />
                       <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
