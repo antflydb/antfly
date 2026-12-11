@@ -8556,6 +8556,60 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
     try std.testing.expectError(error.AuthenticationFailed, damaged.getWithReadBuffer(marker, vector_block.keyHash(marker), 0, 1, &buffer, a));
 }
 
+test "enrolled vector block tiered checkpoint seals both shards before publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(61), @splat(13));
+    defer owner.deinit();
+    owner.index_format = .vector_blocks;
+
+    const first = "checkpoint-private-vector-first";
+    const second = for ([_][]const u8{ "checkpoint-private-vector-second", "checkpoint-private-vector-third", "checkpoint-private-vector-fourth" }) |candidate| {
+        if ((vector_block.keyHash(first) ^ vector_block.keyHash(candidate)) & 1 != 0) break candidate;
+    } else return error.TestUnexpectedResult;
+    {
+        var writer = try Store.openWriter(a, storage, root, &owner);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .float32 });
+        try writer.appendBatch(1, &.{
+            .{ .kind = .upsert, .key = first, .source_sequence = 1, .revision = 1, .vector = &.{ 3, 5 } },
+            .{ .kind = .upsert, .key = second, .source_sequence = 1, .revision = 1, .vector = &.{ 7, 11 } },
+        }, 1, .{});
+    }
+    {
+        var opened = try Store.openReaders(a, storage, root, &owner, false, null);
+        defer opened.deinit();
+        try std.testing.expect(try opened.checkpointWalToDelta(true));
+    }
+    var reopened = try Store.openReaders(a, storage, root, &owner, true, null);
+    defer reopened.deinit();
+    const manifest = reopened.store.manifest.?;
+    try std.testing.expectEqual(@as(u64, 2), manifest.latest_generation);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer {
+        std.crypto.secureZero(u8, buffer.allocatedSlice());
+        buffer.deinit(a);
+    }
+    for ([_][]const u8{ first, second }, [_][]const f32{ &.{ 3, 5 }, &.{ 7, 11 } }) |key, expected| {
+        const hash = vector_block.keyHash(key);
+        const shard: u32 = @intCast(hash & 1);
+        const path = try checkpointBlockPathAlloc(a, root, manifest.latest_generation, shard);
+        defer a.free(path);
+        const wire = try storage.readFileAlloc(a, path, 1024 * 1024);
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, key) == null);
+        const lookup = try reopened.getWithReadBuffer(key, hash, 1, 1, &buffer, a);
+        try std.testing.expectEqualSlices(f32, expected, lookup.vector.vectorView().?);
+    }
+}
+
 test "enrolled immutable vector builds seal concurrent shard spools and fail on a modified spill" {
     const a = std.testing.allocator;
     const io = std.testing.io;
