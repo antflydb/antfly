@@ -566,7 +566,7 @@ fn loadNodeReadHandleWithCachePolicy(
     return .{ .owned = loaded };
 }
 
-fn loadMutationNodeReadHandle(
+pub fn loadMutationNodeReadHandle(
     self: anytype,
     txn: anytype,
     node_id: u64,

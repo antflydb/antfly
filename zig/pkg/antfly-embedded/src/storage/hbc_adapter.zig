@@ -18582,15 +18582,21 @@ pub const HBCIndex = struct {
         scratch: *RoutingScratch,
     ) !u64 {
         try self.bindTxnLike(txn);
-        var node = try self.loadNode(txn, node_id);
-        defer node.deinit(self.alloc);
-        if (node.is_leaf) return node_id;
-
-        const n_children = node.children.len;
-        try scratch.ensureCapacity(self.alloc, n_children);
-        @memcpy(scratch.child_ids[0..n_children], node.children);
-        const child_ids = scratch.child_ids[0..n_children];
-
+        var is_root: bool = undefined;
+        const child_ids = children: {
+            // Copy the route before releasing the cache lease. The next step
+            // may invalidate or replace nodes in the same cache.
+            var handle = try vectorindex_hbc_index.loadMutationNodeReadHandle(self, txn, node_id);
+            defer handle.deinit(self.alloc);
+            const node = handle.ptr();
+            if (node.is_leaf) return node_id;
+            is_root = node.parent == 0;
+            try scratch.ensureCapacity(self.alloc, node.children.len);
+            const ids = scratch.child_ids[0..node.children.len];
+            @memcpy(ids, node.children);
+            break :children ids;
+        };
+        const n_children = child_ids.len;
         const query_measure: f32 = switch (self.config.metric) {
             .l2_squared => vec.dot(query, query),
             .cosine => vec.norm(query),
@@ -18609,7 +18615,7 @@ pub const HBCIndex = struct {
             const quantized: *const QuantizedSet = if (borrowed_quantized) |*borrowed|
                 borrowed.ptr()
             else blk: {
-                owned_quantized = self.loadQuantized(txn, node_id, node.parent == 0, n_children) catch |err| {
+                owned_quantized = self.loadQuantized(txn, node_id, is_root, n_children) catch |err| {
                     if (isNotFound(err) or err == error.Corrupted) break :quantized_route;
                     return err;
                 };
@@ -18640,9 +18646,9 @@ pub const HBCIndex = struct {
         }
 
         for (child_ids) |child_id| {
-            var child = self.loadNode(txn, child_id) catch continue;
+            var child = vectorindex_hbc_index.loadMutationNodeReadHandle(self, txn, child_id) catch continue;
             defer child.deinit(self.alloc);
-            const dist = vec.distanceToQuery(query, query_measure, child.centroid, self.config.metric);
+            const dist = vec.distanceToQuery(query, query_measure, child.ptr().centroid, self.config.metric);
             if (dist < best_dist) {
                 best_dist = dist;
                 best_child = child_id;
@@ -32804,6 +32810,20 @@ test "coalesced batch insert routes writes with quantized child scores" {
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
     try std.testing.expect(profile.batch_route_quantized_nodes > 0);
     try std.testing.expectEqual(@as(u64, insert_items.len), profile.batch_route_items);
+    if (!scaled) {
+        var txn = try idx.beginReadTxn();
+        defer txn.abort();
+        var scratch = try idx.acquireRoutingScratch();
+        defer idx.releaseRoutingScratch(&scratch);
+        // Warm the exact centroid route, including its leaf, on the same txn.
+        const expected = try idx.findLeafWithOptionsScratch(&txn, idx.metadata.root_node, insert_items[0].vector, false, &scratch.scratch);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        idx.alloc = failing.allocator();
+        defer idx.alloc = alloc;
+        const actual = try idx.findLeafWithOptionsScratch(&txn, idx.metadata.root_node, insert_items[0].vector, false, &scratch.scratch);
+        try std.testing.expectEqual(expected, actual);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
 }
 
 test "coalesced batch insert splits one-overflow leaf group once" {

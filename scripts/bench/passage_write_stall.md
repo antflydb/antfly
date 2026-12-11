@@ -1376,3 +1376,15 @@ the selected `ANTFLY_BENCH_DENSE_IO_DEVICE` immediately before releasing
 the callers and after joining them. The scorer reports this delta under
 `concurrent_recovery_io` for cold and warm waves. The peer must have an
 accounted device row before the wave. Missing peer measurements are null.
+
+Scalar insertion still reroutes singleton groups against the current mutation
+transaction. It now borrows cached routing nodes while copying child IDs or
+scoring centroids, releasing the lease before descent. The focused test warms
+an exact route, disallows further allocations, and requires the same leaf.
+Restoring node cloning fails the test with `OutOfMemory`.
+
+On the reopened 128-insert scattered fixture, all four runs performed 66
+scalar routes and matched the original placement and ranking digest. Leaf
+selection took 24.76/23.61/23.13/24.77 ms in control/borrow/borrow/control
+order. Entire inserts took 625/640/632/634 ms. This demonstrates an
+allocation-free cached route; it does not establish an end-to-end speedup.
