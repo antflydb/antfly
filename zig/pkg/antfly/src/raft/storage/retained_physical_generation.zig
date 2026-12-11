@@ -49,7 +49,7 @@ pub const Descriptor = struct {
     apply_scope: []const u8,
     primary_binding: []const u8,
     file_id: []const u8,
-    kind: enum { document, relational },
+    kind: PrimaryKind,
     cohort: []const u8,
     scope: []const u8,
     base_cut: CutIdentity,
@@ -67,6 +67,52 @@ pub const Input = struct {
     transfer_keyring: []const u8,
     max_bytes: u64,
 };
+
+pub const PrimaryInput = struct {
+    path: []const u8,
+    primary_binding: [32]u8,
+    file_id: [16]u8,
+    kind: PrimaryKind,
+    directory_keyring: []const u8,
+    field_keyring: []const u8,
+    max_bytes: u64,
+};
+
+pub const PrimaryKind = enum { document, relational };
+
+/// Verify an independently retained, stopped primary even when its Raft
+/// WAL and apply directories were copied elsewhere.
+pub fn verifyPrimary(a: A, io: std.Io, input: PrimaryInput) ![]u8 {
+    const source = try std.Io.Dir.cwd().openFile(io, input.path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer source.close(io);
+    const before = try source.stat(io);
+    if (before.kind != .file) return error.UnsupportedSnapshotFormat;
+    if (before.size > input.max_bytes) return error.BackupInputLimitExceeded;
+    const digest = try hashFile(io, source, before.size);
+
+    var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
+    var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.field_keyring };
+    const keys = try local.storage_lite_protected_documents.auditReplicaKeys(a, io, input.path, .{
+        .binding = input.primary_binding,
+        .file_id = input.file_id,
+        .relational = input.kind == .relational,
+        .file_keys = directories.provider(),
+        .field_keys = fields.provider(),
+    });
+    defer keys.deinit(a);
+
+    const after = try std.Io.Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false });
+    if (!sameVersion(before, after) or !sameVersion(before, try source.stat(io))) return error.SourceFileChanged;
+    return std.json.Stringify.valueAlloc(a, .{
+        .format = "raft_managed_primary",
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .primary_binding = std.fmt.bytesToHex(input.primary_binding, .lower),
+        .file_id = std.fmt.bytesToHex(input.file_id, .lower),
+        .kind = @tagName(input.kind),
+        .primary_file = .{ .wrapping_key_id = keys.file_key, .cipher = keys.file_cipher.name() },
+        .primary_field = .{ .wrapping_key_id = keys.field_key, .cipher = cohort.cipherName(keys.field_cipher) },
+    }, .{});
+}
 
 const Wrapper = struct {
     role: []const u8,

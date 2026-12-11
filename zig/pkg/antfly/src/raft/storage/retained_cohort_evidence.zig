@@ -242,7 +242,7 @@ fn verifyComponent(a: A, input: *std.Io.Reader, component: checkpoint.CohortFile
     return evidence;
 }
 
-fn cipherName(cipher: anytype) []const u8 {
+pub fn cipherName(cipher: anytype) []const u8 {
     return switch (cipher) {
         .xchacha20_poly1305 => "xchacha20-poly1305",
         .aes256_gcm => "aes256-gcm",

@@ -66,6 +66,7 @@ RAFT_RETENTION_ARTIFACTS = (
     "raft_rotation_capture",
 )
 PHYSICAL_FORMAT = "raft_physical_generation"
+MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
 PHYSICAL_LOCAL_ROLES = {
     "consensus_wal": "raft-log/state-wal/directory.key",
     "apply_sentinel": "managed-apply/data-apply-store/directory.key",
@@ -121,6 +122,7 @@ def inventory(raw):
             "directory_index_artifact",
             *RAFT_RETENTION_ARTIFACTS,
             PHYSICAL_FORMAT,
+            MANAGED_PRIMARY_FORMAT,
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -143,7 +145,7 @@ def inventory(raw):
             raise ValueError(f"invalid index WAL control reference at index {i}")
         for key, formats in {
             "transfer_recovery_profile": ("raft_cohort_snapshot", PHYSICAL_FORMAT),
-            "field_recovery_profile": (PHYSICAL_FORMAT,),
+            "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
         }.items():
             if key in copy and (
                 fmt not in formats
@@ -180,6 +182,7 @@ def inventory(raw):
             "raft_cohort_snapshot": ("owner", "cohort", "scope"),
             "raft_cohort_selection": ("enrollment", "cohort", "file_id"),
             "raft_rotation_capture": ("cohort", "scope"),
+            MANAGED_PRIMARY_FORMAT: ("kind", "primary_binding", "file_id"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -189,6 +192,15 @@ def inventory(raw):
                 raise ValueError(f"{fmt} requires {field} at index {i}")
         if fmt == PHYSICAL_FORMAT:
             physical_wrapper_locations(copy.get("descriptor"))
+        if fmt == MANAGED_PRIMARY_FORMAT and (
+            copy["kind"] not in ("document", "relational")
+            or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
+            or not re.fullmatch("[0-9a-f]{32}", copy["file_id"])
+            or not int(copy["primary_binding"], 16)
+            or not int(copy["file_id"], 16)
+        ):
+            raise ValueError(f"invalid managed primary identity at index {i}")
+
         if fmt in RAFT_RETENTION_ARTIFACTS:
             selection = fmt == "raft_cohort_selection"
             numbers = ("group",) if selection else RAFT_COHORT_IDS
@@ -1117,7 +1129,16 @@ def verify_raft_retention_artifact(
     command = [args.antfly, "storage", f"verify-{fmt.replace('_', '-')}", source]
     transfer_profile = copy.get("transfer_recovery_profile")
     recovery_paths = [Path(keyring)]
-    if fmt == "raft_cohort_snapshot":
+    field_profile = copy.get("field_recovery_profile")
+    if fmt == MANAGED_PRIMARY_FORMAT:
+        field = managed_field_keyring(copy, args)
+        if field is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        fields = ("kind", "primary_binding", "file_id")
+        roles = ("primary_file", "primary_field")
+        command.extend((keyring, field, *(copy[field_name] for field_name in fields)))
+        recovery_paths.append(Path(field))
+    elif fmt == "raft_cohort_snapshot":
         transfer_keyring = (
             args.keyring_profiles.get(transfer_profile, {}).get("keyring")
             if transfer_profile is not None
@@ -1164,7 +1185,11 @@ def verify_raft_retention_artifact(
         observed.extend(
             recovery_generation(path) for path in dict.fromkeys(recovery_paths)
         )
-        if transfer_profile is not None or profile_generation is not None:
+        if (
+            transfer_profile is not None
+            or field_profile is not None
+            or profile_generation is not None
+        ):
             observed.append(args.keyring_profiles_generation)
         report = native_report(command, args.timeout)
         if not current_generations(observed):
@@ -1244,6 +1269,15 @@ def physical_generations(source):
     return observed
 
 
+def managed_field_keyring(copy, args):
+    profile = copy.get("field_recovery_profile")
+    return (
+        args.keyring_profiles.get(profile, {}).get("keyring")
+        if profile is not None
+        else args.field_keyring
+    )
+
+
 def verify_physical_generation(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
@@ -1254,11 +1288,7 @@ def verify_physical_generation(
         if transfer_profile is not None
         else args.snapshot_transfer_keyring
     )
-    field = (
-        args.keyring_profiles.get(field_profile, {}).get("keyring")
-        if field_profile is not None
-        else args.field_keyring
-    )
+    field = managed_field_keyring(copy, args)
     if transfer is None or field is None:
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
     descriptor = copy["descriptor"]
@@ -1330,7 +1360,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     managed = fmt == "managed_afe"
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-    if wants_cipher and fmt in ("directory_key", PHYSICAL_FORMAT):
+    if wants_cipher and fmt in (
+        "directory_key",
+        PHYSICAL_FORMAT,
+        MANAGED_PRIMARY_FORMAT,
+    ):
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     profile_name = copy.get("recovery_profile")
     profile_generation = None
@@ -1363,6 +1397,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             PHYSICAL_FORMAT: args.directory_keyring,
+            MANAGED_PRIMARY_FORMAT: args.directory_keyring,
             "raft_cohort_snapshot": args.directory_keyring,
             "raft_cohort_selection": args.directory_keyring,
             "raft_rotation_capture": getattr(args, "snapshot_transfer_keyring", None),
@@ -1376,7 +1411,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return verify_physical_generation(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
-    if fmt in RAFT_RETENTION_ARTIFACTS:
+    if fmt in (*RAFT_RETENTION_ARTIFACTS, MANAGED_PRIMARY_FORMAT):
         return verify_raft_retention_artifact(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )

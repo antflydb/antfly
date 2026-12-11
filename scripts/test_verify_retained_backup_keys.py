@@ -2117,3 +2117,78 @@ def test_physical_generation_requires_complete_stable_wrapper_inventory(
     assert retention.main(args) == exit_code
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result.get("reason", result["status"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("uses_old_field_key", 1, "requires_key"),
+        ("changed_primary_identity", 2, "invalid_identity"),
+        ("missing_field_wrapper", 2, "verification_failed"),
+    ],
+)
+def test_managed_primary_retirement_checks_file_and_field_wrappers(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    primary = tmp_path / "primary.aflite"
+    primary.write_bytes(b"retained encrypted primary")
+    directory_keys = tmp_path / "directory.keys"
+    field_keys = tmp_path / "field.keys"
+    for keyring in (directory_keys, field_keys):
+        keyring.write_text("{}")
+    identity = dict(kind="relational", primary_binding="ab" * 32, file_id="cd" * 16)
+    entry = dict(
+        ref="ordinary-primary",
+        format="raft_managed_primary",
+        path=primary.name,
+        sha256="01" * 32,
+        field_recovery_profile="predecessor",
+        **identity,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"predecessor": {"keyring": str(field_keys)}}))
+    report = dict(
+        format=entry["format"],
+        sha256=entry["sha256"],
+        **identity,
+        primary_file=dict(wrapping_key_id="new", cipher="aes256-gcm"),
+        primary_field=dict(wrapping_key_id="old", cipher="xchacha20-poly1305"),
+    )
+    if scenario == "changed_primary_identity":
+        report["file_id"] = "ef" * 16
+    if scenario == "missing_field_wrapper":
+        del report["primary_field"]
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-managed-primary",
+            primary,
+            str(directory_keys),
+            field_keys,
+            *identity.values(),
+        ]
+        assert kwargs["input"] is None
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(directory_keys),
+        "--keyring-profiles",
+        str(profiles),
+        "--retiring-key",
+        "old",
+    ]
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result.get("reason", result["status"]) == expected
+    if exit_code == 1:
+        assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
+            "new",
+            "old",
+        ]

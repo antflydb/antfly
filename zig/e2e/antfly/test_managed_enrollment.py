@@ -3768,6 +3768,22 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     finally:
         unexpected.unlink()
 
+    original = (
+        replica.parent.parent / "managed-tables" / f"group-{group}" / "primary.aflite"
+    )
+    old_primary = verify(
+        "verify-raft-managed-primary",
+        original,
+        directory_keys,
+        field_keys,
+        descriptor["kind"],
+        descriptor["primary_binding"],
+        descriptor["file_id"],
+    )
+    assert old_primary["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
+    assert old_primary["primary_file"]["wrapping_key_id"] == "test"
+    assert old_primary["primary_field"]["wrapping_key_id"] == "test"
+
     inventory = cluster.root / "rotation-key-audit.json"
     inventory.write_text(
         json.dumps(
@@ -3796,6 +3812,15 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
                         cohort=cohort,
                         scope=scope,
                         sequence=1,
+                    ),
+                    dict(
+                        ref="ordinary-primary",
+                        format=old_primary["format"],
+                        path=str(original),
+                        sha256=old_primary["sha256"],
+                        kind=descriptor["kind"],
+                        primary_binding=descriptor["primary_binding"],
+                        file_id=descriptor["file_id"],
                     ),
                     dict(
                         ref="physical",
@@ -3829,8 +3854,13 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         timeout=45,
     )
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
-    selector_result, capture_result, physical_result = json.loads(audit.stdout)[
-        "copies"
+    selector_result, capture_result, ordinary_result, physical_result = json.loads(
+        audit.stdout
+    )["copies"]
+    assert ordinary_result["status"] == "requires_key"
+    assert [item["wrapping_key_id"] for item in ordinary_result["wrappers"]] == [
+        "test",
+        "test",
     ]
     assert physical_result["status"] == "requires_key", physical_result
     assert physical_result["wrappers"] == physical["wrappers"]

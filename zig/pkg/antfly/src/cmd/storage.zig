@@ -87,6 +87,26 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    if (std.mem.eql(u8, kind, "verify-raft-managed-primary")) {
+        const physical = @import("../raft/storage/retained_physical_generation.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const directory_keyring = iterator.next() orelse return error.InvalidArguments;
+        const field_keyring = iterator.next() orelse return error.InvalidArguments;
+        const primary_kind = std.meta.stringToEnum(physical.PrimaryKind, iterator.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        const binding = try readHexIdentity(32, iterator);
+        const file_id = try readHexIdentity(16, iterator);
+        const report = try physical.verifyPrimary(init.gpa, init.io, .{
+            .path = path,
+            .primary_binding = binding,
+            .file_id = file_id,
+            .kind = primary_kind,
+            .directory_keyring = directory_keyring,
+            .field_keyring = field_keyring,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-raft-physical-generation")) {
         const physical = @import("../raft/storage/retained_physical_generation.zig");
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -488,6 +508,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-managed-primary <file> <directory-keyring> <field-keyring> <document|relational> <primary-binding-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});

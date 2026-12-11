@@ -122,7 +122,8 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
-`raft_rotation_capture`, `raft_physical_generation` or `native_repository`), and the lowercase
+`raft_rotation_capture`, `raft_physical_generation`, `raft_managed_primary`
+or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -459,11 +460,25 @@ store's replica root. Consensus, apply data and local snapshots are under
 `group-GROUP/node-NODE/`. The original protected primary is under
 `managed-tables/group-GROUP/primary.aflite`. Rotation installs the
 successor under the Raft directory's `cohort-rotation/` tree. The
-original primary can retain its predecessor wrapper after selection and
-must stay in the retirement inventory along with the ordinary Raft and
-apply data. The physical cohort command above verifies stopped generations
-with a sealed cohort manifest. Ordinary replica roots and unrecognized
-staged layouts require separate evidence.
+original primary can retain its predecessor wrapper after selection.
+
+For a stopped copy of this primary, verify both the file and field
+wrappers without mounting the Raft group.
+
+```sh
+antfly storage verify-raft-managed-primary PRIMARY DIRECTORY_KEYRING \
+  FIELD_KEYRING KIND PRIMARY_BINDING FILE_ID
+```
+
+Use the returned ciphertext SHA-256 and the independently trusted
+`kind`, `primary_binding` and `file_id` for a
+`raft_managed_primary` inventory entry. Supply the same directory and
+field keyring flags or per-copy profiles as for a physical generation.
+The file entry reports the page cipher. The field entry reports the
+field-key envelope cipher. Include the ordinary Raft and apply data in
+the retirement inventory.
+Ordinary replica roots and unrecognized staged layouts require
+separate evidence for those directories.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
