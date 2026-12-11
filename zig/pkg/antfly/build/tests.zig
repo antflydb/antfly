@@ -4212,6 +4212,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{"five qualification-sized leaf splits"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, split_matrix_tests, "install-split-matrix-bench", "Install just the replacement split matrix benchmark", "split-matrix-bench");
     b.step("antfly-split-matrix-test", "Exercise external vector loads for five replacement leaf splits")
         .dependOn(&addFilteredTestRunArtifact(b, split_matrix_tests).step);
     const cold_split_tests = b.addTest(.{

@@ -46,3 +46,33 @@ pub const Device = struct {
         return error.MissingBenchmarkDevice;
     }
 };
+
+/// Only for private benchmark fixtures. Reject an unverified cold sample.
+pub fn evictMappedFile(alloc: std.mem.Allocator, file: std.Io.File, mapping: []align(std.heap.page_size_min) u8) !usize {
+    if (@import("builtin").os.tag != .linux) return error.RequiresLinux;
+    try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
+    if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED) != 0) return error.EvictionFailed;
+    const pages = try std.math.divCeil(usize, mapping.len, std.heap.pageSize());
+    const residency = try alloc.alloc(u8, pages);
+    defer alloc.free(residency);
+    if (std.os.linux.mincore(mapping.ptr, mapping.len, residency.ptr) != 0) return error.ResidencyUnavailable;
+    for (residency) |page| if (page & 1 != 0) return error.FixturePagesStillResident;
+    return pages;
+}
+
+test "cold benchmark verifies zero resident file pages before reading" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "pages", .{ .read = true });
+    defer file.close(io);
+    const bytes: [128 * 1024]u8 = @splat(91);
+    try file.writeStreamingAll(io, &bytes);
+    try file.sync(io);
+    const mapping = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(mapping);
+    try std.testing.expectEqual(@as(u8, 91), mapping[0]);
+    try std.testing.expectEqual(try std.math.divCeil(usize, bytes.len, std.heap.pageSize()), try evictMappedFile(std.testing.allocator, file, mapping));
+    try std.testing.expectEqualSlices(u8, &bytes, mapping);
+}
