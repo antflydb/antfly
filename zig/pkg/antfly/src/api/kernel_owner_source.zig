@@ -358,6 +358,8 @@ test "query joins cold owner recovery and reads its acknowledged document before
         done: std.Io.Event = .unset,
         entered: std.Io.Event = .unset,
         expired: std.atomic.Value(bool) = .init(false),
+        proof_calls: usize = 0,
+        proof_available: bool = true,
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
         fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -368,6 +370,12 @@ test "query joins cold owner recovery and reads its acknowledged document before
             return error.TestUnexpectedResult;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn waitReadSafe(ptr: *anyopaque, group: u64, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 2), group);
+            self.proof_calls += 1;
+            if (!self.proof_available) return error.ReadIndexTimeout;
+        }
         fn pause(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.entered.set(std.testing.io);
@@ -391,7 +399,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer doc.deinit(a);
         try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
     }
-    var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+    var reader = Source.init(a, root, catalog, .{ .ptr = &f, .vtable = &.{ .wait_read_safe = Fixture.waitReadSafe } });
     defer reader.deinit();
     try reader.startApplyControl(io);
     reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
@@ -413,7 +421,13 @@ test "query joins cold owner recovery and reads its acknowledged document before
     var routes = reads.vtable.*;
     routes.lookup = Route.lookup;
     reads.vtable = &routes;
-    try @import("httpx_handler.zig").expectRecoveryDocumentIsolation(reads);
+    const handler = @import("httpx_handler.zig");
+    try handler.expectRecoveryDocumentIsolation(reads, "?consistency=stale");
+    try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
+    try handler.expectRecoveryDocumentIsolation(reads, "");
+    try std.testing.expect(f.proof_calls >= 6);
+    f.proof_available = false;
+    try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
     try std.testing.expect(!f.expired.load(.acquire));
     try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
 }

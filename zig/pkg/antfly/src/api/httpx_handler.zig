@@ -17694,7 +17694,7 @@ test "httpx production path sheds 128 abandoned queries and preserves control re
 }
 
 /// Exercise the public lookup against the test's paused group-local owner.
-pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void {
+pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource, query: []const u8) !void {
     const alloc = std.testing.allocator;
     var auth = try initTestAuthManager(alloc);
     try bindTestAuthManager(alloc, &auth);
@@ -17718,7 +17718,7 @@ pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void
         const header = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
         defer alloc.free(header);
         for ([_][]const u8{ "last", "other", "absent" }) |id| {
-            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}?consistency=stale", .{id});
+            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
             defer alloc.free(url);
             var request = try httpx.Request.init(alloc, .GET, url);
             defer request.deinit();
