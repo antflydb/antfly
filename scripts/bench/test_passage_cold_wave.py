@@ -74,6 +74,17 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaisesRegex(ValueError, "manifest"):
                 load_db_plan(manifest, path)
 
+    def test_zig_plan_must_agree_with_separate_source_oracle(self):
+        plan = [dict(ordinal=0, expected_digest="a" * 64)]
+        for oracle in ({}, {"0": "b" * 64}, {"0": "a" * 64, "1": "b" * 64}):
+            with self.assertRaisesRegex(
+                ValueError, "differs from the scoped source oracle"
+            ):
+                compare([], [], oracle=oracle, db_plan=plan)
+        # A matching independent digest advances to the repeated-cold-start check.
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            compare([], [], oracle={"0": "a" * 64}, db_plan=plan)
+
     def test_standalone_serving_plan_requires_scoped_oracle_and_exact_range(self):
         from passage_serving_plan import build
 
