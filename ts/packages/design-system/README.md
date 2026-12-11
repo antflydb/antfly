@@ -246,7 +246,7 @@ from its template and does not compose its own layout.
 | Create | `CreatePage` | `Step`, `Operation` |
 | Settings | `SettingsPage` | `SettingsSection`, `Danger` |
 | Catalog | `CatalogPage` | `Catalog`, `CatalogGroup`, `CatalogEntry` |
-| Entry | `EntryPage` | none: it takes its rows and actions as props |
+| Entry | `EntryPage` | none: it takes its rows, actions and its one short form as props |
 | Workbench | `WorkbenchPage` | `WorkbenchRequest`, `WorkbenchResult` |
 
 A template throws when a page gives it a child that is not one of its sections, or breaks
@@ -260,8 +260,7 @@ loading. `ConfirmDialog`, `SecretRevealDialog`, `CopyValue`, `StatusLabel`, `Una
 The templates draw links and change the address through `ConsoleProvider`. Give it your
 router's link, a `navigate` function and the current path, once, at the root of the app.
 `navigate` is called for changes that stay on the page (a sort order, a time range, a
-result view), so it must keep the scroll position. Without a provider the templates use
-plain anchors and the browser's history.
+result view), so it must keep the scroll position.
 
 Next.js:
 
@@ -319,10 +318,43 @@ export function Console({ children }: { children: ReactNode }) {
 Addresses given to the templates are paths inside the app. A router that serves the app
 under a base path adds it in its own link and `navigate`.
 
+#### Without a provider
+
+The templates work without a `ConsoleProvider`, for a page that has no router:
+
+- A link is a plain `<a href>`. Following it loads the page it leads to.
+- A change that stays on the page (a sort order, a page number, a result view, a page
+  rewritten by `PageInRange`) changes the address with `history.pushState` or
+  `history.replaceState` and then dispatches a `popstate` event. Nothing is loaded.
+- The current path is read from `window.location.pathname`, and read again on `popstate`.
+  The breadcrumb a template publishes is kept under that path.
+
+The templates read only the path. A page that reads its own search parameters (`sort`,
+`dir`, `page`, a result view) must read `window.location.search` again on `popstate`, or
+it keeps drawing the order and page it started with:
+
+```tsx
+import { useMemo, useSyncExternalStore } from "react";
+
+const subscribe = (listener: () => void) => {
+  window.addEventListener("popstate", listener);
+  return () => window.removeEventListener("popstate", listener);
+};
+
+function useSearch(): URLSearchParams {
+  const search = useSyncExternalStore(subscribe, () => window.location.search, () => "");
+  return useMemo(() => new URLSearchParams(search), [search]);
+}
+```
+
+With a provider the path comes from the provider, and `useConsole` does not listen to
+`popstate`.
+
 ### A list that sorts and pages in the address
 
 ```tsx
 import {
+  formatDate,
   LinkTable,
   ListPage,
   ListPagination,
@@ -355,7 +387,7 @@ export function TablesPage({ tables, searchParams }: Props) {
         rowKey={(table) => table.name}
         href={(table) => `/tables/${table.name}`}
         name={(table) => table.name}
-        columns={[{ header: "Created", sortKey: "created", cell: (table) => table.created }]}
+        columns={[{ header: "Created", sortKey: "created", cell: (table) => formatDate(table.createdAt) }]}
         sort={sorted.sort}
       />
     </ListPage>
@@ -366,11 +398,74 @@ export function TablesPage({ tables, searchParams }: Props) {
 Render `<PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />` beside the
 page to rewrite an address that names a page the list does not have. `searchParams` is
 anything with a `get(name)` method: `useSearchParams()` in Next.js, `useSearchParams()[0]`
-in React Router.
+in React Router. The helpers that read the page and the order (`readPage`, `wholeListPage`,
+`pageCountOf`, `pageBeforeEnd`, `sortList`, `listHref`) are plain functions, so a server
+component can call them. `PageInRange` is a client component.
 
-`DataTable` in the main entry is the general table. It takes the same order and page as
-controlled state (`sorting`, `onSortingChange`, `pagination`, `onPaginationChange`), and
-sorts by the same rule.
+### DataTable
+
+`DataTable` in the main entry is the general table: rows held in the browser, with
+sorting, paging and one text filter.
+
+```tsx
+import { type ColumnDef, DataTable } from "@antfly/design-system";
+
+const columns: ColumnDef<Index>[] = [
+  { accessorKey: "name", header: "Name", enableSorting: true },
+  { accessorKey: "documents", header: "Documents", enableSorting: true },
+];
+
+<DataTable label="Indexes" columns={columns} data={indexes} filterColumn="name" />;
+```
+
+What it does:
+
+- **`label`** names the table for assistive technology, usually with the plural noun. It
+  is optional in the type, and every table is expected to pass one.
+- **`bordered`** defaults to `true`. Pass `bordered={false}` for a flat table.
+- **Sort buttons.** A column with `enableSorting: true` and a text `header` gets a sort
+  button without writing one. A column whose header is a function renders
+  `DataTableSortButton` itself. The button's accessible name is the column's label, its
+  `title` says what the next press does, and the header cell carries `aria-sort`.
+- **Sort cycle.** A header goes ascending, descending, then back to the order the rows
+  came in. One column sorts at a time.
+- **Default order.** Unless a column names its own `sortingFn`, text is compared without
+  regard to case and with numbers in order ("item 9" before "item 10"), missing values
+  (`null`, `undefined`, `NaN`) come last in both directions, and rows that
+  compare equal stay in the order they came.
+- **Pager.** The table keeps its own page of `pageSize` rows (10 by default). The pager
+  is drawn only when there is more than one page, and its buttons read "Previous page"
+  and "Next page". `paginate={false}` shows every row it is given.
+- **Controlled order and page.** Give `sorting` with `onSortingChange`, or `pagination`
+  with `onPaginationChange`, to keep either in your own state, for example in the
+  address. With a controlled page the table cuts the rows and draws no pager: you draw
+  your own.
+- **Filter with a controlled page.** The filter of `filterColumn` is the table's own.
+  When it changes, the table calls `onPaginationChange` with page index 0. A page past
+  the end of the rows the filter leaves is drawn as the last page that has rows.
+  `onFilteredRowCountChange` is called with the number of rows the filter leaves, when
+  the table is first drawn and whenever that number changes, so you can count your
+  pages from it.
+- **Row links.** `rowHref` makes each row one link: the cell of `rowLinkColumn` (the
+  first column by default) holds a link that covers the row, drawn with the app's link
+  from `ConsoleProvider`. Links, buttons and fields in the other cells stay above it and
+  take their own clicks.
+
+```tsx
+const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 });
+const [rowCount, setRowCount] = useState(indexes.length);
+const pageCount = Math.max(1, Math.ceil(rowCount / pagination.pageSize));
+
+<DataTable
+  label="Indexes"
+  columns={columns}
+  data={indexes}
+  filterColumn="name"
+  pagination={pagination}
+  onPaginationChange={setPagination}
+  onFilteredRowCountChange={setRowCount}
+/>;
+```
 
 ### Tests
 
