@@ -435,6 +435,20 @@ pub const WalReplicaState = struct {
         return true;
     }
 
+    /// The Raft owner is quiescent. Its durable applied watermark proves
+    /// the commit cursor on WAL replay, including a commit-only Ready.
+    pub fn certifyManagedRotationCut(self: *WalReplicaState, expected: raft_engine.core.types.HardState) !void {
+        const index = expected.commit_index;
+        const durable = self.durable_hard_state;
+        if (!self.cfg.managed_row_log or self.append_in_progress or
+            !self.store.hard_state.eql(expected) or durable.current_term != expected.current_term or
+            durable.voted_for != expected.voted_for or durable.commit_index > index or
+            self.applied_index != index or self.completed_applied_index != index or self.durable_last_index != index or
+            try self.store.storage().lastIndex() != index) return error.InvalidManagedApplyIdentity;
+        if (!try self.ensureDurablyAppliedThrough(expected.current_term, index)) return error.InvalidManagedApplyIdentity;
+        try self.wal.sync(true);
+    }
+
     pub fn statsSnapshot(self: *const WalReplicaState) WalReplicaStateStats {
         var stats = self.stats;
         stats.replay_debt_records = self.delta_records_since_checkpoint;

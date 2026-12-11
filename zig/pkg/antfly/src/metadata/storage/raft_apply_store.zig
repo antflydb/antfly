@@ -28844,16 +28844,18 @@ pub const RaftApplyStore = struct {
             else
                 topology_protocol.managed_file_rotation_version);
             _ = try entry.pendingRotation(a, sequence);
-            const report = try managedFileReportTxn(a, txn, entry.plan, store);
-            const current: managed_file.Placement = .{
-                .identity = request.identity,
-                .group = entry.plan.group,
-                .replica_id = entry.plan.replica_id,
-                .reporter_incarnation = request.reporter,
-                .root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged,
-            };
-            const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
-            _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+            if (!entry.hasRotationCutover()) {
+                const report = try managedFileReportTxn(a, txn, entry.plan, store);
+                const current: managed_file.Placement = .{
+                    .identity = request.identity,
+                    .group = entry.plan.group,
+                    .replica_id = entry.plan.replica_id,
+                    .reporter_incarnation = request.reporter,
+                    .root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged,
+                };
+                const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+                _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+            }
             if (entry.hasHybridRotationCutover()) {
                 const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
                 try entry.verifyHybridRotationCutover(a, (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged);
@@ -96828,7 +96830,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
     const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
     const checkpoint_term = try first_host.replica.wal.store.storage().term(checkpoint_index);
-    const rotation_hard_state = first_host.replica.wal.durable_hard_state;
+    const rotation_hard_state = first_host.replica.wal.store.hard_state;
+    try first_host.replica.wal.certifyManagedRotationCut(rotation_hard_state);
     var rotation_manifest: []const u8 = undefined;
     var rotation_checkpoint_digest: [32]u8 = undefined;
     try std.testing.expectError(error.AppliedSnapshotIndexMismatch, first_host.replica.pinCohortCheckpoint(.{ .term = checkpoint_term + 1, .index = checkpoint_index }));
@@ -98087,57 +98090,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try first_host.replica.publishCohortGeneration(a, io, rotation_reader, secret, ordinary_path, candidate_input.projection_path, candidate_input.primary_path, candidate_input.cut, candidate_input.hard_state, candidate_input.sealed_manifest, candidate_input.transfer);
     try rotation_reader.writeCohortSelection(a, io, rotation.plan, rotation_selection);
     try std.testing.expectEqual(rotation_selection, (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?);
-    try rotation_reader.writeCohortSelection(a, io, rotation.plan, verified_rotation_selection);
-    try rotation_reader.writeCohortSelection(a, io, rotation.plan, verified_rotation_selection);
-    const cold_rotation_selection = (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?;
-    try std.testing.expectEqual(verified_rotation_selection, cold_rotation_selection);
-    var reverted_selection = rotation_selection;
-    reverted_selection.cut.index += 1;
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.writeCohortSelection(a, io, rotation.plan, reverted_selection));
-    var changed_wrapping_selection = verified_rotation_selection;
-    changed_wrapping_selection.cut.index += 1;
-    changed_wrapping_selection.rotation.?.wrapping_sha256[0] ^= 1;
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.writeCohortSelection(a, io, rotation.plan, changed_wrapping_selection));
-    {
-        const rotated_primary = try std.fs.path.join(scratch, &.{ rotation_root, "primary.aflite" });
-        const candidate = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
-            .checkpoint_path = rotated_primary,
-            .create_if_missing = false,
-            .read_only_existing = true,
-        });
-        defer candidate.deinit();
-        const dependencies = try candidate.selected.owner.relational.generationKeyDependencies(scratch, secret);
-        try std.testing.expectEqualStrings(rotation_publication.file_key_id, dependencies.file_wrapping_key_id);
-        try std.testing.expectEqualStrings(rotation_publication.field_key_id, dependencies.field_wrapping_key_id);
-        try std.testing.expectEqual(receipt, (try candidate.appliedReceipt()).?);
-    }
-
-    {
-        // A valid primary at the same receipt can still use the old wrappers.
-        const checkpoint_wire = @import("../../data/storage/managed_apply_snapshot.zig");
-        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = stage_input.transfer_keys.keyring_path };
-        const rotation_checkpoint_authority: checkpoint_wire.Authority = .{ .scope = stage_input.transfer_keys.scope, .provider = keyring.provider() };
-        const manifest = try rotation_checkpoint_authority.openCohortManifest(a, stage_input.cut, stage_input.sealed_manifest);
-        const old_primary = try std.fs.path.join(scratch, &.{ root_parent, "old-wrappers-rotation-primary.aflite" });
-        try rotation_owner.stageCheckpoint(secret, old_primary, archive_path, manifest, stage_input.transfer_keys);
-        const saved_primary = try std.fs.path.join(scratch, &.{ root_parent, "saved-rotation-primary.aflite" });
-        const rotated_primary = try std.fs.path.join(scratch, &.{ rotation_root, "primary.aflite" });
-        const cwd = std.Io.Dir.cwd();
-        try cwd.renamePreserve(rotated_primary, .cwd(), saved_primary, io);
-        try cwd.renamePreserve(old_primary, .cwd(), rotated_primary, io);
-        try first_host.replica.verifyCohortGeneration(a, io, rotation_reader, secret, rotation_root, rotation_selection, rotation_hard_state, stage_input.transfer_keys);
-        try std.testing.expectError(error.Forbidden, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication));
-        try std.testing.expectError(error.Forbidden, provisioner.Replica.openSelectedBootstrap(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, cold_rotation_selection));
-        try cwd.renamePreserve(rotated_primary, .cwd(), old_primary, io);
-        try cwd.renamePreserve(saved_primary, .cwd(), rotated_primary, io);
-    }
-    {
-        var reopened_rotation = try provisioner.Replica.openSelectedBootstrap(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, cold_rotation_selection);
-        defer reopened_rotation.deinit();
-        try std.testing.expectEqual(checkpoint_index, reopened_rotation.wal.durableCompletedAppliedIndex());
-        const reopened_file = reopened_rotation.row_owner.?;
-        try std.testing.expectEqual(receipt, (try reopened_file.appliedReceipt()).?);
-    }
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].fencePreparedRotation(rotation_reader, verified_rotation_selection, stale_input.hard_state));
+    try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
+    try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
+    try std.testing.expectError(error.ReadUnavailable, rotation_reader.readCohortSelection(a, io, rotation.plan));
+    try std.testing.expectError(error.ReadUnavailable, rotation_reader.writeCohortSelection(a, io, rotation.plan, verified_rotation_selection));
+    try std.testing.expectError(error.ReadUnavailable, provisioner.Replica.resumeFencedRotation(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, rotation_catalog, .{}));
 
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(serving_snapshot);
@@ -98217,6 +98175,19 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expect(cutover_ticket.entry.hasRotationCutover());
     try std.testing.expectEqual(rotation.rotation, try cutover_ticket.entry.pendingRotation(a, rotation.rotation.sequence));
 
+    try testResumeManagedRotationFence(a, scratch, io, .{
+        .node = rotation_reader,
+        .ticket = &rotation_ticket,
+        .request = &requests[0],
+        .keys = .{ .operator_secret = secret, .field_keyring_path = fields.path, .grant_secret = grant_secret },
+        .catalog = .{ .ptr = &recovered_cutover, .call = RotationCatalog.call },
+        .selection = verified_rotation_selection,
+        .stage = stage_input,
+        .rotation_root = rotation_root,
+        .owner = rotation_owner,
+        .receipt = receipt,
+    });
+
     try testManagedHybridRotationCutover(a, scratch, .{
         .root = root,
         .serving_snapshot = serving_snapshot,
@@ -98226,6 +98197,57 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .rotation_request = rotation_request,
         .signing_root = &cutover_root,
     });
+}
+
+fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, fixture: struct {
+    node: @import("../../data/managed_replica.zig").Node,
+    ticket: *const managed_file.BootstrapTicket,
+    request: *const managed_file.TicketRequest,
+    keys: @import("../../data/runtime.zig").ManagedRangeKeys,
+    catalog: @import("../../data/managed_replica.zig").ManagedFileCatalog,
+    selection: @import("../../data/managed_replica.zig").CohortSelection,
+    stage: @import("../../data/managed_replica.zig").Node.RotationStage,
+    rotation_root: []const u8,
+    owner: @import("../../data/managed_replica.zig").ManagedFileOwnerRef,
+    receipt: @import("../../data/managed_replica.zig").AppliedReceipt,
+}) !void {
+    const provisioner = @import("../../data/managed_replica.zig");
+    const checkpoint_wire = @import("../../data/storage/managed_apply_snapshot.zig");
+    const plan = fixture.ticket.file.entry.plan;
+    const keys = fixture.keys;
+    const stage = fixture.stage;
+    var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = stage.transfer_keys.keyring_path };
+    const authority: checkpoint_wire.Authority = .{ .scope = stage.transfer_keys.scope, .provider = keyring.provider() };
+    const manifest = try authority.openCohortManifest(a, stage.cut, stage.sealed_manifest);
+    const parent = std.fs.path.dirname(stage.destination).?;
+    const old_primary = try std.fs.path.join(scratch, &.{ parent, "old-wrappers-rotation-primary.aflite" });
+    try fixture.owner.stageCheckpoint(keys.operator_secret, old_primary, stage.primary_path, manifest, stage.transfer_keys);
+    const saved_primary = try std.fs.path.join(scratch, &.{ parent, "saved-rotation-primary.aflite" });
+    const rotated_primary = try std.fs.path.join(scratch, &.{ fixture.rotation_root, "primary.aflite" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.renamePreserve(rotated_primary, .cwd(), saved_primary, io);
+    try cwd.renamePreserve(old_primary, .cwd(), rotated_primary, io);
+
+    try std.testing.expectError(error.Forbidden, provisioner.Replica.resumeFencedRotation(a, io, fixture.node, fixture.ticket.*, fixture.request.*, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, fixture.catalog, .{}));
+    try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
+    try cwd.renamePreserve(rotated_primary, .cwd(), old_primary, io);
+    try cwd.renamePreserve(saved_primary, .cwd(), rotated_primary, io);
+
+    try provisioner.Replica.resumeFencedRotation(a, io, fixture.node, fixture.ticket.*, fixture.request.*, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, fixture.catalog, .{});
+    const selected = (try fixture.node.readCohortSelection(a, io, plan)).?;
+    try std.testing.expectEqual(fixture.selection, selected);
+    var reopened = try provisioner.Replica.openSelectedBootstrap(a, io, fixture.node, fixture.ticket.*, fixture.request.*, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, selected);
+    defer reopened.deinit();
+    try std.testing.expectEqual(stage.cut.index, reopened.wal.durableCompletedAppliedIndex());
+    try std.testing.expectEqual(fixture.receipt, (try reopened.row_owner.?.appliedReceipt()).?);
+    var reverted = selected;
+    reverted.cut.index += 1;
+    reverted.rotation = null;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, fixture.node.writeCohortSelection(a, io, plan, reverted));
+    var changed_wrapping = selected;
+    changed_wrapping.cut.index += 1;
+    changed_wrapping.rotation.?.wrapping_sha256[0] ^= 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, fixture.node.writeCohortSelection(a, io, plan, changed_wrapping));
 }
 
 fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {

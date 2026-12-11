@@ -7282,6 +7282,34 @@ pub const ManagedRaftRanges = struct {
         if (activation.mount.readers == 0) self.readers_drained.broadcast(self.io);
     }
 
+    /// Quiesce an exact cut before a cutover command can be submitted. The
+    /// durable fence also stops a new process from mounting the retiring owner.
+    pub fn fencePreparedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const cut = selection.cut;
+        const mount = self.mounts.get(cut.group) orelse return error.ReadUnavailable;
+        if (mount.readers != 0 or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
+            mount.compaction_failed or mount.pending_compaction != null or mount.prepared_checkpoint != null)
+            return error.ReadUnavailable;
+        // Peer callbacks borrow the host while holding this channel lock.
+        try mount.link.recv_mutex.lock(self.io);
+        defer mount.link.recv_mutex.unlock(self.io);
+        const raft_host = mount.host.raft.host;
+        const status = raft_host.raftStatus(cut.group) orelse return error.ReadUnavailable;
+        const wal = &mount.host.replica.wal;
+        if (status.applied_index != cut.index or captured.commit_index != cut.index or
+            !status.hard.eql(captured) or try raft_host.raftTermAt(cut.group, cut.index) != cut.term)
+            return error.InvalidManagedApplyIdentity;
+        try wal.certifyManagedRotationCut(captured);
+        node.fenceCohortRotation(self.alloc, self.io, mount.plan, selection, captured) catch |err| {
+            if (err == error.GenerationDurabilityUncertain) mount.selection_uncertain.store(true, .release);
+            return err;
+        };
+        mount.selection_uncertain.store(true, .release);
+        self.reads.retireGroup(cut.group);
+    }
+
     fn activatePreparedCheckpoint(self: *ManagedRaftRanges, activation: *const Activation, node: @import("managed_replica.zig").Node, replacement: *ControlledRaftHost) !RetiredHost {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
@@ -12532,6 +12560,7 @@ pub const DataServer = struct {
             .store_id = request.identity.store_id,
             .replica_root_dir = self.write_source.replica_root_dir,
             .registry = self.primary_key_registry,
+            .snapshot_registry = self.snapshot_key_registry,
             .storage_context = self.storageKernelContextHandle(),
         };
         if (mounted) |range_mount| {
@@ -12549,6 +12578,10 @@ pub const DataServer = struct {
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         try context.ensureActive();
+        try @import("managed_replica.zig").Replica.resumeFencedRotation(self.alloc, ranges.io, node, ticket, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, .{
+            .ptr = self,
+            .call = callManagedFileCatalog,
+        }, context);
         const file = if (try node.readCohortSelection(self.alloc, ranges.io, ticket.file.entry.plan) == null)
             try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path, keys.grant_secret)
         else

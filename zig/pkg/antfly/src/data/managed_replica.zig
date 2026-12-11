@@ -56,6 +56,26 @@ pub const CohortSelection = struct {
     }
 };
 
+const CohortRotationFence = struct {
+    previous: ?CohortSelection = null,
+    recipient_state: raft.HardState,
+};
+
+const CohortSelectionRecord = struct {
+    cut: checkpoint_wire.CohortCut,
+    manifest_sha256: [32]u8,
+    rotation: ?CohortSelection.Rotation = null,
+    rotation_fence: ?CohortRotationFence = null,
+
+    fn init(value: CohortSelection, fence: ?CohortRotationFence) CohortSelectionRecord {
+        return .{ .cut = value.cut, .manifest_sha256 = value.manifest_sha256, .rotation = value.rotation, .rotation_fence = fence };
+    }
+
+    fn selection(self: CohortSelectionRecord) CohortSelection {
+        return .{ .cut = self.cut, .manifest_sha256 = self.manifest_sha256, .rotation = self.rotation };
+    }
+};
+
 fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) ![32]u8 {
     const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
@@ -110,6 +130,12 @@ pub const Node = struct {
     }
 
     pub fn readCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelection {
+        const record = (try self.readCohortSelectionRecord(a, io, plan)) orelse return null;
+        if (record.rotation_fence != null) return error.ReadUnavailable;
+        return record.selection();
+    }
+
+    fn readCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelectionRecord {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
         defer layout.deinit(a);
         const dir = std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -134,10 +160,23 @@ pub const Node = struct {
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
         var clear = try local.common_secret_record.open(a, keyring.provider(), identity, encoded);
         defer clear.deinit(a);
-        const parsed = try std.json.parseFromSlice(CohortSelection, a, clear.bytes, .{});
+        const parsed = try std.json.parseFromSlice(CohortSelectionRecord, a, clear.bytes, .{});
         defer parsed.deinit();
-        try validateSelection(plan, parsed.value);
+        const selection = parsed.value.selection();
+        try validateSelection(plan, selection);
+        if (parsed.value.rotation_fence) |fence| {
+            try validateRotationFence(selection, fence.recipient_state);
+            if (fence.previous) |previous| {
+                try validateSelection(plan, previous);
+                try requireSelectionAdvance(previous, selection);
+            }
+        }
         return parsed.value;
+    }
+
+    fn validateRotationFence(selection: CohortSelection, recipient_state: raft.HardState) !void {
+        if (selection.rotation == null or recipient_state.commit_index != selection.cut.index or recipient_state.current_term < selection.cut.term)
+            return error.InvalidManagedApplyIdentity;
     }
 
     fn validateSelection(plan: managed_file.Plan, selection: CohortSelection) !void {
@@ -171,19 +210,54 @@ pub const Node = struct {
         defer layout.deinit(a);
         const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
         defer dir.close(io);
-        const lock_path = try std.fs.path.join(a, &.{ layout.root_dir, ".cohort-selection.lock" });
-        defer a.free(lock_path);
-        const lock = try fs_paths.createFilePortable(io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+        const lock = try lockCohortSelection(a, io, layout.root_dir);
         defer lock.close(io);
         if (try self.readCohortSelection(a, io, plan)) |previous| {
             if (std.meta.eql(previous, selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
             try requireSelectionAdvance(previous, selection);
         }
+        try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, null));
+    }
+
+    fn lockCohortSelection(a: std.mem.Allocator, io: std.Io, root: []const u8) !std.Io.File {
+        const path = try std.fs.path.join(a, &.{ root, ".cohort-selection.lock" });
+        defer a.free(path);
+        return fs_paths.createFilePortable(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+    }
+
+    /// The caller has stopped all progress on the retiring owner at this
+    /// exact committed cut before durably recording a possible cutover.
+    pub fn fenceCohortRotation(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, selection: CohortSelection, recipient_state: raft.HardState) !void {
+        try validateSelection(plan, selection);
+        try validateRotationFence(selection, recipient_state);
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const lock = try lockCohortSelection(a, io, layout.root_dir);
+        defer lock.close(io);
+        var previous: ?CohortSelection = null;
+        if (try self.readCohortSelectionRecord(a, io, plan)) |record| {
+            if (record.rotation_fence) |fence| {
+                if (!std.meta.eql(record.selection(), selection) or !std.meta.eql(fence.recipient_state, recipient_state))
+                    return error.ReadUnavailable;
+                return fs_paths.syncDirPortable(io, layout.root_dir);
+            }
+            previous = record.selection();
+            try requireSelectionAdvance(previous.?, selection);
+        }
+        try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, .{
+            .previous = previous,
+            .recipient_state = recipient_state,
+        }));
+    }
+
+    fn publishCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, dir: std.Io.Dir, root: []const u8, record: CohortSelectionRecord) !void {
         const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
         defer a.free(key_path);
         var key_bytes: [224]u8 = undefined;
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-        const clear = try std.json.Stringify.valueAlloc(a, selection, .{ .emit_null_optional_fields = false });
+        const clear = try std.json.Stringify.valueAlloc(a, record, .{ .emit_null_optional_fields = false });
         defer a.free(clear);
         const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try self.cohortSelectionIdentity(plan, &key_bytes), clear);
         defer a.free(encoded);
@@ -200,7 +274,32 @@ pub const Node = struct {
         }
         errdefer dir.deleteFile(io, temporary) catch {};
         try dir.rename(temporary, dir, cohort_selection_name, io);
-        fs_paths.syncDirPortable(io, layout.root_dir) catch return error.GenerationDurabilityUncertain;
+        fs_paths.syncDirPortable(io, root) catch return error.GenerationDurabilityUncertain;
+    }
+
+    fn finishCohortRotationFence(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, expected: CohortSelectionRecord) !void {
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const lock = try lockCohortSelection(a, io, layout.root_dir);
+        defer lock.close(io);
+        const current = (try self.readCohortSelectionRecord(a, io, plan)) orelse return error.InvalidManagedApplyIdentity;
+        const selection = expected.selection();
+        if (current.rotation_fence == null and std.meta.eql(current.selection(), selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
+        if (!std.meta.eql(current, expected)) return error.InvalidManagedApplyIdentity;
+        try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, null));
+    }
+
+    fn syncSelectedRotation(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, expected: CohortSelection) !void {
+        if (expected.rotation == null) return;
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        const lock = try lockCohortSelection(a, io, layout.root_dir);
+        defer lock.close(io);
+        const selected = (try self.readCohortSelection(a, io, plan)) orelse return error.InvalidManagedApplyIdentity;
+        if (!std.meta.eql(selected, expected)) return error.InvalidManagedApplyIdentity;
+        try fs_paths.syncDirPortable(io, layout.root_dir);
     }
 
     pub fn managedFileTicketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
@@ -2739,7 +2838,34 @@ pub const Replica = struct {
     pub fn openSelectedBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection) !Replica {
         const selected = (try node.readCohortSelection(a, io, ticket.file.entry.plan)) orelse return error.InvalidManagedApplyIdentity;
         if (!std.meta.eql(selection, selected)) return error.InvalidManagedApplyIdentity;
+        try node.syncSelectedRotation(a, io, ticket.file.entry.plan, selected);
         return openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, null);
+    }
+
+    /// Recover a durable fence before any legacy owner is reopened. A
+    /// committed metadata decision authorizes only the recorded successor.
+    pub fn resumeFencedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        const plan = ticket.file.entry.plan;
+        const record = (try node.readCohortSelectionRecord(a, io, plan)) orelse return;
+        const fence = record.rotation_fence orelse return;
+        const selection = record.selection();
+        const pin = selection.rotation.?;
+        const encoded = try node.fetchManagedFileRotation(a, io, ticket.file, catalog, context, pin.sequence);
+        defer a.free(encoded);
+        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        const authorized = parsed.value;
+        try authorized.validate(a);
+        if (authorized.reporter != ticket.file.reporter or !std.meta.eql(authorized.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
+        const rotation = try authorized.entry.pendingRotation(a, pin.sequence);
+        if (rotation.cut_term != selection.cut.term or rotation.cut_index != selection.cut.index or
+            !std.crypto.timing_safe.eql([32]u8, rotation.manifest_sha256, selection.manifest_sha256) or
+            !std.crypto.timing_safe.eql([32]u8, rotation.wrapping_sha256, pin.wrapping_sha256)) return error.InvalidManagedApplyIdentity;
+        if (!authorized.entry.hasRotationCutover()) return error.ReadUnavailable;
+        var opened = try openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, fence.recipient_state);
+        defer opened.deinit();
+        try context.ensureActive();
+        try node.finishCohortRotationFence(a, io, plan, record);
     }
 
     /// Open an unpublished owner for the exact prepared cut. The caller
@@ -2804,6 +2930,7 @@ pub const Replica = struct {
     pub fn openSelectedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, transfer: policy.SnapshotKeyring) !?RecoveredCohortGeneration {
         try ticket.validate(a);
         const selection = (try node.readCohortSelection(a, io, ticket.entry.plan)) orelse return null;
+        try node.syncSelectedRotation(a, io, ticket.entry.plan, selection);
         const root = try node.selectedCohortPath(a, selection);
         defer a.free(root);
         return try self.openCohortGenerationAt(a, io, node, ticket, secret, fields, grant_secret, root, selection.cut, transfer, selection);
