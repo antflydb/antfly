@@ -1,0 +1,774 @@
+/**
+ * How the three explorers of a table read on their pages: the form each
+ * request is filled in with, the request it sends, its address, how its
+ * result reads and what to say when it fails.
+ *
+ * A search goes through `@antfly/sdk`. A model is run with `apiRequest`
+ * against the inference address in use, because the SDK client runs models of
+ * the data API's own server alone. A refusal carries its HTTP status.
+ */
+
+import type { ChunkResponse, RerankResponse } from "@antfly/sdk";
+import {
+  type ApiConnection,
+  ApiRequestError,
+  apiRequest,
+  sharedRequestError,
+  statusOfError,
+} from "@/lib/api-request";
+import { tablePagePath } from "@/lib/routes";
+import {
+  formatSearchTime,
+  hitPreview,
+  runSearch,
+  type SearchHit,
+  type SearchRequest,
+  searchErrorMessage,
+  searchHits,
+} from "@/lib/search";
+import { type TablesApi, tableQueryKey } from "@/lib/tables";
+
+/** What an explorer sends its requests with: the data API and the inference address in use. */
+export interface ExplorerApi extends TablesApi {
+  inference: ApiConnection;
+}
+
+/** The choice of the index select that names no vector index. */
+export const FULL_TEXT = "";
+export const FULL_TEXT_LABEL = "Full-text search";
+
+// Shared pieces.
+
+function wholeNumber(text: string, limits: { min: number; max: number }): number | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return value >= limits.min && value <= limits.max ? value : null;
+}
+
+function fraction(text: string): number | null {
+  const trimmed = text.trim();
+  if (trimmed === "" || !/^(\d+|\d*\.\d+)$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return value >= 0 && value <= 1 ? value : null;
+}
+
+function between(name: string, limits: { min: number; max: number }): string {
+  return `Enter ${name} from ${limits.min} to ${limits.max}.`;
+}
+
+/** The search that finds the documents an explorer works on. */
+function documentsRequest(index: string, query: string, limit: number): SearchRequest {
+  return index
+    ? { semantic_search: query, indexes: [index], limit }
+    : { full_text_search: { query }, limit };
+}
+
+/** Marks a failure as the search step's, so the sentence is the search's own. */
+async function asSearchStep<T>(step: Promise<T>): Promise<T> {
+  try {
+    return await step;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && !(error instanceof DOMException)) {
+      (error as { explorerStep?: string }).explorerStep = "search";
+    }
+    throw error;
+  }
+}
+
+/** The fields whose text stands for a document when no field is named, in order. */
+export const TEXT_FIELDS = [
+  "text",
+  "content",
+  "body",
+  "description",
+  "summary",
+  "title",
+  "name",
+] as const;
+
+/** The text of a document: the named field, or the text fields it holds, or the document as JSON. */
+export function documentText(
+  source: Record<string, unknown> | undefined,
+  field = "",
+  separator = "\n\n"
+): string {
+  const held = source ?? {};
+  if (field) {
+    const value = held[field];
+    if (typeof value === "string") return value;
+    return value === undefined || value === null ? "" : JSON.stringify(value);
+  }
+  const parts = TEXT_FIELDS.map((name) => held[name]).filter(
+    (value): value is string => typeof value === "string" && value.length > 0
+  );
+  return parts.length > 0 ? parts.join(separator) : JSON.stringify(held, null, 2);
+}
+
+/** A score as a result shows it. */
+export function formatExplorerScore(score: number): string {
+  return score.toFixed(4);
+}
+
+/** A score as a share of the highest score of its result, from 0 to 1. */
+export function scoreShare(score: number, highest: number): number {
+  if (!(highest > 0)) return 0;
+  return Math.max(0, Math.min(1, score / highest));
+}
+
+/** The view a result is drawn in, read from the address. The first view is the default. */
+export function readView<View extends string>(
+  params: URLSearchParams,
+  views: ReadonlyArray<{ value: View }>
+): View {
+  const named = params.get("view");
+  return views.find((view) => view.value === named)?.value ?? (views[0] as { value: View }).value;
+}
+
+function withView(params: URLSearchParams, view: string | undefined, first: string): string {
+  if (view && view !== first) params.set("view", view);
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+// Embedding explorer.
+
+export interface EmbeddingForm {
+  index: string;
+  query: string;
+  limit: string;
+}
+
+export const EMBEDDING_LIMITS = { min: 1, max: 100 };
+
+export const EMBEDDING_VIEWS = [
+  { value: "table", label: "Table" },
+  { value: "json", label: "JSON" },
+] as const;
+export type EmbeddingView = (typeof EMBEDDING_VIEWS)[number]["value"];
+
+export function defaultEmbeddingForm(index: string): EmbeddingForm {
+  return { index, query: "", limit: "10" };
+}
+
+export function embeddingRequest(form: EmbeddingForm): {
+  request: SearchRequest | null;
+  needs: string | null;
+} {
+  const query = form.query.trim();
+  const limit = wholeNumber(form.limit, EMBEDDING_LIMITS);
+  if (!form.index) return { request: null, needs: "Choose a vector index." };
+  if (!query) return { request: null, needs: "Enter a query." };
+  if (limit === null) return { request: null, needs: between("a limit", EMBEDDING_LIMITS) };
+  return { request: documentsRequest(form.index, query, limit), needs: null };
+}
+
+export function embeddingParams(form: EmbeddingForm): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("q", form.query.trim());
+  params.set("index", form.index);
+  params.set("limit", form.limit.trim());
+  return params;
+}
+
+/** The request an address holds, or null when it holds none. */
+export function readEmbeddingForm(params: URLSearchParams): EmbeddingForm | null {
+  const query = params.get("q");
+  if (!query) return null;
+  return { index: params.get("index") ?? "", query, limit: params.get("limit") ?? "10" };
+}
+
+export function embeddingExplorerPath(
+  table: string,
+  form?: EmbeddingForm,
+  view?: EmbeddingView
+): string {
+  const params = form ? embeddingParams(form) : new URLSearchParams();
+  return `${tablePagePath(table, "exploreEmbeddings")}${withView(params, view, "table")}`;
+}
+
+/** One document of an embedding search, as its row shows it. */
+export interface EmbeddingRow {
+  rank: number;
+  key: string;
+  score: number;
+  /** The score as a share of the highest score, from 0 to 1. */
+  share: number;
+  preview: string | null;
+  /** What each index scored the document, when the server says. */
+  indexScores: unknown;
+}
+
+export function embeddingRows(hits: SearchHit[]): EmbeddingRow[] {
+  const highest = Math.max(0, ...hits.map((hit) => hit._score ?? 0));
+  return hits.map((hit, at) => {
+    const score = hit._score ?? 0;
+    return {
+      rank: at + 1,
+      key: hit._id ?? "",
+      score,
+      share: scoreShare(score, highest),
+      preview: hitPreview(hit),
+      indexScores: (hit as { _index_scores?: unknown })._index_scores ?? null,
+    };
+  });
+}
+
+/** The rows as JSON, with what each index scored the document. */
+export function embeddingJson(rows: EmbeddingRow[]): string {
+  return JSON.stringify(
+    rows.map((row) => ({
+      rank: row.rank,
+      key: row.key,
+      score: row.score,
+      ...(row.indexScores ? { index_scores: row.indexScores } : {}),
+    })),
+    null,
+    2
+  );
+}
+
+export function embeddingSummary(rows: EmbeddingRow[], index: string, took?: number): string {
+  const count = `${rows.length} ${rows.length === 1 ? "document" : "documents"}`;
+  const time = typeof took === "number" ? `, in ${formatSearchTime(took)}` : "";
+  return `${count} nearest the query in ${index}${time}.`;
+}
+
+// Reranking explorer.
+
+export interface RerankingForm {
+  /** A vector index, or `FULL_TEXT` for a full-text search. */
+  index: string;
+  query: string;
+  model: string;
+  /** The field whose text the model reads. Empty for the document's text fields. */
+  field: string;
+  limit: string;
+}
+
+export const RERANKING_LIMITS = { min: 1, max: 50 };
+
+export function defaultRerankingForm(index: string, model: string): RerankingForm {
+  return { index, query: "", model, field: "", limit: "10" };
+}
+
+export interface RerankingRequest {
+  search: SearchRequest;
+  query: string;
+  model: string;
+  field: string;
+}
+
+export function rerankingRequest(form: RerankingForm): {
+  request: RerankingRequest | null;
+  needs: string | null;
+} {
+  const query = form.query.trim();
+  const model = form.model.trim();
+  const limit = wholeNumber(form.limit, RERANKING_LIMITS);
+  if (!query) return { request: null, needs: "Enter a query." };
+  if (!model) return { request: null, needs: "Choose a reranking model." };
+  if (limit === null) return { request: null, needs: between("a limit", RERANKING_LIMITS) };
+  return {
+    request: {
+      search: documentsRequest(form.index, query, limit),
+      query,
+      model,
+      field: form.field.trim(),
+    },
+    needs: null,
+  };
+}
+
+export function rerankingParams(form: RerankingForm): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("q", form.query.trim());
+  if (form.index) params.set("index", form.index);
+  params.set("model", form.model.trim());
+  if (form.field.trim()) params.set("field", form.field.trim());
+  params.set("limit", form.limit.trim());
+  return params;
+}
+
+export function readRerankingForm(params: URLSearchParams): RerankingForm | null {
+  const query = params.get("q");
+  if (!query) return null;
+  return {
+    index: params.get("index") ?? FULL_TEXT,
+    query,
+    model: params.get("model") ?? "",
+    field: params.get("field") ?? "",
+    limit: params.get("limit") ?? "10",
+  };
+}
+
+export function rerankingExplorerPath(table: string, form?: RerankingForm): string {
+  const params = form ? rerankingParams(form) : new URLSearchParams();
+  return `${tablePagePath(table, "exploreReranking")}${withView(params, undefined, "")}`;
+}
+
+/** One document, with where the search put it and where the model put it. */
+export interface RerankingRow {
+  key: string;
+  position: number;
+  searchPosition: number;
+  /** How many places the model moved the document up. Negative is down. */
+  moved: number;
+  score: number;
+  share: number;
+  searchScore: number;
+  preview: string | null;
+}
+
+export interface RerankingResult {
+  rows: RerankingRow[];
+  model: string;
+  /** How long the search and the model took, in milliseconds. */
+  searchTook: number;
+  rerankTook: number;
+}
+
+/** The documents in the order the model's scores give, each with the place the search gave it. */
+export function rerankingRows(hits: SearchHit[], scores: number[]): RerankingRow[] {
+  const highest = Math.max(0, ...scores);
+  return hits
+    .map((hit, at) => ({ hit, searchPosition: at + 1, score: scores[at] ?? 0 }))
+    .sort((a, b) => b.score - a.score || a.searchPosition - b.searchPosition)
+    .map(({ hit, searchPosition, score }, at) => ({
+      key: hit._id ?? "",
+      position: at + 1,
+      searchPosition,
+      moved: searchPosition - (at + 1),
+      score,
+      share: scoreShare(score, highest),
+      searchScore: hit._score ?? 0,
+      preview: hitPreview(hit),
+    }));
+}
+
+/** How far the model moved a document, in words. */
+export function movedLabel(moved: number): string {
+  if (moved === 0) return "Same place";
+  const places = `${Math.abs(moved)} ${Math.abs(moved) === 1 ? "place" : "places"}`;
+  return moved > 0 ? `Up ${places}` : `Down ${places}`;
+}
+
+/** Searches, then has the model score each document against the query. */
+export async function runReranking(
+  api: ExplorerApi,
+  table: string,
+  request: RerankingRequest,
+  signal?: AbortSignal
+): Promise<RerankingResult> {
+  const searchStarted = performance.now();
+  const hits = searchHits(await asSearchStep(runSearch(api, table, request.search, signal)));
+  const searchTook = performance.now() - searchStarted;
+  if (hits.length === 0) return { rows: [], model: request.model, searchTook, rerankTook: 0 };
+  const rerankStarted = performance.now();
+  const answer = await apiRequest<RerankResponse>(
+    api.inference,
+    "POST",
+    "/rerank",
+    {
+      model: request.model,
+      query: request.query,
+      // The model reads at most this much of each document.
+      documents: hits.map((hit) => documentText(hit._source, request.field, " ").slice(0, 1000)),
+    },
+    signal
+  );
+  const scores = [...(answer?.data ?? [])]
+    .sort((a, b) => a.index - b.index)
+    .map((item) => item.score);
+  if (scores.length !== hits.length) {
+    throw new ApiRequestError("The model scored another number of documents.", 502);
+  }
+  return {
+    rows: rerankingRows(hits, scores),
+    model: answer.model || request.model,
+    searchTook,
+    rerankTook: performance.now() - rerankStarted,
+  };
+}
+
+export function rerankingSummary(result: RerankingResult): string {
+  const count = `${result.rows.length} ${result.rows.length === 1 ? "document" : "documents"}`;
+  return `${count} reranked by ${result.model}. The search took ${formatSearchTime(result.searchTook)} and the model ${formatSearchTime(result.rerankTook)}.`;
+}
+
+// Chunking explorer.
+
+/** The chunker that cuts by a number of tokens and runs no model. */
+export const FIXED_CHUNKER = "fixed";
+export const FIXED_CHUNKER_LABEL = "Fixed token size";
+
+export const SEPARATORS = [
+  { value: "\n\n", label: "Paragraph" },
+  { value: "\n", label: "Line" },
+  { value: ". ", label: "Sentence" },
+  { value: " ", label: "Word" },
+] as const;
+
+export interface ChunkingForm {
+  /** A vector index, or `FULL_TEXT` for a full-text search. */
+  index: string;
+  query: string;
+  /** The key of one document to chunk in place of the documents a query finds. */
+  key: string;
+  documents: string;
+  model: string;
+  target: string;
+  overlap: string;
+  /** The value of one of `SEPARATORS`. */
+  separator: string;
+  maxChunks: string;
+  threshold: string;
+}
+
+export const CHUNKING_LIMITS = {
+  documents: { min: 1, max: 5 },
+  target: { min: 0, max: 2000 },
+  fixedTarget: { min: 50, max: 2000 },
+  overlap: { min: 0, max: 500 },
+  maxChunks: { min: 1, max: 200 },
+};
+
+export const CHUNKING_VIEWS = [
+  { value: "table", label: "Table" },
+  { value: "text", label: "Text" },
+  { value: "configuration", label: "Configuration" },
+] as const;
+export type ChunkingView = (typeof CHUNKING_VIEWS)[number]["value"];
+
+export function defaultChunkingForm(): ChunkingForm {
+  return {
+    index: FULL_TEXT,
+    query: "",
+    key: "",
+    documents: "3",
+    model: FIXED_CHUNKER,
+    target: "500",
+    overlap: "50",
+    separator: "\n\n",
+    maxChunks: "50",
+    threshold: "0.5",
+  };
+}
+
+/** How a chunker is configured, as the API takes it. */
+export interface ChunkerSettings {
+  model: string;
+  text: { target_tokens: number; overlap_tokens: number; separator: string };
+  max_chunks: number;
+  threshold?: number;
+}
+
+export interface ChunkingRequest {
+  /** The search that finds the documents, or null when one document is named by key. */
+  search: SearchRequest | null;
+  key: string;
+  settings: ChunkerSettings;
+}
+
+export function chunkingRequest(form: ChunkingForm): {
+  request: ChunkingRequest | null;
+  needs: string | null;
+} {
+  const needs = (sentence: string) => ({ request: null, needs: sentence });
+  const query = form.query.trim();
+  const key = form.key.trim();
+  const model = form.model.trim();
+  const fixed = model === FIXED_CHUNKER;
+  if (!query && !key) return needs("Enter a query or a document key.");
+  const documents = wholeNumber(form.documents, CHUNKING_LIMITS.documents);
+  if (!key && documents === null) {
+    return needs(between("a number of documents", CHUNKING_LIMITS.documents));
+  }
+  if (!model) return needs("Choose a chunking model.");
+  const targetLimits = fixed ? CHUNKING_LIMITS.fixedTarget : CHUNKING_LIMITS.target;
+  const target = wholeNumber(form.target, targetLimits);
+  if (target === null) return needs(between("target tokens", targetLimits));
+  const overlap = fixed ? wholeNumber(form.overlap, CHUNKING_LIMITS.overlap) : 0;
+  if (overlap === null) return needs(between("overlap tokens", CHUNKING_LIMITS.overlap));
+  const maxChunks = wholeNumber(form.maxChunks, CHUNKING_LIMITS.maxChunks);
+  if (maxChunks === null) return needs(between("a number of chunks", CHUNKING_LIMITS.maxChunks));
+  const threshold = fixed ? undefined : fraction(form.threshold);
+  if (threshold === null) return needs("Enter a threshold from 0 to 1.");
+  return {
+    request: {
+      search: key ? null : documentsRequest(form.index, query, documents as number),
+      key,
+      settings: {
+        model,
+        text: { target_tokens: target, overlap_tokens: overlap, separator: form.separator },
+        max_chunks: maxChunks,
+        ...(threshold === undefined ? {} : { threshold }),
+      },
+    },
+    needs: null,
+  };
+}
+
+/** The chunker as an index takes it, to copy into the request that creates one. */
+export function chunkerConfigurationJson(settings: ChunkerSettings): string {
+  return JSON.stringify(
+    {
+      provider: "antfly",
+      strategy: settings.model === FIXED_CHUNKER ? "fixed" : "hugot",
+      text: settings.text,
+      max_chunks: settings.max_chunks,
+      ...(settings.threshold === undefined ? {} : { threshold: settings.threshold }),
+    },
+    null,
+    2
+  );
+}
+
+const SEPARATOR_NAMES: Record<string, string> = {
+  "\n\n": "paragraph",
+  "\n": "line",
+  ". ": "sentence",
+  " ": "word",
+};
+
+export function chunkingParams(form: ChunkingForm): URLSearchParams {
+  const params = new URLSearchParams();
+  const key = form.key.trim();
+  if (key) params.set("key", key);
+  else {
+    params.set("q", form.query.trim());
+    if (form.index) params.set("index", form.index);
+    params.set("documents", form.documents.trim());
+  }
+  params.set("model", form.model.trim());
+  params.set("target", form.target.trim());
+  if (form.model.trim() === FIXED_CHUNKER) {
+    params.set("overlap", form.overlap.trim());
+    params.set("separator", SEPARATOR_NAMES[form.separator] ?? "paragraph");
+  } else {
+    params.set("threshold", form.threshold.trim());
+  }
+  params.set("chunks", form.maxChunks.trim());
+  return params;
+}
+
+export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
+  const query = params.get("q") ?? "";
+  const key = params.get("key") ?? "";
+  if (!query && !key) return null;
+  const defaults = defaultChunkingForm();
+  const separator = Object.entries(SEPARATOR_NAMES).find(
+    ([, name]) => name === params.get("separator")
+  )?.[0];
+  return {
+    index: params.get("index") ?? FULL_TEXT,
+    query,
+    key,
+    documents: params.get("documents") ?? defaults.documents,
+    model: params.get("model") ?? defaults.model,
+    target: params.get("target") ?? defaults.target,
+    overlap: params.get("overlap") ?? defaults.overlap,
+    separator: separator ?? defaults.separator,
+    maxChunks: params.get("chunks") ?? defaults.maxChunks,
+    threshold: params.get("threshold") ?? defaults.threshold,
+  };
+}
+
+export function chunkingExplorerPath(
+  table: string,
+  form?: ChunkingForm,
+  view?: ChunkingView
+): string {
+  const params = form ? chunkingParams(form) : new URLSearchParams();
+  return `${tablePagePath(table, "exploreChunking")}${withView(params, view, "table")}`;
+}
+
+/** One chunk of a document's text. */
+export interface Chunk {
+  id: string;
+  text: string;
+  start: number;
+  end: number;
+  /** About how many tokens the chunk holds: a quarter of its characters. */
+  tokens: number;
+}
+
+/** One document with the chunks its text was cut into. */
+export interface ChunkedDocument {
+  key: string;
+  text: string;
+  chunks: Chunk[];
+}
+
+export interface ChunkingResult {
+  documents: ChunkedDocument[];
+  model: string;
+  took: number;
+}
+
+/** About how many tokens a text holds. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/** The text chunks of an answer. A chunk of media has no text and is left out. */
+export function textChunks(answer: ChunkResponse | undefined): Chunk[] {
+  const chunks: Chunk[] = [];
+  for (const chunk of answer?.data ?? []) {
+    const held = chunk as {
+      id?: unknown;
+      text?: unknown;
+      start_char?: unknown;
+      end_char?: unknown;
+    };
+    if (typeof held.text !== "string") continue;
+    chunks.push({
+      id: String(held.id ?? chunks.length),
+      text: held.text,
+      start: typeof held.start_char === "number" ? held.start_char : 0,
+      end: typeof held.end_char === "number" ? held.end_char : held.text.length,
+      tokens: estimateTokens(held.text),
+    });
+  }
+  return chunks;
+}
+
+/**
+ * A document's text as the Text view draws it: its chunks in order, with the
+ * text between two chunks as a part of no chunk.
+ */
+export function chunkSpans(
+  document: ChunkedDocument
+): Array<{ text: string; chunk: number | null }> {
+  const spans: Array<{ text: string; chunk: number | null }> = [];
+  let at = 0;
+  document.chunks.forEach((chunk, index) => {
+    if (chunk.start > at) spans.push({ text: document.text.slice(at, chunk.start), chunk: null });
+    const start = Math.max(chunk.start, at);
+    if (chunk.end > start) {
+      spans.push({ text: document.text.slice(start, chunk.end), chunk: index });
+      at = chunk.end;
+    }
+  });
+  if (at < document.text.length) spans.push({ text: document.text.slice(at), chunk: null });
+  return spans;
+}
+
+/** Finds the documents, then cuts the text of each into chunks. */
+export async function runChunking(
+  api: ExplorerApi,
+  table: string,
+  request: ChunkingRequest,
+  signal?: AbortSignal
+): Promise<ChunkingResult> {
+  const started = performance.now();
+  let found: Array<{ key: string; source: Record<string, unknown> | undefined }>;
+  if (request.search) {
+    const hits = searchHits(await asSearchStep(runSearch(api, table, request.search, signal)));
+    found = hits.map((hit) => ({ key: hit._id ?? "", source: hit._source }));
+  } else {
+    // A key the table does not hold is a document that was not found.
+    const document = await asSearchStep(
+      api.client.tables.lookup(table, request.key).catch((error: unknown) => {
+        if (statusOfError(error) === 404) return null;
+        throw error;
+      })
+    );
+    signal?.throwIfAborted();
+    found = document ? [{ key: request.key, source: document as Record<string, unknown> }] : [];
+  }
+  const documents: ChunkedDocument[] = [];
+  let model = request.settings.model;
+  for (const { key, source } of found) {
+    const text = documentText(source);
+    const answer = await apiRequest<ChunkResponse>(
+      api.inference,
+      "POST",
+      "/chunk",
+      { input: text, config: request.settings },
+      signal
+    );
+    model = answer?.model || model;
+    documents.push({ key, text, chunks: textChunks(answer) });
+  }
+  return { documents, model, took: performance.now() - started };
+}
+
+export function chunkingSummary(result: ChunkingResult): string {
+  const chunks = result.documents.reduce((sum, document) => sum + document.chunks.length, 0);
+  const documents = result.documents.length;
+  return `${chunks} ${chunks === 1 ? "chunk" : "chunks"} of ${documents} ${documents === 1 ? "document" : "documents"} by ${result.model === FIXED_CHUNKER ? "the fixed token size chunker" : result.model}, in ${formatSearchTime(result.took)}.`;
+}
+
+// Requests.
+
+/** The key the result of one explorer request is kept under in the query cache. */
+export function explorerQueryKey(
+  apiUrl: string,
+  table: string,
+  explorer: "embeddings" | "reranking" | "chunking",
+  request: string
+) {
+  return [...tableQueryKey(apiUrl, table), "explore", explorer, request] as const;
+}
+
+// Sentences.
+
+export const EMBEDDING_DESCRIPTION =
+  "Search this table by meaning with one vector index, and read how its documents rank.";
+export const EMBEDDING_BEFORE = "Run the search to see the documents nearest the query.";
+export const EMBEDDING_EMPTY = "No documents are near this query.";
+export const NO_VECTOR_INDEX =
+  "This table has no vector index. A vector index embeds documents so they can be searched by meaning.";
+
+export const RERANKING_DESCRIPTION =
+  "Search this table, then have a reranking model order the documents, and compare the two orders.";
+export const RERANKING_BEFORE =
+  "Rerank the results to see where the model puts each document the search found.";
+export const RERANKING_EMPTY = "The search found no documents to rerank.";
+export const NO_RERANKING_MODEL =
+  "The inference connection in use lists no reranking model. Enter the name of a model it can run.";
+
+export const CHUNKING_DESCRIPTION =
+  "Cut documents of this table into chunks, and read the chunker configuration to use in an index.";
+export const CHUNKING_BEFORE = "Chunk the documents to see where each one is cut.";
+export const CHUNKING_EMPTY = "No documents were found to chunk.";
+
+export type ExplorerAction = "search" | "rerank" | "chunk" | "load";
+
+/** True when the server answered that models cannot be run through its public address. */
+function inferenceIsOff(error: unknown): boolean {
+  if (statusOfError(error) !== 403) return false;
+  const body = (error as { body?: { error?: { code?: unknown } | string } }).body;
+  const code = typeof body?.error === "object" ? body.error?.code : undefined;
+  return code === "PublicInferenceDisabled";
+}
+
+/** What to say when a request of an explorer fails. The sentence never holds text from the server. */
+export function explorerErrorMessage(action: ExplorerAction, error: unknown): string {
+  if (inferenceIsOff(error)) {
+    return "This server does not run models for the console: public inference is turned off in its configuration.";
+  }
+  const shared = sharedRequestError(error);
+  if (shared) return shared;
+  const status = statusOfError(error);
+  if (action === "load") return "The table's indexes could not be loaded. Retry in a moment.";
+  if (
+    action === "search" ||
+    (error as { explorerStep?: string } | null)?.explorerStep === "search"
+  ) {
+    return searchErrorMessage("search", error);
+  }
+  const noun = action === "rerank" ? "reranking" : "chunking";
+  if (status === 400 || status === 422) {
+    return `The server did not accept this request. Check the query and the ${noun} model.`;
+  }
+  if (status === 404) {
+    return `This table, an index or the ${noun} model the request names was not found.`;
+  }
+  if (status === 502) return "The model did not answer for every document. Retry in a moment.";
+  if (status === 503) return "The server is busy. Try again in a moment.";
+  return action === "rerank"
+    ? "The results could not be reranked. Retry in a moment."
+    : "The documents could not be chunked. Retry in a moment.";
+}

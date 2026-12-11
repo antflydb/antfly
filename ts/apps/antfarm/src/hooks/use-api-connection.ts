@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
-import type { ApiConnection } from "@/lib/api-request";
+import { type ApiConnection, apiRoot } from "@/lib/api-request";
 
 /**
  * Where a data module sends its requests and who they are from: the data API
@@ -21,4 +21,21 @@ export function useApiConnection(): ApiConnection {
     }),
     [apiUrl, username, password]
   );
+}
+
+/**
+ * Where a model is run: the inference address in use, as a connection a data
+ * module gives to `apiRequest`. A path follows it: `/rerank`. The signed-in
+ * person's credentials go with a request to the server the data API is on,
+ * and never to another server.
+ */
+export function useInferenceConnection(): ApiConnection {
+  const { apiUrl, inferenceUrl } = useApiConfig();
+  const { authorization } = useApiConnection();
+  const address = inferenceUrl("").replace(/\/+$/, "");
+  return useMemo(() => {
+    const root = apiRoot(apiUrl);
+    const sameServer = root === "" ? address.startsWith("/") : address.startsWith(`${root}/`);
+    return { apiUrl: address, authorization: sameServer ? authorization : undefined };
+  }, [apiUrl, address, authorization]);
 }

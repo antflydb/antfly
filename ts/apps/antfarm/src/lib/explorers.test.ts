@@ -1,0 +1,231 @@
+import { describe, expect, it } from "vitest";
+import { ApiRequestError } from "./api-request";
+import {
+  chunkerConfigurationJson,
+  chunkingParams,
+  chunkingRequest,
+  chunkSpans,
+  defaultChunkingForm,
+  defaultEmbeddingForm,
+  defaultRerankingForm,
+  documentText,
+  embeddingExplorerPath,
+  embeddingJson,
+  embeddingParams,
+  embeddingRequest,
+  embeddingRows,
+  explorerErrorMessage,
+  FIXED_CHUNKER,
+  movedLabel,
+  readChunkingForm,
+  readEmbeddingForm,
+  readRerankingForm,
+  readView,
+  rerankingParams,
+  rerankingRequest,
+  rerankingRows,
+  textChunks,
+} from "./explorers";
+
+describe("the embedding explorer's request", () => {
+  it("says what is missing before it can run", () => {
+    expect(embeddingRequest(defaultEmbeddingForm("")).needs).toBe("Choose a vector index.");
+    expect(embeddingRequest(defaultEmbeddingForm("by_meaning")).needs).toBe("Enter a query.");
+    expect(embeddingRequest({ index: "by_meaning", query: "ants", limit: "500" }).needs).toContain(
+      "from 1 to 100"
+    );
+  });
+
+  it("is a semantic search of one index, and goes to the address and back", () => {
+    const form = { index: "by_meaning", query: " ants ", limit: "5" };
+    expect(embeddingRequest(form).request).toEqual({
+      semantic_search: "ants",
+      indexes: ["by_meaning"],
+      limit: 5,
+    });
+    const params = embeddingParams(form);
+    expect(params.toString()).toBe("q=ants&index=by_meaning&limit=5");
+    expect(readEmbeddingForm(params)).toEqual({ index: "by_meaning", query: "ants", limit: "5" });
+    expect(readEmbeddingForm(new URLSearchParams("index=by_meaning"))).toBeNull();
+    expect(embeddingExplorerPath("docs", form, "json")).toBe(
+      "/tables/docs/explore/embeddings?q=ants&index=by_meaning&limit=5&view=json"
+    );
+  });
+
+  it("ranks its rows and shows each score as a share of the highest", () => {
+    const rows = embeddingRows([
+      { _id: "a", _score: 0.8, _source: { title: "First" }, _index_scores: { by_meaning: 0.8 } },
+      { _id: "b", _score: 0.4, _source: {} },
+    ] as never);
+    expect(rows.map((row) => [row.rank, row.key, row.share])).toEqual([
+      [1, "a", 1],
+      [2, "b", 0.5],
+    ]);
+    expect(rows[0]?.preview).toBe("First");
+    expect(JSON.parse(embeddingJson(rows))[0]).toEqual({
+      rank: 1,
+      key: "a",
+      score: 0.8,
+      index_scores: { by_meaning: 0.8 },
+    });
+  });
+});
+
+describe("the reranking explorer's request", () => {
+  it("needs a query and a model, and searches by words when no index is chosen", () => {
+    expect(rerankingRequest(defaultRerankingForm("", "")).needs).toBe("Enter a query.");
+    expect(rerankingRequest({ ...defaultRerankingForm("", ""), query: "q" }).needs).toBe(
+      "Choose a reranking model."
+    );
+    const request = rerankingRequest({
+      index: "",
+      query: "q",
+      model: "reranker",
+      field: " body ",
+      limit: "3",
+    }).request;
+    expect(request).toEqual({
+      search: { full_text_search: { query: "q" }, limit: 3 },
+      query: "q",
+      model: "reranker",
+      field: "body",
+    });
+  });
+
+  it("goes to the address and back", () => {
+    const form = { index: "by_meaning", query: "q", model: "a/b", field: "body", limit: "3" };
+    const params = rerankingParams(form);
+    expect(params.toString()).toBe("q=q&index=by_meaning&model=a%2Fb&field=body&limit=3");
+    expect(readRerankingForm(params)).toEqual(form);
+  });
+
+  it("orders documents by the model's score and says how far each moved", () => {
+    const hits = [
+      { _id: "a", _score: 3, _source: {} },
+      { _id: "b", _score: 2, _source: {} },
+      { _id: "c", _score: 1, _source: {} },
+    ] as never;
+    const rows = rerankingRows(hits, [0.1, 0.9, 0.5]);
+    expect(rows.map((row) => [row.key, row.position, row.searchPosition, row.moved])).toEqual([
+      ["b", 1, 2, 1],
+      ["c", 2, 3, 1],
+      ["a", 3, 1, -2],
+    ]);
+    expect(movedLabel(1)).toBe("Up 1 place");
+    expect(movedLabel(-2)).toBe("Down 2 places");
+    expect(movedLabel(0)).toBe("Same place");
+  });
+});
+
+describe("the chunking explorer's request", () => {
+  it("needs a query or a document key", () => {
+    expect(chunkingRequest(defaultChunkingForm()).needs).toBe("Enter a query or a document key.");
+  });
+
+  it("finds documents by a query, or names one by its key", () => {
+    const byQuery = chunkingRequest({ ...defaultChunkingForm(), query: "ants" }).request;
+    expect(byQuery?.search).toEqual({ full_text_search: { query: "ants" }, limit: 3 });
+    expect(byQuery?.settings).toEqual({
+      model: FIXED_CHUNKER,
+      text: { target_tokens: 500, overlap_tokens: 50, separator: "\n\n" },
+      max_chunks: 50,
+    });
+    const byKey = chunkingRequest({ ...defaultChunkingForm(), key: "doc-1" }).request;
+    expect(byKey?.search).toBeNull();
+    expect(byKey?.key).toBe("doc-1");
+  });
+
+  it("sends a threshold for a model, and holds a number out of range", () => {
+    const model = { ...defaultChunkingForm(), query: "q", model: "semantic", target: "0" };
+    expect(chunkingRequest(model).request?.settings.threshold).toBe(0.5);
+    expect(chunkingRequest({ ...model, threshold: "2" }).needs).toBe(
+      "Enter a threshold from 0 to 1."
+    );
+    expect(chunkingRequest({ ...defaultChunkingForm(), query: "q", target: "10" }).needs).toContain(
+      "from 50 to 2000"
+    );
+  });
+
+  it("goes to the address and back", () => {
+    const form = { ...defaultChunkingForm(), query: "ants", separator: ". ", documents: "2" };
+    const params = chunkingParams(form);
+    expect(params.get("separator")).toBe("sentence");
+    expect(readChunkingForm(params)).toEqual(form);
+    expect(readChunkingForm(new URLSearchParams("model=fixed"))).toBeNull();
+  });
+
+  it("writes the chunker as an index takes it", () => {
+    const fixed = chunkingRequest({ ...defaultChunkingForm(), query: "q" }).request;
+    expect(JSON.parse(chunkerConfigurationJson(fixed?.settings as never))).toMatchObject({
+      provider: "antfly",
+      strategy: "fixed",
+      max_chunks: 50,
+    });
+  });
+
+  it("reads the text chunks of an answer and the spans between them", () => {
+    const chunks = textChunks({
+      data: [
+        { id: 0, text: "One.", start_char: 0, end_char: 4 },
+        { id: 1, mime_type: "audio/wav" },
+        { id: 2, text: "Two.", start_char: 6, end_char: 10 },
+      ],
+    } as never);
+    expect(chunks.map((chunk) => chunk.id)).toEqual(["0", "2"]);
+    expect(chunkSpans({ key: "k", text: "One.  Two. End", chunks })).toEqual([
+      { text: "One.", chunk: 0 },
+      { text: "  ", chunk: null },
+      { text: "Two.", chunk: 1 },
+      { text: " End", chunk: null },
+    ]);
+  });
+});
+
+describe("the text of a document", () => {
+  it("is the named field, or its text fields, or the document as JSON", () => {
+    expect(documentText({ title: "T", body: "B", n: 1 })).toBe("B\n\nT");
+    expect(documentText({ title: "T", body: "B" }, "title")).toBe("T");
+    expect(documentText({ n: 1 }, "n")).toBe("1");
+    expect(documentText({ n: 1 }, "missing")).toBe("");
+    expect(documentText({ n: 1 })).toBe('{\n  "n": 1\n}');
+  });
+});
+
+describe("the view of a result", () => {
+  it("is the first view unless the address names another", () => {
+    const views = [{ value: "table" }, { value: "json" }] as const;
+    expect(readView(new URLSearchParams(""), views)).toBe("table");
+    expect(readView(new URLSearchParams("view=json"), views)).toBe("json");
+    expect(readView(new URLSearchParams("view=other"), views)).toBe("table");
+  });
+});
+
+describe("what an explorer says when a request fails", () => {
+  it("says so when the server does not run models for the console", () => {
+    const off = new ApiRequestError("HTTP 403", 403, {
+      error: { code: "PublicInferenceDisabled", message: "set public_inference.enabled" },
+    });
+    expect(explorerErrorMessage("rerank", off)).toContain("public inference is turned off");
+    expect(explorerErrorMessage("rerank", off)).not.toContain("public_inference.enabled");
+  });
+
+  it("uses the search's own sentence for a failure of the search step", () => {
+    const refused = Object.assign(new ApiRequestError("HTTP 400", 400), {
+      explorerStep: "search",
+    });
+    expect(explorerErrorMessage("chunk", refused)).toContain("did not accept this search");
+    expect(explorerErrorMessage("chunk", new ApiRequestError("HTTP 400", 400))).toContain(
+      "chunking model"
+    );
+  });
+
+  it("never shows the server's text", () => {
+    const error = new ApiRequestError("HTTP 500", 500, { error: "panic: nil model" });
+    expect(explorerErrorMessage("rerank", error)).toBe(
+      "The results could not be reranked. Retry in a moment."
+    );
+    expect(explorerErrorMessage("search", new ApiRequestError("x", 401))).toContain(
+      "Sign in again"
+    );
+  });
+});
