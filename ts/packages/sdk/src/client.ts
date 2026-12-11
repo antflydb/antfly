@@ -755,10 +755,29 @@ export class AntflyClient {
   private client: Client<paths>;
   private memoryTransport?: Client<MemoryPaths>;
   private config: AntflyConfig;
-  private readonly admission: RequestAdmission;
+  private readonly admission: Pick<RequestAdmission, "prepare" | "fetch" | "wrapClient" | "close">;
 
   constructor(config: AntflyConfig) {
-    this.admission = RequestAdmission.forClient(config.requestAdmission);
+    const owner = RequestAdmission.forClient(config.requestAdmission);
+    const transport = config.fetch;
+    // A custom fetch replaces the transport of every request, streamed or not.
+    // The admission owner may be shared, so the transport stays with this client.
+    this.admission = transport
+      ? {
+          prepare: (signal, build) => owner.prepare(signal, build, transport),
+          fetch: (input, init) => {
+            const signal =
+              init?.signal !== undefined
+                ? init.signal
+                : input instanceof Request
+                  ? input.signal
+                  : undefined;
+            return owner.prepare(signal ?? undefined, (send) => send(input, init), transport);
+          },
+          wrapClient: (client, decorate) => owner.wrapClient(client, decorate, transport),
+          close: () => owner.close(),
+        }
+      : owner;
     this.config = {
       ...config,
       baseUrl: normalizeBaseUrl(config.baseUrl),

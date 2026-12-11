@@ -22,6 +22,12 @@
   `{ signal }`, and `queryBuilderAgent` takes one as its second argument. Aborting
   the signal aborts the network request.
 
+### Custom fetch
+
+- `AntflyClient` takes an optional `fetch` in its configuration. The function sends
+  every request of that client, streamed requests included, in place of the global
+  `fetch`, so a caller can set a credentials mode or route requests in tests.
+
 ## 0.2.1
 
 ### LangChain integration foundations

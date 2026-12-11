@@ -185,7 +185,8 @@ export class RequestAdmission {
   /** openapi-fetch encodes its request before calling fetch. Enter at the operation. */
   wrapClient<T extends object>(
     client: T,
-    decorate: (send: typeof fetch) => (request: Request) => Promise<Response> = (send) => send
+    decorate: (send: typeof fetch) => (request: Request) => Promise<Response> = (send) => send,
+    transport?: typeof fetch
   ): T {
     if (!this.enabled) return client;
     return new Proxy(client, {
@@ -220,7 +221,9 @@ export class RequestAdmission {
               args[index] = { ...options, fetch: decorate(send) };
               return Reflect.apply(method, target, args);
             },
-            customFetch ? (input, init) => customFetch(new Request(input, init)) : globalThis.fetch
+            customFetch
+              ? (input, init) => customFetch(new Request(input, init))
+              : (transport ?? globalThis.fetch)
           );
         };
       },

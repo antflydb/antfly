@@ -472,6 +472,19 @@ to set `X-Antfly-Database`, `X-Antfly-Namespace`, and `X-Antfly-Memory-Branch`.
 
 ### Integer precision
 
+### Custom fetch
+
+Pass `fetch` to `AntflyClient` to send every request of that client, streamed
+requests included, with your own function in place of the global `fetch`. It
+receives what `fetch` receives, so it can set a credentials mode or add tracing.
+
+```typescript
+const db = new AntflyClient({
+  baseUrl,
+  fetch: (input, init) => fetch(input, { ...init, credentials: "omit" }),
+});
+```
+
 ### Local request admission
 
 Pass `requestAdmission` to either client to enable local admission. An empty policy permits 100 active requests, 100
