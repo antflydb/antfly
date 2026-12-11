@@ -1154,11 +1154,13 @@ export function WorkbenchPage({
     if (canRun) onRun();
   };
 
-  // In a conversation Enter sends and Shift+Enter starts a new line.
+  // In a conversation Enter sends and Shift+Enter starts a new line. A text
+  // area under Options, such as a system prompt, keeps Enter for new lines.
   const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
     if (layout !== "conversation" || event.key !== "Enter") return;
     if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.nativeEvent.isComposing || !(event.target instanceof HTMLTextAreaElement)) return;
+    if (event.target.closest('[data-slot="workbench-options"]')) return;
     event.preventDefault();
     if (canRun) onRun();
   };

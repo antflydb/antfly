@@ -1405,6 +1405,30 @@ describe("WorkbenchPage layouts", () => {
       expect(onRun).toHaveBeenCalledTimes(1);
     });
 
+    it("leaves Enter to a text area under Options", async () => {
+      const onRun = vi.fn();
+      render(
+        <WorkbenchPage
+          title="Ask"
+          layout="conversation"
+          run={{ label: "Ask question" }}
+          onRun={onRun}
+          onCancel={vi.fn()}
+        >
+          <WorkbenchRequest options={<textarea aria-label="System prompt" />}>
+            <textarea aria-label="Question" />
+          </WorkbenchRequest>
+          <WorkbenchResult before={before} conversation={{ onClear: vi.fn() }} />
+        </WorkbenchPage>
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Options" }));
+      const prompt = screen.getByRole("textbox", { name: "System prompt" });
+      expect(fireEvent.keyDown(prompt, { key: "Enter" })).toBe(true);
+      expect(onRun).not.toHaveBeenCalled();
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Question" }), { key: "Enter" });
+      expect(onRun).toHaveBeenCalledTimes(1);
+    });
+
     it("does not send on Enter in another layout", () => {
       const onRun = vi.fn();
       render(
