@@ -248,7 +248,7 @@ A `/data/playground/*` address with no `table` in it redirects to Tables. An unk
 
 | Route | Removed with it |
 |---|---|
-| `/inference/playground/rewrite` | The rewriter entry in the map from model type to tool, so a rewriter model has no "Try model" action |
+| `/inference/playground/rewrite` | The rewriter entry in the map from model type to tool, so a rewriter model has no "Open in" action |
 | `/retrieval`, `/retrieval/search`, `/retrieval/ask`, `/retrieval/evaluate`, `/retrieval/graph` | The palette entries "Search", "Ask Questions", "Evaluate Retrieval" and "Graph Retrieval" |
 | `/ingest`, `/ingest/upload`, `/ingest/manual`, `/ingest/artifacts`, `/ingest/reprocess` | The palette entries "Upload Data", "Manual Entry", "Artifacts" and "Reprocess" |
 
@@ -944,9 +944,10 @@ the server does not run models for the console, a run says so in its error.
 The address names a model by its type, its connection and its name.
 
 - **Header:** name; status; identity line: source, copyable. Primary action: "Load
-  model", for a model of this server's inference server that has no instance. Menu: "Try
-  model" (opens the tool for its type with the model and its connection chosen, or the
-  gateway), "View on Hugging Face". Where "Load model" is absent the header says why in
+  model", for a model of this server's inference server that has no instance. Menu: "Open in
+  {tool}" for each page that runs the model, with the model and its connection chosen
+  (the tool for its type; Knowledge graph too for an extractor that finds relations; the
+  Inference gateway for a model of the gateway), "View on Hugging Face". Where "Load model" is absent the header says why in
   one sentence: a provider loads its own models, the built-in chunking mode loads none,
   and a server without instance controls loads a model when a request first uses it.
 - **Facts:** Type, Connection (a link to the connection), Capabilities, Inputs, Hardware

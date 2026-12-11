@@ -83,7 +83,6 @@ import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
 import { PrivacyPage } from "./pages/privacy/PrivacyPage";
 import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
-import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
 import { RuntimeProfilePage } from "./pages/runtime-profile/RuntimeProfilePage";
 import { RuntimeProfileSettingsPage } from "./pages/runtime-profile/RuntimeProfileSettingsPage";
 import { SignInPage } from "./pages/SignInPage";
@@ -100,6 +99,7 @@ import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
+import { RerankToolPage } from "./pages/tools/RerankToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
 import { UserPage } from "./pages/users/UserPage";
@@ -331,7 +331,7 @@ function AppContent() {
                       <Route path={GATEWAY_PATH} element={<InferenceGatewayPage />} />
                       <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
                       <Route path={TOOLS.extract} element={<ExtractionPlaygroundPage />} />
-                      <Route path={TOOLS.rerank} element={<RerankingPlaygroundPage />} />
+                      <Route path={TOOLS.rerank} element={<RerankToolPage />} />
                       <Route
                         path={TOOLS.knowledgeGraph}
                         element={<KnowledgeGraphPlaygroundPage />}

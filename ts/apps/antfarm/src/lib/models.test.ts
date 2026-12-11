@@ -16,8 +16,8 @@ import {
   modelStatus,
   modelsOfConnections,
   modelsPath,
+  modelToolLinks,
   modelVariants,
-  tryModelPath,
   unloadUnavailable,
 } from "./models";
 
@@ -113,19 +113,34 @@ describe("addresses", () => {
     );
   });
 
-  it("tries a model in the tool for its type, with the model and the connection", () => {
-    expect(tryModelPath(find("acme/embed"))).toBe(
-      "/tools/embed?model=acme%2Fembed&connection=local-inference"
-    );
+  it("opens a model in the tool for its type, with the model and the connection", () => {
+    expect(modelToolLinks(find("acme/embed"))).toEqual([
+      {
+        label: "Open in Embed",
+        href: "/tools/embed?model=acme%2Fembed&connection=local-inference",
+      },
+    ]);
   });
 
-  it("tries a model of the gateway in the gateway", () => {
-    expect(tryModelPath(find("team/chat"))).toBe("/gateway?model=team%2Fchat");
+  it("opens an extractor that finds relations in Knowledge graph too", () => {
+    const extractor = { ...find("acme/embed"), type: "extractor" as const, source: "acme/gliner" };
+    expect(
+      modelToolLinks({ ...extractor, capabilities: ["relations"] }).map((link) => link.label)
+    ).toEqual(["Open in Extract", "Open in Knowledge graph"]);
+    expect(
+      modelToolLinks({ ...extractor, capabilities: ["entities"] }).map((link) => link.label)
+    ).toEqual(["Open in Extract"]);
   });
 
-  it("has no page to try a generator or a provider's model", () => {
-    expect(tryModelPath(find("plain"))).toBeNull();
-    expect(tryModelPath(find("gpt"))).toBeNull();
+  it("opens a model of the gateway in the gateway", () => {
+    expect(modelToolLinks(find("team/chat"))).toEqual([
+      { label: "Open in Inference gateway", href: "/gateway?model=team%2Fchat" },
+    ]);
+  });
+
+  it("has no page to open a generator or a provider's model in", () => {
+    expect(modelToolLinks(find("plain"))).toEqual([]);
+    expect(modelToolLinks(find("gpt"))).toEqual([]);
   });
 });
 

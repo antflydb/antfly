@@ -12,7 +12,6 @@ export default {
     "src/pages/InferenceGatewayPage.tsx",
     "src/pages/KnowledgeGraphPlaygroundPage.tsx",
     "src/pages/ReaderPlaygroundPage.tsx",
-    "src/pages/RerankingPlaygroundPage.tsx",
     "src/pages/TranscribePlaygroundPage.tsx",
     "src/components/playground/BackendInfoBar.tsx",
     "src/components/playground/NoModelsGuide.tsx",

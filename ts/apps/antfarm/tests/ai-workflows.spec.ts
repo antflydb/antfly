@@ -26,7 +26,7 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 const routes = [
   ["/tools/chunk", "Chunking Playground"],
   ["/tools/extract", "Extraction Playground"],
-  ["/tools/rerank", "Reranking Playground"],
+  ["/tools/rerank", "Rerank"],
   ["/tools/knowledge-graph", "Knowledge Graph Playground"],
   ["/tools/embed", "Embedding Playground"],
   ["/tools/read", "Reader Playground"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))

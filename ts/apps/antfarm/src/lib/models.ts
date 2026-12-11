@@ -177,18 +177,42 @@ export function modelsPath(filters: { q?: string; type?: string; connection?: st
   return search ? `${MODELS_PATH}?${search}` : MODELS_PATH;
 }
 
+/** The model tools by their address, with the name the console gives each. */
+const TOOL_NAMES: Record<string, string> = {
+  [TOOLS.chunk]: "Chunk text",
+  [TOOLS.embed]: "Embed",
+  [TOOLS.extract]: "Extract",
+  [TOOLS.knowledgeGraph]: "Knowledge graph",
+  [TOOLS.read]: "Read image",
+  [TOOLS.rerank]: "Rerank",
+  [TOOLS.transcribe]: "Transcribe",
+};
+
 /**
- * Where "Try model" leads: the tool for the model's type with the model and
- * its connection chosen, or the gateway for a model the gateway names. Null
- * for a model no page can try.
+ * The pages a model can be run on, each opened with the model and its
+ * connection chosen: the tool for its type, Knowledge graph too for an
+ * extractor that finds relations, or the gateway for a model of the gateway.
  */
-export function tryModelPath(model: Model): string | null {
+export function modelToolLinks(model: Model): Array<{ label: string; href: string }> {
   if (model.connectionId === GATEWAY_CONNECTION) {
-    return `${GATEWAY_PATH}?model=${encodeURIComponent(model.source)}`;
+    return [
+      {
+        label: "Open in Inference gateway",
+        href: `${GATEWAY_PATH}?model=${encodeURIComponent(model.source)}`,
+      },
+    ];
   }
   const tool = TYPE_INFO.get(model.type)?.tool;
-  if (!tool || !model.inRegistry || model.provider !== "antfly") return null;
-  return `${tool}?model=${encodeURIComponent(model.source)}&connection=${encodeURIComponent(model.connectionId)}`;
+  if (!tool || !model.inRegistry || model.provider !== "antfly") return [];
+  const tools: string[] = [tool];
+  if (
+    model.type === "extractor" &&
+    (!model.capabilities || model.capabilities.includes("relations"))
+  ) {
+    tools.push(TOOLS.knowledgeGraph);
+  }
+  const query = `model=${encodeURIComponent(model.source)}&connection=${encodeURIComponent(model.connectionId)}`;
+  return tools.map((path) => ({ label: `Open in ${TOOL_NAMES[path]}`, href: `${path}?${query}` }));
 }
 
 // What the connections list.

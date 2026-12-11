@@ -42,9 +42,9 @@ import {
   type ModelVariant,
   modelErrorMessage,
   modelStatus,
+  modelToolLinks,
   modelTypeName,
   modelVariants,
-  tryModelPath,
   unloadUnavailable,
 } from "@/lib/models";
 import { connectionPath } from "@/lib/routes";
@@ -96,7 +96,6 @@ function ModelDetail({ model }: { model: Model }) {
   const absent = loadAbsentReason(model, loaded.supported);
   const loading = instances.some((instance) => instance.state === "loading");
   const command = downloadCommand(model);
-  const tryPath = tryModelPath(model);
   const variants = modelVariants(model);
   const hardware = hardwareTargets(model.backends);
 
@@ -120,8 +119,7 @@ function ModelDetail({ model }: { model: Model }) {
     }
   };
 
-  const menu: MenuAction[] = [];
-  if (tryPath) menu.push({ label: "Try model", href: tryPath });
+  const menu: MenuAction[] = [...modelToolLinks(model)];
   if (model.sourceUrl) {
     menu.push({
       label: "View on Hugging Face",
