@@ -4856,15 +4856,15 @@ pub const DBStats = struct {
 
         pub fn fromStats(stats: *const DBStats) AliasObservation {
             var observation: AliasObservation = undefined;
-            inline for (@typeInfo(AliasObservation).@"struct".fields) |f|
-                @field(observation, f.name) = @field(stats.*, f.name);
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(observation, name) = @field(stats.*, name);
             return observation;
         }
 
         pub fn asStats(self: *const AliasObservation) DBStats {
             var stats: DBStats = .{};
-            inline for (@typeInfo(AliasObservation).@"struct".fields) |f|
-                @field(stats, f.name) = @field(self.*, f.name);
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(stats, name) = @field(self.*, name);
             return stats;
         }
     };
