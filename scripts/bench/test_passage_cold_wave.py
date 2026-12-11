@@ -28,15 +28,15 @@ class ColdWaveTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "single.jsonl"
             digest = "9" * 64
-            row = dict(
-                ordinal=0,
-                warm=False,
-                status=200,
-                rank_and_scope_match=True,
-                ordered_digest=digest,
-                seconds=0.25,
-                completed_from_wave_start_s=0.26,
-            )
+            row = {
+                "ordinal": 0,
+                "warm": False,
+                "status": 200,
+                "rank_and_scope_match": True,
+                "ordered_digest": digest,
+                "seconds": 0.25,
+                "completed_from_wave_start_s": 0.26,
+            }
             path.write_text(json.dumps(row))
             self.assertEqual(wave(path, {"0": digest}, width=1)[2]["correct"], 1)
             full_oracle = {str(i): digest for i in range(8)}
@@ -52,14 +52,14 @@ class ColdWaveTest(unittest.TestCase):
             def write(name, t, correct=True, wave_lag=0, shift=0):
                 path = Path(tmp) / name
                 rows = [
-                    dict(
-                        ordinal=i + shift,
-                        warm=False,
-                        status=200,
-                        rank_and_scope_match=correct,
-                        seconds=t,
-                        completed_from_wave_start_s=t + wave_lag,
-                    )
+                    {
+                        "ordinal": i + shift,
+                        "warm": False,
+                        "status": 200,
+                        "rank_and_scope_match": correct,
+                        "seconds": t,
+                        "completed_from_wave_start_s": t + wave_lag,
+                    }
                     for i in range(8)
                 ]
                 path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -86,14 +86,14 @@ class ColdWaveTest(unittest.TestCase):
             oracle = {"0": digest}
 
             def receipt(path, seconds, warm_digest):
-                row = dict(
-                    ordinal=0,
-                    seconds=seconds,
-                    completed_from_wave_start_s=seconds,
-                    status=200,
-                    rank_and_scope_match=True,
-                    ordered_digest=digest,
-                )
+                row = {
+                    "ordinal": 0,
+                    "seconds": seconds,
+                    "completed_from_wave_start_s": seconds,
+                    "status": 200,
+                    "rank_and_scope_match": True,
+                    "ordered_digest": digest,
+                }
                 path.write_text(
                     json.dumps(dict(row, warm=False))
                     + "\n"
@@ -123,15 +123,15 @@ class ColdWaveTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / "wave.jsonl"
             rows = [
-                dict(
-                    ordinal=i,
-                    warm=False,
-                    status=200,
-                    seconds=0.01,
-                    completed_from_wave_start_s=0.02,
-                    rank_and_scope_match=True,
-                    scope_match=True,
-                )
+                {
+                    "ordinal": i,
+                    "warm": False,
+                    "status": 200,
+                    "seconds": 0.01,
+                    "completed_from_wave_start_s": 0.02,
+                    "rank_and_scope_match": True,
+                    "scope_match": True,
+                }
                 for i in range(8)
             ]
             oracle = {str(i): "a" * 64 for i in range(8)}
