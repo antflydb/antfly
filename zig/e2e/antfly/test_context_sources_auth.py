@@ -844,9 +844,6 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert len(report["versions"]) >= 2
     assert "row_digest" not in json.dumps(report)
 
-    if source_kind == "graph":
-        return
-
     api.create_table("row_descendants", {"num_shards": 1})
     api.put(
         "/tables/row_descendants/artifacts/digest/enrichment",
@@ -876,6 +873,51 @@ def test_artifact_row_filter_checks_bound_source_image(
             timeout=15,
         ), api._server.debug_logs()
         return _artifact_row_manifest(descendant_owner, key, "digest")
+
+    if source_kind == "graph":
+        descendant = publish_descendant("descendant:1", "graph descendant")
+        assert descendant is None or not descendant.get("inherited_rows"), descendant
+        base = "/tables/row_descendants/documents/descendant%3A1"
+        projection = base + "?fields=body,_artifacts"
+        dependency_report = base + "/artifacts/digest/dependencies"
+        _create_user(
+            api,
+            "graph_downstream_reader",
+            [
+                (table, "read")
+                for table in (
+                    "row_sources",
+                    "row_other_sources",
+                    "row_outputs",
+                    "row_descendants",
+                )
+            ],
+        )
+        api.put(
+            "/auth/v1/users/graph_downstream_reader/row-filters/row_sources",
+            {"term": {"org": "one"}},
+        )
+        for restart in (False, True):
+            if restart:
+                api._server.restart()
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            assert _wait_until(
+                lambda: (
+                    "graph descendant"
+                    in (
+                        _statement(api, "row_descendants", "descendant:1", "digest")
+                        or ""
+                    )
+                ),
+                timeout=30,
+            ), api._server.debug_logs()
+            assert api.get(dependency_report)["versions"]
+            _as(api, "graph_downstream_reader", "graph_downstream_reader")
+            visible = api.get(projection)
+            assert visible["body"] == "graph descendant"
+            assert "digest" not in visible.get("_artifacts", {})
+            assert api.request_raw("GET", dependency_report).status_code == 404
+        return
 
     # Activate on a different document. The document used for access checks
     # needs its entire retained history to carry the qualified proof.
