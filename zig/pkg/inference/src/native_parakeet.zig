@@ -161,7 +161,17 @@ fn checkpointMapping(store: *const native.WeightStore) ?[]const u8 {
     return mapping;
 }
 
-pub const Backend = enum { native, metal, cuda };
+pub const CheckpointFormat = enum { safetensors, gguf };
+
+pub const Backend = enum {
+    native,
+    metal,
+    cuda,
+
+    pub fn positionCacheLimit(self: Backend) usize {
+        return if (self == .native) 256 << 20 else 96 << 20;
+    }
+};
 
 const BackendOwner = union(Backend) {
     native: *native.WeightStore,
@@ -209,14 +219,19 @@ pub const Model = struct {
         defer allocator.free(tok_path);
         const tok_bytes = try c_file.readFile(allocator, tok_path);
         defer allocator.free(tok_bytes);
+        const format: CheckpointFormat = if (std.mem.endsWith(u8, weights_path, ".gguf")) .gguf else .safetensors;
+        return loadCheckpoint(allocator, io, config, tok_bytes, weights_path, format, backend, profile_sections, null);
+    }
+
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: parakeet.Config, tok_bytes: []const u8, weights_path: []const u8, format: CheckpointFormat, backend: Backend, profile_sections: bool, control: ?@import("execution_control.zig").InferenceExecutionControl) !Model {
+        if (control) |active| try active.check();
         var vocab = try parakeet.Vocab.parse(allocator, tok_bytes);
         errdefer vocab.deinit();
 
-        const is_gguf = std.mem.endsWith(u8, weights_path, ".gguf");
-        const tensor_store = if (is_gguf)
-            (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore()
-        else
-            (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
+        const tensor_store = switch (format) {
+            .gguf => (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore(),
+            .safetensors => (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore(),
+        };
 
         var source: ?tensor_store_mod.TensorStore = tensor_store;
         defer if (source) |store| store.deinit();
@@ -239,6 +254,7 @@ pub const Model = struct {
             .metal => try openMetal(allocator, io, &source, names, host_tdt),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
+        errdefer opened.owner.deinit(allocator, opened.compute);
         const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
         errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
         var model: Model = .{
@@ -251,14 +267,16 @@ pub const Model = struct {
             .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
             .positions = .{
                 .allocator = allocator,
-                .max_bytes = if (backend == .native) 256 << 20 else 96 << 20,
+                .max_bytes = backend.positionCacheLimit(),
                 .warm_frames = if (backend == .native) 0 else 384,
             },
+            .convolutions = .{ .owner_allocator = allocator },
             .profile_sections = profile_sections,
         };
         errdefer model.convolutions.deinit(&model.compute, allocator);
         errdefer model.positions.deinit(&model.compute);
-        if (backend == .native) model.warmUp() catch {} else try model.warmUp();
+        const warmup = model.warmUp(control);
+        if (backend == .native and control == null) warmup catch {} else try warmup;
         return model;
     }
 
@@ -376,12 +394,11 @@ pub const Model = struct {
 
     /// Run two seconds of silence through the model so every encoder matrix
     /// is prepacked during load rather than during the first transcription.
-    /// Failures here only leave matrices to be packed on first use.
-    fn warmUp(self: *Model) !void {
+    fn warmUp(self: *Model, control: ?@import("execution_control.zig").InferenceExecutionControl) !void {
         const silence = try self.allocator.alloc(f32, 2 * @as(usize, self.config.sampling_rate));
         defer self.allocator.free(silence);
         @memset(silence, 0);
-        var result = try self.transcribePcm(silence, 30);
+        var result = try self.transcribePcmWithOptions(self.allocator, silence, 30, .{ .control = control });
         result.deinit(self.allocator);
     }
 
@@ -407,25 +424,33 @@ pub const Model = struct {
     /// Transcribe mono PCM at the model's sampling rate. Audio longer than
     /// `max_chunk_seconds` is split into equal chunks transcribed in turn.
     pub fn transcribePcm(self: *Model, samples: []const f32, max_chunk_seconds: u32) !Result {
+        return self.transcribePcmWithOptions(self.allocator, samples, max_chunk_seconds, .{});
+    }
+
+    pub fn transcribePcmWithOptions(self: *Model, allocator: std.mem.Allocator, samples: []const f32, max_chunk_seconds: u32, options: parakeet_arch.TranscribeOptions) !Result {
         const rate: usize = self.config.sampling_rate;
         const chunk_len = features_mod.chunkLength(self.config, samples.len, max_chunk_seconds);
         const cb = &self.compute;
         var text: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer text.deinit(self.allocator);
+        errdefer text.deinit(allocator);
         var timing = parakeet_arch.Timing{};
         var token_count: usize = 0;
         var start: usize = 0;
         while (start < samples.len) : (start += chunk_len) {
+            if (options.control) |active| try active.check();
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < features_mod.minChunkSamples(self.config)) continue;
             const feature_start = platform.time.monotonicNs();
-            var features = try features_mod.compute(self.allocator, self.config, piece);
-            defer features.deinit(self.allocator);
+            var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
+            defer features.deinit(allocator);
             timing.features_ns += platform.time.monotonicNs() -| feature_start;
             const positions = &self.positions;
             const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
-            var transcript = try parakeet_arch.transcribeFeatures(cb, self.allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb);
-            defer transcript.deinit(self.allocator);
+            var transcript = try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb, .{
+                .control = options.control,
+                .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
+            });
+            defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
             timing.decode_ns += transcript.timing.decode_ns;
             timing.encoder_frames += transcript.timing.encoder_frames;
@@ -434,17 +459,17 @@ pub const Model = struct {
             timing.predictor_ns += transcript.timing.predictor_ns;
             timing.sections.add(transcript.timing.sections);
             token_count += transcript.tokens.len;
-            const ids = try self.allocator.alloc(u32, transcript.tokens.len);
-            defer self.allocator.free(ids);
+            const ids = try allocator.alloc(u32, transcript.tokens.len);
+            defer allocator.free(ids);
             for (ids, transcript.tokens) |*id, token| id.* = token.id;
-            const piece_text = try self.vocab.decode(self.allocator, ids);
-            defer self.allocator.free(piece_text);
+            const piece_text = try self.vocab.decode(allocator, ids);
+            defer allocator.free(piece_text);
             if (piece_text.len == 0) continue;
-            if (text.items.len > 0) try text.append(self.allocator, ' ');
-            try text.appendSlice(self.allocator, piece_text);
+            if (text.items.len > 0) try text.append(allocator, ' ');
+            try text.appendSlice(allocator, piece_text);
         }
         return .{
-            .text = try text.toOwnedSlice(self.allocator),
+            .text = try text.toOwnedSlice(allocator),
             .timing = timing,
             .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(rate)),
             .tokens = token_count,

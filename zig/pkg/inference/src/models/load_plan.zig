@@ -862,6 +862,28 @@ pub fn estimateBaseModelLoadAdmission(
         };
     }
     const weights = try estimateModelArtifactBytes(man);
+    if (man.native_arch_hint == .parakeet) {
+        const backend = switch (backend_runtime.backend) {
+            .native => @import("../native_parakeet.zig").Backend.native,
+            .metal => .metal,
+            .cuda => .cuda,
+            .pjrt, .wasm => return error.UnsupportedBackend,
+        };
+        // Position projections grow on first use up to the cache limit.
+        // Metal can retain mapped F32 weights alongside device allocations
+        // and runs the TDT predictor against host checkpoint rows.
+        var plan = try nativeModelLoadAdmission(weights, backend_runtime.backend, .{});
+        const resident = if (backend == .native) &plan.resident.host_weight_bytes else &plan.resident.backend_weight_bytes;
+        const peak = if (backend == .native) &plan.peak.host_weight_bytes else &plan.peak.backend_weight_bytes;
+        const runtime_bytes = backend.positionCacheLimit() + (32 << 20);
+        resident.* = try std.math.add(usize, resident.*, runtime_bytes);
+        peak.* = try std.math.add(usize, peak.*, runtime_bytes + (32 << 20));
+        if (backend == .metal) {
+            plan.resident.host_weight_bytes = weights;
+            plan.peak.host_weight_bytes = try std.math.add(usize, plan.peak.host_weight_bytes, weights);
+        }
+        return plan;
+    }
     if (man.isQwen4()) {
         if (backend_runtime.backend != .cuda or !man.hasQwen4CudaWeights()) return error.UnsupportedBackend;
         const qwen = @import("../architectures/qwen4_graph.zig");

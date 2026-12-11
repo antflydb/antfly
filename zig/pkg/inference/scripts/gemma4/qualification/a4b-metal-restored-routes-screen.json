@@ -1,0 +1,570 @@
+{
+  "revision": "5028cb08a50c3002c8ab783e81ec30f7076fb5e0",
+  "build": "Wolfspider, Nix Zig ReleaseFast, Metal, 31/31 build steps",
+  "method": "One fresh process per arm, raw prompt, resident Q4_0, F16 KV, greedy 32 outputs. Control-a ran first and control-b last. Fixed-history llama.cpp replay verified the same input and 32 output IDs. Wolfspider had an unrelated compiler active during the screen. Fresh times include cold process and shader-cache effects.",
+  "arm_environment_prefix": "ANTFLY_INFERENCE_METAL_",
+  "arm_settings": {
+    "encoder": [
+      "ROUTED_PREFILL_SINGLE_ENCODER"
+    ],
+    "gate": [
+      "ROUTED_GATE_PRODUCT"
+    ],
+    "both": [
+      "ROUTED_GATE_PRODUCT",
+      "ROUTED_PREFILL_SINGLE_ENCODER"
+    ],
+    "compact": [
+      "COMPACT_PREFILL_WINDOW"
+    ],
+    "decode-views": [
+      "BATCH_SELECTED_Q4_VIEWS"
+    ],
+    "decode-router": [
+      "F32_VECTOR_DOT_2816_128"
+    ]
+  },
+  "hosts": [
+    {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "control-a",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 420,
+          "fresh_s": 7.2044537080219015,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "encoder",
+          "exact": true,
+          "prefill_ms": 914,
+          "decode_ms": 420,
+          "fresh_s": 1.7905499590560794,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "gate",
+          "exact": true,
+          "prefill_ms": 906,
+          "decode_ms": 419,
+          "fresh_s": 1.673647916992195,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "both",
+          "exact": true,
+          "prefill_ms": 906,
+          "decode_ms": 420,
+          "fresh_s": 1.6433367090066895,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "compact",
+          "exact": true,
+          "prefill_ms": 956,
+          "decode_ms": 420,
+          "fresh_s": 1.6608516660053283,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "decode-views",
+          "exact": true,
+          "prefill_ms": 914,
+          "decode_ms": 419,
+          "fresh_s": 1.7811280409805477,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "decode-router",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 401,
+          "fresh_s": 6.095348833012395,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "control-b",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 420,
+          "fresh_s": 6.099335374892689,
+          "first_difference": null
+        }
+      ],
+      "pinned": [
+        {
+          "key": "medium",
+          "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "history_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "replayed_ids": 32,
+          "decode_reported_ms": 313.09,
+          "prefill_ms": 639.52
+        }
+      ],
+      "instrumented_runs": [
+        {
+          "prompt": "medium",
+          "arm": "trace-control",
+          "exact": true,
+          "prefill_ms": 924,
+          "decode_ms": 504,
+          "fresh_s": 1.8957412500167266,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "trace-gate",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 504,
+          "fresh_s": 1.7235797089524567,
+          "first_difference": null
+        }
+      ]
+    },
+    {
+      "host": "wolfspider.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "original",
+          "arm": "control-a",
+          "exact": true,
+          "prefill_ms": 9049,
+          "decode_ms": 411,
+          "fresh_s": 16.585513416910544,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "encoder",
+          "exact": true,
+          "prefill_ms": 3228,
+          "decode_ms": 402,
+          "fresh_s": 3.9783220409881324,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "gate",
+          "exact": true,
+          "prefill_ms": 3191,
+          "decode_ms": 401,
+          "fresh_s": 3.9648297501262277,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "both",
+          "exact": true,
+          "prefill_ms": 3184,
+          "decode_ms": 401,
+          "fresh_s": 3.8635687502101064,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "compact",
+          "exact": true,
+          "prefill_ms": 3224,
+          "decode_ms": 401,
+          "fresh_s": 3.9598447079770267,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "decode-views",
+          "exact": true,
+          "prefill_ms": 3229,
+          "decode_ms": 402,
+          "fresh_s": 3.929634999949485,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "decode-router",
+          "exact": true,
+          "prefill_ms": 3237,
+          "decode_ms": 386,
+          "fresh_s": 8.747959875036031,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "control-b",
+          "exact": true,
+          "prefill_ms": 3234,
+          "decode_ms": 408,
+          "fresh_s": 8.879763166885823,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "control-a",
+          "exact": true,
+          "prefill_ms": 3240,
+          "decode_ms": 404,
+          "fresh_s": 4.010678540915251,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "encoder",
+          "exact": true,
+          "prefill_ms": 3219,
+          "decode_ms": 405,
+          "fresh_s": 4.016236207913607,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "gate",
+          "exact": true,
+          "prefill_ms": 3200,
+          "decode_ms": 405,
+          "fresh_s": 3.9847515418659896,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "both",
+          "exact": true,
+          "prefill_ms": 3184,
+          "decode_ms": 407,
+          "fresh_s": 4.000155834015459,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "compact",
+          "exact": true,
+          "prefill_ms": 3238,
+          "decode_ms": 413,
+          "fresh_s": 4.018591541098431,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "decode-views",
+          "exact": true,
+          "prefill_ms": 3221,
+          "decode_ms": 401,
+          "fresh_s": 4.096542250132188,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "decode-router",
+          "exact": true,
+          "prefill_ms": 3220,
+          "decode_ms": 387,
+          "fresh_s": 8.92236666707322,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "control-b",
+          "exact": true,
+          "prefill_ms": 3220,
+          "decode_ms": 402,
+          "fresh_s": 8.862092749914154,
+          "first_difference": null
+        }
+      ],
+      "pinned": [
+        {
+          "key": "alternate",
+          "fresh_s": 4.2913095,
+          "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "history_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "replayed_ids": 32,
+          "decode_reported_ms": 318.66,
+          "prefill_ms": 2976.65
+        },
+        {
+          "key": "original",
+          "fresh_s": 4.363838,
+          "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "history_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+          "replayed_ids": 32,
+          "decode_reported_ms": 319.81,
+          "prefill_ms": 2982.88
+        }
+      ]
+    }
+  ],
+  "stinkbug_trace": {
+    "method": "Separate fresh processes using the Metal phase observer, one encoder per stage. GPU sums end at the vocabulary head.",
+    "control_ms": {
+      "dense_q4_aligned_tail_150": 220.8,
+      "routed_q4_gate_up_60": 177.0,
+      "dense_q4_pair_24": 115.6,
+      "grouped_q4_down_30": 88.0,
+      "local_attention_25": 54.4,
+      "routed_activation_30": 8.2,
+      "routed_multiply_30": 8.5
+    },
+    "gate_product": "All 30 separate activation and 30 multiply dispatches disappeared. Fused activation/multiply count increased from 30 to 60."
+  },
+  "followup": {
+    "method": "Stinkbug, same package. Router and tile-order experiments substituted the Metal source in the process; ignore fresh time when switching source due to shader compilation. Full runs used natural greedy decoding against all 512 frozen IDs.",
+    "stinkbug_runs": {
+      "ordered-full": [
+        {
+          "prompt": "medium",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 6243,
+          "fresh_s": 7.493297875043936,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 5953,
+          "fresh_s": 11.529632832971402,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ord-default-b",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 6250,
+          "fresh_s": 11.824361374950968,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 3358,
+          "decode_ms": 6408,
+          "fresh_s": 10.166491416050121,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 3352,
+          "decode_ms": 6117,
+          "fresh_s": 14.143758666934446,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ord-default-b",
+          "exact": true,
+          "prefill_ms": 3354,
+          "decode_ms": 6415,
+          "fresh_s": 14.567807957995683,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-candidate-a",
+          "exact": true,
+          "prefill_ms": 3345,
+          "decode_ms": 6113,
+          "fresh_s": 14.254327791044489,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 3353,
+          "decode_ms": 6413,
+          "fresh_s": 14.452554375049658,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-candidate-b",
+          "exact": true,
+          "prefill_ms": 3347,
+          "decode_ms": 6118,
+          "fresh_s": 14.287596959038638,
+          "first_difference": null
+        }
+      ],
+      "decode-new": [
+        {
+          "prompt": "medium",
+          "arm": "d-control-a",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 419,
+          "fresh_s": 1.6558042090618983,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 402,
+          "fresh_s": 6.343340582912788,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "two-dot",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 399,
+          "fresh_s": 6.029395207995549,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "select",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 413,
+          "fresh_s": 6.113778583006933,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "d-control-b",
+          "exact": true,
+          "prefill_ms": 921,
+          "decode_ms": 420,
+          "fresh_s": 6.0515744999283925,
+          "first_difference": null
+        }
+      ],
+      "slots": [
+        {
+          "prompt": "medium",
+          "arm": "slots-base-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 421,
+          "fresh_s": 5.971230208990164,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots",
+          "exact": true,
+          "prefill_ms": 900,
+          "decode_ms": 420,
+          "fresh_s": 1.6067453339928761,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots-gate",
+          "exact": true,
+          "prefill_ms": 890,
+          "decode_ms": 420,
+          "fresh_s": 1.675602334085852,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots-base-b",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 421,
+          "fresh_s": 1.7593947920249775,
+          "first_difference": null
+        }
+      ],
+      "swizzle": [
+        {
+          "prompt": "medium",
+          "arm": "swizzle-control-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 419,
+          "fresh_s": 1.7749480420025066,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band2",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 419,
+          "fresh_s": 6.116639250074513,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band4",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 419,
+          "fresh_s": 6.006928667076863,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band8",
+          "exact": true,
+          "prefill_ms": 913,
+          "decode_ms": 420,
+          "fresh_s": 5.966736332979053,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band32",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 420,
+          "fresh_s": 6.003089666948654,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "swizzle-control-b",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 420,
+          "fresh_s": 6.105835750000551,
+          "first_difference": null
+        }
+      ]
+    },
+    "ordered_router_oracle": {
+      "host": "Wolfspider",
+      "shape": [
+        2816,
+        128
+      ],
+      "random_inputs": 32,
+      "compared_fp32_words": 4096,
+      "different_words": 0,
+      "max_absolute_error_against_sampled_fp64": 0.0017014568402373698
+    },
+    "prefill_trace_intervals_ms": {
+      "span": 915.19,
+      "command_buffer_gpu_time_sum": 799.76,
+      "longest_gap": 75.2,
+      "buffers_through_first_vocabulary_projection": 132
+    },
+    "earlier_pinned_trace": "a4b-metal-exact-projection-followup.json"
+  }
+}
