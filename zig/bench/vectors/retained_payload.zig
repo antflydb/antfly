@@ -113,7 +113,7 @@ const Worker = struct {
         hash.final(&self.digest);
     }
 };
-fn readPseudoFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+pub fn readPseudoFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buf: [4096]u8 = undefined;
