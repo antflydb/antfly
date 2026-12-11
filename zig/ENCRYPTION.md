@@ -437,6 +437,13 @@ arm64 package SHA-256 was
 `20d6d198278e18c490ed527ac0306b5618945ebfc20ee0a737f85f61a790a98b`.
 [Replacement-volume recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The same package passed the six-process offline-leader drill under the
+AES-256-GCM writer policy in 93.71 seconds. After the original volumes
+and writer key were gone, the replacement cluster verified the retained
+archive's AES-256-GCM suite and restored the write committed while the
+leader's disk was detached. All three replacement data nodes read it.
+[Distributed recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
 ### Using an AWS KMS wrapping key
 
 The Lite file and portable archive keyring parameters accept a symmetric AWS

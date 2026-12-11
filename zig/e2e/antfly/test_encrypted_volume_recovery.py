@@ -1442,6 +1442,8 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                 ).stdout
             )
             assert verified["wrapping_key_id"] == "recovery"
+            if required_cipher := os.environ.get("ANTFLY_BACKUP_WRITE_CIPHER"):
+                assert verified["cipher"] == required_cipher
             with retained.open("rb") as ciphertext:
                 assert (
                     verified["sha256"]
