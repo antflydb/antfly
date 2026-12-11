@@ -36,6 +36,18 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             path.write_text(receipt)
             _, _, stats = db_wave(path, plan, 1)
             self.assertEqual(stats["physical_reads"], 4)
+            self.assertIsNone(stats["db_open_before_wave"])
+            opened = "passage_page_open ns=88000000000 reads=8939 bytes=347348992\n"
+            path.write_text(opened + receipt)
+            _, _, with_open = db_wave(path, plan, 1)
+            self.assertEqual(
+                with_open["db_open_before_wave"],
+                dict(seconds=88, reads=8939, bytes=347348992),
+            )
+            self.assertEqual(with_open["slowest_service_s"], stats["slowest_service_s"])
+            path.write_text(opened * 2 + receipt)
+            with self.assertRaisesRegex(ValueError, "DB open receipt"):
+                db_wave(path, plan, 1)
             for old, new in (
                 ("pages=100", "pages=0"),
                 ("ordinal=288", "ordinal=0"),

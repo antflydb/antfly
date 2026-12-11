@@ -32710,7 +32710,8 @@ test "coalesced batch insert routes writes with quantized child scores" {
     const scaled = platform.env.getenvBool("ANTFLY_BENCH_HBC_INSERT_ROUTE");
     const dims: usize = if (scaled) 768 else 16;
     const base_count: usize = if (scaled) 8192 else 32;
-    const insert_count: usize = if (scaled) 1024 else 8;
+    const scattered = scaled and platform.env.getenvBool("ANTFLY_BENCH_HBC_SCATTERED_INSERTS");
+    const insert_count: usize = if (scattered) 128 else if (scaled) 1024 else 8;
     var prng = std.Random.DefaultPrng.init(2077);
     const random = prng.random();
     var vectors = try alloc.alloc(f32, (base_count + insert_count) * dims);
@@ -32761,15 +32762,19 @@ test "coalesced batch insert routes writes with quantized child scores" {
     try std.testing.expect(idx.stats().node_count > 1);
 
     idx.resetWriteProfile();
+    const started = platform.time.monotonicNs();
     try idx.batchInsertWithMetadataOptions(insert_items, .{
         .assume_absent_ids = true,
         .coalesce_leaf_writes = true,
         .allow_quantized_routing = true,
     });
 
+    const insert_ns = platform.time.monotonicNs() - started;
     const profile = idx.getWriteProfile();
 
     if (scaled) {
+        std.debug.print("hbc_insert_groups routed_leaves={d} grouped_items={d} fallback_items={d} scalar_find_calls={d} insert_ns={d}\n", .{ profile.batch_route_leaf_groups, profile.grouped_items, profile.grouped_fallback_items, profile.insert_find_leaf_calls, insert_ns });
+        if (scattered) try std.testing.expect(profile.batch_route_leaf_groups >= insert_count / 2);
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
         {
             var txn = try idx.beginReadTxn();
@@ -32781,7 +32786,7 @@ test "coalesced batch insert routes writes with quantized child scores" {
             }
         }
         for (0..8) |q| {
-            var result = try idx.search(insert_items[q * 127].vector, 20);
+            var result = try idx.search(insert_items[q * (insert_count / 8 - 1)].vector, 20);
             defer result.deinit();
             try std.testing.expectEqual(@as(usize, 20), result.getHits().len);
             for (result.getHits()) |hit| {

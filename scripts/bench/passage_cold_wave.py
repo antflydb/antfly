@@ -173,6 +173,18 @@ def db_wave(path, plan, width, *, warm=False):
             raise ValueError(f"{path}: invalid primary eviction receipt")
         primary_pages = int(match[1])
 
+    open_receipt = None
+    opened = [line for line in lines if line.startswith("passage_page_open ")]
+    if opened:
+        match = re.fullmatch(
+            r"passage_page_open ns=(\d+) reads=(\d+) bytes=(\d+)", opened[0]
+        )
+        if len(opened) != 1 or not match or int(match[1]) == 0:
+            raise ValueError(f"{path}: invalid DB open receipt")
+        open_receipt = dict(
+            seconds=int(match[1]) / 1e9, reads=int(match[2]), bytes=int(match[3])
+        )
+
     def records(*tags):
         result = []
         for line in lines:
@@ -284,6 +296,7 @@ def db_wave(path, plan, width, *, warm=False):
             physical_bytes=size,
             peak_rss_kib=peak,
             primary_pages_evicted_by_fixture=primary_pages,
+            db_open_before_wave=open_receipt if not warm else None,
             max_dispatch_lateness_s=max_lateness,
         ),
     )

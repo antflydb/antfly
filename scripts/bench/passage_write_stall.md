@@ -1323,3 +1323,31 @@ One run per setting with different group sizes cannot isolate a latency
 benefit from the lookup change. In the batched run, presence checks accounted
 for 7.09 s and HBC insertion for 38.85 s. Compare fixed worker group sizes
 when attributing performance to lookup or insertion.
+
+#### Scattered replacement insertions
+
+In the retained 1,024-row transaction, 611 routed leaf groups included
+184 coalesced groups containing 597 items. Each of the remaining 427 groups
+contained one item and followed scalar insertion. The profile recorded
+13.49 s finding leaves, including the initial batch route.
+
+Add `ANTFLY_BENCH_HBC_SCATTERED_INSERTS=1` to the scaled, reopened HBC
+insert-routing command above. It inserts 128 vectors into the same 8,192-row
+tree. The fixture requires the batch to reach at least 64 leaves and reports
+the number of scalar routes, insert time, and a digest covering placements
+and eight ordered top-20 rankings. The baseline reached 94 leaves with 66
+scalar routes. A prototype skipped opening the original destination for each
+singleton before its scalar route. The placement and ranking digest matched
+in all four control/candidate/candidate/control runs. Local insert times were
+623/627/625/614 ms. This experiment used a reopened index with the OS page
+cache available. The prototype was discarded.
+
+For standalone cold waves, the scorer also reports `db_open_before_wave`
+when the executable recorded it. This is a one-time DB open on the evicted
+shard, outside the staggered arrivals. In the first eligible shared-recovery
+control of the six-start comparison, open took 88.27 s and 8,939 device reads.
+The slowest dispatched query then took 47.42 s, and the wave completed in
+47.72 s with 7,891 further reads. All eight ordered scoped rankings matched
+the oracle cold and warm. The warm maximum was 14.2 ms with zero device reads.
+These observations are from one start; the repeated control gate is scored
+across independent starts.
