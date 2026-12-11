@@ -621,10 +621,92 @@ describe("Answer pipeline", () => {
     return agent.latest();
   }
 
+  it("reads the trace from top to bottom in the Answer view, with its facts in the result bar", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const agent = retrievalStream();
+    renderConsole(ROUTES, "/tables/docs/ask/pipeline?index=titles");
+    await ready("Run pipeline");
+    expect(screen.getByRole("link", { name: "Open Ask" }).getAttribute("href")).toBe(
+      "/tables/docs/ask?index=titles"
+    );
+    const options = document.querySelector('[data-slot="workbench-options"]') as HTMLElement;
+    expect(options.contains(screen.getByLabelText("Classify the question"))).toBe(false);
+    expect(options.contains(screen.getByLabelText("System prompt"))).toBe(true);
+    fireEvent.click(screen.getByLabelText("Rate confidence in the answer"));
+    const stream = await runPipeline(agent);
+    await stream.send("classification", {
+      strategy: "simple",
+      semantic_mode: "rewrite",
+      semantic_query: "cold rivers",
+    });
+    await stream.send("step_completed", {
+      id: "s1",
+      kind: "tool_call",
+      name: "semantic_search",
+      action: "cold rivers",
+      status: "success",
+    });
+    const hit = {
+      _id: "river-1",
+      _score: 0.91,
+      _source: { title: "Cold river", url: "https://rivers.example/cold" },
+    };
+    await stream.send("hit", hit);
+    await stream.send("done", {
+      status: "completed",
+      hits: [hit],
+      generation: "The Cold river.",
+      followup_questions: ["Which hills?"],
+      generation_confidence: 0.82,
+      context_relevance: 0.48,
+    });
+    await stream.close();
+    await ready("Run pipeline");
+
+    const answer = document.querySelector('[data-slot="pipeline-answer"]') as HTMLElement;
+    const headings = within(answer)
+      .getAllByRole("heading")
+      .map((heading) => heading.textContent);
+    expect(headings).toEqual([
+      "Classification",
+      "Answer",
+      "Confidence",
+      "Agent steps",
+      "Put a question in the request",
+      "Retrieved documents",
+    ]);
+    expect(within(answer).getByText("cold rivers", { selector: "dd" })).toBeTruthy();
+    expect(within(answer).getByText("The Cold river.")).toBeTruthy();
+    expect(
+      within(answer).getByRole("progressbar", { name: "Relevance of the context" })
+    ).toBeTruthy();
+    expect(within(answer).getByText(/1 tool call/)).toBeTruthy();
+    expect(within(answer).getByRole("link", { name: "Cold river" }).getAttribute("href")).toBe(
+      "https://rivers.example/cold"
+    );
+    expect(within(answer).getByText("river-1")).toBeTruthy();
+    expect(within(answer).getByText("Score 0.9100")).toBeTruthy();
+
+    const trace = screen.getByRole("region", { name: "Trace" });
+    expect(within(trace).getByText("Documents")).toBeTruthy();
+    expect(within(trace).getByText("Done")).toBeTruthy();
+    expect(within(trace).getByText("High, 82%")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy answer" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(address()).toBe("/tables/docs/ask/pipeline?index=titles&view=raw");
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain(
+      '"query": "Which rivers?"'
+    );
+    expect(screen.getByRole("group", { name: "Response" }).textContent).toContain(
+      '"event": "classification"'
+    );
+  });
+
   it("says what running shows, then lists each step as it comes", async () => {
     fakeTablesServer({ docs: DOCS });
     const agent = retrievalStream();
-    renderConsole(ROUTES, "/tables/docs/ask/pipeline");
+    renderConsole(ROUTES, "/tables/docs/ask/pipeline?view=steps");
     await ready("Run pipeline");
     expect(
       screen.getByText("Run the pipeline to see the steps that answer the question.")
@@ -706,27 +788,31 @@ describe("Answer pipeline", () => {
   });
 
   for (const setting of ["Result limit", "System prompt"] as const) {
-    it(`stops the request and takes the trace away when the ${setting.toLowerCase()} changes`, async () => {
+    it(`keeps the trace when the ${setting.toLowerCase()} changes, and runs the next with it`, async () => {
       fakeTablesServer({ docs: DOCS });
       const agent = retrievalStream();
-      renderConsole(ROUTES, "/tables/docs/ask/pipeline");
+      renderConsole(ROUTES, "/tables/docs/ask/pipeline?view=raw");
       const stream = await runPipeline(agent);
-      await stream.send("generation", "partial old settings answer");
-      expect(screen.getByText("partial old settings answer")).toBeTruthy();
+      await stream.send("done", { status: "completed", hits: [], generation: "The first run." });
+      await stream.close();
+      await ready("Run pipeline");
 
       fireEvent.change(screen.getByLabelText(setting), {
         target: { value: setting === "Result limit" ? "20" : "Be concise." },
       });
-      await ready("Run pipeline");
-      expect(stream.signal?.aborted).toBe(true);
-      expect(screen.queryByText("partial old settings answer")).toBeNull();
-      expect(
-        screen.getByText("Run the pipeline to see the steps that answer the question.")
-      ).toBeTruthy();
+      // Raw shows the request the form now holds, which has not been sent.
+      expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+      fireEvent.click(screen.getByRole("radio", { name: "Answer" }));
+      expect(screen.getByText("The first run.")).toBeTruthy();
 
       fireEvent.click(screen.getByRole("button", { name: "Run pipeline" }));
       await agent.latest();
       expect(agent.asked).toHaveLength(2);
+      expect(agent.asked[1]).toMatchObject(
+        setting === "Result limit"
+          ? { queries: [{ limit: 20 }] }
+          : { steps: { generation: { system_prompt: "Be concise." } } }
+      );
     });
   }
 
@@ -740,6 +826,7 @@ describe("Answer pipeline", () => {
     fireEvent.click(screen.getByRole("button", { name: "Run pipeline" }));
     expect(await screen.findByText("Unable to run this pipeline")).toBeTruthy();
     expect(screen.getByText("The model is busy. Try again in a moment.")).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Server message" }).textContent).toContain("busy");
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
 });

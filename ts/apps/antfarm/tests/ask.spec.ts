@@ -210,12 +210,22 @@ test("the answer pipeline lists its steps, draws them, and keeps the view in the
   await expect(
     content(page).getByText("Run the pipeline to see the steps that answer the question.")
   ).toBeVisible();
-  await content(page).getByRole("button", { name: "Options", exact: true }).click();
   await content(page).getByLabel("Classify the question").click();
   await content(page).getByLabel("Suggest follow-up questions").click();
   await question(page).fill("Which rivers are cold?");
   await content(page).getByRole("button", { name: "Run pipeline" }).click();
 
+  // The first view reads the trace from top to bottom.
+  const answer = content(page).locator('[data-slot="pipeline-answer"]');
+  await expect(answer.getByRole("heading", { name: "Retrieved documents" })).toBeVisible();
+  await expect(answer.getByRole("link", { name: "Cold river" })).toBeVisible();
+  await expect(content(page).getByRole("link", { name: "Open Ask" })).toHaveAttribute(
+    "href",
+    "/tables/docs/ask"
+  );
+
+  await content(page).getByRole("radio", { name: "Steps" }).click();
+  await expect(page).toHaveURL(/\/tables\/docs\/ask\/pipeline\?view=steps$/);
   const steps = content(page).getByRole("table", { name: "Pipeline steps" });
   await expect(steps.getByRole("row")).toHaveCount(5);
   await expect(steps.getByRole("row", { name: /Search/ })).toContainText("2 documents");
@@ -253,7 +263,6 @@ test("Ask and Answer pipeline fit a phone", async ({ page }) => {
     ["/tables/docs/ask/pipeline?view=diagram", "Run pipeline"],
   ] as const) {
     await page.goto(path);
-    await content(page).getByRole("button", { name: "Options", exact: true }).click();
     await content(page).getByLabel("Classify the question").click();
     await content(page).getByLabel("Rate confidence in the answer").click();
     await question(page).fill("Which rivers are cold?");

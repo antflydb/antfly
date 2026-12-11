@@ -206,6 +206,8 @@ async function installOpenRetrievalStream(page: Page, partial: string) {
     window.fetch = async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input.url, window.location.href);
       if (url.pathname !== "/db/v1/agents/retrieval") return originalFetch(input, init);
+      const sent = window as unknown as { retrievalBodies?: string[] };
+      sent.retrievalBodies = [...(sent.retrievalBodies ?? []), String(init?.body ?? "")];
 
       const encoder = new TextEncoder();
       let streamController: ReadableStreamDefaultController<Uint8Array>;
@@ -760,29 +762,42 @@ test.describe("AI workflow routes", () => {
   });
 
   for (const setting of ["result limit", "system prompt"] as const) {
-    test(`RAG ${setting} changes cancel the stream and reset the pipeline`, async ({ page }) => {
+    test(`RAG keeps the trace when the ${setting} changes, and runs the next with it`, async ({
+      page,
+    }) => {
       await installOpenRetrievalStream(page, "partial old settings answer");
       await page.goto("/tables/docs/ask/pipeline?index=semantic");
       await page.getByLabel("Question", { exact: true }).fill("What happened?");
       await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
-      await page.getByRole("button", { name: "Options", exact: true }).click();
       if (setting === "result limit") {
         await page.getByLabel("Result limit", { exact: true }).fill("20");
       } else {
+        await page.getByRole("button", { name: "Options", exact: true }).click();
         await page.getByLabel("System prompt", { exact: true }).fill("Be concise.");
       }
-      await expect(page.getByText("partial old settings answer")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Run pipeline", exact: true })).toBeEnabled();
-      await expect(page.getByRole("button", { name: "Cancel request", exact: true })).toHaveCount(
-        0
-      );
-      await expect(
-        page.getByText("Run the pipeline to see the steps that answer the question.")
-      ).toBeVisible();
-      await expect(page.getByRole("table", { name: "Pipeline steps" })).toHaveCount(0);
-      await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
+      // The run goes on, and its trace stays beside the changed request.
       await expect(page.getByText("partial old settings answer")).toBeVisible();
+      await page.getByRole("button", { name: "Cancel request", exact: true }).click();
+      await expect(page.getByText("partial old settings answer")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Run pipeline", exact: true })).toBeEnabled();
+      await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => (window as unknown as { retrievalBodies?: string[] }).retrievalBodies?.length
+          )
+        )
+        .toBe(2);
+      const sent = await page.evaluate(
+        () => (window as unknown as { retrievalBodies: string[] }).retrievalBodies[1]
+      );
+      const body = JSON.parse(sent) as {
+        queries?: Array<{ limit?: number }>;
+        steps?: { generation?: { system_prompt?: string } };
+      };
+      if (setting === "result limit") expect(body.queries?.[0]?.limit).toBe(20);
+      else expect(body.steps?.generation?.system_prompt).toBe("Be concise.");
       await page.getByRole("button", { name: "Cancel request", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
     });

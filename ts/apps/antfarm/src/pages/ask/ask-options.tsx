@@ -309,18 +309,3 @@ export function AskInstructionsFields({
     </>
   );
 }
-
-/** Every option of a question, in one group. */
-export function AskOptionsFields(props: {
-  options: AskOptions;
-  onChange: (options: AskOptions) => void;
-  indexes: SearchIndex[];
-  defaultGenerator: { label: string; description: string };
-}) {
-  return (
-    <>
-      <AskSettingsFields {...props} />
-      <AskInstructionsFields options={props.options} onChange={props.onChange} />
-    </>
-  );
-}

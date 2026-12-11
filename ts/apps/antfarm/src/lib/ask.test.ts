@@ -11,6 +11,7 @@ import {
   askHistory,
   askOptionsKey,
   askRequest,
+  confidenceStatus,
   defaultAskOptions,
   generatorName,
   newAskTurn,
@@ -289,7 +290,9 @@ describe("the address", () => {
 
   it("reads the view of a trace", () => {
     expect(readPipelineView(new URLSearchParams("view=diagram"))).toBe("diagram");
-    expect(readPipelineView(new URLSearchParams("view=other"))).toBe("steps");
+    expect(readPipelineView(new URLSearchParams("view=steps"))).toBe("steps");
+    expect(readPipelineView(new URLSearchParams("view=raw"))).toBe("raw");
+    expect(readPipelineView(new URLSearchParams("view=other"))).toBe("answer");
   });
 });
 
@@ -349,5 +352,13 @@ describe("what a turn sent and received", () => {
     const raw = turnRaw(turn);
     expect(JSON.parse(raw.request ?? "")).toMatchObject({ query: "Which rivers?" });
     expect(JSON.parse(raw.response ?? "")).toHaveLength(2);
+  });
+});
+
+describe("the status of a trace", () => {
+  it("rates confidence above 70% as high and at 40% or under as low", () => {
+    expect(confidenceStatus(0.82)).toEqual({ kind: "ok", label: "High, 82%" });
+    expect(confidenceStatus(0.5)).toEqual({ kind: "warn", label: "Medium, 50%" });
+    expect(confidenceStatus(0.4)).toEqual({ kind: "error", label: "Low, 40%" });
   });
 });

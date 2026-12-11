@@ -576,17 +576,31 @@ them.
 
 ### Answer pipeline (`T/ask/pipeline`, Workbench)
 
-- **Request:** one question, with the same options as Ask.
+- **Request:** one question, with the same settings beside it and the same Options as
+  Ask, and the same sentence with "Open Preferences" while no generator is set.
 - **Run:** "Run pipeline".
 - **Address:** the index and the generator, as Ask keeps them, and the view (`view`).
 - **Result:** the trace of every step that answered the question, shown as it arrives.
-  Views: Steps (a table of each step with its status, its time and what it produced,
-  then what each step produced in full), Diagram (the steps in order, each opening what
-  it produced). A follow-up question is put in the request when it is chosen.
-- Changing an option stops a running request and takes the trace away, so a trace is
-  always of the options on the page. "Reset request" does the same and empties the form.
-- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Steps
-  (table) / views: Steps, Diagram, Raw / comparing: none / samples: none.
+  Views: Answer (read from top to bottom: the classification with its strategy, mode,
+  semantic query and reasoning, the answer, the confidence as two bars with their
+  numbers, the agent's steps, the follow-up questions, and the retrieved documents, each
+  by its title, a link to its own address when it has one, its key and its score, with
+  all of them as JSON), Steps (a table of each step with its status, its time and what
+  it produced, then what each step produced in full, and the agent's steps), Diagram
+  (the steps in order, each opening what it produced), and Raw (the request the form
+  holds, and with the trace it was sent for, the events of the response). A follow-up
+  question is put in the request when it is chosen.
+- **Result bar:** the documents read, the model, the time, the status of the trace
+  (Running, Done, Stopped, Failed) and the confidence in the answer as a status (High
+  above 70%, Medium above 40%, Low), then "Copy answer".
+- The trace stays when an option changes, and the next run uses the options on the
+  page. The steps a trace lists are those of the options it was run with. "Reset
+  request" stops a running request, takes the trace away and empties the form.
+- **Header:** "Open Ask" opens Ask with the same index and generator.
+- A refused or failed run shows one sentence chosen by its status, with what the server
+  said as data under it.
+- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Answer
+  (text) / views: Answer, Steps, Diagram, Raw / comparing: none / samples: none.
 
 ### Time series (`T/time-series`, Workbench)
 

@@ -659,14 +659,46 @@ export function answerPipelinePath(table: string): string {
 }
 
 export const PIPELINE_VIEWS = [
+  { value: "answer", label: "Answer" },
   { value: "steps", label: "Steps" },
   { value: "diagram", label: "Diagram" },
 ];
 
-export type PipelineView = "steps" | "diagram";
+/** The views of a trace, with the Raw view the template adds. */
+export type PipelineView = "answer" | "steps" | "diagram" | "raw";
 
+/** The view the address names. The first view, Answer, is named by none. */
 export function readPipelineView(params: URLSearchParams): PipelineView {
-  return params.get("view") === "diagram" ? "diagram" : "steps";
+  const named = params.get("view");
+  return named === "steps" || named === "diagram" || named === "raw" ? named : "answer";
+}
+
+/** How sure the model is of its answer, as a status: high above 70%, low at 40% and under. */
+export function confidenceStatus(value: number): {
+  kind: "ok" | "warn" | "error";
+  label: string;
+} {
+  const percent = formatPercent(value);
+  if (value > 0.7) return { kind: "ok", label: `High, ${percent}` };
+  if (value > 0.4) return { kind: "warn", label: `Medium, ${percent}` };
+  return { kind: "error", label: `Low, ${percent}` };
+}
+
+/** How far a trace has come, as a status. */
+export function traceStatus(turn: AskTurn): {
+  kind: "info" | "ok" | "neutral" | "error";
+  label: string;
+} {
+  switch (turn.status) {
+    case "running":
+      return { kind: "info", label: "Running" };
+    case "done":
+      return { kind: "ok", label: "Done" };
+    case "stopped":
+      return { kind: "neutral", label: "Stopped" };
+    case "failed":
+      return { kind: "error", label: "Failed" };
+  }
 }
 
 /**

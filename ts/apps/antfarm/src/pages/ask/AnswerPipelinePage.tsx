@@ -5,26 +5,35 @@ import {
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAsk } from "@/hooks/use-ask";
 import {
   type AskOptions,
   type AskTurn,
   answerPipelinePath,
-  askOptionsKey,
+  askFailureData,
+  askPageHref,
+  askPath,
+  askRequest,
+  confidenceStatus,
   formatDuration,
+  NO_GENERATOR,
   PIPELINE_BEFORE,
   PIPELINE_DESCRIPTION,
   PIPELINE_EMPTY,
   PIPELINE_VIEWS,
   pipelineSteps,
   readPipelineView,
+  traceStatus,
+  turnDuration,
   turnIsEmpty,
+  turnRaw,
 } from "@/lib/ask";
+import { PREFERENCES_PATH } from "@/lib/routes";
 import type { SearchIndex } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
-import { AskOptionsFields } from "./ask-options";
+import { AskInstructionsFields, AskSettingsFields } from "./ask-options";
 import { PipelineResult } from "./pipeline-result";
 import { AskFrame, useAskRequest } from "./use-ask-request";
 
@@ -52,18 +61,9 @@ function AnswerPipeline({ table, indexes }: { table: string; indexes: SearchInde
   const [params] = useSearchParams();
   const view = readPipelineView(params);
   const questionId = useId();
-  // The options the trace on the page was run with.
+  // The options the trace on the page was run with. The trace stays when an
+  // option changes, so a run can be read beside the request of the next.
   const [ran, setRan] = useState<AskOptions>(options);
-
-  // A trace belongs to the options it was run with. Changing an option stops
-  // the question that is running and takes its trace away.
-  const all = askOptionsKey(options, "all");
-  const traced = useRef(all);
-  useEffect(() => {
-    if (traced.current === all) return;
-    traced.current = all;
-    clear();
-  }, [all, clear]);
 
   const run = () => {
     const asking = question.trim();
@@ -78,27 +78,42 @@ function AnswerPipeline({ table, indexes }: { table: string; indexes: SearchInde
 
   const viewHref = (value: string) => {
     const next = new URLSearchParams(params);
-    if (value === "steps") next.delete("view");
+    if (value === "answer") next.delete("view");
     else next.set("view", value);
     const query = next.toString();
     return query ? `${answerPipelinePath(table)}?${query}` : answerPipelinePath(table);
   };
+
+  // The Raw view shows the request the form holds, and with the trace it was
+  // sent for, what came back.
+  const formRequest =
+    question.trim() && generator
+      ? JSON.stringify(askRequest(table, question.trim(), options, generator), null, 2)
+      : null;
+  const sent = turn ? turnRaw(turn) : null;
+  const raw =
+    sent && (isRunning || formRequest === null || formRequest === sent.request)
+      ? sent
+      : { request: formRequest, response: null };
+
+  const failure = pipeline.error && !isRunning ? pipeline.error : null;
+  const serverMessage = failure ? askFailureData(failure) : null;
+  const confidence = turn?.confidence?.generation_confidence;
 
   return (
     <WorkbenchPage
       title="Answer pipeline"
       description={PIPELINE_DESCRIPTION}
       parents={[tableCrumb(table)]}
-      actions={[
-        {
-          label: "Reset request",
-          // Resetting stops a question that is running and takes its trace away.
-          onSelect: () => {
-            clear();
-            request.reset();
-          },
+      reset={{
+        label: "Reset request",
+        // Resetting stops a question that is running and takes its trace away.
+        onSelect: () => {
+          clear();
+          request.reset();
         },
-      ]}
+      }}
+      actions={[{ label: "Open Ask", href: askPageHref(askPath(table), params) }]}
       run={{
         label: RUN,
         running: isRunning,
@@ -107,16 +122,18 @@ function AnswerPipeline({ table, indexes }: { table: string; indexes: SearchInde
       }}
       onRun={run}
       onCancel={pipeline.cancel}
+      missing={
+        request.noGenerator
+          ? {
+              sentence: NO_GENERATOR,
+              action: { label: "Open Preferences", href: PREFERENCES_PATH },
+              keepsRequest: true,
+            }
+          : null
+      }
     >
       <WorkbenchRequest
-        options={
-          <AskOptionsFields
-            options={options}
-            onChange={request.setOptions}
-            indexes={indexes}
-            defaultGenerator={request.defaultGenerator}
-          />
-        }
+        options={<AskInstructionsFields options={options} onChange={request.setOptions} />}
       >
         <FormField label="Question" htmlFor={questionId}>
           <Textarea
@@ -126,28 +143,53 @@ function AnswerPipeline({ table, indexes }: { table: string; indexes: SearchInde
             onChange={(event) => setQuestion(event.target.value)}
           />
         </FormField>
+        <AskSettingsFields
+          options={options}
+          onChange={request.setOptions}
+          indexes={indexes}
+          defaultGenerator={request.defaultGenerator}
+        />
       </WorkbenchRequest>
       <WorkbenchResult
         title="Trace"
         before={PIPELINE_BEFORE}
         summary={turn ? traceSummary(turn) : undefined}
+        ran={
+          turn
+            ? {
+                count: { label: "Documents", value: String(turn.hits.length) },
+                model: turn.generator ?? undefined,
+                time: turnDuration(turn) ?? undefined,
+                more: [
+                  { label: "Status", status: traceStatus(turn) },
+                  ...(confidence !== undefined && turn.status !== "running"
+                    ? [{ label: "Confidence", status: confidenceStatus(confidence) }]
+                    : []),
+                ],
+              }
+            : undefined
+        }
         empty={nothing ? PIPELINE_EMPTY : null}
         error={
-          pipeline.error && !isRunning
+          failure
             ? {
                 title: "Unable to run this pipeline",
-                message: request.errorMessage(pipeline.error),
+                message: request.errorMessage(failure),
+                data: serverMessage ? { label: "Server message", value: serverMessage } : undefined,
               }
             : null
         }
         partial
         views={{ value: view, options: PIPELINE_VIEWS, hrefFor: viewHref }}
+        raw={raw}
+        copy={turn?.answer.trim() ? { label: "Copy answer", value: turn.answer } : undefined}
       >
         {turn ? (
           <PipelineResult
             turn={turn}
             steps={pipelineSteps(turn, ran)}
-            view={view}
+            // The template draws the Raw view in place of the result.
+            view={view === "raw" ? "answer" : view}
             onChooseQuestion={setQuestion}
           />
         ) : undefined}
