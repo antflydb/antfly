@@ -855,7 +855,8 @@ export function CreatePage({
           ) : null}
           {blocked ? (
             <div className="flex flex-col items-start gap-3" data-slot="create-blocked">
-              <Alert ref={errorRef} tabIndex={-1}>
+              {/* A refusal is announced as an error is, though it is drawn as a notice. */}
+              <Alert ref={errorRef} tabIndex={-1} role="alert">
                 <AlertDescription>{blocked.message}</AlertDescription>
               </Alert>
               {blocked.actions.length > 0 ? (

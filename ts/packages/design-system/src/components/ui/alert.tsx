@@ -29,6 +29,12 @@ const alertVariants = cva(
   }
 );
 
+/**
+ * A notice. An error (the destructive variant) is an alert, which a screen
+ * reader announces at once. Every other notice is a status, which is read
+ * when it changes and is not announced when the page loads with it. A
+ * caller may give its own `role`.
+ */
 function Alert({
   className,
   variant,
@@ -37,7 +43,7 @@ function Alert({
   return (
     <div
       data-slot="alert"
-      role="alert"
+      role={variant === "destructive" ? "alert" : "status"}
       className={cn(alertVariants({ variant }), className)}
       {...props}
     />
