@@ -655,7 +655,11 @@ the signatures directly in a local repository, use
 already publish that exact manifest under its backup ID. Installation
 checks the completion seal and verifies both signatures before
 writing the immutable signature set. The restore reader must also
-verify the actual archive objects against the signed inventory.
+verify the actual archive objects against the signed inventory. The
+macOS packaged CLI passed the offline signing, verification and local
+installation workflow with OpenSSL 3.5. The test covers missing signatures,
+signature tampering, a changed verifier generation and a missing
+completion seal.
 
 ```sh
 antfly backup verify-manifest --manifest manifest.json \
