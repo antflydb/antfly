@@ -15,6 +15,7 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { CodeValue } from "./copy-value";
+import { FormField } from "./form-parts";
 
 /**
  * How a person proved who they are. The password is an empty string when the
@@ -191,12 +192,15 @@ export function ConfirmDialog({
         ) : null}
 
         {confirmName !== undefined ? (
-          <Field className="gap-2">
-            <FieldLabel htmlFor={inputId}>
+          <FormField
+            label={
               <span>
                 Type <span className="font-mono">{confirmName}</span> to confirm.
               </span>
-            </FieldLabel>
+            }
+            htmlFor={inputId}
+            className="gap-2"
+          >
             <Input
               id={inputId}
               value={typed}
@@ -205,10 +209,11 @@ export function ConfirmDialog({
               autoComplete="off"
               spellCheck={false}
             />
-          </Field>
+          </FormField>
         ) : null}
 
         {proof ? (
+          // design-system: allow field-wrapper because the error stands above the help line, so it is read first, and FormField puts the help first
           <Field className="gap-2">
             <FieldLabel htmlFor={proofId}>Your password</FieldLabel>
             <Input
