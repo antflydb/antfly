@@ -48,6 +48,23 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                     path.write_text(receipt.replace(old, new))
                     with self.assertRaises(ValueError):
                         db_wave(path, plan, 1)
+            scheduled = [dict(plan[0], arrival_offset_ns=10)]
+            event = (
+                "passage_arrival ordinal=288 planned_ns=10 actual_ns=15 warm=false\n"
+            )
+            path.write_text(event + receipt)
+            _, times, stats = db_wave(path, scheduled, 1)
+            self.assertEqual(times, [90e-9])
+            self.assertEqual(stats["max_dispatch_lateness_s"], 5e-9)
+            self.assertEqual(stats["wave_s"], 102e-9)
+            for bad in (
+                "",
+                event.replace("actual_ns=15", "actual_ns=25"),
+                event.replace("planned_ns=10", "planned_ns=0"),
+            ):
+                path.write_text(bad + receipt)
+                with self.assertRaisesRegex(ValueError, "arrival"):
+                    db_wave(path, scheduled, 1)
             manifest = Path(temp) / "plan.json"
             manifest.write_text(json.dumps(plan))
             path.write_text("0" * 64 + "  plan.json")

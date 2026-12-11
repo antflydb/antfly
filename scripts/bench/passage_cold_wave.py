@@ -161,6 +161,24 @@ def db_wave(path, plan, width, *, warm=False):
         not 0 < int(row["db_ns"]) <= end <= wave_ns for row, end in zip(rows, elapsed)
     ):
         raise ValueError(f"{path}: invalid request or wave clock")
+    offsets = [row.get("arrival_offset_ns", 0) for row in expected]
+    arrivals = records("passage_arrival")
+    max_lateness = None
+    if arrivals or any("arrival_offset_ns" in row for row in expected):
+        if len(arrivals) != width:
+            raise ValueError(f"{path}: incomplete arrival schedule")
+        lateness = []
+        for row, event, end, offset in zip(rows, arrivals, elapsed, offsets):
+            actual = int(event["actual_ns"])
+            if (
+                type(offset) is not int
+                or not 0 <= offset == int(event["planned_ns"]) <= actual
+                or actual + int(row["db_ns"]) > end
+                or event["ordinal"] != row["ordinal"]
+            ):
+                raise ValueError(f"{path}: invalid arrival receipt")
+            lateness.append(actual - offset)
+        max_lateness = max(lateness) / 1e9
     io = only("passage_page_io")
     reads, size = int(io["reads"]), int(io["bytes"])
     if (warm and (reads or size)) or (not warm and min(reads, size) <= 0):
@@ -168,7 +186,7 @@ def db_wave(path, plan, width, *, warm=False):
     peak = int(only("passage_wave_memory")["process_peak_rss_kib"])
     if peak <= 0:
         raise ValueError(f"{path}: missing peak RSS")
-    times = [end / 1e9 for end in elapsed]
+    times = [(end - offset) / 1e9 for end, offset in zip(elapsed, offsets)]
     return (
         frozenset(row["ordinal"] for row in expected),
         times,
@@ -180,6 +198,7 @@ def db_wave(path, plan, width, *, warm=False):
             physical_reads=reads,
             physical_bytes=size,
             peak_rss_kib=peak,
+            max_dispatch_lateness_s=max_lateness,
         ),
     )
 
