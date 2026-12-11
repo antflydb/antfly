@@ -2386,17 +2386,28 @@ fn PortableArchiveReader(comptime RawReader: type) type {
             } else {
                 self.completed_pass_fingerprint = fingerprint;
             }
-            if (self.manifest) |*manifest| manifest.deinit();
-            self.manifest = null;
-            if (self.blob_offsets.len > 0) alloc.free(self.blob_offsets);
-            self.blob_offsets = &.{};
+            const pinned_source: ?*@import("encrypted_backup.zig").IndexedFile = if (comptime RawReader == backup_codec.FileReader)
+                if (self.raw.view == null) self.raw.encrypted else null
+            else
+                null;
+            if (pinned_source) |source| {
+                // The file view authenticates every reread against its initial
+                // scan. Retain the manifest and footer already validated from
+                // that view while replay still verifies the logical transcript.
+                try source.checkUnchanged();
+            } else {
+                if (self.manifest) |*manifest| manifest.deinit();
+                self.manifest = null;
+                if (self.blob_offsets.len > 0) alloc.free(self.blob_offsets);
+                self.blob_offsets = &.{};
+                self.indexed = false;
+            }
             self.raw.reset();
             const header = try self.raw.readHeader();
             self.header = header;
             self.manifest_pending = true;
             self.next_ordinal = 0;
             self.done = false;
-            self.indexed = false;
             self.logical_hasher = std.crypto.hash.Blake3.init(.{});
             self.observeHeader(header);
         }
@@ -2468,25 +2479,27 @@ fn PortableArchiveReader(comptime RawReader: type) type {
                 const manifest_block = try self.raw.readBlockLimited(alloc, max_bytes);
                 errdefer alloc.free(manifest_block.payload);
                 if (manifest_block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
-                var manifest = try backup_bundle.parseManifest(alloc, manifest_block.payload);
-                errdefer manifest.deinit();
-                try backup_bundle.validateReadablePayloadFeatures(manifest.value);
-                if (manifest.value.representation != .portable or manifest.value.objects.len == 0 or
-                    manifest.value.blobs.len == 0)
-                    return error.BackupArtifactFormatMismatch;
-                switch (manifest.value.mode) {
-                    .full => if (self.base != null) return error.UnexpectedBackupBase,
-                    .delta => {
-                        const supplied = self.base orelse return error.BackupBaseRequired;
-                        try backup_bundle.validateSha256(supplied.manifest_sha256);
-                        if (!std.mem.eql(
-                            u8,
-                            manifest.value.parent_manifest_sha256.?,
-                            supplied.manifest_sha256,
-                        )) return error.BackupBaseMismatch;
-                    },
+                if (self.manifest == null) {
+                    var manifest = try backup_bundle.parseManifest(alloc, manifest_block.payload);
+                    errdefer manifest.deinit();
+                    try backup_bundle.validateReadablePayloadFeatures(manifest.value);
+                    if (manifest.value.representation != .portable or manifest.value.objects.len == 0 or
+                        manifest.value.blobs.len == 0)
+                        return error.BackupArtifactFormatMismatch;
+                    switch (manifest.value.mode) {
+                        .full => if (self.base != null) return error.UnexpectedBackupBase,
+                        .delta => {
+                            const supplied = self.base orelse return error.BackupBaseRequired;
+                            try backup_bundle.validateSha256(supplied.manifest_sha256);
+                            if (!std.mem.eql(
+                                u8,
+                                manifest.value.parent_manifest_sha256.?,
+                                supplied.manifest_sha256,
+                            )) return error.BackupBaseMismatch;
+                        },
+                    }
+                    self.manifest = manifest;
                 }
-                self.manifest = manifest;
                 self.manifest_pending = false;
                 self.observeLogicalBlock(manifest_block.block_type, manifest_block.payload);
                 return manifest_block;
@@ -8901,6 +8914,23 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         const value = try store.get(a, key);
         defer a.free(value);
         try std.testing.expect(std.mem.indexOf(u8, value, fixture.value) != null);
+        if (report.format_version == backup_codec.format_version) {
+            var replay_raw = backup_codec.FileReader.initEncrypted(&opened);
+            var replay = try PortableArchiveReader(backup_codec.FileReader).init(&replay_raw);
+            defer replay.deinit(a);
+            while (replay.hasRemaining()) a.free((try replay.readBlock(a)).payload);
+            const fingerprint = try replay.verifiedFingerprint();
+            const objects = replay.manifest.?.value.objects.ptr;
+            const offsets = replay.blob_offsets.ptr;
+            try replay.reset(a);
+            try std.testing.expect(replay.indexed);
+            try std.testing.expect(replay.manifest.?.value.objects.ptr == objects);
+            try std.testing.expect(replay.blob_offsets.ptr == offsets);
+            while (replay.hasRemaining()) a.free((try replay.readBlock(a)).payload);
+            try replay.verifyFingerprint(fingerprint);
+            try file.setLength(io, (try file.stat(io)).size + 1);
+            try std.testing.expectError(error.SourceFileChanged, replay.reset(a));
+        }
     }
 }
 
