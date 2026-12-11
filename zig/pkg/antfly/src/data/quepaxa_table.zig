@@ -1902,11 +1902,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (req.split_transition) |command| {
                             const source_range = try self.checkSplitAuthority(temp, fence, &routing, command, deadline, cancellation, .control);
                             const observation = try projection.observeSplitControl(temp, group);
-                            const policy = split_source.Policy(
-                                @typeInfo(@FieldType(@TypeOf(observation), "state")).optional.child,
-                                @typeInfo(@FieldType(@TypeOf(observation), "terminal")).optional.child,
-                                types.SplitTransitionMutation.Kind,
-                            );
+                            const policy = splitPolicy(@TypeOf(observation));
                             // An absent rollback has no terminal in the
                             // existing projection format. Acknowledge it only
                             // once the source has a durable attempt fence.
@@ -2293,13 +2289,21 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return capture.page orelse error.SplitSourceProjectionNotReady;
         }
 
+        fn splitPolicy(comptime Observation: type) type {
+            return split_source.Policy(
+                @typeInfo(@FieldType(Observation, "state")).optional.child,
+                @typeInfo(@FieldType(Observation, "terminal")).optional.child,
+                types.SplitTransitionMutation.Kind,
+            );
+        }
+
         fn validateSplitPageState(
-            observation: projection_wire.SplitControlObservation,
+            observation: anytype,
             command: types.SplitTransitionMutation,
             range_end: []const u8,
         ) !void {
             const state = observation.state orelse return error.SplitInProgress;
-            const policy = split_source.Policy(projection_wire.SplitState, projection_wire.SplitTerminal, types.SplitTransitionMutation.Kind);
+            const policy = splitPolicy(@TypeOf(observation));
             try policy.validateTransfer(state, command.transition_id, command.attempt_epoch, command.destination_group_id);
             if (!std.mem.eql(u8, state.split_key, command.split_key) or
                 !std.mem.eql(u8, state.original_range_end, range_end)) return error.TopologyChanged;
