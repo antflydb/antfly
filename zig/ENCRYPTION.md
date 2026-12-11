@@ -967,6 +967,15 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+The stripped macOS arm64 server with SHA-256 prefix `bc184f3f6b8d`
+passed eight loopback TLS tests in 96.48 seconds with HAProxy 3.2.28,
+OpenSSL 3.5.9 and PostgreSQL 18.7. The suite exercised HTTPS and pgwire
+ingress with three certificate and key-exchange combinations, strict
+TLS on metadata and data Raft, and standby WAL replication with a
+private CA. The strict standby test verified ML-DSA-87 issuer rollover.
+[Ingress and Raft tests](e2e/antfly/test_post_quantum_ingress.py) ·
+[Standby TLS test](e2e/antfly/test_standby.py)
+
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 For Amazon S3, record CloudTrail data events for a backup and recovery
 drill using a fresh object key and a small single-request upload. Verify
