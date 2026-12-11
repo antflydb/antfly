@@ -34,25 +34,27 @@ class ScopeOracleTest(unittest.TestCase):
                 for i, p in enumerate(pages)
             }
             source = [
-                dict(page=p, a=v, views={"archive": {"retention_years": 5}})
+                {"page": p, "a": v, "views": {"archive": {"retention_years": 5}}}
                 for p in pages
             ]
             path.write_text("".join(json.dumps(row) + "\n" for row in source))
             packed = io.BytesIO(VECTOR.pack(*v) * 2)
             plan = {
                 "queries": [
-                    dict(
-                        ordinal=0,
-                        vector=v,
-                        rows=[
-                            dict(id=i, packed_offset=i * VECTOR.size) for i in (1, 0)
+                    {
+                        "ordinal": 0,
+                        "vector": v,
+                        "rows": [
+                            {"id": i, "packed_offset": i * VECTOR.size} for i in (1, 0)
                         ],
-                    )
+                    }
                 ]
             }
-            question = dict(
-                a=v, tenant="archive", filter={"field": "retention_years", "equals": 5}
-            )
+            question = {
+                "a": v,
+                "tenant": "archive",
+                "filter": {"field": "retention_years", "equals": 5},
+            }
             expected = sorted((doc, pages[i]) for i, doc in docs.items())
             self.assertEqual(
                 build(plan, [question], docs, [path], packed, k=2)["0"],
