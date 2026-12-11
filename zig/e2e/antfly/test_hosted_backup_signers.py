@@ -70,6 +70,7 @@ class ManifestSigner:
         }
 
     def start(self, ports):
+        ports.ensure_reserved(self.port)
         self.process = ports.handoff_to(
             (self.port,),
             lambda: subprocess.Popen(
@@ -347,6 +348,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                mldsa.close()
+                slhdsa.close()
+                mldsa.start(ports)
+                slhdsa.start(ports)
                 _, upgraded = publish_signed("signed-aes")
                 keyrings = {
                     "catalog": cluster.backup_catalog_keyring,
