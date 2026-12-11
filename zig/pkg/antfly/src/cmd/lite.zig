@@ -75,7 +75,10 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     }
     const inspect = @import("../standalone/restore_staging_bridge.zig").inspectInputWithKeysJsonAlloc;
     const Inspection = struct {
-        source: struct { sha256: ?[]const u8, file_protection: ?struct { file_id: []const u8, wrapping_key_id: []const u8 } },
+        source: struct {
+            sha256: ?[]const u8,
+            file_protection: ?struct { file_id: []const u8, wrapping_key_id: []const u8, cipher: []const u8 },
+        },
         completeness: struct { scan_complete: bool, failure_code: ?[]const u8 },
         inventory: struct { documents: u64 },
     };
@@ -96,6 +99,7 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
             try std.testing.expectEqual(@as(u64, 1), parsed.value.inventory.documents);
             const identity = parsed.value.source.file_protection orelse return error.MissingIdentity;
             try std.testing.expectEqualStrings("owner", identity.wrapping_key_id);
+            try std.testing.expectEqualStrings("aes256-gcm", identity.cipher);
             try std.testing.expectEqual(@as(usize, 32), identity.file_id.len);
             try std.testing.expect(parsed.value.source.sha256 != null);
         }

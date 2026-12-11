@@ -260,15 +260,30 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     manifest = tmp_path / "inventory.json"
     copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
+    lite_cipher = {"cipher": "xchacha20-poly1305"}
 
     def native_scan(command, **kwargs):
-        report = dict(
-            format="afe",
-            sha256=digest,
-            stream_id="ab" * 16,
-            wrapping_key_id="active-key",
-            cipher="aes256-gcm",
-        )
+        if command[3] == "inspect":
+            report = {
+                "completeness": {"scan_complete": True},
+                "source": {
+                    "format": "lite",
+                    "sha256": digest,
+                    "file_protection": {
+                        "file_id": "ab" * 16,
+                        "wrapping_key_id": "active-key",
+                        **lite_cipher,
+                    },
+                },
+            }
+        else:
+            report = dict(
+                format="afe",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="active-key",
+                cipher="aes256-gcm",
+            )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
@@ -286,6 +301,22 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     assert result["status"] == "requires_key"
     assert result["matched_archive_ciphers"] == ["aes256-gcm"]
     copy["format"] = "aflite"
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    physical_args = ["--file-keyring", "/file-keyring", "--staging-dir", str(tmp_path)]
+    assert retention.main([*args, "xchacha20-poly1305", *physical_args]) == 1
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["archive_cipher"]
+        == "xchacha20-poly1305"
+    )
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 0
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "verified"
+    lite_cipher.clear()
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    copy.update(format="directory_key", owner="directory-owner")
     manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
     assert retention.main([*args, "aes256-gcm"]) == 2
     assert (

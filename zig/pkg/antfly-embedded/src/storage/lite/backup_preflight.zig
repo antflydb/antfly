@@ -90,7 +90,11 @@ pub const Requirement = struct {
     }
 };
 pub const Evaluation = struct { requirement_sha256: []const u8, verdict: Verdict, reason_code: []const u8, remediation: []const u8 };
-pub const FileProtection = struct { file_id: [32]u8, wrapping_key_id: []const u8 };
+pub const FileProtection = struct {
+    file_id: [32]u8,
+    wrapping_key_id: []const u8,
+    cipher: []const u8,
+};
 pub const Report = struct {
     allocator: Allocator,
     format: []const u8 = "unknown",
@@ -178,7 +182,11 @@ pub const Report = struct {
             .report_version = report_version,
             .inspector_version = inspector_version,
             .source = .{
-                .file_protection = if (self.file_protection) |*p| .{ .file_id = p.file_id[0..], .wrapping_key_id = p.wrapping_key_id } else null,
+                .file_protection = if (self.file_protection) |*p| .{
+                    .file_id = p.file_id[0..],
+                    .wrapping_key_id = p.wrapping_key_id,
+                    .cipher = p.cipher,
+                } else null,
                 .catalog_source = self.catalog_source,
                 .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null,
                 .format = self.format,

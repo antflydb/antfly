@@ -211,7 +211,14 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
             var keyring = Keyring{ .alloc = allocator, .io = io, .path = path };
             var id: []const u8 = undefined;
             mounted = try lite_backend.native.authenticateInspectionHeader(allocator, &raw_header, keyring.provider(), &id);
-            protection = .{ .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower), .wrapping_key_id = id };
+            protection = .{
+                .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower),
+                .wrapping_key_id = id,
+                .cipher = switch (mounted.?.suite) {
+                    .aes256_gcm => "aes256-gcm",
+                    .xchacha20_poly1305 => "xchacha20-poly1305",
+                },
+            };
         }
         if (protected and stores.options.staging_dir == null) stores.options.staging_dir = std.fs.path.dirname(input_path) orelse ".";
         var lite = try lite_backend.Handle.open(allocator, input_path, .{
@@ -232,7 +239,11 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     const final_digest = try preflightFileDigest(io, source, initial.size, options, "");
     if (!std.mem.eql(u8, &digest, &final_digest)) return error.SourceFileChanged;
     try finishInspection(io, input_path, initial, digest, report);
-    if (protection) |p| report.file_protection = .{ .file_id = p.file_id, .wrapping_key_id = try allocator.dupe(u8, p.wrapping_key_id) };
+    if (protection) |p| report.file_protection = .{
+        .file_id = p.file_id,
+        .wrapping_key_id = try allocator.dupe(u8, p.wrapping_key_id),
+        .cipher = p.cipher,
+    };
 }
 
 fn finishInspection(io: std.Io, input_path: []const u8, initial: std.Io.File.Stat, digest: preflight.Digest, report: *preflight.Report) !void {

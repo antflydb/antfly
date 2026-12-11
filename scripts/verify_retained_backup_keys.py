@@ -414,9 +414,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
             copy, args, source_path, verified_sources, blob_reports
         )
     managed = fmt == "managed_afe"
-    afe = fmt in ("afe", "managed_afe")
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
-    if wants_cipher and not afe:
+    if wants_cipher and fmt == "directory_key":
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     if managed and not (
         args.managed_options and args.managed_operator_secret and args.staging_dir
@@ -456,6 +455,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         else:
             command.extend(("--keyring", keyring))
         append_limits(command, args)
+    cipher = None
     try:
         initial = source_path.stat()
         if not stat.S_ISREG(initial.st_mode):
@@ -483,11 +483,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
             source = report["source"]
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
+            cipher = protection.get("cipher")
         else:
             if report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report
             object_id, key = source["stream_id"], source["wrapping_key_id"]
+            cipher = source.get("cipher")
         if source["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
         if (
@@ -499,7 +501,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    cipher = source.get("cipher") if afe else None
     if wants_cipher and cipher not in ARCHIVE_CIPHERS:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     keys = [key]
@@ -555,7 +556,7 @@ def main(argv=None):
         action="append",
         choices=ARCHIVE_CIPHERS,
         default=[],
-        help="authenticated AFE payload cipher to retire (repeat for each cipher)",
+        help="authenticated AFE or Lite payload cipher to retire (repeat for each cipher)",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(

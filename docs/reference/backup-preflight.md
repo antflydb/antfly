@@ -36,9 +36,10 @@ antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json -
 Inspection defaults to the database's directory for encrypted Lite input. It reports `file_key_required` when the database keyring is omitted and `file_key_unavailable` when the provider cannot load the referenced key. In either case the inventory is incomplete. Portable encrypted backup archives use the separate `--keyring` option below.
 
 A complete, stable scan returns `source.file_protection.file_id` (32 lowercase
-hex characters) and `source.file_protection.wrapping_key_id`. The wrapping key
-ID identifies the key that opened this copy, even if the keyring now has a
-different active key. Record both fields, `source.sha256`, and the immutable
+hex characters), `source.file_protection.wrapping_key_id` and the authenticated
+file cipher in `source.file_protection.cipher`. The wrapping key ID identifies
+the key that opened this copy, even if the keyring now has a different active
+key. Record these fields, `source.sha256`, and the immutable
 storage location or object version for each retained copy. A physical rewrap
 preserves the file ID and changes the wrapping key and digest. A rekey also
 generates a new file ID. Incomplete scans and plaintext inputs have a null
@@ -188,14 +189,13 @@ include any aliases still referenced by older copies.
 
 Use `--retiring-archive-cipher aes256-gcm` or
 `--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
-payload cipher of each AFE object, including the catalog and shards in a
-signed native repository backup. This option can run on its own or with
-`--retiring-key`. When selected, exit 1 also covers a verified copy that
+payload cipher of a physical Lite copy or AFE object, including the catalog
+and shards in a signed native repository backup. This option can run on its own
+or with `--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
-a wrapping key also matches. A physical Lite image or directory key
-envelope provides no AFE payload-cipher evidence and returns exit 2 in
-this check. Use an inventory of AFE and signed native repository copies
-for an archive cipher retirement.
+a wrapping key also matches. Older Lite inspectors that omit the cipher
+and directory key envelopes without payload evidence return exit 2 in a
+cipher audit.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

@@ -458,6 +458,7 @@ def check_lite_cli_cold_recovery(
             source["file_protection"]["wrapping_key_id"]
             == json.loads(keys.read_text())["active"]
         )
+        assert source["file_protection"]["cipher"] == "xchacha20-poly1305"
         return source
 
     initial = check_physical(snapshot, writer)
