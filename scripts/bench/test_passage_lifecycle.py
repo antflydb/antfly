@@ -321,6 +321,44 @@ class ProbeTest(unittest.TestCase):
             )
         self.assertTrue(body.closed)
 
+    def test_fast_catch_up_preserves_intermediate_probe_failures(self):
+        from itertools import chain, repeat
+
+        def status(n):
+            return dict(dense_replay_applied_sequence=n, dense_replay_target_sequence=n)
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                LifecycleProbes(Path(td) / "events", interval=0.001, scheduled=True),
+                active_query=lambda: response(row),
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=Mock(
+                    side_effect=[
+                        response(),
+                        response(),
+                        (200, dict(status=503)),
+                        response(row),
+                    ]
+                ),
+                replacement_broad=Mock(side_effect=[TimeoutError(), response(row)]),
+                index_status=Mock(
+                    side_effect=chain([status(1), TimeoutError()], repeat(status(2)))
+                ),
+                write=lambda: None,
+                timeout=1,
+            )
+        self.assertEqual(
+            result["replacement_errors"], dict(targeted=1, broad=1, status=1)
+        )
+        for milestone in (
+            "first_targeted_hit_s",
+            "first_broad_rank_one_s",
+            "first_caught_up_s",
+        ):
+            self.assertIsNotNone(result[milestone])
+        self.assertFalse(result["freshness_passed"])
+
     def test_failed_write_has_no_freshness_milestone(self):
         with TemporaryDirectory() as td:
             receipt = Path(td) / "events"
