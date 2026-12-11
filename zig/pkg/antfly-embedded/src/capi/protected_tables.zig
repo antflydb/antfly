@@ -166,27 +166,58 @@ fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
 /// Historical files can use either authenticated enrollment layout.
 pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8) !void {
     const authority = handle.protected_authority orelse return error.Forbidden;
-    var cfg = try authority.config(protection);
-    const history = protection.retired_generations orelse return error.UndefinedTable;
-    const retired = for (history.files) |file| {
-        if (std.meta.eql(file.version, version)) break file;
-    } else return error.FileNotFound;
+    const cfg = try authority.config(protection);
+    const retired = try findRetiredGeneration(protection, version);
+    const path = try generationPath(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, id, version);
+    defer handle.alloc.free(path);
+    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired.keys, secret);
+}
+
+fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVersion) !catalog.RetiredGeneration {
+    const history = protection.retired_generations orelse return error.FileNotFound;
+    for (history.files) |file| {
+        if (std.meta.eql(file.version, version)) return file;
+    }
+    return error.FileNotFound;
+}
+
+pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: [32]u8, secret: []const u8) !bool {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
+    const retired = try findRetiredGeneration(protection, version);
+    const recorded = retired.keys.file_envelope_sha256 orelse return error.InvalidProtectedFieldPolicy;
+    if (!std.crypto.timing_safe.eql([32]u8, recorded, digest)) return error.SourceFileChanged;
     const a = handle.alloc;
     const io = authority.io.io();
     const path = try generationPath(a, handle.embedded_path orelse return error.InvalidArgument, id, version);
     defer a.free(path);
+    // An interrupted unlink can leave the file absent before its parent is
+    // synced. Establish durability on retry while retaining the signed record.
+    if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {} else |err| {
+        if (err != error.FileNotFound) return err;
+        try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
+        return false;
+    }
+    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, retired.keys, secret);
+    try native.reclaimRetiredDataFile(a, io, path, verified);
+    return true;
+}
+
+const native = @import("../storage/lite/native.zig");
+
+fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, keys: values.GenerationKeyDependencies, secret: []const u8) !std.Io.File.Stat {
     const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (initial.kind != .file) return error.SourceFileChanged;
-    const keys = retired.keys;
+    var cfg = base;
     cfg.enrolled_file_id = keys.file_id;
     cfg.file_cipher = keys.file_cipher;
     cfg.file_wrapping_key_id = keys.file_wrapping_key_id;
-    const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, protection.relational_schema, secret, keys.file_id);
+    const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, schema, secret, keys.file_id);
     cfg.enrollment = .{ .confirmed = receipt.tag };
-    const owner = openRecordedFile(a, io, path, cfg, protection.relational_schema) catch |err| switch (err) {
+    const owner = openRecordedFile(a, io, path, cfg, schema) catch |err| switch (err) {
         error.InvalidProtectedFieldPolicy => legacy: {
             cfg.enrollment = .legacy;
-            break :legacy try openRecordedFile(a, io, path, cfg, protection.relational_schema);
+            break :legacy try openRecordedFile(a, io, path, cfg, schema);
         },
         else => return err,
     };
@@ -195,11 +226,8 @@ pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.P
         inline else => |table| try table.verifyGenerationKeyDependencies(secret, keys),
     };
     const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-    if (!sameGeneration(initial, opened) or !sameGeneration(opened, observed)) return error.SourceFileChanged;
-}
-
-fn sameGeneration(left: std.Io.File.Stat, right: std.Io.File.Stat) bool {
-    return right.kind == .file and left.inode == right.inode and left.size == right.size and std.meta.eql(left.mtime, right.mtime);
+    if (!native.sameRetiredFile(initial, opened) or !native.sameRetiredFile(opened, observed)) return error.SourceFileChanged;
+    return observed;
 }
 
 fn openRecordedFile(a: A, io: std.Io, path: []const u8, cfg: values.Config, schema: ?[]const u8) !Owner {

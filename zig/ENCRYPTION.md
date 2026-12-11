@@ -3102,8 +3102,16 @@ passed the successive rewrap, cold reopen and data-key replacement archive
 tests. File rewrap recorded the field wrapper while its key was unavailable.
 
 Provision space for a complete successor copy and keep the credentials
-needed by existing readers and backups. Automatic reclamation of predecessor
-files remains open. The embedded Zig owner also supports writing a new
+needed by existing readers and backups. After reconciling retained copies,
+an operator can call `table.reclaim_retired_file` with the predecessor
+suffix and its exact cutover envelope digest. The owner authenticates both
+wrappers, excludes concurrent owners with the writer lease and exclusive
+inode lock, and checks the shared reader region before removing the data
+file. A busy file stays available for its readers. The operation syncs the
+directory and retains the signed history and lock sidecars. Retrying with
+the same digest syncs an already absent path and returns `false`.
+Older inventory entries without envelope digests and untracked files
+require separate reconciliation. The embedded Zig owner also supports writing a new
 standalone physical snapshot with `copyRewrappedFile`.
 [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
@@ -3201,9 +3209,10 @@ A completed retry returns the committed file ID and row count. Before publicatio
 passing `cancel=True` with the original request releases the source for writes.
 Provision space for a complete successor. Cancellation and publication can leave
 encrypted files on disk. Retained backups and those files can still require
-their older wrapping keys. This operation covers a named embedded table’s current
-rows. Cluster-wide migration, predecessor reclamation and historical ciphertext
-retirement require separate work. [Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
+their older wrapping keys. The inventory and reclaim operation cover recorded
+predecessors. Cluster-wide migration, automatic cleanup of abandoned candidates
+and historical ciphertext retirement require separate work.
+[Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
 
 For a retained `managed_afe` copy, the retirement audit cold-opens the
 restored child files and checks their authenticated Lite ciphers along

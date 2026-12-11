@@ -743,6 +743,10 @@ antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_sli
 antfly_error_code antfly_db_protected_inventory_files(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Verify one recorded predecessor. An empty suffix selects the original file. */
 antfly_error_code antfly_db_protected_verify_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix);
+/* Remove an authenticated predecessor if it is idle. Pass the raw 32-byte
+ * envelope digest from the cutover record. The JSON result is true if the
+ * file was removed and false if the recorded path was already absent. */
+antfly_error_code antfly_db_protected_reclaim_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix, antfly_slice envelope_sha256, antfly_buffer *out_removed_json);
 /* Operator-only rotation. request_json specifies scope "file" or "field"
  * and a staged key_id in the corresponding mounted keyring. Returns a
  * JSON boolean. A verified, already completed rotation returns false. */

@@ -8081,6 +8081,16 @@ pub const NativeFile = struct {
             // before surfacing `error.WouldBlock` -- see
             // `shared_fail_fast_retry_ns`.)
             result.reader_fence_lock = try inode_lock.acquire(inode_entry, io, .shared, opts.wait_for_reader_lock, blocks_exclusive, "openWithRuntime(plain_reader)");
+            errdefer if (result.reader_fence_lock) |handle| handle.release(io);
+            // The open may have waited while a writer removed or replaced
+            // this path. A fresh reader must join the generation still named.
+            if (shared_reader == null) {
+                const named = storage_file_identity.nativePathIdentity(owned_path) catch |err| switch (err) {
+                    error.FileNotFound => return error.ReadSnapshotReclaimed,
+                    else => return err,
+                };
+                if (!std.meta.eql(named, inode_entry.identity)) return error.ReadSnapshotReclaimed;
+            }
         }
         errdefer if (result.reader_fence_lock) |handle| handle.release(io);
         if (opts.resource_manager) |manager| result.page_cache.attachResourceManager(manager);
@@ -25722,6 +25732,45 @@ pub fn lockWriterPathWithIo(allocator: Allocator, io: std.Io, path: []const u8) 
     };
 }
 
+/// Remove the verified data file of an unpublished or retired generation.
+/// The caller owns the catalog writer and has authorized this exact path.
+/// Keep the lock sidecars so waiters continue to share the same lock inode.
+pub fn reclaimRetiredDataFile(allocator: Allocator, io: std.Io, path: []const u8, verified: std.Io.File.Stat) !void {
+    var lease = try lockWriterPathWithIo(allocator, io, path);
+    defer lease.close();
+    const region = lease.region orelse return error.FileBusy;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    const dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const file = try dir.openFile(io, name, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+        .allow_directory = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer file.close(io);
+    const entry = try inode_lock.openForFile(io, path, file);
+    defer inode_lock.unref(entry, io);
+    try inode_lock.lockUnpinned(entry, io);
+    defer entry.mutex.unlock(io);
+    if (!region.tryLockFrontierBarrier()) return error.FileBusy;
+    defer region.unlockFrontierBarrier();
+    if (region.minimumPinnedSequence() != null or region.minimumMetadataPinnedSequence() != null) return error.FileBusy;
+    const opened = try file.stat(io);
+    const named = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (opened.nlink != 1 or !sameRetiredFile(verified, opened) or !sameRetiredFile(opened, named))
+        return error.SourceFileChanged;
+    try dir.deleteFile(io, name);
+    fs_paths.syncDirPortable(io, parent) catch return error.OutcomeUnknown;
+}
+
+pub fn sameRetiredFile(left: std.Io.File.Stat, right: std.Io.File.Stat) bool {
+    return right.kind == .file and left.inode == right.inode and left.size == right.size and
+        std.meta.eql(left.mtime, right.mtime) and std.meta.eql(left.ctime, right.ctime);
+}
+
 /// Wait in the operating system's lock queue rather than racing short unlock
 /// windows. Only an existing sidecar may be opened here: its creation must
 /// continue to exclude readers using the data inode as their lock authority.
@@ -30529,6 +30578,94 @@ test "lite native stable snapshot rejects same target by canonical path" {
 
     const report = try checkFile(allocator, path);
     try std.testing.expect(report.valid);
+}
+
+test "lite retired generation reclaim respects reader and writer leases" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "retired-reclaim.aflite");
+    defer a.free(path);
+    var created = try NativeFile.createWithIo(a, io, path, .{ .exclusive = true });
+    created.close();
+    const recorded = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+
+    {
+        var writer = try lockWriterPathWithIo(a, io, path);
+        defer writer.close();
+        try std.testing.expectError(error.WouldBlock, reclaimRetiredDataFile(a, io, path, recorded));
+    }
+    {
+        var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .pin_read_checkpoint = true });
+        defer reader.close();
+        if (reclaimRetiredDataFile(a, io, path, recorded)) {
+            return error.ExpectedReaderLeaseConflict;
+        } else |err| switch (err) {
+            error.WouldBlock, error.FileBusy => {},
+            else => return err,
+        }
+        try std.testing.expect(sameRetiredFile(recorded, try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })));
+    }
+    {
+        const entry = try inode_lock.open(io, path);
+        defer inode_lock.unref(entry, io);
+        const pin = inode_lock.ReaderPin{ .data = 1, .metadata = 1 };
+        try inode_lock.pinReader(entry, io, pin);
+        defer inode_lock.unpinReader(entry, io, pin);
+        try std.testing.expectError(error.FileBusy, reclaimRetiredDataFile(a, io, path, recorded));
+    }
+    var stale = recorded;
+    stale.size += 1;
+    try std.testing.expectError(error.SourceFileChanged, reclaimRetiredDataFile(a, io, path, stale));
+    try reclaimRetiredDataFile(a, io, path, recorded);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }));
+}
+
+test "lite retired generation reclaim rejects a waiting reader after the name disappears" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "retired-reader.aflite");
+    defer a.free(path);
+    var created = try NativeFile.createWithIo(a, io, path, .{ .exclusive = true });
+    created.close();
+    const entry = try inode_lock.open(io, path);
+    defer inode_lock.unref(entry, io);
+    const lock = try acquireDataRewriteLock(io, path);
+    var locked = true;
+    const Reader = struct {
+        fn open(alloc: Allocator, runtime: std.Io, source: []const u8) !void {
+            var reader = try NativeFile.openWithIo(alloc, runtime, source, .{
+                .read_only = true,
+                .wait_for_reader_lock = true,
+                .pin_read_checkpoint = true,
+            });
+            reader.close();
+        }
+    };
+    var future = io.concurrent(Reader.open, .{ a, io, path }) catch |err| {
+        lock.file.close(io);
+        return err;
+    };
+    var joined = false;
+    defer {
+        if (locked) lock.file.close(io);
+        if (!joined) future.await(io) catch {};
+    }
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(3));
+    while (inode_lock.minimumReaderSequence(entry, io) == null) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.TestUnexpectedResult;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    // Simulate a pathname disappearing independently of this reader's FD.
+    try std.Io.Dir.cwd().deleteFile(io, path);
+    lock.file.close(io);
+    locked = false;
+    const result = future.await(io);
+    joined = true;
+    try std.testing.expectError(error.ReadSnapshotReclaimed, result);
 }
 
 test "lite native stable snapshot holds output writer lock before staging" {

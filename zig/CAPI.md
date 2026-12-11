@@ -693,6 +693,14 @@ envelope with its cutover digest when present. Python exposes this as
 `table.verify_retired_file(version, operator_secret=secret)`, where
 `version=None` selects the original file.
 
+`antfly_db_protected_reclaim_retired_file` removes one idle, recorded
+predecessor. Supply the same suffix, operator secret and the raw 32-byte
+file envelope digest recorded at cutover. It returns a JSON boolean.
+`true` means the file was removed. `false` means the recorded path was
+already absent and its directory has been synced. Release the response
+with `antfly_buffer_free`. Python exposes
+`table.reclaim_retired_file(version, envelope_sha256=digest, operator_secret=secret)`.
+
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement
 for one named table on a writable directory root. Supply the operator secret
 and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal

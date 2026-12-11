@@ -788,6 +788,33 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             first_path.unlink()
         moved_path.replace(first_path)
         table.verify_retired_file(None, operator_secret=secret)
+        digest = bytes(first["keys"]["file_envelope_sha256"])
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(active, envelope_sha256=digest, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret)
+        assert first_path.exists()
+        if os.name != "nt":
+            import fcntl
+
+            with first_path.open("rb") as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with pytest.raises(af.errors.AntflyError):
+                    table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+                assert first_path.exists()
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert not first_path.exists()
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.policy()["retired_generations"]["files"] == [first, second]
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1]["presence"] == "missing"
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert not db.protected_table("reports").reclaim_retired_file(
+            None,
+            envelope_sha256=digest,
+            operator_secret=secret,
+        )
 
 
 @pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
