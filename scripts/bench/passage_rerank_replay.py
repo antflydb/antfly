@@ -1,0 +1,154 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Replay one/eight broad and sparse candidate lists with the standalone Zig scorer."""
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+from passage_rerank_oracle import score_plan, verify
+
+
+def device_stats(lines, device):
+    for line in lines:
+        fields = line.split()
+        if fields and fields[0] == device:
+            values = dict(x.split("=") for x in fields[1:])
+            return tuple(int(values.get(k, 0)) for k in ("rios", "rbytes"))
+    return 0, 0
+
+
+def parse_wave(lines, device, ordinal):
+    first, second = lines.index("BEFORE"), lines.index("AFTER")
+    prior = device_stats(lines[first + 1 : second], device)
+    after = device_stats(lines[second + 1 :], device)
+    queries = [
+        dict(p.split("=") for p in line.split()[1:])
+        for line in lines
+        if line.startswith("QUERY ")
+    ]
+    return {
+        "wave_s": int(lines[0].split("ns=")[1]) / 1e9,
+        "slowest_s": max(int(q["ns"]) for q in queries) / 1e9,
+        "same_caller_s": next(
+            int(q["ns"]) / 1e9 for q in queries if int(q["ordinal"]) == ordinal
+        ),
+        "reads": after[0] - prior[0],
+        "read_bytes": after[1] - prior[1],
+    }
+
+
+def reproduces(rows):
+    broad = [r for r in rows if r["shape"] == "broad" and r["width"] == 8]
+    alone = [
+        r["cold"]["same_caller_s"]
+        for r in rows
+        if r["shape"] == "broad" and r["width"] == 1
+    ]
+    sparse = [r for r in rows if r["shape"] == "sparse" and r["width"] == 8]
+    return (
+        len(alone) == len(broad) == len(sparse) == 2
+        and all(
+            r["cold"]["slowest_s"] > 5
+            and r["cold"]["wave_s"] > 5
+            and r["cold"]["same_caller_s"] > 2 * max(alone)
+            and 3500 <= r["cold"]["reads"] <= 8500
+            and r["warm"]["wave_s"] < 1
+            and r["warm"]["reads"] <= 16
+            for r in broad
+        )
+        and all(r["cold"]["wave_s"] < 1 and r["cold"]["reads"] <= 16 for r in sparse)
+    )
+
+
+def run(binary, fixture, output, device):
+    limits = Path("/sys/fs/cgroup/io.max").read_text().splitlines()
+    if not any(
+        line.split()[0] == device and "riops=300" in line.split()[1:]
+        for line in limits
+        if line.strip()
+    ):
+        raise ValueError(f"expected a 300 read IOPS limit on {device}")
+    output.mkdir(parents=True, exist_ok=False)
+    rows = []
+    for shape in ("broad", "sparse"):
+        manifest = fixture / (shape + ".json")
+        plan = json.loads(manifest.read_text())
+        ordinal = plan["queries"][0]["ordinal"]
+        for i, width in enumerate((1, 8, 8, 1)):
+            path = output / f"{shape}-{i}-w{width}.log"
+            with path.open("x") as f:
+                subprocess.run(
+                    [
+                        str(binary),
+                        str(manifest),
+                        "native",
+                        *([str(ordinal)] if width == 1 else []),
+                    ],
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                )
+            data = path.read_text().splitlines()
+            boundary = next(
+                i for i, line in enumerate(data) if line.startswith("WAVE warm=true ")
+            )
+            row = {
+                "shape": shape,
+                "width": width,
+                "receipt": path.name,
+                "cold": parse_wave(data[:boundary], device, ordinal),
+                "warm": parse_wave(data[boundary:], device, ordinal),
+            }
+            rows.append(row)
+            print(json.dumps(row), flush=True)
+    for shape in ("broad", "sparse"):
+        plan = json.loads((fixture / (shape + ".json")).read_text())
+        with Path(plan["paths"][0]).open("rb") as f:
+            expected = score_plan(plan, f)
+        for r in rows:
+            if r["shape"] == shape:
+                with (output / r["receipt"]).open() as stream:
+                    verify(
+                        stream,
+                        expected
+                        if r["width"] == 8
+                        else {
+                            plan["queries"][0]["ordinal"]: expected[
+                                plan["queries"][0]["ordinal"]
+                            ]
+                        },
+                    )
+    return rows
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("binary", type=Path)
+    p.add_argument("fixture", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("--device", required=True, help="Linux data device major:minor")
+    p.add_argument("--require-slow-control", action="store_true")
+    args = p.parse_args()
+    rows = run(args.binary.resolve(), args.fixture, args.output, args.device)
+    result = {"rankings_verified": True, "slow_control_reproduced": reproduces(rows)}
+    (args.output / "summary.json").write_text(
+        json.dumps(dict(result, waves=rows), indent=2) + "\n"
+    )
+    print(json.dumps(result), flush=True)
+    if args.require_slow_control and not result["slow_control_reproduced"]:
+        raise SystemExit(1)

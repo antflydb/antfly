@@ -613,3 +613,19 @@ In control/candidate/candidate/control order, independent eight-query cold waves
 On the same VM, all 1,024 supplied-vector rows acknowledged in 32 batches. Batch p95/max were 1.248/1.638 s. All 376 scheduled active reads through catch-up returned the expected tenant and projection with zero skips and errors, at p95/p99/max 0.152/0.254/0.387 s. The replacement started at target 8757, reached applied/target 8790/8790 at 152.74 s after acknowledgement, showed the last row by ID at 149.18 s and ranked it first at 175.37 s. The server recorded 182 publication refusals due to other owner leases during the diagnostic. The trial passed continued serving and warm search, and missed the write-p95, cold correctness/latency and freshness targets.
 
 The standalone payload-only replay used the same native candidate locations and checked every ordered score digest against the independent oracle. At 300 read IOPS, one broad cold caller took 1.64–1.85 s and eight broad cold callers took 17.53–17.81 s. With one candidate per query the cold eight-reader waves took 0.35–10.35 ms. These are storage-fixture results on the capped device. The VM server measurements include separate metadata, owner and projection work.
+
+### Reproduce the cold payload tail without the paper corpus
+
+The standalone Zig scorer takes about a minute to exercise the known-slow control. The public seed reproduces the eight qualification candidate counts, 768 float32 coordinates per vector and 5,307 distinct vectors across 5,766 requests. It randomizes values, candidate overlap positions and file offsets. The sparse control reads one candidate per caller. The runner uses the same first caller in every wave, evicts the file before each cold wave, immediately repeats warm, and checks every ordered score digest against a separate Python implementation after timing.
+
+Build only the scorer with the repository Zig toolchain. Run the following on Linux inside a cgroup with the fixture data device limited to 300 read IOPS. Set `DATA_DEVICE` to its major:minor from `io.max`. Use fresh directories on that device.
+
+```sh
+zig build-exe zig/bench/vectors/retained_payload.zig -OReleaseFast -lc -femit-bin=/tmp/passage-scorer
+python3 scripts/bench/passage_rerank_fixture.py "$DATA_DIR/fixture"
+python3 scripts/bench/passage_rerank_replay.py /tmp/passage-scorer "$DATA_DIR/fixture" "$DATA_DIR/receipts" --device "$DATA_DEVICE" --require-slow-control
+```
+
+The known-bad gate requires both eight-reader cold waves to exceed five seconds, the same caller to slow by over 2× relative to both solo runs, and 3,500–8,500 device reads per broad wave. Sparse cold and broad warm controls must finish under one second with at most 16 reads apiece. Use the flag only to validate the control. For an optimization, compare the receipts for the same seed, device and limit, including the slowest caller, total wave, bytes and exact rankings. These timings isolate vector payload I/O. The filtered-plan DB test, owner-admission test and scheduled replacement trial cover different parts of the qualification.
+
+On local Linux with four CPUs and the 300-IOPS cap, the broad cold waves took 17.69 and 17.70 s, with 5,307 reads and 37,957,632 bytes each. The first caller took 1.68–1.75 s alone and 11.29–11.49 s under contention. Warm broad waves took 4.52–4.90 ms and read zero bytes from the device. All 72 cold and warm ordered score digests matched the independent oracle.
