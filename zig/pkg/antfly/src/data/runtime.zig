@@ -5059,6 +5059,7 @@ pub const ManagedCohortMount = struct {
     prepared_checkpoint: ?ManagedRaftRanges.PreparedCheckpoint = null,
     checkpoint_ack: ?ManagedRaftRanges.CheckpointAck = null,
     selection_uncertain: std.atomic.Value(bool) = .init(false),
+    rotation_fenced: bool = false,
     pending_compaction: ?ManagedRaftRanges.PendingCompaction = null,
     compaction_failed: bool = false,
     compaction_retry_ns: i96 = 0,
@@ -5302,6 +5303,7 @@ pub const ManagedCohortMount = struct {
         mount.prepared_checkpoint = null;
         mount.checkpoint_ack = null;
         mount.selection_uncertain = .init(false);
+        mount.rotation_fenced = false;
         mount.pending_compaction = null;
         mount.compaction_failed = false;
         mount.compaction_retry_ns = 0;
@@ -7285,11 +7287,16 @@ pub const ManagedRaftRanges = struct {
     /// Quiesce an exact cut before a cutover command can be submitted. The
     /// durable fence also stops a new process from mounting the retiring owner.
     pub fn fencePreparedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState) !void {
+        try self.fenceRotation(node, selection, captured, null);
+    }
+
+    fn fenceRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState, retained: ?*ManagedCohortMount) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const cut = selection.cut;
         const mount = self.mounts.get(cut.group) orelse return error.ReadUnavailable;
-        if (mount.readers != 0 or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
+        const expected_readers: usize = if (retained != null) 1 else 0;
+        if ((retained != null and retained.? != mount) or mount.readers != expected_readers or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
             mount.compaction_failed or mount.pending_compaction != null or mount.prepared_checkpoint != null)
             return error.ReadUnavailable;
         // Peer callbacks borrow the host while holding this channel lock.
@@ -7297,17 +7304,82 @@ pub const ManagedRaftRanges = struct {
         defer mount.link.recv_mutex.unlock(self.io);
         const raft_host = mount.host.raft.host;
         const status = raft_host.raftStatus(cut.group) orelse return error.ReadUnavailable;
+        if (retained != null and !rotationCanPause(status)) return error.ReadUnavailable;
         const wal = &mount.host.replica.wal;
         if (status.applied_index != cut.index or captured.commit_index != cut.index or
             !status.hard.eql(captured) or try raft_host.raftTermAt(cut.group, cut.index) != cut.term)
             return error.InvalidManagedApplyIdentity;
         try wal.certifyManagedRotationCut(captured);
         node.fenceCohortRotation(self.alloc, self.io, mount.plan, selection, captured) catch |err| {
-            if (err == error.GenerationDurabilityUncertain) mount.selection_uncertain.store(true, .release);
+            if (err == error.GenerationDurabilityUncertain) {
+                mount.rotation_fenced = true;
+                mount.selection_uncertain.store(true, .release);
+                self.reads.retireGroup(cut.group);
+            }
             return err;
         };
+        mount.rotation_fenced = true;
         mount.selection_uncertain.store(true, .release);
         self.reads.retireGroup(cut.group);
+    }
+
+    fn rotationCanPause(status: anytype) bool {
+        const conf = status.conf_state;
+        if (conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+            return false;
+        return switch (conf.voters.len) {
+            1 => status.soft.role == .leader,
+            0, 2 => false,
+            else => status.soft.role == .follower and (status.soft.leader_id orelse 0) != 0,
+        };
+    }
+
+    fn fencePublishedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, mounted: *ManagedCohortMount, ticket: wire.BootstrapTicket, request: wire.TicketRequest, voters: []const u64, keys: ManagedRangeKeys, context: antfly.public_api.operation.RequestContext) !void {
+        const captured = borrow: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.mounts.get(request.range_group) orelse return error.ReadUnavailable;
+            if (mount != mounted or mount.readers != 0 or mount.selection_uncertain.load(.acquire) or
+                mount.pending_compaction != null or mount.prepared_checkpoint != null or mount.compaction_failed)
+                return error.ReadUnavailable;
+            const status = mount.host.raft.host.raftStatus(request.range_group) orelse return error.ReadUnavailable;
+            if (!rotationCanPause(status) or status.applied_index != status.hard.commit_index) return error.ReadUnavailable;
+            mount.readers += 1;
+            break :borrow status.hard;
+        };
+        defer {
+            self.mutex.lockUncancelable(self.io);
+            mounted.readers -= 1;
+            if (mounted.readers == 0) self.readers_drained.broadcast(self.io);
+            self.mutex.unlock(self.io);
+        }
+        const selection = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured) orelse return;
+        try context.ensureActive();
+        try self.fenceRotation(node, selection, captured, mounted);
+    }
+
+    /// A rotation fence stops both Raft and API admission. The normal mount
+    /// path closes that exact owner before consulting the durable decision.
+    fn retireFencedRotation(self: *ManagedRaftRanges, ticket: wire.BootstrapTicket, request: wire.TicketRequest) !void {
+        const retired = remove: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.mounts.get(request.range_group) orelse return;
+            if (!mount.rotation_fenced) return;
+            if (!std.meta.eql(ticket.file.entry.plan, mount.plan) or request.reporter != mount.reporter or
+                !std.meta.eql(request.identity, mount.plan.identity)) return error.StoreRootEnrollmentChanged;
+            if (mount.readers != 0) return error.ReadUnavailable;
+            _ = self.mounts.swapRemove(request.range_group);
+            break :remove mount;
+        };
+        retired.deinit();
+    }
+
+    fn needsFencedRotationRecovery(self: *ManagedRaftRanges, group: u64, reporter: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(group) orelse return true;
+        return mount.reporter == reporter and mount.rotation_fenced;
     }
 
     fn activatePreparedCheckpoint(self: *ManagedRaftRanges, activation: *const Activation, node: @import("managed_replica.zig").Node, replacement: *ControlledRaftHost) !RetiredHost {
@@ -12550,9 +12622,10 @@ pub const DataServer = struct {
         return parsed;
     }
 
-    fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
+    fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, voters: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        try ranges.retireFencedRotation(ticket, request);
         const mounted = try ranges.existing(ticket, request);
         const keys = self.managed_range_keys orelse return error.ReadUnavailable;
         const node: @import("managed_replica.zig").Node = .{
@@ -12564,6 +12637,10 @@ pub const DataServer = struct {
             .storage_context = self.storageKernelContextHandle(),
         };
         if (mounted) |range_mount| {
+            if (ticket.file.entry.liveRotationWork() != null) {
+                try ranges.fencePublishedRotation(node, range_mount, ticket, request, voters, keys, context);
+                return .{ .retained = null };
+            }
             const observed = confirmed: {
                 lockAtomic(&self.store_status_cache_mutex);
                 defer self.store_status_cache_mutex.unlock();
@@ -12601,6 +12678,12 @@ pub const DataServer = struct {
         return .{ .retained = null };
     }
 
+    fn needsManagedRotationRecovery(ptr: *anyopaque, group: u64, reporter: u64) bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return false;
+        return ranges.needsFencedRotationRecovery(group, reporter);
+    }
+
     fn callManagedFileCatalog(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         return self.status_source.systemCatalog(a, context, input);
@@ -12614,6 +12697,7 @@ pub const DataServer = struct {
                 .field_keyring_path = keys.field_keyring_path,
                 .ptr = self,
                 .generation_fn = mountManagedRange,
+                .needs_recovery_fn = needsManagedRotationRecovery,
             };
         };
         if (self.data_raft == null or !self.store_registration_confirmed) return;

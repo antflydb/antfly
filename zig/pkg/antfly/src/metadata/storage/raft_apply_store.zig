@@ -28652,7 +28652,9 @@ pub const RaftApplyStore = struct {
         if (plan.cohort_digest != null) {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
-            _ = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
+            const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
+            if (command == .authorize_rotation and activated.version >= topology_protocol.managed_file_live_rotation_version)
+                try requireManagedRotationSlot(a, txn, plan, cohort_bytes, command.authorize_rotation.rotation.live);
             if (command == .authorize_rotation or command == .commit_rotation or command == .confirm_rotation_selection) {
                 // Provisioning tickets omit serving state. Check the durable
                 // enrollment after validating the exact range and placement.
@@ -28701,6 +28703,24 @@ pub const RaftApplyStore = struct {
             try managed_file.observeRotation(a, txn, command, current, registration);
         } else try managed_file.apply(a, txn, command, current, registration);
         return plan;
+    }
+
+    /// Serialize live rotations within a cohort. A cancelled live reservation
+    /// retains the slot until the same voter completes a replacement cutover.
+    /// Metadata cannot infer that cancellation has reopened its local owner.
+    fn requireManagedRotationSlot(a: std.mem.Allocator, reader: anytype, plan: managed_file.Plan, cohort_bytes: []const u8, live: bool) !void {
+        const cohort = try std.json.parseFromSlice(managed_cohort.Cohort, a, cohort_bytes, .{});
+        defer cohort.deinit();
+        var buf: [192]u8 = undefined;
+        for (cohort.value.replicas) |replica| {
+            if (replica.identity.store_id == plan.identity.store_id) continue;
+            const address = try managed_file.keyFor(&buf, plan.group.metadata_group_id, plan.group.namespace.table_id, plan.group.group_id, replica.identity.store_id);
+            const raw = (try relationOptional(reader, address)) orelse continue;
+            const sibling = try managed_file.validateStored(a, plan.group.metadata_group_id, address, raw);
+            const rotation = sibling.rotation orelse continue;
+            if (rotation.selected == null and (rotation.request.live or (live and !rotation.cancelled)))
+                return error.ReadUnavailable;
+        }
     }
 
     fn managedFileReportTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, plan: managed_file.Plan, store: metadata.StoreRecord) !metadata.RuntimeGroupStatusReport {
@@ -28889,7 +28909,7 @@ pub const RaftApplyStore = struct {
             if (entry.rotation) |rotation| {
                 // Keep the committed intent on every bootstrap ticket. Local
                 // selections are sealed but can be rolled back with the disk.
-                if (entry.hasRotationCutover() or (rotation.request.confirm_selection and !rotation.cancelled)) {
+                if (entry.hasRotationCutover() or entry.hasLiveRotation() or (rotation.request.confirm_selection and !rotation.cancelled)) {
                     ticket_entry.rotation = rotation;
                     ticket_entry.previous_selection = entry.previous_selection;
                 }
@@ -29156,7 +29176,12 @@ pub const RaftApplyStore = struct {
             try entry.verifyHybridRotationProofs(a, verifier);
         }
         if (plan.cohort_digest != null) {
-            const selected = (try requireManagedCohortFilePlan(a, reader, plan)).replica;
+            const cohort = try requireManagedCohortFilePlan(a, reader, plan);
+            const selected = cohort.replica;
+            if (entry.rotation) |rotation| {
+                if (rotation.request.live and rotation.selected == null)
+                    try requireManagedRotationSlot(a, reader, plan, cohort.bytes, true);
+            }
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
             return .{ .entry = entry, .version = entry.rotationProtocolVersion() orelse if (resumed)
                 topology_protocol.managed_file_provision_ticket_version
@@ -66568,7 +66593,7 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         if (std.mem.startsWith(u8, row.key, file_prefix)) {
             const parsed = try std.json.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
             defer parsed.deinit();
-            if (parsed.value.hasRotationCutover()) try pins.put(alloc, row.key, row.value);
+            if (parsed.value.hasLiveRotation() or parsed.value.hasRotationCutover()) try pins.put(alloc, row.key, row.value);
             continue;
         }
         if (for (required_keys) |key| {
@@ -98371,12 +98396,24 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         store: *RaftApplyStore,
         submissions: usize = 0,
         committed_snapshot: ?[]u8 = null,
+        observed_work: ?u64 = null,
+
+        fn generation(ptr: *anyopaque, boot: managed_file.BootstrapTicket, _: managed_file.TicketRequest, _: []const u64, _: @import("antfly_local_sources").api_operation.RequestContext) !replica.ManagedFilePreparation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (boot.file.entry.liveRotationWork()) |sequence| {
+                try std.testing.expectEqual(boot.file.reporter, boot.file.entry.installed.?.root.reporter_incarnation);
+                self.observed_work = sequence;
+            }
+            return .{ .retained = null };
+        }
 
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
             switch (input) {
                 .managed_file_provision_ticket => |request| return self.store.managedFileProvisionTicketJson(alloc, request.metadata_group, request),
+                .managed_file_work_page => |request| return self.store.managedFileWorkPageJson(alloc, request.metadata_group, request),
+                .managed_raft_bootstrap_ticket => |request| return self.store.managedRaftBootstrapTicketJson(alloc, request.metadata_group, request),
                 .managed_table_file => |command| {
                     const group_id = command.plan().group.metadata_group_id;
                     const checked = try self.store.managedTableFileControlJson(alloc, group_id, .{ .preflight = command });
@@ -98415,14 +98452,55 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     next.rotation.sequence += 1;
     next.rotation.resume_cutover = true;
     next.rotation.confirm_selection = true;
+    next.rotation.live = true;
     next.rotation.cut_term = fixture.input.cut.term;
     next.rotation.cut_index = fixture.input.cut.index;
     next.rotation.manifest_sha256 = fixture.manifest_sha256;
     const authorize: managed_file.Command = .{ .authorize_rotation = next };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = authorize }));
+    const live_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_live_rotation_version,
+        .incarnation = plan.group.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = live_activation });
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, authorize, .{}) });
+
+    const authority: replica.Authority = .{ .metadata_group_id = group, .metadata_incarnation = plan.group.metadata_incarnation };
+    const work_reporter = fixture.ticket.file.reporter;
+    var sweep: replica.ManagedFileSweep = .{};
+    try sweep.run(a, io, fixture.node, authority, work_reporter, .{
+        .operator_secret = fixture.keys.operator_secret,
+        .field_keyring_path = fixture.keys.field_keyring_path,
+        .ptr = &backend,
+        .generation_fn = Catalog.generation,
+    }, catalog, .{});
+    try std.testing.expectEqual(next.rotation.sequence, backend.observed_work.?);
+    const mounted_request = try fixture.node.managedRaftBootstrapRequest(a, io, authority, plan.group.group_id, work_reporter);
+    const mounted_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, mounted_request);
+    const mounted_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, mounted_bytes, .{});
+    const voters = try mounted_boot.voterIds(a, mounted_request);
+    defer a.free(voters);
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const cohort = try mounted_boot.verifiedCohort(a, mounted_request);
+        defer cohort.deinit();
+        const sibling = cohort.value.replicas[1];
+        var buf: [192]u8 = undefined;
+        const address = try managed_file.keyFor(&buf, group, plan.group.namespace.table_id, plan.group.group_id, sibling.identity.store_id);
+        const entry = try managed_file.validateStored(a, group, address, try txn.get(address));
+        var other = next;
+        other.plan = entry.plan;
+        try std.testing.expectError(error.ReadUnavailable, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = other } }));
+    }
+
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.snapshotBuilder().installSnapshot(a, group, 90, fixture.snapshot));
 
     var stage = fixture.input;
     stage.hard_state = fixture.recipient.wal.durable_hard_state;
+    try std.testing.expectEqual(null, try replica.Replica.verifyPublishedRotation(a, io, fixture.node, mounted_boot, mounted_request, voters, fixture.keys.operator_secret, fixture.keys.field_keyring_path, fixture.keys.grant_secret, stage.hard_state));
     const rotation: replica.Replica.CohortRotation = .{
         .ticket = fixture.ticket.file,
         .sequence = next.rotation.sequence,
@@ -98437,6 +98515,8 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         .cut = stage.cut,
         .manifest_sha256 = fixture.manifest_sha256,
     }, stage.hard_state, stage.transfer, rotation);
+    const staged = try replica.Replica.verifyPublishedRotation(a, io, fixture.node, mounted_boot, mounted_request, voters, fixture.keys.operator_secret, fixture.keys.field_keyring_path, fixture.keys.grant_secret, stage.hard_state);
+    try std.testing.expectEqual(selection, staged.?);
     var layout = try raft_storage_mod.ReplicaPathLayout.initForLocalNode(a, fixture.node.replica_root_dir, plan.group.group_id, fixture.node.node_id);
     defer layout.deinit(a);
     const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{});
@@ -98514,13 +98594,6 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectEqual(selection.cut.index, reopened.wal.durableCompletedAppliedIndex());
 
     const old_floor = committed.entry.rotation.?;
-    const successive_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_successive_rotation_version,
-        .incarnation = plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = successive_activation });
     var successor = next;
     successor.rotation.sequence += 1;
     successor.rotation.previous_selected_sequence = next.rotation.sequence;

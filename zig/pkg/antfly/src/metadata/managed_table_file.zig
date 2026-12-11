@@ -351,6 +351,18 @@ pub const WorkItem = struct {
     table_id: u64,
     file_id: [16]u8,
     installed_reporter: ?u64,
+    rotation_work: ?u64 = null,
+
+    pub fn jsonStringify(self: WorkItem, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rotation_work != null) return stream.write(.{
+            .range_group = self.range_group,
+            .table_id = self.table_id,
+            .file_id = self.file_id,
+            .installed_reporter = self.installed_reporter,
+            .rotation_work = self.rotation_work,
+        });
+        return stream.write(.{ .range_group = self.range_group, .table_id = self.table_id, .file_id = self.file_id, .installed_reporter = self.installed_reporter });
+    }
 };
 
 pub const WorkPage = struct {
@@ -362,7 +374,7 @@ pub const WorkPage = struct {
         var after = request.after_group orelse 0;
         for (self.items) |item| {
             if (item.range_group <= after or !local.common_group_ids.isDataGroupId(item.range_group) or
-                item.table_id == 0 or std.mem.allEqual(u8, &item.file_id, 0) or item.installed_reporter == 0)
+                item.table_id == 0 or std.mem.allEqual(u8, &item.file_id, 0) or (item.installed_reporter == 0 or item.rotation_work == 0))
                 return error.InvalidManagedFileWorkPage;
             after = item.range_group;
         }
@@ -396,19 +408,25 @@ pub fn indexWork(txn: anytype, entry: Entry) !void {
     if (plan.cohort_digest == null) return;
     var buf: [160]u8 = undefined;
     const key = try workKey(&buf, plan.group.metadata_group_id, plan.identity.store_id, plan.identity.root_incarnation, plan.group.group_id);
-    var value: [32]u8 = undefined;
+    var value: [40]u8 = undefined;
     std.mem.writeInt(u64, value[0..8], plan.group.namespace.table_id, .big);
     value[8..24].* = plan.expected.file_id;
     std.mem.writeInt(u64, value[24..32], if (entry.installed) |ack| ack.root.reporter_incarnation else 0, .big);
-    try txn.put(key, &value);
+    if (entry.liveRotationWork()) |sequence| {
+        std.mem.writeInt(u64, value[32..40], sequence, .big);
+        return txn.put(key, &value);
+    }
+    try txn.put(key, value[0..32]);
 }
 
 pub fn readWork(prefix_bytes: []const u8, key: []const u8, value: []const u8) !WorkItem {
-    if (!std.mem.startsWith(u8, key, prefix_bytes) or !validKeyId(key[prefix_bytes.len..]) or value.len != 32)
+    if (!std.mem.startsWith(u8, key, prefix_bytes) or !validKeyId(key[prefix_bytes.len..]) or (value.len != 32 and value.len != 40))
         return error.InvalidDerivedCatalogIndex;
     const group = std.fmt.parseInt(u64, key[prefix_bytes.len..], 16) catch return error.InvalidDerivedCatalogIndex;
     const table = std.mem.readInt(u64, value[0..8], .big);
     const reporter = std.mem.readInt(u64, value[24..32], .big);
+    const work = if (value.len == 40) std.mem.readInt(u64, value[32..40], .big) else null;
+    if (work == 0) return error.InvalidDerivedCatalogIndex;
     if (table == 0 or std.mem.allEqual(u8, value[8..24], 0) or !local.common_group_ids.isDataGroupId(group))
         return error.InvalidDerivedCatalogIndex;
     return .{
@@ -416,6 +434,7 @@ pub fn readWork(prefix_bytes: []const u8, key: []const u8, value: []const u8) !W
         .table_id = table,
         .file_id = value[8..24].*,
         .installed_reporter = if (reporter == 0) null else reporter,
+        .rotation_work = work,
     };
 }
 
@@ -524,11 +543,13 @@ pub const Rotation = struct {
     resume_cutover: bool = false,
     confirm_selection: bool = false,
     previous_selected_sequence: ?u64 = null,
+    live: bool = false,
 
     pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover) or
             (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection) or
-            (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null);
+            (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null) or
+            (std.mem.eql(u8, field, "live") and !self.live);
     }
 
     pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -539,7 +560,7 @@ pub const Rotation = struct {
         if (self.previous_selected_sequence) |previous| {
             if (!self.confirm_selection or previous == 0 or previous >= self.sequence) return error.StoreRootEnrollmentChanged;
         }
-        if ((self.confirm_selection and !self.resume_cutover) or plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
+        if ((self.live and !self.confirm_selection) or (self.confirm_selection and !self.resume_cutover) or plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
             std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
             std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
     }
@@ -671,6 +692,9 @@ pub const Command = union(enum) {
 
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
+        if (self.rotationState()) |state| {
+            if (state.request.live) return protocol.managed_file_live_rotation_version;
+        }
         return switch (self) {
             .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.previous_selected_sequence != null)
                 protocol.managed_file_successive_rotation_version
@@ -765,7 +789,8 @@ pub const Entry = struct {
         try self.verifyRotationState(a, rotation, null);
         const predecessor = if (self.previous_selection) |previous| digest: {
             try self.verifyRotationState(a, previous, null);
-            if (previous.selected == null or rotation.request.previous_selected_sequence != previous.request.sequence or
+            if (previous.selected == null or (previous.request.live and !rotation.request.live) or
+                rotation.request.previous_selected_sequence != previous.request.sequence or
                 rotation.request.cut_index < previous.request.cut_index or rotation.request.cut_term < previous.request.cut_term or
                 (rotation.request.cut_index == previous.request.cut_index and
                     (rotation.request.cut_term != previous.request.cut_term or
@@ -853,9 +878,20 @@ pub const Entry = struct {
         return state.selected != null;
     }
 
+    pub fn hasLiveRotation(self: Entry) bool {
+        return if (self.rotation) |state| state.request.live else false;
+    }
+
+    pub fn liveRotationWork(self: Entry) ?u64 {
+        const state = self.rotation orelse return null;
+        return if (state.request.live and !state.cancelled and state.selected == null) state.request.sequence else null;
+    }
+
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
         const state = self.rotation orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (state.request.live or (self.previous_selection != null and self.previous_selection.?.request.live))
+            return protocol.managed_file_live_rotation_version;
         if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
         if (state.request.confirm_selection) return protocol.managed_file_rotation_selection_version;
         if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
@@ -880,17 +916,19 @@ pub const Entry = struct {
     /// Snapshots may advance past retained proof history. They must preserve
     /// the exact current commitment or prove an authenticated forward floor.
     pub fn requireSnapshotRetainsRotation(self: Entry, prior: Entry) !void {
-        const old = prior.committedState() orelse return;
-        const next = self.committedState() orelse return error.InvalidMetadataSnapshot;
+        const old_head = prior.rotation orelse return;
+        const old_committed = prior.committedState();
+        if (!old_head.request.live and old_committed == null) return;
+        const new_head = self.rotation orelse return error.InvalidMetadataSnapshot;
         if (!std.meta.eql(self.plan, prior.plan) or !std.meta.eql(self.installed, prior.installed) or
-            self.rotation.?.request.sequence < prior.rotation.?.request.sequence or
-            next.request.sequence < old.request.sequence)
+            new_head.request.sequence < old_head.request.sequence or (old_head.request.live and !new_head.request.live))
             return error.InvalidMetadataSnapshot;
-        const old_head = prior.rotation.?;
-        const new_head = self.rotation.?;
         if (new_head.request.sequence == old_head.request.sequence and
             (!std.meta.eql(new_head.request, old_head.request) or (old_head.cancelled and !new_head.cancelled)))
             return error.InvalidMetadataSnapshot;
+        const old = old_committed orelse return;
+        const next = self.committedState() orelse return error.InvalidMetadataSnapshot;
+        if (next.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
         const retained = if (next.request.sequence == old.request.sequence) next else self.previous_selection orelse return error.InvalidMetadataSnapshot;
         if (retained.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
         if (retained.request.sequence == old.request.sequence) {
@@ -931,6 +969,7 @@ pub const Entry = struct {
                 if ((!prior.cancelled and prior.selected == null) or prior.request.sequence == std.math.maxInt(u64) or
                     next.request.sequence != prior.request.sequence + 1)
                     return error.StoreRootEnrollmentChanged;
+                if (prior.request.live and !next.request.live) return error.StoreRootEnrollmentChanged;
                 if (prior.selected != null) carried = prior;
             } else if (next.request.sequence != 1) return error.StoreRootEnrollmentChanged;
         }
@@ -1017,7 +1056,7 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
             if (previous == null) return error.StoreRootEnrollmentChanged;
             _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
             if (std.meta.eql(next.installed, @as(?Acknowledgment, ack.installed))) return;
-            if (next.previous_selection != null) return error.StoreRootEnrollmentChanged;
+            if (next.previous_selection != null or next.hasLiveRotation()) return error.StoreRootEnrollmentChanged;
             if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
             next.installed = ack.installed;
         },

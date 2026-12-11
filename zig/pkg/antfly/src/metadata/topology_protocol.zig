@@ -494,7 +494,9 @@ pub const managed_file_rotation_resumable_version: u16 = 310;
 pub const managed_file_rotation_selection_version: u16 = 311;
 /// A selected managed replica rotation can authorize another rotation.
 pub const managed_file_successive_rotation_version: u16 = 312;
-pub const current_version: u16 = managed_file_successive_rotation_version;
+/// Mounted storage owners discover and service authorized rotation work.
+pub const managed_file_live_rotation_version: u16 = 313;
+pub const current_version: u16 = managed_file_live_rotation_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

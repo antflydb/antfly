@@ -3296,6 +3296,28 @@ recovery runner at SHA-256 prefix `968d940e9023` exercised consecutive
 successful cutovers under different wrapping policies, with a cancelled
 reservation between them. It rejected an incorrect predecessor digest
 and snapshot rollback after advancing the committed policy.
+
+Decoder 313 adds the `live` reservation option. The managed-file sweep
+visits an opted-in reservation even when the running reporter already
+acknowledged installation. The storage owner checks only the candidate
+paths derived from the reserved cut and enrolled voters. It reopens an
+already-published candidate and verifies its manifest, wrapping policy
+and exact Raft state before taking a durable fence. The sweep then closes
+that owner and uses the normal startup decision lookup to reopen the
+successor or the predecessor. A lost decision reply leaves the fence in
+place for retry. Metadata allows one unresolved live rotation per cohort.
+A cancellation retains that slot until the same voter completes another
+cutover because the local recovery has no separate cancellation receipt.
+The runtime pauses a single-voter leader or a follower with a known leader
+in a cohort of at least three voters. It defers during joint consensus.
+Operator-side creation and publication of the authenticated candidate,
+cancellation completion, quorum readiness checks and fleet-wide
+qualification remain open. The macOS arm64 recovery runner at SHA-256
+prefix `80300abb8c88` exercised work delivery to an already acknowledged
+reporter, discovery and verification of a published candidate, rejection
+of a second voter reservation, and rejection of a metadata snapshot
+that omitted the live reservation.
+
 Later checkpoint receivers carry forward the selected rotation sequence
 and wrapping digest. The storage owner reads the wrapping IDs from the authenticated local
 primary and uses them explicitly when staging the replacement. Both a

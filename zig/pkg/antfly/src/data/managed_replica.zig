@@ -674,6 +674,7 @@ pub const ManagedFileProvisioning = struct {
     field_keyring_path: []const u8,
     ptr: *anyopaque,
     generation_fn: *const fn (*anyopaque, managed_file.BootstrapTicket, managed_file.TicketRequest, []const u64, RequestContext) anyerror!ManagedFilePreparation,
+    needs_recovery_fn: ?*const fn (*anyopaque, u64, u64) bool = null,
 };
 
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -702,7 +703,8 @@ pub const ManagedFileSweep = struct {
 
         for (page.value.items) |item| {
             try context.ensureActive();
-            if (item.installed_reporter != reporter) {
+            const needs_recovery = if (provisioning.needs_recovery_fn) |needed| needed(provisioning.ptr, item.range_group, reporter) else false;
+            if (item.installed_reporter != reporter or item.rotation_work != null or needs_recovery) {
                 process(a, io, node, authority, reporter, item, provisioning, catalog, context) catch |err| switch (err) {
                     error.Canceled, error.Cancelled => return err,
                     error.DeadlineExceeded => {
@@ -729,11 +731,13 @@ pub const ManagedFileSweep = struct {
             return error.StoreRootEnrollmentChanged;
         const voters = try ticket.value.voterIds(a, request);
         defer a.free(voters);
-        if (ticket.value.file.entry.installed) |ack| {
-            if (ack.root.reporter_incarnation == reporter) return;
-        }
+        const needs_recovery = if (provisioning.needs_recovery_fn) |needed| needed(provisioning.ptr, item.range_group, reporter) else false;
+        const entry = ticket.value.file.entry;
+        const skip_installation = if (entry.installed) |ack| ack.root.reporter_incarnation == reporter or entry.hasRotationCutover() or entry.hasLiveRotation() else false;
+        if (skip_installation and entry.liveRotationWork() == null and !needs_recovery) return;
         try context.ensureActive();
         const preparation = try provisioning.generation_fn(provisioning.ptr, ticket.value, request, voters, context);
+        if (skip_installation) return;
         const ack = (switch (preparation) {
             .prepare => |generation| try prepareReservedFile(a, io, node, ticket.value.file, provisioning, generation),
             .retained => |receipt| receipt,
@@ -2971,6 +2975,35 @@ pub const Replica = struct {
             (selection.cut.term != floor.cut_term or
                 !std.crypto.timing_safe.eql([32]u8, selection.manifest_sha256, floor.manifest_sha256)))
             return error.InvalidManagedApplyIdentity;
+    }
+
+    /// Look up only paths implied by the authenticated cohort and reservation.
+    /// A published candidate is usable only after a cold verification at the
+    /// captured hard state. No storage default can override the wrapping pin.
+    pub fn verifyPublishedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, voters: []const u64, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, captured: raft.HardState) !?CohortSelection {
+        const entry = ticket.file.entry;
+        const state = entry.rotation orelse return null;
+        if (!state.request.live or state.cancelled or state.cutover != null or captured.commit_index != state.request.cut_index) return null;
+        const plan = entry.plan;
+        try requireCommittedRotation(entry, try node.readCohortSelection(a, io, plan));
+        for (voters) |donor| {
+            const selection: CohortSelection = .{
+                .cut = .{ .group = plan.group.group_id, .index = state.request.cut_index, .term = state.request.cut_term, .donor = donor, .cohort = plan.cohort_digest.? },
+                .manifest_sha256 = state.request.manifest_sha256,
+                .rotation = .{ .sequence = state.request.sequence, .wrapping_sha256 = state.request.wrapping_sha256 },
+            };
+            const path = try node.selectedCohortPath(a, selection);
+            defer a.free(path);
+            const directory = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            directory.close(io);
+            var candidate = try openAuthorizedCheckpoint(a, io, node, ticket, request, secret, fields, grant_secret, selection, captured);
+            defer candidate.deinit();
+            return selection;
+        }
+        return null;
     }
 
     /// Consult the durable selection before opening any legacy owner. The
