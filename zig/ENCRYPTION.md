@@ -3445,11 +3445,14 @@ computed digest and reported successor wrappers for the consensus WAL,
 apply storage and protected primary. The retained transfer manifest
 and archive streams still required the original transfer wrapper.
 After the audit, the rotated voter cold-started with the successor
-primary wrappers and committed another protected write. Complete
-inventory coverage still requires the ordinary live replica roots
-and any retained generations outside the supported layout. Repeat
-the rotation drill across platforms, larger fleets and rolling
-versions.
+primary wrappers and committed another protected write. The same drill
+observed the original Lite primary in a separate managed table directory
+after cutover. Its file envelope still named the predecessor wrapper.
+Inventory the ordinary primary and the ordinary Raft storage together
+before declaring the predecessor key eligible for retirement. Complete
+inventory coverage still requires ordinary replica roots and retained
+generations outside the supported layout. Repeat the rotation drill
+across platforms, larger fleets and rolling versions.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a

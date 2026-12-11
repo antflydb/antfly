@@ -451,10 +451,19 @@ files, symlinks, and incomplete snapshot lists fail the audit.
 
 This evidence checks wrapping-key dependencies and pins the retained
 ciphertext bytes. Use a cold recovery drill to verify WAL replay and
-protected reads. A cipher-retirement audit returns unverified for the
-whole generation because it does not inspect every frame's cipher.
-Account for live WAL and apply directories, ordinary replica roots
-without a cohort manifest, and unrecognized staged layouts separately.
+protected reads. Whole-generation cipher retirement remains unverified
+pending per-frame cipher inspection.
+
+For an ordinary managed replica, account for both locations beneath the
+store's replica root. Consensus, apply data and local snapshots are under
+`group-GROUP/node-NODE/`. The original protected primary is under
+`managed-tables/group-GROUP/primary.aflite`. Rotation installs the
+successor under the Raft directory's `cohort-rotation/` tree. The
+original primary can retain its predecessor wrapper after selection and
+must stay in the retirement inventory along with the ordinary Raft and
+apply data. The physical cohort command above verifies stopped generations
+with a sealed cohort manifest. Ordinary replica roots and unrecognized
+staged layouts require separate evidence.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
