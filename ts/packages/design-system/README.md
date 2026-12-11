@@ -228,6 +228,12 @@ export function AccessDenied() {
 }
 ```
 
+## Console pages
+
+[`DESIGN.md`](DESIGN.md) is the grammar for Antfly's consoles: the seven page types and
+the rules for actions, confirmations, permissions, errors, empty and loading states,
+tables and wording. Read it before building a console page. It ships in the package.
+
 ## Migration Guidance
 
 `@antfly/design-system` is the canonical source for Antfly and SearchAF visual

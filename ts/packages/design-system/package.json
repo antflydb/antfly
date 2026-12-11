@@ -28,6 +28,7 @@
   "files": [
     "dist",
     "src/fonts",
+    "DESIGN.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
