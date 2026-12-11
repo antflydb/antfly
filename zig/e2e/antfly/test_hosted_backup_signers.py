@@ -431,6 +431,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
             if coordinator == "metadata":
                 monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
+                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY")
             restart_coordinator()
             if coordinator == "metadata":
                 denied_destination = destination_name + "-without-verifier"
