@@ -1942,3 +1942,84 @@ def test_raft_cohort_snapshot_checks_every_wrapper(
     inventory.write_text(json.dumps({"version": 1, "copies": [{**copy, "term": True}]}))
     assert retention.main(args) == 2
     assert "invalid Raft cohort snapshot identity" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fmt", ["raft_cohort_selection", "raft_rotation_capture"])
+def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
+    tmp_path, monkeypatch, capsys, fmt
+):
+    source = tmp_path / "retained"
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    if fmt == "raft_cohort_selection":
+        source.write_bytes(b"encrypted selection")
+        identity = dict(
+            group=17, enrollment="11" * 32, cohort="22" * 32, file_id="33" * 16
+        )
+        roles = ("selection",)
+        extra = {"phase": "fenced"}
+        components = [source]
+        keyring_flag = "--directory-keyring"
+    else:
+        source.mkdir()
+        components = [source / name for name in retention.RAFT_CAPTURE_FILES]
+        for path in components:
+            path.write_bytes(path.name.encode())
+        identity = dict(
+            group=17,
+            term=2,
+            index=27,
+            donor=5,
+            cohort="22" * 32,
+            scope="34" * 16,
+            sequence=1,
+        )
+        roles = ("manifest", "projection", "primary")
+        extra = {}
+        keyring_flag = "--snapshot-transfer-keyring"
+    digest = "ab" * 32
+    entry = dict(
+        ref="test-control", path=source.name, format=fmt, sha256=digest, **identity
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    report = dict(format=fmt, sha256=digest, **identity, **extra)
+    for index, role in enumerate(roles):
+        report[role] = dict(
+            wrapping_key_id="retiring" if index == len(roles) - 1 else "current",
+            cipher="aes256-gcm",
+        )
+    change = False
+
+    def native_scan(command, **_):
+        assert command == [
+            "antfly",
+            "storage",
+            f"verify-{fmt.replace('_', '-')}",
+            source,
+            str(keyring),
+            *(str(value) for value in identity.values()),
+        ]
+        if change:
+            components[-1].write_bytes(b"replacement")
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    args = [str(inventory), keyring_flag, str(keyring), "--retiring-key", "retiring"]
+    assert retention.main(args) == 1
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == "requires_key"
+    assert [item["role"] for item in result["wrappers"]] == list(roles)
+    assert all(result[field] == value for field, value in extra.items())
+
+    report["group"] += 1
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "invalid_identity"
+    )
+    report["group"] -= 1
+    change = True
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "source_changed"
+    )

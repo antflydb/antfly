@@ -34,23 +34,53 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    const evidence = @import("../raft/storage/retained_cohort_evidence.zig");
+    if (std.mem.eql(u8, kind, "verify-raft-cohort-selection")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const group = try readPositiveId(iterator);
+        const enrollment = try readHexIdentity(32, iterator);
+        const cohort = try readHexIdentity(32, iterator);
+        const file_id = try readHexIdentity(16, iterator);
+        const report = try evidence.verifySelection(init.gpa, init.io, .{
+            .path = path,
+            .keyring = keyring,
+            .binding = .{ .group = group, .enrollment = enrollment, .cohort = cohort, .file_id = file_id },
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-raft-rotation-capture")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const cut = try readCohortCut(iterator);
+        const scope = try readHexIdentity(16, iterator);
+        const sequence = try readPositiveId(iterator);
+        const report = try evidence.verifyCapture(init.gpa, init.io, .{
+            .path = path,
+            .keyring = keyring,
+            .cut = cut,
+            .scope = scope,
+            .sequence = sequence,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-raft-cohort-snapshot")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const owner = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
         const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
-        const group = try readPositiveId(iterator);
-        const term = try readPositiveId(iterator);
-        const index = try readPositiveId(iterator);
-        const donor = try readPositiveId(iterator);
-        const cohort = try readHexIdentity(32, iterator);
+        const cut = try readCohortCut(iterator);
         const scope = try readHexIdentity(16, iterator);
-        const report = try @import("../raft/storage/retained_cohort_evidence.zig").verify(init.gpa, init.io, .{
+        const report = try evidence.verify(init.gpa, init.io, .{
             .path = path,
             .owner = owner,
             .keyring = keyring,
             .transfer_keyring = transfer_keyring,
-            .cut = .{ .group = group, .term = term, .index = index, .donor = donor, .cohort = cohort },
+            .cut = cut,
             .scope = scope,
             .max_bytes = try parseInputLimit(iterator),
         });
@@ -368,6 +398,14 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
     std.debug.print("{s}\n", .{raw});
 }
 
+fn readCohortCut(iterator: *std.process.Args.Iterator) !@import("../data/storage/managed_apply_snapshot.zig").CohortCut {
+    const group = try readPositiveId(iterator);
+    const term = try readPositiveId(iterator);
+    const index = try readPositiveId(iterator);
+    const donor = try readPositiveId(iterator);
+    return .{ .group = group, .term = term, .index = index, .donor = donor, .cohort = try readHexIdentity(32, iterator) };
+}
+
 fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
     const encoded = iterator.next() orelse return error.InvalidArguments;
     if (encoded.len != len * 2) return error.InvalidArguments;
@@ -424,6 +462,8 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});

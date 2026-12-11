@@ -60,6 +60,17 @@ CONTROL_SEGMENT_KINDS = {
 SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
 RAFT_COHORT_IDS = ("group", "term", "index", "donor")
 RAFT_COHORT_ROLES = ("snapshot", "manifest", "projection", "primary")
+RAFT_RETENTION_ARTIFACTS = (
+    "raft_cohort_snapshot",
+    "raft_cohort_selection",
+    "raft_rotation_capture",
+)
+RAFT_CAPTURE_FILES = (
+    "rotation.json",
+    "cohort.manifest",
+    "projection.afe",
+    "primary.afe",
+)
 
 
 def unique_fields(pairs):
@@ -100,7 +111,7 @@ def inventory(raw):
             "directory_source_control",
             "directory_manifest_artifact",
             "directory_index_artifact",
-            "raft_cohort_snapshot",
+            *RAFT_RETENTION_ARTIFACTS,
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -154,6 +165,8 @@ def inventory(raw):
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
             "raft_cohort_snapshot": ("owner", "cohort", "scope"),
+            "raft_cohort_selection": ("enrollment", "cohort", "file_id"),
+            "raft_rotation_capture": ("cohort", "scope"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -161,17 +174,26 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
-        if fmt == "raft_cohort_snapshot" and (
-            any(
-                type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
-                for field in RAFT_COHORT_IDS
+        if fmt in RAFT_RETENTION_ARTIFACTS:
+            selection = fmt == "raft_cohort_selection"
+            numbers = ("group",) if selection else RAFT_COHORT_IDS
+            if fmt == "raft_rotation_capture":
+                numbers += ("sequence",)
+            hex_fields = (
+                (("enrollment", 64), ("cohort", 64), ("file_id", 32))
+                if selection
+                else (("cohort", 64), ("scope", 32))
             )
-            or not re.fullmatch("[0-9a-f]{64}", copy["cohort"])
-            or not re.fullmatch("[0-9a-f]{32}", copy["scope"])
-            or int(copy["cohort"], 16) == 0
-            or int(copy["scope"], 16) == 0
-        ):
-            raise ValueError(f"invalid Raft cohort snapshot identity at index {i}")
+            if any(
+                type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                for field in numbers
+            ) or any(
+                not re.fullmatch(f"[0-9a-f]{{{width}}}", copy[field])
+                or int(copy[field], 16) == 0
+                for field, width in hex_fields
+            ):
+                label = fmt.removeprefix("raft_").replace("_", " ")
+                raise ValueError(f"invalid Raft {label} identity at index {i}")
         if fmt == "directory_wal_segment" and (
             copy.get("lane") not in ("main", "changefeed")
             or type(copy.get("segment")) is not int
@@ -1072,56 +1094,80 @@ def verify_directory_artifact(
     }
 
 
-def verify_raft_cohort_snapshot(
+def verify_raft_retention_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
+    fmt = copy["format"]
+    is_capture = fmt == "raft_rotation_capture"
+    command = [args.antfly, "storage", f"verify-{fmt.replace('_', '-')}", source]
     transfer_profile = copy.get("transfer_recovery_profile")
-    transfer_keyring = (
-        args.keyring_profiles.get(transfer_profile, {}).get("keyring")
-        if transfer_profile is not None
-        else args.snapshot_transfer_keyring
-    )
-    if transfer_keyring is None:
-        return {"status": "unverified", "reason": "missing_recovery_configuration"}
-    identity = {
-        field: copy[field] for field in ("owner", *RAFT_COHORT_IDS, "cohort", "scope")
-    }
-    command = [
-        args.antfly,
-        "storage",
-        "verify-raft-cohort-snapshot",
-        source,
-        copy["owner"],
-        keyring,
-        transfer_keyring,
-        *(str(copy[field]) for field in RAFT_COHORT_IDS),
-        copy["cohort"],
-        copy["scope"],
-    ]
+    recovery_paths = [Path(keyring)]
+    if fmt == "raft_cohort_snapshot":
+        transfer_keyring = (
+            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
+            if transfer_profile is not None
+            else args.snapshot_transfer_keyring
+        )
+        if transfer_keyring is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        fields = ("owner", *RAFT_COHORT_IDS, "cohort", "scope")
+        command.extend(
+            (
+                copy["owner"],
+                keyring,
+                transfer_keyring,
+                *(str(copy[field]) for field in fields[1:]),
+            )
+        )
+        recovery_paths.append(Path(transfer_keyring))
+        roles = RAFT_COHORT_ROLES
+    else:
+        if is_capture:
+            fields = (*RAFT_COHORT_IDS, "cohort", "scope", "sequence")
+            roles = ("manifest", "projection", "primary")
+        else:
+            fields = ("group", "enrollment", "cohort", "file_id")
+            roles = ("selection",)
+        command.extend((keyring, *(str(copy[field]) for field in fields)))
+    identity = {field: copy[field] for field in fields}
     if args.max_input_bytes is not None:
         command.extend(("--max-input-bytes", str(args.max_input_bytes)))
 
     try:
         initial = source.stat()
-        if not stat.S_ISREG(initial.st_mode):
+        if not (
+            stat.S_ISDIR(initial.st_mode)
+            if is_capture
+            else stat.S_ISREG(initial.st_mode)
+        ):
             return {"status": "unverified", "reason": "invalid_source_type"}
         observed = [(source, file_generation(initial))]
-        for recovery_path in dict.fromkeys((Path(keyring), Path(transfer_keyring))):
-            observed.append(recovery_generation(recovery_path))
+        if is_capture:
+            observed.extend(
+                recovery_generation(source / name) for name in RAFT_CAPTURE_FILES
+            )
+        observed.extend(
+            recovery_generation(path) for path in dict.fromkeys(recovery_paths)
+        )
         if transfer_profile is not None or profile_generation is not None:
             observed.append(args.keyring_profiles_generation)
         report = native_report(command, args.timeout)
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
-        if report["format"] != copy["format"] or any(
+        if report["format"] != fmt or any(
             type(report[field]) is not type(expected) or report[field] != expected
             for field, expected in identity.items()
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
         if report["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
+        detail = {}
+        if fmt == "raft_cohort_selection":
+            if report["phase"] not in ("selected", "fenced"):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            detail["phase"] = report["phase"]
         wrappers = []
-        for role in RAFT_COHORT_ROLES:
+        for role in roles:
             key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
             if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
                 return {"status": "unverified", "reason": "incomplete_scan"}
@@ -1136,6 +1182,7 @@ def verify_raft_cohort_snapshot(
             [item["cipher"] for item in wrappers],
         ),
         **identity,
+        **detail,
         "wrappers": wrappers,
     }
 
@@ -1186,14 +1233,16 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             "raft_cohort_snapshot": args.directory_keyring,
+            "raft_cohort_selection": args.directory_keyring,
+            "raft_rotation_capture": getattr(args, "snapshot_transfer_keyring", None),
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
-    if fmt == "raft_cohort_snapshot":
-        return verify_raft_cohort_snapshot(
+    if fmt in RAFT_RETENTION_ARTIFACTS:
+        return verify_raft_retention_artifact(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
     if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):

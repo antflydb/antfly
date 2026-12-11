@@ -121,7 +121,8 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
-`directory_index_artifact`, `raft_cohort_snapshot` or `native_repository`), and the lowercase
+`directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
+`raft_rotation_capture` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -384,8 +385,37 @@ For independently keyed copies, use `recovery_profile` and
 `transfer_recovery_profile` to select the two keyrings from the trusted
 `--keyring-profiles` file. The audit checks every reported wrapper
 against the retirement list and records the per-component cipher.
-Inventory local selection records, the live WAL and apply directories,
-and other retained checkpoints according to their own storage paths.
+For each retained `cohort-selection.afse`, run
+`antfly storage verify-raft-cohort-selection RECORD KEYRING GROUP ENROLLMENT COHORT FILE_ID`.
+Take the group, enrolled store-root identity digest, cohort digest and
+original enrolled file ID from trusted metadata. Supply both digests as
+64 lowercase hexadecimal digits and the original file ID as 32. Use a
+`raft_cohort_selection` entry with `group`, `enrollment`, `cohort`,
+`file_id` and the returned `sha256`. The audit uses
+`--directory-keyring` or the entry's `recovery_profile`. A fenced record
+can still need a predecessor wrapper. The verifier authenticates the
+record and checks the fence before reporting its actual wrapping key
+and whether the record is fenced. Metadata approval of a pending
+cutover comes from the independently verified rotation ticket.
+
+For each retained local rotation capture directory, run
+`antfly storage verify-raft-rotation-capture DIR TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE SEQUENCE`.
+Use the trusted cohort cut and rotation sequence from the capture
+inventory. Use a `raft_rotation_capture` entry with the same cut fields
+as a managed Raft snapshot except `owner`, plus numeric `sequence` and
+the returned `sha256`. Supply `--snapshot-transfer-keyring` or use
+`recovery_profile` on the entry. The digest is SHA-256 over the
+`antfly/raft/retained-rotation-capture/v1` prefix, one zero byte, then
+the four raw 32-byte SHA-256 digests of `rotation.json`,
+`cohort.manifest`, `projection.afe` and `primary.afe` in that order.
+The verifier checks the intent against the expected
+cut and sealed manifest, then authenticates both archive streams. It
+reports the three actual transfer wrappers. The successor IDs named in
+the intent describe the storage that cutover will select.
+
+Audit the live WAL and apply directories, unpublished physical successor
+generations, and other retained checkpoints according to their own
+storage paths.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

@@ -42,40 +42,9 @@ const placement_mod = @import("../metadata/managed_primary_placement.zig");
 pub const StoragePlacement = placement_mod.StoragePlacement;
 pub const Authority = placement_mod.Authority;
 
-pub const CohortSelection = struct {
-    cut: checkpoint_wire.CohortCut,
-    manifest_sha256: [32]u8,
-    rotation: ?Rotation = null,
-
-    pub const Rotation = struct {
-        sequence: u64,
-        wrapping_sha256: [32]u8,
-    };
-
-    fn matchesCheckpoint(self: CohortSelection, other: CohortSelection) bool {
-        return std.meta.eql(self.cut, other.cut) and std.crypto.timing_safe.eql([32]u8, self.manifest_sha256, other.manifest_sha256);
-    }
-};
-
-const CohortRotationFence = struct {
-    previous: ?CohortSelection = null,
-    recipient_state: raft.HardState,
-};
-
-const CohortSelectionRecord = struct {
-    cut: checkpoint_wire.CohortCut,
-    manifest_sha256: [32]u8,
-    rotation: ?CohortSelection.Rotation = null,
-    rotation_fence: ?CohortRotationFence = null,
-
-    fn init(value: CohortSelection, fence: ?CohortRotationFence) CohortSelectionRecord {
-        return .{ .cut = value.cut, .manifest_sha256 = value.manifest_sha256, .rotation = value.rotation, .rotation_fence = fence };
-    }
-
-    fn selection(self: CohortSelectionRecord) CohortSelection {
-        return .{ .cut = self.cut, .manifest_sha256 = self.manifest_sha256, .rotation = self.rotation };
-    }
-};
+const cohort_selection = @import("cohort_selection.zig");
+pub const CohortSelection = cohort_selection.CohortSelection;
+const CohortSelectionRecord = cohort_selection.CohortSelectionRecord;
 
 fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) ![32]u8 {
     const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
@@ -137,13 +106,15 @@ pub const Node = struct {
         return self.cohortGenerationPath(a, selection);
     }
 
-    fn cohortSelectionIdentity(self: Node, plan: managed_file.Plan, output: []u8) !local.common_secret_record.Identity {
-        if (plan.identity.node_id != self.node_id or plan.identity.store_id != self.store_id or plan.cohort_digest == null)
+    fn cohortSelectionBinding(self: Node, plan: managed_file.Plan) !cohort_selection.Binding {
+        if (plan.identity.node_id != self.node_id or plan.identity.store_id != self.store_id)
             return error.InvalidManagedApplyIdentity;
-        const enrollment = try plan.identity.digest();
-        const cohort = plan.cohort_digest.?;
-        const key = try std.fmt.bufPrint(output, "group-{d}/{x}/{x}/{x}", .{ plan.group.group_id, &enrollment, &cohort, &plan.expected.file_id });
-        return .{ .scope = "antfly/managed-cohort/local-selection/v1", .key = key, .revision = 1 };
+        return .{
+            .group = plan.group.group_id,
+            .enrollment = try plan.identity.digest(),
+            .cohort = plan.cohort_digest orelse return error.InvalidManagedApplyIdentity,
+            .file_id = plan.expected.file_id,
+        };
     }
 
     pub fn readCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelection {
@@ -165,65 +136,26 @@ pub const Node = struct {
             else => return err,
         };
         defer file.close(io);
-        var buffer: [16 * 1024]u8 = undefined;
+        var buffer: [cohort_selection.max_bytes]u8 = undefined;
         const size = try file.length(io);
         if (size == 0 or size > buffer.len) return error.InvalidManagedApplyIdentity;
         const encoded = buffer[0..size];
         if (try file.readPositionalAll(io, encoded, 0) != encoded.len) return error.InvalidManagedApplyIdentity;
         const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
         defer a.free(key_path);
-        var key_bytes: [224]u8 = undefined;
-        const identity = try self.cohortSelectionIdentity(plan, &key_bytes);
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-        var clear = try local.common_secret_record.open(a, keyring.provider(), identity, encoded);
-        defer clear.deinit(a);
-        const parsed = try std.json.parseFromSlice(CohortSelectionRecord, a, clear.bytes, .{});
-        defer parsed.deinit();
-        const selection = parsed.value.selection();
-        try validateSelection(plan, selection);
-        if (parsed.value.rotation_fence) |fence| {
-            try validateRotationFence(selection, fence.recipient_state);
-            if (fence.previous) |previous| {
-                try validateSelection(plan, previous);
-                try requireSelectionAdvance(previous, selection);
-            }
-        }
+        const binding = try self.cohortSelectionBinding(plan);
+        const result = try binding.open(a, keyring.provider(), encoded);
         if (key_id) |out| {
             const id = (try local.common_secret_record.decode(encoded)).key_id;
             @memcpy(out.bytes[0..id.len], id);
             out.len = id.len;
         }
-        return parsed.value;
-    }
-
-    fn validateRotationFence(selection: CohortSelection, recipient_state: raft.HardState) !void {
-        if (selection.rotation == null or recipient_state.commit_index != selection.cut.index or recipient_state.current_term < selection.cut.term)
-            return error.InvalidManagedApplyIdentity;
+        return result;
     }
 
     fn validateSelection(plan: managed_file.Plan, selection: CohortSelection) !void {
-        const cut = selection.cut;
-        if (cut.group != plan.group.group_id or cut.index == 0 or cut.term == 0 or cut.donor == 0 or
-            !std.meta.eql(plan.cohort_digest, @as(?[32]u8, cut.cohort)) or std.mem.allEqual(u8, &selection.manifest_sha256, 0))
-            return error.InvalidManagedApplyIdentity;
-        if (selection.rotation) |rotation| {
-            if (rotation.sequence == 0 or std.mem.allEqual(u8, &rotation.wrapping_sha256, 0)) return error.InvalidManagedApplyIdentity;
-        }
-    }
-
-    fn requireSelectionAdvance(previous: CohortSelection, selection: CohortSelection) !void {
-        if (selection.cut.index < previous.cut.index or selection.cut.term < previous.cut.term) return error.InvalidManagedApplyIdentity;
-        if (previous.rotation) |old| {
-            const next = selection.rotation orelse return error.InvalidManagedApplyIdentity;
-            if (next.sequence < old.sequence or
-                (next.sequence == old.sequence and !std.crypto.timing_safe.eql([32]u8, next.wrapping_sha256, old.wrapping_sha256)))
-                return error.InvalidManagedApplyIdentity;
-        }
-        if (selection.cut.index == previous.cut.index) {
-            const next = selection.rotation orelse return error.InvalidManagedApplyIdentity;
-            const prior_sequence = if (previous.rotation) |old| old.sequence else 0;
-            if (next.sequence <= prior_sequence or !selection.matchesCheckpoint(previous)) return error.InvalidManagedApplyIdentity;
-        }
+        try cohort_selection.validateSelection(plan.group.group_id, plan.cohort_digest, selection);
     }
 
     pub fn writeCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, selection: CohortSelection) !void {
@@ -239,7 +171,7 @@ pub const Node = struct {
             if (record.rotation_fence != null) return error.ReadUnavailable;
             const previous = record.selection();
             if (std.meta.eql(previous, selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
-            try requireSelectionAdvance(previous, selection);
+            try cohort_selection.requireSelectionAdvance(previous, selection);
         }
         try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, null), if (selection.rotation != null) key_id.slice() else null);
     }
@@ -254,7 +186,7 @@ pub const Node = struct {
     /// exact committed cut before durably recording a possible cutover.
     pub fn fenceCohortRotation(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, selection: CohortSelection, recipient_state: raft.HardState) !void {
         try validateSelection(plan, selection);
-        try validateRotationFence(selection, recipient_state);
+        try cohort_selection.validateRotationFence(selection, recipient_state);
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
         defer layout.deinit(a);
         const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
@@ -270,7 +202,7 @@ pub const Node = struct {
                 return fs_paths.syncDirPortable(io, layout.root_dir);
             }
             previous = record.selection();
-            try requireSelectionAdvance(previous.?, selection);
+            try cohort_selection.requireSelectionAdvance(previous.?, selection);
         }
         try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, .{
             .previous = previous,
@@ -285,7 +217,7 @@ pub const Node = struct {
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path, .wrapping_key_id = wrapping_key_id };
         const clear = try std.json.Stringify.valueAlloc(a, record, .{ .emit_null_optional_fields = false });
         defer a.free(clear);
-        const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try self.cohortSelectionIdentity(plan, &key_bytes), clear);
+        const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try (try self.cohortSelectionBinding(plan)).identity(&key_bytes), clear);
         defer a.free(encoded);
         var nonce: [16]u8 = undefined;
         try io.randomSecure(&nonce);
@@ -2793,7 +2725,7 @@ pub const Replica = struct {
             .rotation = if (current) |selected| selected.rotation else null,
         };
         try Node.validateSelection(plan, selection);
-        if (current) |selected| try Node.requireSelectionAdvance(selected, selection);
+        if (current) |selected| try cohort_selection.requireSelectionAdvance(selected, selection);
         const destination = try node.selectedCohortPath(a, selection);
         defer a.free(destination);
         const wrapping: CohortCandidateWrapping = if (selection.rotation) |pin| .{ .inherited = pin.wrapping_sha256 } else .ordinary;
@@ -2857,7 +2789,7 @@ pub const Replica = struct {
         errdefer a.free(manifest);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(manifest, &digest, .{});
-        if (!std.crypto.timing_safe.eql([32]u8, digest, intent.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        try intent.requireLocalCapture(sequence, cut.term, cut.index, digest);
         const projection = try std.fs.path.join(a, &.{ path, "projection.afe" });
         errdefer a.free(projection);
         const primary = try std.fs.path.join(a, &.{ path, "primary.afe" });

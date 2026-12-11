@@ -591,6 +591,19 @@ pub const Rotation = struct {
             std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
     }
 
+    pub fn requireLocalCapture(self: Rotation, sequence: u64, term: u64, index: u64, manifest_sha256: [32]u8) !void {
+        if (!self.local_capture or !self.live or !self.confirm_selection or !self.resume_cutover or
+            sequence == 0 or self.sequence != sequence or self.cut_term != term or self.cut_index != index or
+            !std.crypto.timing_safe.eql([32]u8, self.manifest_sha256, manifest_sha256) or
+            std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.wrapping_sha256, 0))
+            return error.InvalidManagedApplyIdentity;
+        const refs = self.wrapping_key_refs orelse return error.InvalidManagedApplyIdentity;
+        try refs.validate();
+        if (self.previous_selected_sequence) |previous| {
+            if (previous == 0 or previous >= sequence) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
     pub fn wrappingDigest(file_key_id: []const u8, field_key_id: []const u8) ![32]u8 {
         return local.common_config.primary_key_policy.managedReplicaWrappingDigest(file_key_id, field_key_id);
     }

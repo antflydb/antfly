@@ -13,17 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Version three of the local AFRSPAY envelope. The per-file key and all
-//! populated content are encrypted. The receipt retains the original logical
-//! digest; its authentication also commits to ciphertext for bounded copying.
-//! Verify the complete wrapping-key dependency chain of one retained managed
-//! Raft snapshot without materializing the projection or primary archive.
+//! Verify wrapping dependencies in retained managed Raft snapshots, selection
+//! records, and rotation captures without materializing plaintext files.
 
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const snapshot = @import("snapshot_payload_encryption.zig");
 const store = @import("snapshot_payload_store.zig");
 const checkpoint = @import("../../data/storage/managed_apply_snapshot.zig");
+const cohort_selection = @import("../../data/cohort_selection.zig");
+const managed_file = @import("../../metadata/managed_table_file.zig");
 const codec = local.storage_encrypted_backup;
 const record = local.common_secret_record;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -89,6 +88,147 @@ pub fn verify(a: A, io: std.Io, input: Input) ![]u8 {
         .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher) },
         .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher) },
     }, .{});
+}
+
+pub const SelectionInput = struct {
+    path: []const u8,
+    keyring: []const u8,
+    binding: cohort_selection.Binding,
+    max_bytes: u64,
+};
+
+pub fn verifySelection(a: A, io: std.Io, input: SelectionInput) ![]u8 {
+    const artifact = try Artifact.open(io, .cwd(), input.path);
+    defer artifact.file.close(io);
+    const encoded = try artifact.read(a, io, @min(input.max_bytes, cohort_selection.max_bytes));
+    defer a.free(encoded);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.keyring };
+    const value = try input.binding.open(a, ring.provider(), encoded);
+    const envelope = try record.decode(encoded);
+    try artifact.requireSameVersion(io);
+
+    return std.json.Stringify.valueAlloc(a, .{
+        .format = "raft_cohort_selection",
+        .sha256 = std.fmt.bytesToHex(digest(encoded), .lower),
+        .group = input.binding.group,
+        .enrollment = std.fmt.bytesToHex(input.binding.enrollment, .lower),
+        .cohort = std.fmt.bytesToHex(input.binding.cohort, .lower),
+        .file_id = std.fmt.bytesToHex(input.binding.file_id, .lower),
+        .phase = if (value.rotation_fence == null) "selected" else "fenced",
+        .index = value.cut.index,
+        .term = value.cut.term,
+        .manifest_sha256 = std.fmt.bytesToHex(value.manifest_sha256, .lower),
+        .rotation_sequence = if (value.rotation) |rotation| rotation.sequence else null,
+        .selection = .{ .wrapping_key_id = envelope.key_id, .cipher = cipherName(envelope.cipher) },
+    }, .{});
+}
+
+pub const CaptureInput = struct {
+    path: []const u8,
+    keyring: []const u8,
+    cut: checkpoint.CohortCut,
+    scope: [16]u8,
+    sequence: u64,
+    max_bytes: u64,
+};
+
+pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
+    const dir = try std.Io.Dir.cwd().openDir(io, input.path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const intent_file = try Artifact.open(io, dir, "rotation.json");
+    defer intent_file.file.close(io);
+    const manifest_file = try Artifact.open(io, dir, "cohort.manifest");
+    defer manifest_file.file.close(io);
+    const projection_file = try Artifact.open(io, dir, "projection.afe");
+    defer projection_file.file.close(io);
+    const primary_file = try Artifact.open(io, dir, "primary.afe");
+    defer primary_file.file.close(io);
+    var remaining = input.max_bytes;
+    for ([_]Artifact{ intent_file, manifest_file, projection_file, primary_file }) |part| {
+        if (part.before.size > remaining) return error.SnapshotPayloadTooLarge;
+        remaining -= part.before.size;
+    }
+
+    const intent_bytes = try intent_file.read(a, io, managed_file.max_command_bytes);
+    defer a.free(intent_bytes);
+    const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
+    defer parsed.deinit();
+    const intent = parsed.value;
+    const manifest_limit = store.max_application_manifest_bytes;
+    const sealed_manifest = try manifest_file.read(a, io, manifest_limit);
+    defer a.free(sealed_manifest);
+    const manifest_hash = digest(sealed_manifest);
+    try intent.requireLocalCapture(input.sequence, input.cut.term, input.cut.index, manifest_hash);
+
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.keyring };
+    const authority: checkpoint.Authority = .{ .scope = input.scope, .provider = ring.provider() };
+    const manifest = try authority.openCohortManifest(a, input.cut, sealed_manifest);
+    if (projection_file.before.size != manifest.projection.bytes or primary_file.before.size != manifest.primary.bytes)
+        return error.SnapshotPayloadSizeMismatch;
+    const manifest_record = try record.decode(sealed_manifest);
+
+    var projection_key: [96]u8 = undefined;
+    var primary_key: [224]u8 = undefined;
+    var buffer: [32 * 1024]u8 = undefined;
+    var projection_reader = projection_file.file.reader(io, &buffer);
+    const projection = try verifyComponent(a, &projection_reader.interface, manifest.projection, authority.provider, try authority.cohortProjectionIdentity(input.cut, &projection_key));
+    defer projection.deinit(a);
+    var primary_reader = primary_file.file.reader(io, &buffer);
+    const primary = try verifyComponent(a, &primary_reader.interface, manifest.primary, authority.provider, try authority.cohortPrimaryIdentity(input.cut, &primary_key));
+    defer primary.deinit(a);
+    for ([_]Artifact{ intent_file, manifest_file, projection_file, primary_file }) |part| try part.requireSameVersion(io);
+
+    var generation = Sha256.init(.{});
+    generation.update("antfly/raft/retained-rotation-capture/v1\x00");
+    generation.update(&digest(intent_bytes));
+    generation.update(&manifest_hash);
+    generation.update(&manifest.projection.sha256);
+    generation.update(&manifest.primary.sha256);
+    return std.json.Stringify.valueAlloc(a, .{
+        .format = "raft_rotation_capture",
+        .sha256 = std.fmt.bytesToHex(generation.finalResult(), .lower),
+        .group = input.cut.group,
+        .index = input.cut.index,
+        .term = input.cut.term,
+        .donor = input.cut.donor,
+        .cohort = std.fmt.bytesToHex(input.cut.cohort, .lower),
+        .scope = std.fmt.bytesToHex(input.scope, .lower),
+        .sequence = input.sequence,
+        .manifest = .{ .wrapping_key_id = manifest_record.key_id, .cipher = cipherName(manifest_record.cipher) },
+        .projection = .{ .wrapping_key_id = projection.wrapping_key_id, .cipher = cipherName(projection.cipher) },
+        .primary = .{ .wrapping_key_id = primary.wrapping_key_id, .cipher = cipherName(primary.cipher) },
+    }, .{});
+}
+
+const Artifact = struct {
+    file: std.Io.File,
+    before: std.Io.File.Stat,
+
+    fn open(io: std.Io, dir: std.Io.Dir, path: []const u8) !Artifact {
+        const file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        errdefer file.close(io);
+        const before = try file.stat(io);
+        if (before.kind != .file) return error.InvalidSnapshot;
+        return .{ .file = file, .before = before };
+    }
+
+    fn read(self: Artifact, a: A, io: std.Io, max_bytes: u64) ![]u8 {
+        if (self.before.size == 0 or self.before.size > max_bytes) return error.SnapshotPayloadTooLarge;
+        const bytes = try a.alloc(u8, @intCast(self.before.size));
+        errdefer a.free(bytes);
+        if (try self.file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SnapshotPayloadSizeMismatch;
+        return bytes;
+    }
+
+    fn requireSameVersion(self: Artifact, io: std.Io) !void {
+        if (!sameVersion(self.before, try self.file.stat(io))) return error.SnapshotPayloadIdentityConflict;
+    }
+};
+
+fn digest(bytes: []const u8) [32]u8 {
+    var result: [32]u8 = undefined;
+    Sha256.hash(bytes, &result, .{});
+    return result;
 }
 
 fn verifyComponent(a: A, input: *std.Io.Reader, component: checkpoint.CohortFile, provider: record.KeyProvider, identity: record.Identity) !codec.Verification {
@@ -192,13 +332,57 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
             .primary = Fixture.describe(primary),
         });
         defer a.free(sealed);
+        const capture_intent: managed_file.Rotation = .{
+            .sequence = 2,
+            .predecessor_sha256 = @splat(1),
+            .cut_term = input.cut.term,
+            .cut_index = input.cut.index,
+            .manifest_sha256 = digest(sealed),
+            .wrapping_sha256 = try managed_file.Rotation.wrappingDigest("next-disk", "next-field"),
+            .resume_cutover = true,
+            .confirm_selection = true,
+            .live = true,
+            .local_capture = true,
+            .wrapping_key_refs = try managed_file.RotationWrappingKeyRefs.init("next-disk", "next-field"),
+        };
+        const intent_bytes = try std.json.Stringify.valueAlloc(a, capture_intent, .{});
+        defer a.free(intent_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "rotation.json", .data = intent_bytes });
+        try tmp.dir.writeFile(io, .{ .sub_path = "cohort.manifest", .data = sealed });
+        try tmp.dir.writeFile(io, .{ .sub_path = "projection.afe", .data = projection });
+        try tmp.dir.writeFile(io, .{ .sub_path = "primary.afe", .data = primary });
+        var capture_input: CaptureInput = .{
+            .path = root,
+            .keyring = keyring_path,
+            .cut = input.cut,
+            .scope = input.scope,
+            .sequence = capture_intent.sequence,
+            .max_bytes = store.max_payload_bytes,
+        };
+
         const file = try tmp.dir.createFile(io, "copy.snap", .{ .read = true, .truncate = true });
         defer file.close(io);
         _ = try snapshot.writeFile(a, io, file, keys, input.cut.index, input.cut.term, Fixture{ .pieces = .{ projection, primary } }, sealed);
         if (damage_primary) {
             try std.testing.expectError(error.InvalidEncryptedBackup, verify(a, io, input));
+            try std.testing.expectError(error.InvalidEncryptedBackup, verifyCapture(a, io, capture_input));
             continue;
         }
+        const capture = try verifyCapture(a, io, capture_input);
+        defer a.free(capture);
+        const capture_report = try std.json.parseFromSlice(std.json.Value, a, capture, .{});
+        defer capture_report.deinit();
+        for ([_][]const u8{ "manifest", "projection", "primary" }, [_][]const u8{ "manifest-key", "projection-key", "primary-key" }) |role, expected| {
+            const part = capture_report.value.object.get(role).?.object;
+            try std.testing.expectEqualStrings(expected, part.get("wrapping_key_id").?.string);
+        }
+        var capture_digest = Sha256.init(.{});
+        capture_digest.update("antfly/raft/retained-rotation-capture/v1\x00");
+        for ([_][]const u8{ intent_bytes, sealed, projection, primary }) |piece| capture_digest.update(&digest(piece));
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(capture_digest.finalResult(), .lower), capture_report.value.object.get("sha256").?.string);
+        capture_input.sequence += 1;
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, verifyCapture(a, io, capture_input));
+
         const report = try verify(a, io, input);
         defer a.free(report);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
@@ -213,5 +397,65 @@ test "retained cohort snapshot authenticates all four wrapping dependencies" {
         var wrong = input;
         wrong.cut.donor += 1;
         try std.testing.expectError(error.CorruptInput, verify(a, io, wrong));
+    }
+}
+
+test "retained cohort selection binds the actual wrapper and validated fence" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const keyring = try std.fs.path.join(a, &.{ root, "keys.json" });
+    defer a.free(keyring);
+    const path = try std.fs.path.join(a, &.{ root, "retained.afse" });
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"next-key","keys":[
+        \\{"id":"next-key","key":"0101010101010101010101010101010101010101010101010101010101010101"},
+        \\{"id":"old-key","key":"0202020202020202020202020202020202020202020202020202020202020202","cipher":"aes256-gcm"}]}
+    });
+    const input: SelectionInput = .{
+        .path = path,
+        .keyring = keyring,
+        .binding = .{ .group = 16385, .enrollment = @splat(6), .cohort = @splat(7), .file_id = @splat(8) },
+        .max_bytes = cohort_selection.max_bytes,
+    };
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring, .wrapping_key_id = "old-key" };
+    const previous: cohort_selection.CohortSelection = .{
+        .cut = .{ .group = input.binding.group, .index = 19, .term = 3, .donor = 6, .cohort = input.binding.cohort },
+        .manifest_sha256 = @splat(17),
+    };
+    var candidate = previous;
+    candidate.cut.index = 21;
+    candidate.rotation = .{ .sequence = 1, .wrapping_sha256 = @splat(18) };
+    var value: cohort_selection.CohortSelectionRecord = .init(candidate, .{
+        .previous = previous,
+        .recipient_state = .{ .current_term = 3, .commit_index = 21, .voted_for = 7 },
+    });
+    var identity: [224]u8 = undefined;
+    for ([_]bool{ true, false }) |valid| {
+        if (!valid) value.rotation_fence.?.recipient_state.commit_index = 20;
+        const plain = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });
+        defer a.free(plain);
+        const sealed = try record.seal(a, io, ring.provider(), try input.binding.identity(&identity), plain);
+        defer a.free(sealed);
+        try tmp.dir.writeFile(io, .{ .sub_path = "retained.afse", .data = sealed });
+        if (!valid) {
+            try std.testing.expectError(error.InvalidManagedApplyIdentity, verifySelection(a, io, input));
+            continue;
+        }
+        const report = try verifySelection(a, io, input);
+        defer a.free(report);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+        defer parsed.deinit();
+        const object = parsed.value.object;
+        try std.testing.expectEqualStrings("fenced", object.get("phase").?.string);
+        try std.testing.expectEqualStrings("old-key", object.get("selection").?.object.get("wrapping_key_id").?.string);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest(sealed), .lower), object.get("sha256").?.string);
+        var wrong = input;
+        wrong.binding.enrollment[0] ^= 1;
+        try std.testing.expectError(error.CorruptInput, verifySelection(a, io, wrong));
     }
 }

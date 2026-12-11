@@ -3421,9 +3421,20 @@ with runner SHA-256 prefix `49f2656265f3` checked four distinct wrappers
 and rejected an invalid inner terminator under a newly authenticated
 outer snapshot. The packaged server with SHA-256 prefix `efe7c213108f`
 rejected malformed CLI evidence and passed the six-process successor-only
-rotation drill. A complete retirement inventory still includes the local
-selection records and any separate live or staged storage. Repeat the
-rotation drill across platforms, larger fleets and rolling versions.
+rotation drill. The same retirement inventory now authenticates
+local selection records and reports their actual wrapper in both
+selected and fenced phases. It also binds the plaintext rotation intent
+to the sealed manifest of a retained local capture and authenticates
+the projection and primary archive. The macOS arm64 runner with
+SHA-256 prefix `043868f8877e` exercised both formats, including an
+authenticated fence with an invalid committed cut and a capture with a
+damaged primary archive. The packaged server with SHA-256 prefix
+`604ba45725e8` ran both auditors on files from a six-process rotation.
+The selection used the successor file key and the retained capture
+still required the original transfer key. A complete inventory must
+include live WAL and apply storage, unpublished physical successors,
+and all other retained copies. Repeat the rotation drill across platforms,
+larger fleets and rolling versions.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a

@@ -29,6 +29,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -3621,6 +3622,129 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
 
 
+def _audit_retained_rotation(cluster, replica, group, target, policy):
+    def record_key(path):
+        # Use the fixture's published identities for this interoperability
+        # check. Native verifier tests exercise independently pinned mismatches.
+        data = path.read_bytes()
+        assert data[:4] == b"AFSE"
+        scope_size, key_size = struct.unpack_from("<HH", data, 16)
+        pos = 54 + scope_size
+        return data[pos : pos + key_size].decode("ascii")
+
+    selection = replica / "cohort-selection.afse"
+    group_label, enrollment, cohort, enrolled_file = record_key(selection).split("/")
+    assert group_label == f"group-{group}"
+    capture = replica / "cohort-rotation-input" / "capture-1"
+    intent = json.loads((capture / "rotation.json").read_bytes())
+    scope, capture_group, index, term, donor = record_key(
+        capture / "cohort.manifest"
+    ).split("/")
+    assert (capture_group, index, term, donor, intent["sequence"]) == (
+        group_label,
+        f"index-{intent['cut_index']}",
+        f"term-{intent['cut_term']}",
+        f"donor-{target}",
+        1,
+    )
+    directory_keys = cluster.primary_keyrings / f"{policy}.json"
+    transfer_keys = cluster.snapshot_keyrings / f"{policy}.json"
+
+    def verify(*arguments):
+        result = subprocess.run(
+            [cluster.binary, "storage", *arguments],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return json.loads(result.stdout)
+
+    selected = verify(
+        "verify-raft-cohort-selection",
+        selection,
+        directory_keys,
+        str(group),
+        enrollment,
+        cohort,
+        enrolled_file,
+    )
+    assert selected["phase"] == "selected"
+    assert selected["selection"]["wrapping_key_id"] == "disk-next"
+    assert selected["sha256"] == hashlib.sha256(selection.read_bytes()).hexdigest()
+    captured = verify(
+        "verify-raft-rotation-capture",
+        capture,
+        transfer_keys,
+        str(group),
+        str(intent["cut_term"]),
+        str(intent["cut_index"]),
+        str(target),
+        cohort,
+        scope,
+        "1",
+    )
+
+    inventory = cluster.root / "rotation-key-audit.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    dict(
+                        ref="selection",
+                        format=selected["format"],
+                        path=str(selection),
+                        sha256=selected["sha256"],
+                        group=group,
+                        enrollment=enrollment,
+                        cohort=cohort,
+                        file_id=enrolled_file,
+                    ),
+                    dict(
+                        ref="capture",
+                        format=captured["format"],
+                        path=str(capture),
+                        sha256=captured["sha256"],
+                        group=group,
+                        term=intent["cut_term"],
+                        index=intent["cut_index"],
+                        donor=target,
+                        cohort=cohort,
+                        scope=scope,
+                        sequence=1,
+                    ),
+                ],
+            }
+        )
+    )
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    audit = subprocess.run(
+        [
+            sys.executable,
+            scripts / "verify_retained_backup_keys.py",
+            inventory,
+            "--antfly",
+            cluster.binary,
+            "--directory-keyring",
+            directory_keys,
+            "--snapshot-transfer-keyring",
+            transfer_keys,
+            "--retiring-key",
+            "test",
+        ],
+        capture_output=True,
+        timeout=45,
+    )
+    assert audit.returncode == 1, (audit.stdout, audit.stderr)
+    selector_result, capture_result = json.loads(audit.stdout)["copies"]
+    assert selector_result["status"] == "verified_other_key"
+    assert capture_result["status"] == "requires_key"
+    assert [
+        (wrapper["role"], wrapper["wrapping_key_id"])
+        for wrapper in capture_result["wrappers"]
+    ] == [("manifest", "test"), ("projection", "test"), ("primary", "test")]
+
+
 def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -3800,6 +3924,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     target_process = cluster.data_procs[target - 4]
     target_process.kill()
     target_process.wait(timeout=10)
+    _audit_retained_rotation(cluster, replica, group, target, policy)
     traffic = cluster.rotation_gate_traffic[target]
     before_restart = len(traffic)
     cluster.withdraw_predecessor_wrappers(target, policy, "disk-next", "fields-next")
