@@ -251,15 +251,18 @@ class ProbeTest(unittest.TestCase):
             write.assert_not_called()
 
     def test_transport_failure_has_no_query_status(self):
+        from io import BytesIO
         from urllib.error import HTTPError
 
+        body = BytesIO(b"")
         event = observe(
             Mock(
-                side_effect=HTTPError("http://localhost", 401, "unauthorized", {}, None)
+                side_effect=HTTPError("http://localhost", 401, "unauthorized", {}, body)
             ),
             row,
             targeted=True,
         )
+        self.assertTrue(body.closed)
         self.assertEqual(event["http_status"], 401)
         self.assertIsNone(event["query_status"])
         self.assertIsNone(event["hits"])
