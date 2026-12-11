@@ -9,6 +9,7 @@ import {
   useEffect,
   useId,
   useRef,
+  useState,
 } from "react";
 import {
   DashboardPageActions,
@@ -17,8 +18,17 @@ import {
   DashboardPageTitle,
 } from "@/components/compound/dashboard-page";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { cn } from "@/lib/utils";
 import { type PageCrumb, usePublishPageBreadcrumb } from "./breadcrumb";
+import { CodeValue, useCopy } from "./copy-value";
 import { PageError } from "./page-error";
 import {
   ActionButton,
@@ -28,37 +38,107 @@ import {
   PageColumn,
   PageNotice,
   readSections,
-  SectionHeading,
   type SectionName,
 } from "./page-parts";
-import { useConsole } from "./provider";
+import { ConsoleLink as Link, useConsole } from "./provider";
 import { TableSkeleton } from "./skeletons";
-import { Unavailable } from "./unavailable";
+import { StatusLabel, type StatusValue } from "./status-label";
 
-/** What the result section needs from the page around it. */
+/**
+ * How the two regions of a workbench are laid out. "beside" puts the request
+ * beside the result where the content area is wide enough, and stacks them
+ * below that width. "stacked" is for a request that needs the full width, such
+ * as a statement editor. "conversation" puts the turns first and the request
+ * under them.
+ */
+export type WorkbenchLayout = "beside" | "stacked" | "conversation";
+
+/** A named input a person can load into the request. */
+export interface WorkbenchSample {
+  /** The name of the sample: "Legal contract". */
+  name: string;
+  /** One line saying what it holds. Needed when there are several samples. */
+  description?: string;
+  /** Fills the request in. It does not run it. */
+  onSelect: () => void;
+}
+
+/** What the sections need from the page around them. */
 interface Workbench {
   running: boolean;
   /** Runs the request again after a failure, and moves the focus to the run button. */
   onRetry: () => void;
+  layout: WorkbenchLayout;
+  samples: WorkbenchSample[];
+  /** Counts the resets of the page. A reset lets the previous result go at once. */
+  resets: number;
 }
 
 const WorkbenchContext = createContext<Workbench | null>(null);
 
+/** The view the template adds after a page's own: the request and the response as data. */
+const RAW_VIEW = "raw";
+/** The view of a result that names no views of its own, beside "Raw". */
+const RESULT_VIEW = "result";
+
+/** A label that names the action and the noun has at least two words. */
+function namesActionAndNoun(label: string): boolean {
+  return label.trim().split(/\s+/).length >= 2;
+}
+
 export interface WorkbenchRequestProps {
   /**
-   * Options that are rarely changed. They sit in a closed "Options" group
-   * after the fields, and keep their values while it is closed.
+   * What is set once and then left alone. It sits in a closed "Options" group
+   * after the fields, and keeps its values while the group is closed. Anything
+   * a person changes while experimenting is a field, and always visible.
    */
   options?: ReactNode;
+  /**
+   * The thing the workbench runs against, shown after the fields: the items
+   * of an eval set. `edit` opens that noun's own page, where it is changed.
+   */
+  against?: { title: string; edit: { label: string; href: string }; children: ReactNode };
   /** The fields of the request. */
   children: ReactNode;
 }
 
-/** The request of a workbench: one form. The template draws the run button after it. */
-export function WorkbenchRequest({ options, children }: WorkbenchRequestProps): React.JSX.Element {
+/** The request of a workbench: one form. The template draws the run control after it. */
+export function WorkbenchRequest({
+  options,
+  against,
+  children,
+}: WorkbenchRequestProps): React.JSX.Element {
+  const layout = useContext(WorkbenchContext)?.layout ?? "stacked";
+  const againstId = useId();
   return (
-    <div className="flex w-full min-w-0 max-w-2xl flex-col gap-4" data-slot="workbench-request">
+    <div
+      className={cn(
+        "flex w-full min-w-0 flex-col gap-4",
+        // Beside the result the region sets the width. Stacked under the
+        // breakpoint, the fields keep the width a form reads well at.
+        layout === "beside" && "max-w-2xl @min-[60rem]:max-w-none",
+        layout === "conversation" && "max-w-2xl"
+      )}
+      data-slot="workbench-request"
+    >
       {children}
+      {against ? (
+        <section
+          aria-labelledby={againstId}
+          className="flex min-w-0 flex-col gap-2"
+          data-slot="workbench-against"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id={againstId} className="font-sans text-sm font-medium text-foreground">
+              {against.title}
+            </h2>
+            <Button asChild variant="outline" size="sm">
+              <Link href={against.edit.href}>{against.edit.label}</Link>
+            </Button>
+          </div>
+          {against.children}
+        </section>
+      ) : null}
       {options ? (
         <details className="group/options flex flex-col">
           <summary className="w-fit cursor-pointer text-sm font-medium text-foreground">
@@ -76,10 +156,49 @@ WorkbenchRequest.consoleSection = "workbench-request" as SectionName;
 export interface WorkbenchViews {
   /** The chosen view, as the address names it. */
   value: string;
-  /** The views, in order. The first is a table or text. */
+  /**
+   * The views, in order. The first is a table or text, or a drawing made for
+   * the purpose. A table or text view is among them either way.
+   */
   options: Array<{ value: string; label: string }>;
   /** The address of this workbench with a view chosen. */
   hrefFor: (value: string) => string;
+}
+
+/** The parts of a result that comes in several, with the one that is shown. */
+export interface WorkbenchParts extends WorkbenchViews {
+  /** Names what a part is, for the control: "Image". */
+  label: string;
+}
+
+/** A short fact about what ran: a label and a value, or a label and a status. */
+export type WorkbenchFact = { label: string } & (
+  | { value: string; status?: never }
+  | { status: StatusValue; value?: never }
+);
+
+/** The facts of what ran, in the order the result bar shows them. */
+export interface WorkbenchRan {
+  /** How many came back: `{ label: "Documents", value: "12" }`. */
+  count?: WorkbenchFact;
+  /** Which model ran. */
+  model?: string;
+  /** The time taken, as it is read: "31 ms". */
+  time?: string;
+  /** At most three facts of the page's own, shown after those. */
+  more?: WorkbenchFact[];
+}
+
+/** One earlier run held beside the next. */
+export interface WorkbenchKeep {
+  /** One line that sums up the request of the result that is shown. */
+  request: string;
+  /** The run that is kept, or null when none is. */
+  kept: { request: string; summary?: string; children: ReactNode } | null;
+  /** Keeps the result that is shown. */
+  onKeep: () => void;
+  /** Lets the kept run go. */
+  onStop: () => void;
 }
 
 export interface WorkbenchResultProps {
@@ -87,9 +206,12 @@ export interface WorkbenchResultProps {
   title?: string;
   /**
    * One line about the result that is shown: "12 documents in 3 ms". It is
-   * also what is announced when the result arrives.
+   * also what is announced when the result arrives. With `ran`, the line is
+   * announced and the facts are what is shown.
    */
   summary?: string;
+  /** The facts of what ran, at the start of the result bar. */
+  ran?: WorkbenchRan;
   /** One sentence saying what running shows. It is shown until the first run. */
   before: string;
   /**
@@ -100,15 +222,14 @@ export interface WorkbenchResultProps {
   empty?: string | null;
   /**
    * Set when the request failed. The alert and a retry, which runs the request
-   * again, are shown in place of the result.
+   * again, are shown, and the previous result stays under them.
    */
   error?: {
     title: string;
     message?: string;
     /**
-     * The server's own message for a refused request, shown as data in a code
-     * block under the alert. Given only when the request was written as JSON
-     * or as a statement.
+     * The server's own message for a refused or failed request, shown as data
+     * in a code block under the alert.
      */
     data?: { label: string; value: string };
     /**
@@ -118,7 +239,10 @@ export interface WorkbenchResultProps {
      */
     unconfirmed?: boolean;
   } | null;
-  /** The shape of the result, shown while the request runs. Defaults to table rows. */
+  /**
+   * The shape of the result, shown while the request runs and there is no
+   * previous result. Defaults to table rows.
+   */
   skeleton?: ReactNode;
   /**
    * True when the result arrives in parts and `children` holds the parts that
@@ -126,10 +250,38 @@ export interface WorkbenchResultProps {
    */
   partial?: boolean;
   /**
-   * The one view control. It changes only how the same result is drawn, and
-   * the chosen view is kept in the address.
+   * The view control. It changes only how the same result is drawn, and the
+   * chosen view is kept in the address.
    */
   views?: WorkbenchViews;
+  /**
+   * The request as it is sent and, after a run, the response as it arrived.
+   * The template adds "Raw" as the last view and draws both as code. Give the
+   * request whenever the form holds one, so it can be read before it is sent.
+   * With `views`, the page keeps "raw" in the address as it keeps its own.
+   */
+  raw?: { request?: string | null; response?: string | null };
+  /** Which part of a result in several parts is shown. A second control, under the bar. */
+  parts?: WorkbenchParts;
+  /**
+   * Controls that filter the result that is shown without a run, such as a
+   * lowest score. They sit under the result bar.
+   */
+  refine?: ReactNode;
+  /** "Copy {noun}", the first action on the result. */
+  copy?: { label: string; value: string };
+  /** At most three actions of the page's own on the result, after the copy. */
+  actions?: PageAction[];
+  /**
+   * "Keep for comparison": one earlier run held beside the next, each under
+   * one line that sums up its request, until "Stop comparing".
+   */
+  keep?: WorkbenchKeep;
+  /**
+   * Set while an action adds to the result in place: one sentence, such as
+   * "Adding the neighbors of ada." The result stays as it is drawn.
+   */
+  extending?: string | null;
   /**
    * Set when the result is an exchange, such as a conversation with a model.
    * Each turn is then added to `children` and the earlier turns stay while the
@@ -140,24 +292,99 @@ export interface WorkbenchResultProps {
   children?: ReactNode;
 }
 
-/** The fewest and most views a view control offers. */
+/** The fewest and most views a page gives a view control. */
 const VIEW_LIMITS = { min: 2, max: 4 };
+/** The most facts and actions of its own a page adds to a result bar. */
+const BAR_LIMIT = 3;
+
+/** How long a result the page took away is still shown, in case a run is about to start. */
+const RELEASE_MS = 150;
+
+/** What is shown of a run: the result with the line and the facts that belong to it. */
+interface Shown {
+  children: ReactNode;
+  summary?: string;
+  ran?: WorkbenchRan;
+}
+
+function Fact({ fact }: { fact: WorkbenchFact }): React.JSX.Element {
+  return (
+    <div className="flex items-baseline gap-1.5">
+      <dt className="text-muted-foreground">{fact.label}</dt>
+      <dd className="font-medium text-foreground tabular-nums">
+        {fact.status ? <StatusLabel {...fact.status} /> : fact.value}
+      </dd>
+    </div>
+  );
+}
+
+function factsOf(ran: WorkbenchRan | undefined): WorkbenchFact[] {
+  if (!ran) return [];
+  return [
+    ...(ran.count ? [ran.count] : []),
+    ...(ran.model ? [{ label: "Model", value: ran.model }] : []),
+    ...(ran.time ? [{ label: "Time", value: ran.time }] : []),
+    ...(ran.more ?? []),
+  ];
+}
+
+function ViewControl({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (value: string) => void;
+}): React.JSX.Element {
+  return (
+    <ToggleGroup
+      type="single"
+      variant="outline"
+      size="sm"
+      aria-label={label}
+      value={value}
+      // The view changes in place and the control keeps the focus.
+      onValueChange={(next) => {
+        if (next && next !== value) onChange(next);
+      }}
+    >
+      {options.map((option) => (
+        <ToggleGroupItem key={option.value} value={option.value}>
+          {option.label}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  );
+}
 
 /**
- * The result of a workbench. It shows one thing at a time: what running will
- * show, a skeleton while the request runs, the failure, the sentence for
- * nothing returned, or the result. A result that arrives, and the sentence
- * for nothing returned, are announced through a region that is always there.
+ * The result of a workbench. Its bar has one order: the facts of what ran,
+ * the view control, then the actions on the result. Under it stands what
+ * running will show, a skeleton, the failure, the sentence for nothing
+ * returned, or the result. The previous result stays, marked, while the next
+ * run loads and under a failure. What changes is announced through a region
+ * that is always there.
  */
 export function WorkbenchResult({
   title = "Result",
   summary,
+  ran,
   before,
   empty,
   error,
   skeleton,
   partial = false,
   views,
+  raw,
+  parts,
+  refine,
+  copy,
+  actions = [],
+  keep,
+  extending,
   conversation,
   children,
 }: WorkbenchResultProps): React.JSX.Element {
@@ -165,124 +392,466 @@ export function WorkbenchResult({
   if (!workbench) {
     throw new Error("WorkbenchResult is a section of WorkbenchPage. See DESIGN.md.");
   }
-  if (views && (views.options.length < VIEW_LIMITS.min || views.options.length > VIEW_LIMITS.max)) {
+  const ownViews = views?.options ?? [];
+  const fewest = raw ? 1 : VIEW_LIMITS.min;
+  if (views && (ownViews.length < fewest || ownViews.length > VIEW_LIMITS.max)) {
     throw new Error(
       `A result's view control offers ${VIEW_LIMITS.min} to ${VIEW_LIMITS.max} views. See DESIGN.md.`
     );
   }
-  if (views && !views.options.some((option) => option.value === views.value)) {
+  if (raw && ownViews.some((option) => option.value === RAW_VIEW || option.label === "Raw")) {
+    throw new Error('The "Raw" view is the template\'s own, and it is the last. See DESIGN.md.');
+  }
+  if (
+    views &&
+    !ownViews.some((option) => option.value === views.value) &&
+    !(raw && views.value === RAW_VIEW)
+  ) {
     throw new Error("A result's chosen view is one of its views. See DESIGN.md.");
   }
-  const { running, onRetry } = workbench;
+  if (parts && parts.options.length < 2) {
+    throw new Error("A selector for the part shown offers at least two parts. See DESIGN.md.");
+  }
+  if (parts && !parts.options.some((option) => option.value === parts.value)) {
+    throw new Error("A result's chosen part is one of its parts. See DESIGN.md.");
+  }
+  if (copy && !/^Copy \S/.test(copy.label)) {
+    throw new Error('The copy of a result is named "Copy {noun}". See DESIGN.md.');
+  }
+  if (actions.length > BAR_LIMIT || actions.some((action) => /^copy\b/i.test(action.label))) {
+    throw new Error(
+      `A result bar holds "Copy {noun}" first, then at most ${BAR_LIMIT} actions of the page's own. See DESIGN.md.`
+    );
+  }
+  if ((ran?.more?.length ?? 0) > BAR_LIMIT) {
+    throw new Error(
+      `A result bar holds at most ${BAR_LIMIT} facts of the page's own. See DESIGN.md.`
+    );
+  }
+  if (keep && conversation) {
+    throw new Error("An exchange is not kept for comparison. See DESIGN.md.");
+  }
+  if (keep?.kept && (!keep.kept.request.trim() || !keep.request.trim())) {
+    throw new Error(
+      "A comparison shows each run under one line that sums up its request. See DESIGN.md."
+    );
+  }
+  const { running, onRetry, layout, samples, resets } = workbench;
   const { navigate } = useConsole();
   const headingId = useId();
+  const staleId = useId();
+  const requestId = useId();
+  const responseId = useId();
+  // A result with no views of its own keeps the choice between it and "Raw" on the page.
+  const [ownView, setOwnView] = useState(RESULT_VIEW);
+  const { copied, copy: copyResult } = useCopy(copy?.value ?? "");
+
+  const failed = !!error;
   const hasResult = children !== null && children !== undefined && children !== false;
-  // The parts that have arrived, and the earlier turns of an exchange, stay while the request runs.
-  const keepsWhileRunning = hasResult && (partial || !!conversation);
-  const showsResult = hasResult && !error && !empty && (!running || keepsWhileRunning);
+  // The parts that have arrived, and the turns of an exchange, belong to the run on the page.
+  const ofThisRun = hasResult && (partial || !!conversation);
+  const nothing = !running && !failed && !!empty;
 
-  // What is kept of the result: the parts that have arrived and the earlier
-  // turns of an exchange stay while the request runs, and the earlier turns
-  // stay above a turn that failed or returned nothing.
-  const kept = running
-    ? keepsWhileRunning
-    : error || empty
-      ? !!conversation && hasResult
-      : hasResult;
-  let after: ReactNode = null;
-  if (running) after = partial ? null : (skeleton ?? <TableSkeleton rows={3} />);
-  else if (error) {
-    after = (
-      <PageError
-        title={error.title}
-        message={error.message}
-        data={error.data}
-        onRetry={onRetry}
-        noRetry={error.unconfirmed}
-      />
-    );
-  } else if (!empty && !hasResult) {
-    after = <p className="text-sm text-muted-foreground">{before}</p>;
+  // The result of the last run that ended well. It stands in while the next
+  // run loads and under a failure. A page that takes its result away while
+  // nothing runs lets it go, after a moment: a page often clears its result
+  // one render before it says that the next request is running.
+  const last = useRef<Shown | null>(null);
+  const [, setReleased] = useState(0);
+  // A reset and "Clear conversation" are the person taking the result away.
+  // Until the next run, the result is what the page gives and nothing else.
+  const seenResets = useRef(resets);
+  const takenAway = useRef(false);
+  if (seenResets.current !== resets) {
+    seenResets.current = resets;
+    takenAway.current = true;
+    last.current = null;
   }
-  // The result stands in the same place in every state, so what a person
-  // opened inside it stays open when a run that arrived in parts ends.
-  const body = (
-    <>
-      {kept ? children : null}
-      {after}
-    </>
-  );
+  const given: Shown | null = hasResult ? { children, summary, ran } : null;
+  const idle = !running && !failed;
+  const previous = takenAway.current && idle ? null : last.current;
+  const shown: Shown | null = nothing ? (conversation ? given : null) : (given ?? previous);
+  const letsGo = idle && !nothing && !hasResult && previous !== null;
+  useEffect(() => {
+    if (!idle) {
+      takenAway.current = false;
+      return;
+    }
+    if (nothing || (takenAway.current && !given)) last.current = null;
+    else if (given) last.current = given;
+  });
+  useEffect(() => {
+    if (!letsGo) return;
+    const timer = setTimeout(() => {
+      last.current = null;
+      setReleased((count) => count + 1);
+    }, RELEASE_MS);
+    return () => clearTimeout(timer);
+  }, [letsGo]);
+  const stale = shown !== null && (running || failed) && !ofThisRun;
 
-  const aside =
-    (views && showsResult) || (conversation && hasResult) ? (
-      <div className="flex flex-wrap items-center gap-2">
-        {views && showsResult ? (
-          <ToggleGroup
-            type="single"
+  const rawRequest = raw?.request || null;
+  const rawResponse = raw?.response || null;
+  const viewOptions = raw
+    ? [
+        ...(views ? ownViews : [{ value: RESULT_VIEW, label: "Result" }]),
+        { value: RAW_VIEW, label: "Raw" },
+      ]
+    : ownViews;
+  const view = views ? views.value : ownView;
+  const showsRaw = !!raw && view === RAW_VIEW;
+  // The view can be chosen with a result on the page, and before the first
+  // run when the form holds a request, so the request can be read first.
+  const showsViews = viewOptions.length > 0 && (shown !== null || rawRequest !== null);
+  const showsBody = shown !== null && !showsRaw;
+
+  const facts = factsOf(shown?.ran);
+  const line = shown?.summary;
+
+  // In a conversation the page follows new turns, unless the person has
+  // scrolled away from the end to read an earlier one.
+  const end = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+  const follows = layout === "conversation";
+  useEffect(() => {
+    const element = end.current;
+    if (!follows || !element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry) atEnd.current = entry.isIntersecting;
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [follows]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the page follows when the turns change
+  useEffect(() => {
+    if (!follows || !hasResult || !atEnd.current) return;
+    end.current?.scrollIntoView?.({ block: "nearest" });
+  }, [follows, hasResult, children, running]);
+
+  const controls =
+    showsViews ||
+    (showsBody && (copy || keep || actions.length > 0)) ||
+    (conversation && hasResult) ? (
+      <div className="flex flex-wrap items-center gap-2" data-slot="workbench-result-controls">
+        {showsViews ? (
+          <ViewControl
+            label={`${title} view`}
+            value={view}
+            options={viewOptions}
+            onChange={(next) => {
+              // The address is replaced, so a view is not a step back in the history.
+              if (views) navigate(views.hrefFor(next), { replace: true });
+              else setOwnView(next);
+            }}
+          />
+        ) : null}
+        {showsBody && copy ? (
+          <Button type="button" variant="outline" size="sm" onClick={copyResult}>
+            {copied ? "Copied" : copy.label}
+          </Button>
+        ) : null}
+        {showsBody && keep ? (
+          <Button
+            type="button"
             variant="outline"
             size="sm"
-            aria-label={`${title} view`}
-            value={views.value}
-            // The view changes in place: the address is replaced and the control keeps the focus.
-            onValueChange={(value) => {
-              if (value && value !== views.value) navigate(views.hrefFor(value), { replace: true });
-            }}
+            onClick={keep.kept ? keep.onStop : keep.onKeep}
+            // A result that is out of date is not kept as the run it is not.
+            disabled={!keep.kept && stale}
           >
-            {views.options.map((option) => (
-              <ToggleGroupItem key={option.value} value={option.value}>
-                {option.label}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+            {keep.kept ? "Stop comparing" : "Keep for comparison"}
+          </Button>
         ) : null}
+        {showsBody
+          ? actions.map((action) => (
+              <ActionButton key={action.label} action={action} variant="outline" size="sm" />
+            ))
+          : null}
         {conversation && hasResult ? (
           <Button
             type="button"
             variant="outline"
             size="sm"
-            onClick={conversation.onClear}
+            onClick={() => {
+              takenAway.current = true;
+              conversation.onClear();
+            }}
             disabled={running}
           >
             Clear conversation
           </Button>
         ) : null}
       </div>
-    ) : undefined;
+    ) : null;
+
+  const alert = error ? (
+    <PageError
+      title={error.title}
+      message={error.message}
+      data={error.data}
+      onRetry={onRetry}
+      noRetry={error.unconfirmed}
+    />
+  ) : null;
+
+  let after: ReactNode = null;
+  if (running) {
+    // A skeleton stands only where no result does. An exchange shows it under the turns.
+    if (!partial && (shown === null || !!conversation)) {
+      after = skeleton ?? <TableSkeleton rows={3} />;
+    }
+  } else if (!failed && !nothing && shown === null && !showsRaw) {
+    after = (
+      <div className="flex flex-col gap-4" data-slot="workbench-before">
+        <p className="text-sm text-muted-foreground">{before}</p>
+        {samples.length > 0 ? (
+          <ul aria-label="Samples" className="flex flex-col divide-y divide-border border-y">
+            {samples.map((sample) => (
+              <li key={sample.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={sample.onSelect}
+                  aria-label={`Load sample: ${sample.name}`}
+                >
+                  {sample.name}
+                </Button>
+                {sample.description ? (
+                  <span className="text-sm text-muted-foreground">{sample.description}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
+
+  const rawPanel = showsRaw ? (
+    <div className="flex min-w-0 flex-col gap-4" data-slot="workbench-raw">
+      {rawRequest ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <p id={requestId} className="text-sm font-medium text-foreground">
+            Request
+          </p>
+          <CodeValue value={rawRequest} label="Request" labelledBy={requestId} />
+        </div>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          The request is shown here once the form holds one.
+        </p>
+      )}
+      {rawResponse ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <p id={responseId} className="text-sm font-medium text-foreground">
+            Response
+          </p>
+          <CodeValue value={rawResponse} label="Response" labelledBy={responseId} />
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  // What is announced. An alert announces itself.
+  let announcement: ReactNode = null;
+  if (running) {
+    announcement = stale ? (
+      <span className="sr-only">Running. The result shown is from the previous run.</span>
+    ) : null;
+  } else if (failed) announcement = null;
+  else if (nothing) announcement = <p className="text-sm text-muted-foreground">{empty}</p>;
+  else if (extending) announcement = <span className="sr-only">{extending}</span>;
+  else if (hasResult) {
+    announcement = (
+      <span className="sr-only">
+        {summary || "The result is shown."}
+        {keep?.kept ? " The kept run is shown beside it." : ""}
+      </span>
+    );
+  }
 
   return (
     <section
       aria-labelledby={headingId}
-      aria-busy={running || undefined}
-      className="flex flex-col gap-4"
+      aria-busy={running || !!extending || undefined}
+      className={cn(
+        "@container flex min-w-0 flex-col gap-4",
+        // Beside a request that is longer than the window, a short result
+        // stays in view while the request scrolls.
+        layout === "beside" &&
+          "@min-[60rem]:sticky @min-[60rem]:top-[var(--console-sticky-top,1rem)]"
+      )}
       data-slot="workbench-result"
     >
-      <SectionHeading
-        id={headingId}
-        title={title}
-        description={showsResult && !running ? summary : undefined}
-        aside={aside}
-      />
-      {body}
+      <div
+        className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2"
+        data-slot="workbench-result-bar"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <h2 id={headingId} className="font-sans text-base font-medium text-foreground">
+            {title}
+          </h2>
+          {facts.length > 0 ? (
+            <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm" data-slot="workbench-facts">
+              {facts.map((fact) => (
+                <Fact key={fact.label} fact={fact} />
+              ))}
+            </dl>
+          ) : line && !ran ? (
+            <p className="max-w-2xl text-sm text-muted-foreground">{line}</p>
+          ) : null}
+        </div>
+        {controls}
+      </div>
+      {/* Every part below keeps its place, so the result stays mounted as the states change. */}
+      {conversation ? null : alert}
+      {stale ? (
+        <p id={staleId} className="text-xs text-muted-foreground" data-slot="workbench-stale">
+          {failed
+            ? "The result below is from the previous run."
+            : "This result is from the previous run. The next one is loading."}
+        </p>
+      ) : null}
+      {showsBody && parts ? (
+        <ViewControl
+          label={parts.label}
+          value={parts.value}
+          options={parts.options}
+          onChange={(next) => navigate(parts.hrefFor(next), { replace: true })}
+        />
+      ) : null}
+      {showsBody && refine ? (
+        <div className="flex flex-wrap items-end gap-4" data-slot="workbench-refine">
+          {refine}
+        </div>
+      ) : null}
+      {extending ? (
+        <p
+          className="flex items-center gap-2 text-sm text-muted-foreground"
+          data-slot="workbench-extending"
+        >
+          <Spinner aria-hidden="true" />
+          {extending}
+        </p>
+      ) : null}
+      <div
+        className={cn(
+          "grid min-w-0 grid-cols-1 gap-6",
+          !showsBody && "hidden",
+          keep?.kept && showsBody && "@min-[34rem]:grid-cols-2"
+        )}
+        data-slot="workbench-comparison"
+      >
+        {keep?.kept && showsBody ? (
+          <section aria-label="Kept run" className="flex min-w-0 flex-col gap-3">
+            <p className="text-sm text-foreground">
+              <span className="font-medium">Kept run.</span> {keep.kept.request}
+            </p>
+            {keep.kept.summary ? (
+              <p className="text-sm text-muted-foreground">{keep.kept.summary}</p>
+            ) : null}
+            {keep.kept.children}
+          </section>
+        ) : null}
+        <div
+          {...(keep?.kept && showsBody ? { role: "group", "aria-label": "Latest run" } : {})}
+          className={cn(
+            "flex min-w-0 flex-col gap-3",
+            keep?.kept &&
+              showsBody &&
+              "border-t border-border pt-6 @min-[34rem]:border-t-0 @min-[34rem]:border-l @min-[34rem]:pt-0 @min-[34rem]:pl-6"
+          )}
+        >
+          {keep?.kept && showsBody ? (
+            <p className="text-sm text-foreground">
+              <span className="font-medium">Latest run.</span> {keep.request}
+            </p>
+          ) : null}
+          <div
+            className={cn("min-w-0", stale && "opacity-60")}
+            aria-describedby={stale ? staleId : undefined}
+            data-stale={stale || undefined}
+            data-slot="workbench-result-body"
+          >
+            {showsBody ? shown?.children : null}
+          </div>
+        </div>
+      </div>
+      {rawPanel}
+      {conversation ? alert : null}
+      {after}
       {/*
         The live region is here before its words change, so the change is
         announced. It takes no room unless it shows the sentence.
       */}
       <div
+        ref={end}
         role="status"
         aria-live="polite"
-        className={!running && !error && empty ? undefined : "sr-only"}
+        className={nothing ? undefined : "sr-only"}
         data-slot="workbench-announcement"
       >
-        {running || error ? null : empty ? (
-          <p className="text-sm text-muted-foreground">{empty}</p>
-        ) : hasResult ? (
-          <span className="sr-only">{summary || "The result is shown."}</span>
-        ) : null}
+        {announcement}
       </div>
     </section>
   );
 }
 WorkbenchResult.consoleSection = "workbench-result" as SectionName;
+
+/** A step or another way to run, beside the run button. */
+export interface WorkbenchStep {
+  /** Names the action and the noun: "Rerank results", "Explain statement". */
+  label: string;
+  onRun: () => void;
+  /** True while it runs. The run button then reads "Cancel request". */
+  running?: boolean;
+  /** What is still needed before it can run, as one sentence. */
+  needs?: string | null;
+}
+
+export interface WorkbenchRun {
+  /**
+   * Names the action and the noun: "Run search", "Run statement". Left out
+   * by a workbench that runs without the button.
+   */
+  label?: string;
+  /**
+   * How the workbench runs. "button" is the run button. "change" runs when a
+   * field changes, and "typing" as the person types, after a short pause.
+   * Both need `request`, and neither has a run button: a status line stands
+   * in its place.
+   */
+  on?: "button" | "change" | "typing";
+  /**
+   * The request the form holds now, as text. A workbench that runs without
+   * the button runs when this changes and nothing is needed.
+   */
+  request?: string;
+  /** True while the request runs. The button then reads "Cancel request". */
+  running?: boolean;
+  /**
+   * Shows the button disabled with this one line beside it. A request that
+   * is already running can still be canceled.
+   */
+  unavailableReason?: string;
+  /**
+   * What is still needed before the request can run, as one sentence:
+   * "Enter a statement." While it is set the button is disabled and the
+   * sentence is shown beside it. An empty string is nothing needed.
+   */
+  needs?: string | null;
+  /**
+   * A second named step that needs the result of the first: "Rerank
+   * results" after "Search documents". It is held until there is a result.
+   */
+  next?: WorkbenchStep;
+  /**
+   * At most two plain buttons that run the same request another way:
+   * "Explain statement", "Profile statement". Not given together with `next`.
+   */
+  also?: WorkbenchStep[];
+}
 
 export interface WorkbenchPageProps {
   /** The name of what the page does: "Search", "SQL". */
@@ -294,40 +863,38 @@ export interface WorkbenchPageProps {
    * page. A workbench that is a sidebar item is named by the sidebar.
    */
   parents?: PageCrumb[];
+  /**
+   * "beside" by default: the request beside the result where the content
+   * area is at least 960 pixels wide, and stacked below that, request first.
+   */
+  layout?: WorkbenchLayout;
+  /**
+   * The samples "Load sample" offers, in the header. One sample is a plain
+   * button. Several are a menu, each with one line saying what it holds.
+   * Before the first run the result offers them too.
+   */
+  samples?: WorkbenchSample[];
+  /** "Reset request", in the header. The label names what it resets. */
+  reset?: { label: string; onSelect: () => void };
   /** Other actions, as plain buttons. The header holds no solid button. */
   actions?: PageAction[];
   /** The actions that have no button of their own, behind the three-dot button. */
   menu?: MenuAction[];
-  run: {
-    /** Names the action and the noun: "Run search", "Run statement". */
-    label: string;
-    /** True while the request runs. The button then reads "Cancel request". */
-    running?: boolean;
-    /**
-     * Shows the button disabled with this one line beside it. A request that
-     * is already running can still be canceled.
-     */
-    unavailableReason?: string;
-    /**
-     * What is still needed before the request can run, as one sentence:
-     * "Enter a statement." While it is set the button is disabled and the
-     * sentence is shown beside it. An empty string is nothing needed.
-     */
-    needs?: string | null;
-  };
+  run: WorkbenchRun;
   /**
    * Runs the request. Also called by the retry of a failed request, and by
-   * Cmd+Enter or Ctrl+Enter inside the request.
+   * Cmd+Enter or Ctrl+Enter anywhere on the page.
    */
   onRun: () => void;
   /** Stops the request that is running. The request stays as it was filled in. */
   onCancel: () => void;
   /**
    * Set when something the workbench needs is missing or turned off. The one
-   * sentence and the action that fixes it are shown in place of the request,
-   * and nothing can be run.
+   * sentence and the action that fixes it are shown in place of the request
+   * and the result. With `keepsRequest`, for a request that can still be
+   * filled in and partly used, they stand above a working request.
    */
-  missing?: { sentence: string; action: PageAction } | null;
+  missing?: { sentence: string; action: PageAction; keepsRequest?: boolean } | null;
   /**
    * Set when what the request is filled in from could not be loaded. The error
    * and a retry are shown in place of the request.
@@ -342,15 +909,23 @@ export interface WorkbenchPageProps {
   children: ReactNode;
 }
 
+/** How long a workbench that runs as the person types waits after the last change. */
+const TYPING_PAUSE_MS = 400;
+
 /**
- * Asking something and reading the answer: the request, the run button, then
- * the result, in one column. The run button is the page's one solid button.
- * Cmd+Enter or Ctrl+Enter anywhere inside the request runs it too.
+ * Asking something and reading the answer. Every workbench has the same
+ * frame: the header with "Load sample" and "Reset request", the request with
+ * the run control at its end, and the result under its bar. The run button is
+ * the page's one solid button, and Cmd+Enter or Ctrl+Enter runs the request
+ * from anywhere on the page.
  */
 export function WorkbenchPage({
   title,
   description,
   parents,
+  layout = "beside",
+  samples = [],
+  reset,
   actions = [],
   menu,
   run,
@@ -371,18 +946,70 @@ export function WorkbenchPage({
   if (requests.length !== 1 || results.length !== 1) {
     throw new Error("WorkbenchPage has exactly one request and one result. See DESIGN.md.");
   }
-  if (run.label.trim().split(/\s+/).length < 2) {
+  const on = run.on ?? "button";
+  const also = run.also ?? [];
+  if (on === "button") {
+    if (!run.label || !namesActionAndNoun(run.label)) {
+      throw new Error(
+        'The run button names the action and the noun, as in "Run search". See DESIGN.md.'
+      );
+    }
+  } else {
+    if (run.label || run.next || also.length > 0) {
+      throw new Error(
+        "A workbench that runs without the button has no run button and no other step. See DESIGN.md."
+      );
+    }
+    if (run.request === undefined) {
+      throw new Error(
+        "A workbench that runs without the button gives the request it runs on. See DESIGN.md."
+      );
+    }
+  }
+  if (run.next && also.length > 0) {
     throw new Error(
-      'The run button names the action and the noun, as in "Run search". See DESIGN.md.'
+      "A workbench has a second step or other ways to run the request, and never both. See DESIGN.md."
     );
   }
-  const running = run.running === true;
+  if (also.length > 2) {
+    throw new Error(
+      "At most two buttons beside the run button run the request another way. See DESIGN.md."
+    );
+  }
+  if ([run.next, ...also].some((step) => step && !namesActionAndNoun(step.label))) {
+    throw new Error(
+      'A button beside the run button names the action and the noun, as in "Explain statement". See DESIGN.md.'
+    );
+  }
+  if (samples.length > 1 && samples.some((sample) => !sample.description)) {
+    throw new Error("Each of several samples has one line saying what it holds. See DESIGN.md.");
+  }
+  if (reset && !/^Reset \S/.test(reset.label)) {
+    throw new Error('The reset names what it resets, as in "Reset request". See DESIGN.md.');
+  }
+  if ([...actions, ...(menu ?? [])].some((action) => /^load sample/i.test(action.label))) {
+    throw new Error(
+      '"Load sample" is given as samples, and the template places it. See DESIGN.md.'
+    );
+  }
+  const result = results[0]?.element.props ?? {};
+  if (layout === "conversation" && !result.conversation) {
+    throw new Error("The result of a conversation layout is an exchange. See DESIGN.md.");
+  }
+  const hasResult =
+    result.children !== null && result.children !== undefined && result.children !== false;
+
+  const stepRunning = run.next?.running === true || also.some((step) => step.running === true);
+  const running = run.running === true || stepRunning;
   // An empty string is no reason.
   const needs = run.needs || null;
   // A reason the person may not run does not stop them canceling a run.
   const unavailableReason = running ? null : run.unavailableReason || null;
   const canRun = !running && !needs && !unavailableReason;
-  const needsId = useId();
+  const reasonId = useId();
+  const thenId = useId();
+  // The page stands in for itself when there is nothing to run.
+  const replaced = !!notice || !!loadError || (!!missing && !missing.keepsRequest);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -390,13 +1017,58 @@ export function WorkbenchPage({
     if (canRun) onRun();
   };
 
+  // In a conversation Enter sends and Shift+Enter starts a new line.
   const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
-    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
-    if (event.nativeEvent.isComposing) return;
-    // The key runs the request once, and never submits the form as well.
+    if (layout !== "conversation" || event.key !== "Enter") return;
+    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.nativeEvent.isComposing || !(event.target instanceof HTMLTextAreaElement)) return;
     event.preventDefault();
     if (canRun) onRun();
   };
+
+  // Cmd+Enter or Ctrl+Enter runs the request from anywhere on the page. A
+  // dialog or a menu that is open keeps the key.
+  const shortcut = useRef({ canRun, onRun, replaced });
+  useEffect(() => {
+    shortcut.current = { canRun, onRun, replaced };
+  });
+  useEffect(() => {
+    const handle = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+      if (event.isComposing || event.defaultPrevented || shortcut.current.replaced) return;
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest('[role="dialog"],[role="alertdialog"],[role="menu"]')
+      ) {
+        return;
+      }
+      // The key runs the request once, and never submits the form as well.
+      event.preventDefault();
+      if (shortcut.current.canRun) shortcut.current.onRun();
+    };
+    document.addEventListener("keydown", handle);
+    return () => document.removeEventListener("keydown", handle);
+  }, []);
+
+  // A workbench that runs without the button runs when its request changes
+  // and nothing is needed: at once for a field, after a pause for typing.
+  const automatic = on !== "button" && !replaced && !needs && !run.unavailableReason;
+  const request = run.request;
+  const ran = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!automatic || request === undefined || ran.current === request) return;
+    const start = () => {
+      ran.current = request;
+      shortcut.current.onRun();
+    };
+    if (on === "change") {
+      start();
+      return;
+    }
+    const timer = setTimeout(start, TYPING_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [automatic, on, request]);
 
   // The retry of a failed request is taken away when the run starts, so the
   // focus goes to the run button, which stops the run.
@@ -415,20 +1087,118 @@ export function WorkbenchPage({
     if (running) runRef.current?.focus();
   });
 
-  // One button: it runs the request, and stops it while it runs. It is the
-  // same element in both states, so it keeps the focus through the change.
-  const runButton = (
+  const reason = unavailableReason ?? (running ? null : needs);
+  // A second step waits for the result of the first.
+  const thenReason = run.next
+    ? hasResult
+      ? run.next.needs || null
+      : `"${run.next.label}" needs the result of "${run.label}".`
+    : null;
+
+  const stepButton = (step: WorkbenchStep, held: boolean, describedBy?: string) => (
     <Button
-      ref={runRef}
-      type={running ? "button" : "submit"}
-      onClick={running ? onCancel : undefined}
-      disabled={!running && needs !== null}
-      aria-describedby={!running && needs && !unavailableReason ? needsId : undefined}
+      key={step.label}
+      type="button"
+      variant="outline"
+      onClick={step.onRun}
+      disabled={held || step.running === true}
+      aria-busy={step.running === true || undefined}
+      aria-describedby={describedBy}
     >
-      {running ? "Cancel request" : run.label}
+      {step.running ? <Spinner aria-hidden="true" /> : null}
+      {step.label}
     </Button>
   );
 
+  // One button: it runs the request, and stops it while it runs. It is the
+  // same element in both states, so it keeps the focus through the change.
+  const runControl =
+    on === "button" ? (
+      <div className="flex flex-col items-start gap-1" data-slot="workbench-run">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            ref={runRef}
+            type={running ? "button" : "submit"}
+            onClick={running ? onCancel : undefined}
+            disabled={!running && reason !== null}
+            aria-describedby={reason ? reasonId : undefined}
+          >
+            {running ? "Cancel request" : run.label}
+          </Button>
+          {run.next
+            ? stepButton(
+                run.next,
+                running || !!unavailableReason || thenReason !== null,
+                thenReason && !running ? thenId : undefined
+              )
+            : null}
+          {also.map((step) => stepButton(step, !canRun || !!step.needs))}
+        </div>
+        {reason ? (
+          <p id={reasonId} className="max-w-md text-xs text-muted-foreground">
+            {reason}
+          </p>
+        ) : null}
+        {thenReason && !running ? (
+          <p id={thenId} className="max-w-md text-xs text-muted-foreground">
+            {thenReason}
+          </p>
+        ) : null}
+      </div>
+    ) : (
+      // The status line stands where the run button would, and says what the page is doing.
+      <p role="status" className="text-sm text-muted-foreground" data-slot="workbench-run">
+        {reason ??
+          (running
+            ? "Running."
+            : on === "typing"
+              ? "This page runs as you type."
+              : "This page runs when a field changes.")}
+      </p>
+    );
+
+  // A reset takes the result away, so the previous result is not kept through it.
+  const [resets, setResets] = useState(0);
+  const resetting = <Action extends PageAction>(action: Action): Action =>
+    action.onSelect && /^Reset\b/.test(action.label)
+      ? {
+          ...action,
+          onSelect: () => {
+            setResets((count) => count + 1);
+            action.onSelect?.();
+          },
+        }
+      : action;
+
+  const [onlySample] = samples;
+  const loadSample =
+    samples.length === 0 ? null : samples.length === 1 && onlySample ? (
+      <Button type="button" variant="outline" onClick={onlySample.onSelect}>
+        Load sample
+      </Button>
+    ) : (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button type="button" variant="outline">
+            Load sample
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="max-w-xs">
+          {samples.map((sample) => (
+            <DropdownMenuItem
+              key={sample.name}
+              onSelect={sample.onSelect}
+              className="flex-col items-start gap-0.5"
+            >
+              <span>{sample.name}</span>
+              <span className="text-xs text-muted-foreground">{sample.description}</span>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+
+  const full = layout !== "conversation";
   const header = (
     <DashboardPageHeader className="md:items-start">
       <div className="flex min-w-0 flex-col gap-1.5">
@@ -439,8 +1209,10 @@ export function WorkbenchPage({
       </div>
       {notice ? null : (
         <DashboardPageActions className="items-start">
+          {replaced ? null : loadSample}
+          {reset && !replaced ? <ActionButton action={resetting(reset)} variant="outline" /> : null}
           {actions.map((action) => (
-            <ActionButton key={action.label} action={action} variant="outline" />
+            <ActionButton key={action.label} action={resetting(action)} variant="outline" />
           ))}
           <MoreMenu items={menu} />
         </DashboardPageActions>
@@ -450,7 +1222,7 @@ export function WorkbenchPage({
 
   if (notice) {
     return (
-      <PageColumn>
+      <PageColumn full={full}>
         {header}
         <PageNotice>{notice}</PageNotice>
       </PageColumn>
@@ -459,7 +1231,7 @@ export function WorkbenchPage({
 
   if (loadError) {
     return (
-      <PageColumn>
+      <PageColumn full={full}>
         {header}
         <PageError
           title={loadError.title}
@@ -471,44 +1243,64 @@ export function WorkbenchPage({
     );
   }
 
-  if (missing) {
+  const missingNotice = missing ? (
+    <div className="flex flex-col items-start gap-3" data-slot="workbench-missing">
+      <p className="max-w-2xl text-sm text-foreground">{missing.sentence}</p>
+      <ActionButton action={missing.action} variant="outline" align="start" />
+    </div>
+  ) : null;
+
+  if (missing && !missing.keepsRequest) {
     return (
-      <PageColumn>
+      <PageColumn full={full}>
         {header}
-        <div className="flex flex-col items-start gap-3" data-slot="workbench-missing">
-          <p className="max-w-2xl text-sm text-foreground">{missing.sentence}</p>
-          <ActionButton action={missing.action} variant="outline" align="start" />
-        </div>
+        {missingNotice}
       </PageColumn>
     );
   }
 
+  const form = (
+    <form
+      aria-label="Request"
+      onSubmit={handleSubmit}
+      onKeyDown={handleKeyDown}
+      // The page says what is wrong with a field in its own words, at the field.
+      noValidate
+      className="flex min-w-0 flex-col items-start gap-6"
+      data-slot="workbench-request-region"
+    >
+      {requests[0]?.element}
+      {runControl}
+    </form>
+  );
+
   return (
-    <PageColumn>
+    <PageColumn full={full}>
       {header}
-      <form
-        onSubmit={handleSubmit}
-        onKeyDown={handleKeyDown}
-        // The page says what is wrong with a field in its own words, at the field.
-        noValidate
-        className="flex flex-col items-start gap-6"
-      >
-        {requests[0]?.element}
-        {unavailableReason ? (
-          <Unavailable reason={unavailableReason}>{runButton}</Unavailable>
-        ) : (
-          <div className="flex flex-col items-start gap-1">
-            {runButton}
-            {needs && !running ? (
-              <p id={needsId} className="max-w-md text-xs text-muted-foreground">
-                {needs}
-              </p>
-            ) : null}
-          </div>
-        )}
-      </form>
-      <WorkbenchContext.Provider value={{ running, onRetry: handleRetry }}>
-        {results[0]?.element}
+      {missingNotice}
+      <WorkbenchContext.Provider value={{ running, onRetry: handleRetry, layout, samples, resets }}>
+        <div
+          className={cn(
+            "flex min-w-0 flex-col gap-8",
+            layout === "beside" &&
+              "@min-[60rem]:grid @min-[60rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @min-[60rem]:items-start @min-[60rem]:gap-10",
+            layout === "conversation" && "max-w-3xl"
+          )}
+          data-slot="workbench-regions"
+          data-layout={layout}
+        >
+          {layout === "conversation" ? (
+            <>
+              {results[0]?.element}
+              {form}
+            </>
+          ) : (
+            <>
+              {form}
+              {results[0]?.element}
+            </>
+          )}
+        </div>
       </WorkbenchContext.Provider>
     </PageColumn>
   );

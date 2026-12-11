@@ -83,10 +83,28 @@ export interface AllLink {
   more?: boolean;
 }
 
-/** The one content column. Every template renders inside it and nothing sits beside it. */
-export function PageColumn({ children }: { children: ReactNode }): React.JSX.Element {
+/**
+ * The one content column. Every template renders inside it and nothing sits
+ * beside it. A workbench is the one page that may take the full width of the
+ * content area: `full` lifts the maximum width, and makes the column the
+ * container its two regions measure themselves against.
+ */
+export function PageColumn({
+  full = false,
+  children,
+}: {
+  full?: boolean;
+  children: ReactNode;
+}): React.JSX.Element {
   return (
-    <div data-slot="console-page" className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-8">
+    <div
+      data-slot="console-page"
+      className={
+        full
+          ? "@container mx-auto flex w-full min-w-0 flex-col gap-8"
+          : "mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-8"
+      }
+    >
       {children}
     </div>
   );
@@ -108,11 +126,14 @@ export function ActionButton({
   action,
   variant,
   align = "end",
+  size = "default",
 }: {
   action: PageAction;
   /** "default" is the solid button. A page renders at most one. */
   variant: "default" | "outline" | "danger";
   align?: "start" | "end";
+  /** "sm" is the size of a control in a result bar. */
+  size?: "default" | "sm";
 }): React.JSX.Element {
   const buttonVariant = variant === "default" ? "default" : "outline";
   const className =
@@ -121,7 +142,7 @@ export function ActionButton({
   if (action.unavailableReason) {
     return (
       <Unavailable reason={action.unavailableReason} align={align}>
-        <Button type="button" variant={buttonVariant} className={className}>
+        <Button type="button" variant={buttonVariant} size={size} className={className}>
           {action.label}
         </Button>
       </Unavailable>
@@ -130,7 +151,7 @@ export function ActionButton({
 
   if (action.href !== undefined) {
     return (
-      <Button asChild variant={buttonVariant} className={className}>
+      <Button asChild variant={buttonVariant} size={size} className={className}>
         <Link href={action.href}>
           <BackLabel>{action.label}</BackLabel>
         </Link>
@@ -143,6 +164,7 @@ export function ActionButton({
     <Button
       type="button"
       variant={buttonVariant}
+      size={size}
       className={className}
       onClick={action.onSelect}
       disabled={pending || action.blocked === true}

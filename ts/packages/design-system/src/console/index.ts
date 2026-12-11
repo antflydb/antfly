@@ -181,11 +181,19 @@ export {
 } from "./tables";
 export { Unavailable, type UnavailableProps } from "./unavailable";
 export {
+  type WorkbenchFact,
+  type WorkbenchKeep,
+  type WorkbenchLayout,
   WorkbenchPage,
   type WorkbenchPageProps,
+  type WorkbenchParts,
+  type WorkbenchRan,
   WorkbenchRequest,
   type WorkbenchRequestProps,
   WorkbenchResult,
   type WorkbenchResultProps,
+  type WorkbenchRun,
+  type WorkbenchSample,
+  type WorkbenchStep,
   type WorkbenchViews,
 } from "./workbench-page";

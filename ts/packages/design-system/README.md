@@ -290,10 +290,9 @@ Parts a page or a shell uses beside its template:
 - **`SettingsPage`'s `parents`** names what the object in the back link sits under, for
   an object the sidebar does not name by itself (a table's privacy). The breadcrumb then
   reads parent, object, page.
-- **`WorkbenchResult`'s `error.data`** shows the server's own message for a refused
-  request as data, in a code block under the alert, with a copy button. Give it only
-  when the request was written as JSON or as a statement. `PageError` takes the same
-  `data`.
+- **`WorkbenchResult`'s `error.data`** shows the server's own message for a refused or
+  failed request as data, in a code block under the alert, with a copy button. `PageError`
+  takes the same `data`.
 - **`WorkbenchResult`'s `error.unconfirmed`** leaves the retry out of the alert, for a
   failed request that may have been applied. `PageError` takes `noRetry` for the same.
 - **`Sidebar`** is a sheet over the page at phone width. It closes when a link in it is
@@ -535,6 +534,143 @@ const pageCount = Math.max(1, Math.ceil(rowCount / pagination.pageSize));
   onFilteredRowCountChange={setRowCount}
 />;
 ```
+
+### A workbench
+
+Every workbench has the same frame, and the template owns it: where "Load sample" and the
+reset stand, the run control at the end of the request, "Cancel request" while it runs,
+Cmd+Enter or Ctrl+Enter from anywhere on the page, the order of the result bar, the
+previous result kept and marked while the next run loads and under a failure, and the
+"Raw" view. A page declares its choices with props, and every one of them is optional.
+
+| Choice | Prop | Options |
+|--------|------|---------|
+| How it runs | `run.on`, on `WorkbenchPage` | `"button"` (default), with `run.label`. `"change"` runs when `run.request` changes, and `"typing"` after a pause of 400 ms. Both leave the label out, and a status line stands where the button would. |
+| Steps | `run.next`, `run.also` | One run (default). `run.next` is a second named step, held until the result has something in it. `run.also` is at most two plain buttons that run the same request another way. A page gives one of the two. |
+| Layout | `layout` | `"beside"` (default): the request beside the result where the content area is at least 960 pixels wide, and stacked below that, request first. `"stacked"`: the request over the result, at full width. `"conversation"`: the turns first and the request under them, where Enter in the text area sends and the page follows new turns. |
+| First view, views | `views`, `raw`, `parts`, on `WorkbenchResult` | `views` holds two to four views of the same result, and the chosen one is in the address. `raw` adds "Raw" as the last view. `parts` is the second control, for a result in several parts. |
+| Comparing | `keep` | Left out for none. A before and after inside one result is drawn by the page. `keep` adds "Keep for comparison" and "Stop comparing". |
+| Controls | `options`, on `WorkbenchRequest`; `refine`, on `WorkbenchResult` | `options` is the closed "Options" group, for what is set once. `refine` holds controls that filter the shown result without a run. |
+| Actions on a result | `copy`, `actions`, `extending` | "Copy {noun}" first, then at most three of the page's own. `extending` is the sentence shown while an action adds to the result in place. |
+
+The frame's own parts:
+
+- **`samples`** puts "Load sample" in the header: a plain button for one sample, a menu
+  for several, each with one line saying what it holds. Before the first run the result
+  lists them too. **`reset`** puts the reset after it, and its label names what it resets.
+- **`ran`** is the start of the result bar: `count`, `model`, `time`, then at most three
+  facts of the page's own in `more`. A fact carries a `value`, or a `status` that is drawn
+  as every status is. `summary` is still what is announced when the result arrives.
+- **`raw`** takes the request as it is sent and, after a run, the response. Give the
+  request whenever the form holds one, so "Raw" can be chosen before the first run. A page
+  with `views` reads `raw` from the address as it reads its own views. Without `views`
+  the control offers "Result" and "Raw" and keeps the choice on the page.
+- **The previous result** is kept by the template. A page gives `children` when it has a
+  result and leaves them out when it has none. While the request runs, and under a
+  failure, the template shows the last result it was given, marked as from the previous
+  run. A skeleton stands only where no result does. A page that takes its result away
+  while nothing runs is shown the sentence for before the first run: at once after a
+  reset or "Clear conversation", and after a moment otherwise, since a page often clears
+  its result one render before it says the next request is running.
+- **`missing.keepsRequest`** shows the sentence and its fixing action above a working
+  request, for a workbench that can still be partly used. Without it they take the place
+  of the request and the result.
+- **`WorkbenchRequest`'s `against`** shows the thing the workbench runs against after the
+  fields, with the link that opens its own page to edit it.
+- **`WorkbenchPageSkeleton`** takes the same `layout`.
+
+A page keeps what a person typed and did not send wherever it likes (`localStorage`). The
+template has no part in that.
+
+The request beside the result, with a drawing first and samples:
+
+```tsx
+<WorkbenchPage
+  title="Chunk text"
+  samples={[
+    { name: "Field notes", description: "Three short paragraphs.", onSelect: loadNotes },
+    { name: "Contract", description: "Long numbered clauses.", onSelect: loadContract },
+  ]}
+  reset={{ label: "Reset request", onSelect: reset }}
+  run={{ on: "typing", request: JSON.stringify(form), running, needs }}
+  onRun={chunk}
+  onCancel={cancel}
+>
+  <WorkbenchRequest options={<SeparatorField />}>
+    <TextField />
+    <SizeSlider />
+  </WorkbenchRequest>
+  <WorkbenchResult
+    title="Chunks"
+    before="Chunking shows where the text is cut."
+    summary={result ? `${result.chunks.length} chunks` : undefined}
+    ran={result ? { count: { label: "Chunks", value: `${result.chunks.length}` }, time: result.took } : undefined}
+    views={{ value: view, options: [{ value: "text", label: "Text" }, { value: "table", label: "Table" }], hrefFor }}
+    raw={{ request: JSON.stringify(request, null, 2), response: result?.json }}
+    copy={result ? { label: "Copy chunks", value: result.text } : undefined}
+  >
+    {result ? view === "table" ? <ChunkTable result={result} /> : <MarkedText result={result} /> : undefined}
+  </WorkbenchResult>
+</WorkbenchPage>
+```
+
+Stacked, for a statement, with another way to run it:
+
+```tsx
+<WorkbenchPage
+  title="Graph query"
+  layout="stacked"
+  run={{
+    label: "Run statement",
+    running,
+    needs,
+    also: [{ label: "Explain statement", onRun: explain, running: explaining }],
+  }}
+  onRun={run}
+  onCancel={cancel}
+>
+  <WorkbenchRequest>
+    <StatementField />
+  </WorkbenchRequest>
+  <WorkbenchResult
+    before="Running a statement shows its rows."
+    error={failure ? { title: "Unable to run this statement", data: failure.data } : null}
+    raw={{ request: statement, response: result?.json }}
+  >
+    {result ? <Rows result={result} /> : undefined}
+  </WorkbenchResult>
+</WorkbenchPage>
+```
+
+A conversation:
+
+```tsx
+<WorkbenchPage
+  title="Ask"
+  layout="conversation"
+  run={{ label: "Ask question", running, needs }}
+  onRun={ask}
+  onCancel={cancel}
+>
+  <WorkbenchRequest options={<ModelField />}>
+    <QuestionTextarea />
+  </WorkbenchRequest>
+  <WorkbenchResult
+    title="Conversation"
+    before="Asking a question shows the answer and its sources."
+    partial
+    conversation={{ onClear: clear }}
+  >
+    {turns.length > 0 ? <Turns turns={turns} /> : undefined}
+  </WorkbenchResult>
+</WorkbenchPage>
+```
+
+The template throws on a choice it can check: a run label with `run.on` set to `"change"`
+or `"typing"`, both `run.next` and `run.also`, a third button beside the run button,
+several samples without their lines, a reset that does not name what it resets, "Load
+sample" given as an action, a conversation layout whose result is not an exchange, a
+kept run without the line that sums up its request, a page view named "Raw" beside `raw`.
 
 ### Tests
 

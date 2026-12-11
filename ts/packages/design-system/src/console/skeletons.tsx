@@ -132,18 +132,49 @@ export function SettingsPageSkeleton(): React.JSX.Element {
   );
 }
 
-export function WorkbenchPageSkeleton(): React.JSX.Element {
+/**
+ * A workbench while what its request is filled in from loads. `layout` is the
+ * layout the page declares, so the regions do not move when it arrives.
+ */
+export function WorkbenchPageSkeleton({
+  layout = "beside",
+}: {
+  layout?: "beside" | "stacked" | "conversation";
+} = {}): React.JSX.Element {
+  const request = (
+    <div className="flex min-w-0 flex-col gap-4" role="status" aria-label="Loading">
+      <Skeleton className="h-9 w-full max-w-md" />
+      <Skeleton className="h-24 w-full max-w-2xl" />
+      <Skeleton className="h-9 w-28" />
+    </div>
+  );
+  const result = (
+    <div className="flex min-w-0 flex-col gap-3">
+      <Skeleton className="h-5 w-24" />
+      <Skeleton className="h-4 w-full max-w-md" />
+    </div>
+  );
   return (
-    <PageColumn>
+    <PageColumn full={layout !== "conversation"}>
       <HeaderSkeleton action={false} />
-      <div className="flex flex-col gap-4" role="status" aria-label="Loading">
-        <Skeleton className="h-9 w-full max-w-md" />
-        <Skeleton className="h-24 w-full max-w-2xl" />
-        <Skeleton className="h-9 w-28" />
-      </div>
-      <div className="flex flex-col gap-3">
-        <Skeleton className="h-5 w-24" />
-        <Skeleton className="h-4 w-full max-w-md" />
+      <div
+        className={
+          layout === "beside"
+            ? "flex min-w-0 flex-col gap-8 @min-[60rem]:grid @min-[60rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @min-[60rem]:items-start @min-[60rem]:gap-10"
+            : "flex min-w-0 flex-col gap-8"
+        }
+      >
+        {layout === "conversation" ? (
+          <>
+            {result}
+            {request}
+          </>
+        ) : (
+          <>
+            {request}
+            {result}
+          </>
+        )}
       </div>
     </PageColumn>
   );

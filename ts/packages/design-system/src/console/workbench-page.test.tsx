@@ -1,8 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type PageAction,
   RecordsTable,
@@ -53,7 +53,7 @@ function page(
 }
 
 describe("WorkbenchPage", () => {
-  it("is one column: the request, the run button, then the result", () => {
+  it("puts the request, the run button, then the result in that order, as two labelled regions", () => {
     render(page());
 
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
@@ -66,6 +66,12 @@ describe("WorkbenchPage", () => {
     expect(run.compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(run.closest("form")).toBe(query.closest("form"));
     expect(result.closest("form")).toBeNull();
+    // The request is a landmark with a name, as the result is.
+    expect(screen.getByRole("form", { name: "Request" })).toContainElement(query);
+    expect(document.querySelector('[data-slot="workbench-regions"]')).toHaveAttribute(
+      "data-layout",
+      "beside"
+    );
   });
 
   it("has one solid button, the run button, and none in the header", () => {
@@ -178,16 +184,100 @@ describe("WorkbenchPage", () => {
     expect(screen.getByRole("region", { name: "Result" })).toHaveTextContent(before);
   });
 
-  it("shows the shape the page gives while the request runs", () => {
+  it("shows the shape the page gives while the request runs and there is no previous result", () => {
     render(
       page(
         { run: { label: "Run search", running: true } },
-        { skeleton: <div data-testid="shape" />, content: hits(["old"]) }
+        { skeleton: <div data-testid="shape" /> }
       )
     );
     expect(screen.getByTestId("shape")).toBeVisible();
-    // The previous result is not left under a request that is running.
+  });
+
+  it("keeps the previous result, marked, while the next run loads, with no skeleton", () => {
+    const table = () => screen.getByRole("table");
+    const { rerender } = render(page({}, { content: hits(["old"]), summary: "1 document" }));
+    const first = table();
+    // A page that takes its result away while it runs, and one that keeps giving it.
+    for (const content of [undefined, hits(["old"])]) {
+      rerender(
+        page(
+          { run: { label: "Run search", running: true } },
+          { skeleton: <div data-testid="shape" />, content }
+        )
+      );
+      expect(screen.queryByTestId("shape")).not.toBeInTheDocument();
+      // The same table, so what a person opened in it and the focus stay.
+      expect(table()).toBe(first);
+      const body = document.querySelector('[data-slot="workbench-result-body"]');
+      expect(body).toHaveAttribute("data-stale", "true");
+      expect(body).toHaveAccessibleDescription(
+        "This result is from the previous run. The next one is loading."
+      );
+      expect(screen.getByRole("region", { name: "Result" })).toHaveAttribute("aria-busy", "true");
+      expect(document.querySelector('[data-slot="workbench-announcement"]')).toHaveTextContent(
+        "Running. The result shown is from the previous run."
+      );
+    }
+    rerender(page({}, { content: hits(["new"]), summary: "1 document" }));
+    expect(table()).toBe(first);
+    expect(screen.getByRole("cell", { name: "new" })).toBeVisible();
+    expect(document.querySelector('[data-slot="workbench-stale"]')).toBeNull();
+    expect(document.querySelector('[data-slot="workbench-result-body"]')).not.toHaveAttribute(
+      "data-stale"
+    );
+  });
+
+  it("lets go of the previous result a moment after the page takes its result away", async () => {
+    const { rerender } = render(page({}, { content: hits(["old"]) }));
+    rerender(page({}, {}));
+    expect(await screen.findByText(before)).toBeVisible();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    rerender(page({ run: { label: "Run search", running: true } }, {}));
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading" })).toBeVisible();
+  });
+
+  it("lets go of the previous result at once on a reset, also when the page clears it a render later", async () => {
+    const user = userEvent.setup();
+    function Page({ late }: { late: boolean }) {
+      const [names, setNames] = useState<string[] | null>(["old"]);
+      const clear = () => setNames(null);
+      return page(
+        {
+          actions: [
+            {
+              label: "Reset request",
+              onSelect: () => (late ? void setTimeout(clear, 0) : clear()),
+            },
+          ],
+        },
+        { content: names ? hits(names) : undefined }
+      );
+    }
+    for (const late of [false, true]) {
+      const { unmount } = render(<Page late={late} />);
+      await user.click(screen.getByRole("button", { name: "Reset request" }));
+      await waitFor(() => expect(screen.queryByRole("table")).not.toBeInTheDocument());
+      // The sentence is there in the same render the table goes.
+      expect(screen.getByText(before)).toBeVisible();
+      unmount();
+    }
+  });
+
+  it("keeps the previous result when the page clears it one render before the run starts", () => {
+    const { rerender } = render(page({}, { content: hits(["old"]) }));
+    const first = screen.getByRole("table");
+    rerender(page({}, {}));
+    expect(screen.getByRole("table")).toBe(first);
+    rerender(page({ run: { label: "Run search", running: true } }, {}));
+    expect(screen.getByRole("table")).toBe(first);
+    expect(document.querySelector('[data-slot="workbench-result-body"]')).toHaveAttribute(
+      "data-stale",
+      "true"
+    );
+    rerender(page({}, { error: { title: "The search failed" } }));
+    expect(screen.getByRole("table")).toBe(first);
   });
 
   it("shows a result that arrives in parts as it arrives", () => {
@@ -338,7 +428,7 @@ describe("WorkbenchPage", () => {
   });
 
   describe("Cmd+Enter and Ctrl+Enter", () => {
-    it("run the request from anywhere inside the request form", () => {
+    it("run the request from the request form", () => {
       const onRun = vi.fn();
       render(page({ onRun }));
       fireEvent.keyDown(screen.getByRole("textbox", { name: "Query" }), {
@@ -375,10 +465,47 @@ describe("WorkbenchPage", () => {
       expect(onRun).not.toHaveBeenCalled();
     });
 
-    it("do nothing outside the request form", () => {
+    it("run the request from anywhere on the page, once", () => {
       const onRun = vi.fn();
-      render(page({ onRun }, { content: hits(["a"]) }));
+      render(
+        page(
+          { onRun, actions: [{ label: "Open docs", onSelect: vi.fn() }] },
+          { content: hits(["a"]) }
+        )
+      );
       fireEvent.keyDown(screen.getByRole("cell", { name: "a" }), { key: "Enter", metaKey: true });
+      expect(onRun).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(screen.getByRole("button", { name: "Open docs" }), {
+        key: "Enter",
+        ctrlKey: true,
+      });
+      expect(onRun).toHaveBeenCalledTimes(2);
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      expect(onRun).toHaveBeenCalledTimes(3);
+    });
+
+    it("leave the key to a dialog that is open, and do nothing on a page with nothing to run", () => {
+      const onRun = vi.fn();
+      const { unmount } = render(
+        <>
+          {page({ onRun })}
+          <div role="dialog" aria-label="Confirm">
+            <input aria-label="Name" />
+          </div>
+        </>
+      );
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Name" }), {
+        key: "Enter",
+        metaKey: true,
+      });
+      expect(onRun).not.toHaveBeenCalled();
+      unmount();
+      render(page({ onRun, notice: "Only an administrator can search this table." }));
+      fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+      expect(onRun).not.toHaveBeenCalled();
+      // A page that is gone no longer listens.
+      cleanup();
+      fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
       expect(onRun).not.toHaveBeenCalled();
     });
   });
@@ -390,7 +517,6 @@ describe("WorkbenchPage", () => {
         { onRun },
         {
           error: { title: "The search failed", message: "The index is still building." },
-          content: hits(["stale"]),
         }
       )
     );
@@ -399,6 +525,7 @@ describe("WorkbenchPage", () => {
       "The search failedThe index is still building."
     );
     expect(within(result).queryByRole("table")).not.toBeInTheDocument();
+    expect(result).not.toHaveTextContent(before);
     fireEvent.click(within(result).getByRole("button", { name: "Retry" }));
     expect(onRun).toHaveBeenCalledTimes(1);
     // The request is still there to change before the retry.
@@ -433,6 +560,30 @@ describe("WorkbenchPage", () => {
     const retry = within(result).getByRole("button", { name: "Retry" });
     expect(data.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(result).getByRole("button", { name: "Copy server message" })).toBeVisible();
+  });
+
+  it("keeps the previous result under the alert of a failed run, marked", () => {
+    const failure = { error: { title: "The search failed" } };
+    const { rerender } = render(page({}, { content: hits(["old"]) }));
+    const first = screen.getByRole("table");
+    // A page that takes its result away when it fails, and one that keeps giving it.
+    for (const content of [undefined, hits(["old"])]) {
+      rerender(page({}, { ...failure, content }));
+      const alert = screen.getByRole("alert");
+      expect(screen.getByRole("table")).toBe(first);
+      expect(alert.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(document.querySelector('[data-slot="workbench-stale"]')).toHaveTextContent(
+        "The result below is from the previous run."
+      );
+      expect(document.querySelector('[data-slot="workbench-result-body"]')).toHaveAttribute(
+        "data-stale",
+        "true"
+      );
+    }
+    // Through the retry as well.
+    rerender(page({ run: { label: "Run search", running: true } }, {}));
+    expect(screen.getByRole("table")).toBe(first);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("leaves the retry out of a failure that may have been applied", () => {
@@ -653,21 +804,25 @@ describe("WorkbenchResult views", () => {
     expect(screen.getByRole("table", { name: "Documents" })).toBeVisible();
   });
 
-  it("is shown only with a result", () => {
+  it("is shown with a result, and stays with the previous result of a run or a failure", () => {
     const { rerender } = render(page({}, { views: views("table") }));
+    expect(screen.queryByRole("radiogroup", { name: "Result view" })).not.toBeInTheDocument();
+    rerender(page({ run: { label: "Run search", running: true } }, { views: views("table") }));
     expect(screen.queryByRole("radiogroup", { name: "Result view" })).not.toBeInTheDocument();
     rerender(page({}, { views: views("table"), content: hits(["a"]) }));
     expect(screen.getByRole("radiogroup", { name: "Result view" })).toBeVisible();
     rerender(
       page({}, { views: views("table"), content: hits(["a"]), error: { title: "It failed" } })
     );
-    expect(screen.queryByRole("radiogroup", { name: "Result view" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Result view" })).toBeVisible();
     rerender(
       page(
         { run: { label: "Run search", running: true } },
         { views: views("table"), content: hits(["a"]) }
       )
     );
+    expect(screen.getByRole("radiogroup", { name: "Result view" })).toBeVisible();
+    rerender(page({}, { views: views("table"), empty: "No documents match." }));
     expect(screen.queryByRole("radiogroup", { name: "Result view" })).not.toBeInTheDocument();
   });
 
@@ -759,10 +914,823 @@ describe("WorkbenchResult that is an exchange", () => {
   });
 });
 
+describe("WorkbenchPage frame", () => {
+  const samples = [
+    { name: "Legal contract", description: "Long clauses with numbered parts.", onSelect: vi.fn() },
+    { name: "Support chat", description: "Short turns between two people.", onSelect: vi.fn() },
+  ];
+
+  it("has Load sample and the reset in the header, in that order, before the page's own actions", async () => {
+    const user = userEvent.setup();
+    const onReset = vi.fn();
+    render(
+      page({
+        samples,
+        reset: { label: "Reset request", onSelect: onReset },
+        actions: [{ label: "Open docs", href: "/docs" }],
+      })
+    );
+    const header = screen.getByRole("heading", { level: 1 }).parentElement
+      ?.parentElement as HTMLElement;
+    const names = [...header.querySelectorAll<HTMLElement>("button, a")].map(
+      (control) => control.textContent
+    );
+    expect(names).toEqual(["Load sample", "Reset request", "Open docs"]);
+    await user.click(within(header).getByRole("button", { name: "Reset request" }));
+    expect(onReset).toHaveBeenCalledTimes(1);
+
+    // Several samples are a menu, each with its name and one line.
+    await user.click(within(header).getByRole("button", { name: "Load sample" }));
+    const item = screen.getByRole("menuitem", { name: /Support chat/ });
+    expect(item).toHaveTextContent("Short turns between two people.");
+    await user.click(item);
+    expect(samples[1]?.onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the one sample of a page from a plain button", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(page({ samples: [{ name: "Invoice", onSelect }] }));
+    const header = screen.getByRole("heading", { level: 1 }).parentElement
+      ?.parentElement as HTMLElement;
+    await user.click(within(header).getByRole("button", { name: "Load sample" }));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("offers the samples under the sentence before the first run, as rows", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(page({ samples }));
+    const list = screen.getByRole("list", { name: "Samples" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(list).toHaveTextContent("Long clauses with numbered parts.");
+    await user.click(within(list).getByRole("button", { name: "Load sample: Legal contract" }));
+    expect(samples[0]?.onSelect).toHaveBeenCalled();
+    rerender(page({ samples }, { content: hits(["a"]) }));
+    expect(screen.queryByRole("list", { name: "Samples" })).not.toBeInTheDocument();
+  });
+
+  it("shows the notice above a working request when the request can still be used", () => {
+    const missing = {
+      sentence: "This table has no vector index, so a search matches words.",
+      action: { label: "Create index", href: "/indexes/new" },
+    };
+    const { rerender } = render(page({ missing: { ...missing, keepsRequest: true } }));
+    const notice = document.querySelector('[data-slot="workbench-missing"]') as HTMLElement;
+    expect(notice).toHaveTextContent(missing.sentence);
+    expect(within(notice).getByRole("link", { name: "Create index" })).toBeVisible();
+    const query = screen.getByRole("textbox", { name: "Query" });
+    expect(notice.compareDocumentPosition(query) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run search" })).toBeEnabled();
+
+    rerender(page({ missing }));
+    expect(screen.queryByRole("textbox", { name: "Query" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Result" })).not.toBeInTheDocument();
+  });
+
+  it("shows what the workbench runs against after the fields, with the action that edits it", () => {
+    render(
+      <WorkbenchPage
+        title="Evaluate"
+        run={{ label: "Run evaluation" }}
+        onRun={vi.fn()}
+        onCancel={vi.fn()}
+      >
+        <WorkbenchRequest
+          against={{
+            title: "Items",
+            edit: { label: "Edit items", href: "/evals/basics/items" },
+            children: <ul aria-label="Questions" />,
+          }}
+        >
+          <input aria-label="Model" />
+        </WorkbenchRequest>
+        <WorkbenchResult before={before} />
+      </WorkbenchPage>
+    );
+    const against = screen.getByRole("region", { name: "Items" });
+    expect(within(against).getByRole("link", { name: "Edit items" })).toHaveAttribute(
+      "href",
+      "/evals/basics/items"
+    );
+    expect(within(against).getByRole("list", { name: "Questions" })).toBeInTheDocument();
+    const model = screen.getByRole("textbox", { name: "Model" });
+    expect(model.compareDocumentPosition(against) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("refuses a reset that does not name what it resets, a sample without its line, and Load sample placed by the page", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(() => render(page({ reset: { label: "Reset", onSelect: vi.fn() } }))).toThrow(
+      /names what it resets/
+    );
+    expect(() =>
+      render(
+        page({
+          samples: [
+            { name: "One", onSelect: vi.fn() },
+            { name: "Two", description: "Second.", onSelect: vi.fn() },
+          ],
+        })
+      )
+    ).toThrow(/one line saying what it holds/);
+    expect(() => render(page({ actions: [{ label: "Load sample", onSelect: vi.fn() }] }))).toThrow(
+      /the template places it/
+    );
+    expect(() => render(page({ menu: [{ label: "Load sample", onSelect: vi.fn() }] }))).toThrow(
+      /the template places it/
+    );
+    spy.mockRestore();
+  });
+});
+
+describe("WorkbenchPage that runs without the button", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("runs when a field changes, and shows a status line where the button would be", () => {
+    const onRun = vi.fn();
+    const auto = (request: string, needs?: string) =>
+      page({ run: { on: "change", request, needs }, onRun });
+    const { rerender } = render(auto("", "Enter text to chunk."));
+    expect(document.querySelectorAll('button[type="submit"]')).toHaveLength(0);
+    const line = screen
+      .getByRole("form", { name: "Request" })
+      .querySelector('[data-slot="workbench-run"]');
+    expect(line).toHaveAttribute("role", "status");
+    expect(line).toHaveTextContent("Enter text to chunk.");
+    expect(onRun).not.toHaveBeenCalled();
+
+    rerender(auto("size=200"));
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(line).toHaveTextContent("This page runs when a field changes.");
+    // The same request is not run twice.
+    rerender(auto("size=200"));
+    expect(onRun).toHaveBeenCalledTimes(1);
+    rerender(auto("size=300"));
+    expect(onRun).toHaveBeenCalledTimes(2);
+    rerender(page({ run: { on: "change", request: "size=300", running: true }, onRun }));
+    expect(line).toHaveTextContent("Running.");
+  });
+
+  it("runs a request it opens with, so a link restores the experiment", () => {
+    const onRun = vi.fn();
+    render(page({ run: { on: "change", request: "size=200" }, onRun }));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs as the person types, once, after a short pause", () => {
+    vi.useFakeTimers();
+    const onRun = vi.fn();
+    const typing = (request: string) => page({ run: { on: "typing", request }, onRun });
+    const { rerender } = render(typing("a"));
+    expect(document.querySelector('[data-slot="workbench-run"]')).toHaveTextContent(
+      "This page runs as you type."
+    );
+    rerender(typing("an"));
+    rerender(typing("ant"));
+    act(() => vi.advanceTimersByTime(300));
+    expect(onRun).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(200));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("still runs at once from Cmd+Enter, and does not run what the person may not", () => {
+    const onRun = vi.fn();
+    const { rerender } = render(
+      page({
+        run: { on: "typing", request: "a", unavailableReason: "Only an editor can run this." },
+        onRun,
+      })
+    );
+    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+    expect(onRun).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-slot="workbench-run"]')).toHaveTextContent(
+      "Only an editor can run this."
+    );
+    rerender(page({ run: { on: "typing", request: "a" }, onRun }));
+    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a run button, another step, or no request", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(() =>
+      render(page({ run: { on: "typing", request: "a", label: "Run search" } }))
+    ).toThrow(/has no run button/);
+    expect(() =>
+      render(
+        page({
+          run: { on: "change", request: "a", also: [{ label: "Explain search", onRun: vi.fn() }] },
+        })
+      )
+    ).toThrow(/has no run button/);
+    expect(() => render(page({ run: { on: "change" } }))).toThrow(/gives the request it runs on/);
+    expect(() => render(page({ run: {} }))).toThrow(/names the action and the noun/);
+    spy.mockRestore();
+  });
+});
+
+describe("WorkbenchPage steps", () => {
+  it("holds a second named step until the first has a result, with the reason", async () => {
+    const user = userEvent.setup();
+    const onRerank = vi.fn();
+    const steps = (next: Partial<{ running: boolean; needs: string }> = {}) => ({
+      run: {
+        label: "Search documents",
+        next: { label: "Rerank results", onRun: onRerank, ...next },
+      },
+    });
+    const { rerender } = render(page(steps()));
+    const rerank = screen.getByRole("button", { name: "Rerank results" });
+    expect(rerank).toBeDisabled();
+    expect(rerank).toHaveAccessibleDescription(
+      '"Rerank results" needs the result of "Search documents".'
+    );
+    // One solid button: the second step is not a submit.
+    expect(rerank).toHaveAttribute("type", "button");
+
+    rerender(page(steps(), { content: hits(["a"]) }));
+    expect(rerank).toBeEnabled();
+    await user.click(rerank);
+    expect(onRerank).toHaveBeenCalledTimes(1);
+
+    rerender(page(steps({ needs: "Choose a reranking model." }), { content: hits(["a"]) }));
+    expect(rerank).toBeDisabled();
+    expect(rerank).toHaveAccessibleDescription("Choose a reranking model.");
+
+    // While the second step runs it shows its own pending state, and the run button cancels.
+    rerender(page(steps({ running: true }), { content: hits(["a"]) }));
+    expect(rerank).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("button", { name: "Cancel request" })).toBeEnabled();
+    expect(screen.getByRole("cell", { name: "a" })).toBeVisible();
+  });
+
+  it("puts at most two plain buttons beside the run button, held when the run button is", async () => {
+    const user = userEvent.setup();
+    const onExplain = vi.fn();
+    const also = [
+      { label: "Explain statement", onRun: onExplain },
+      { label: "Profile statement", onRun: vi.fn() },
+    ];
+    const { rerender } = render(page({ run: { label: "Run statement", also } }));
+    const run = screen.getByRole("button", { name: "Run statement" });
+    const explain = screen.getByRole("button", { name: "Explain statement" });
+    expect(run.compareDocumentPosition(explain) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(explain.closest("form")).toBe(run.closest("form"));
+    await user.click(explain);
+    expect(onExplain).toHaveBeenCalledTimes(1);
+
+    rerender(page({ run: { label: "Run statement", also, needs: "Enter a statement." } }));
+    expect(explain).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Profile statement" })).toBeDisabled();
+  });
+
+  it("refuses three other ways to run, both kinds of step, and a one-word step", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const step = (label: string) => ({ label, onRun: vi.fn() });
+    expect(() =>
+      render(
+        page({
+          run: {
+            label: "Run statement",
+            also: [step("Explain statement"), step("Profile statement"), step("Trace statement")],
+          },
+        })
+      )
+    ).toThrow(/At most two buttons/);
+    expect(() =>
+      render(
+        page({
+          run: {
+            label: "Run statement",
+            next: step("Rerank results"),
+            also: [step("Explain statement")],
+          },
+        })
+      )
+    ).toThrow(/never both/);
+    expect(() =>
+      render(page({ run: { label: "Run statement", also: [step("Explain")] } }))
+    ).toThrow(/names the action and the noun/);
+    spy.mockRestore();
+  });
+});
+
+describe("WorkbenchPage layouts", () => {
+  const regions = () => document.querySelector('[data-slot="workbench-regions"]') as HTMLElement;
+
+  it("puts the request beside the result by default, and uses the full content width", () => {
+    render(page());
+    expect(regions()).toHaveAttribute("data-layout", "beside");
+    expect(regions().className).toContain("@min-[60rem]:grid-cols-");
+    const column = document.querySelector('[data-slot="console-page"]') as HTMLElement;
+    expect(column.className).toContain("@container");
+    expect(column.className).not.toContain("max-w-5xl");
+  });
+
+  it("stacks the request over the result when the page declares it", () => {
+    render(page({ layout: "stacked" }));
+    expect(regions()).toHaveAttribute("data-layout", "stacked");
+    expect(regions().className).not.toContain("grid-cols-");
+    const query = screen.getByRole("textbox", { name: "Query" });
+    const result = screen.getByRole("region", { name: "Result" });
+    expect(query.compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  describe("conversation", () => {
+    const chat = (
+      props: Partial<WorkbenchPageProps> = {},
+      lines: string[] = [],
+      result: Partial<WorkbenchResultProps> = {}
+    ) => (
+      <WorkbenchPage
+        title="Ask"
+        layout="conversation"
+        run={{ label: "Ask question" }}
+        onRun={vi.fn()}
+        onCancel={vi.fn()}
+        {...props}
+      >
+        <WorkbenchRequest>
+          <textarea aria-label="Question" />
+          <input aria-label="Topic" />
+        </WorkbenchRequest>
+        <WorkbenchResult
+          title="Conversation"
+          before="Asking shows the answer."
+          conversation={{ onClear: vi.fn() }}
+          {...result}
+        >
+          {lines.length > 0 ? (
+            <ol>
+              {lines.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ol>
+          ) : undefined}
+        </WorkbenchResult>
+      </WorkbenchPage>
+    );
+
+    it("puts the turns first and the request under them, in the one column", () => {
+      render(chat({}, ["What is an alate?"]));
+      const turns = screen.getByRole("region", { name: "Conversation" });
+      const question = screen.getByRole("textbox", { name: "Question" });
+      expect(
+        turns.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
+      expect(regions()).toHaveAttribute("data-layout", "conversation");
+      expect(document.querySelector('[data-slot="console-page"]')?.className).toContain(
+        "max-w-5xl"
+      );
+    });
+
+    it("sends on Enter in the composer, and leaves Shift+Enter and other fields alone", () => {
+      const onRun = vi.fn();
+      const { rerender } = render(chat({ onRun }));
+      const question = screen.getByRole("textbox", { name: "Question" });
+      expect(fireEvent.keyDown(question, { key: "Enter", shiftKey: true })).toBe(true);
+      expect(onRun).not.toHaveBeenCalled();
+      // Enter is taken, so it does not also start a new line.
+      expect(fireEvent.keyDown(question, { key: "Enter" })).toBe(false);
+      expect(onRun).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Topic" }), { key: "Enter" });
+      expect(onRun).toHaveBeenCalledTimes(1);
+      rerender(chat({ onRun, run: { label: "Ask question", needs: "Enter a question." } }));
+      fireEvent.keyDown(question, { key: "Enter" });
+      expect(onRun).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not send on Enter in another layout", () => {
+      const onRun = vi.fn();
+      render(
+        <WorkbenchPage
+          title="SQL"
+          run={{ label: "Run statement" }}
+          onRun={onRun}
+          onCancel={vi.fn()}
+        >
+          <WorkbenchRequest>
+            <textarea aria-label="Statement" />
+          </WorkbenchRequest>
+          <WorkbenchResult before={before} />
+        </WorkbenchPage>
+      );
+      expect(
+        fireEvent.keyDown(screen.getByRole("textbox", { name: "Statement" }), { key: "Enter" })
+      ).toBe(true);
+      expect(onRun).not.toHaveBeenCalled();
+    });
+
+    it("follows new turns", () => {
+      const scroll = vi.fn();
+      Element.prototype.scrollIntoView = scroll;
+      const { rerender } = render(chat());
+      expect(scroll).not.toHaveBeenCalled();
+      rerender(chat({}, ["What is an alate?"]));
+      expect(scroll).toHaveBeenCalled();
+      const calls = scroll.mock.calls.length;
+      rerender(chat({}, ["What is an alate?", "A winged ant."]));
+      expect(scroll.mock.calls.length).toBeGreaterThan(calls);
+    });
+
+    it("refuses a result that is not an exchange", () => {
+      const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      expect(() => render(page({ layout: "conversation" }))).toThrow(/is an exchange/);
+      spy.mockRestore();
+    });
+  });
+});
+
+describe("WorkbenchResult bar", () => {
+  const order = (first: Element | null, second: Element | null) =>
+    !!first &&
+    !!second &&
+    (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  const views = {
+    value: "table",
+    options: [
+      { value: "table", label: "Table" },
+      { value: "chunks", label: "Chunks" },
+    ],
+    hrefFor: (view: string) => `/chunk?view=${view}`,
+  };
+
+  it("has one order: the facts of what ran, the view control, the copy, then the page's actions", () => {
+    render(
+      <TestConsole>
+        {page(
+          {},
+          {
+            content: hits(["a"]),
+            summary: "12 documents from bge-small in 31 ms",
+            ran: {
+              time: "31 ms",
+              more: [{ label: "Cache", status: { kind: "ok", label: "Hit" } }],
+              model: "bge-small",
+              count: { label: "Documents", value: "12" },
+            },
+            views,
+            actions: [{ label: "Export results", onSelect: vi.fn() }],
+            copy: { label: "Copy results", value: "a" },
+          }
+        )}
+      </TestConsole>
+    );
+    const bar = document.querySelector('[data-slot="workbench-result-bar"]') as HTMLElement;
+    const terms = [...bar.querySelectorAll("dt")].map((term) => term.textContent);
+    expect(terms).toEqual(["Documents", "Model", "Time", "Cache"]);
+    expect(bar.querySelector("dl")).toHaveTextContent("Documents12Modelbge-smallTime31 msCacheHit");
+    // A fact that is a status is drawn as a status. No other fact is colored.
+    expect(bar.querySelectorAll("[data-status]")).toHaveLength(1);
+    const control = within(bar).getByRole("radiogroup", { name: "Result view" });
+    const copy = within(bar).getByRole("button", { name: "Copy results" });
+    const exportButton = within(bar).getByRole("button", { name: "Export results" });
+    expect(order(bar.querySelector("dl"), control)).toBe(true);
+    expect(order(control, copy)).toBe(true);
+    expect(order(copy, exportButton)).toBe(true);
+    // With facts, the line is announced and not drawn a second time.
+    expect(
+      screen.queryByText("12 documents from bge-small in 31 ms", { ignore: ".sr-only" })
+    ).toBeNull();
+    expect(document.querySelector('[data-slot="workbench-announcement"]')).toHaveTextContent(
+      "12 documents from bge-small in 31 ms"
+    );
+  });
+
+  it("copies the result and says so", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(page({}, { content: hits(["a"]), copy: { label: "Copy transcript", value: "hello" } }));
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(writeText).toHaveBeenCalledWith("hello");
+    expect(screen.getByRole("button", { name: "Copied" })).toBeVisible();
+  });
+
+  it("refuses a copy with another name, a copy among the page's actions, and too many", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const action = (label: string) => ({ label, onSelect: vi.fn() });
+    expect(() =>
+      render(page({}, { content: hits(["a"]), copy: { label: "Duplicate", value: "a" } }))
+    ).toThrow(/Copy \{noun\}/);
+    expect(() => render(page({}, { actions: [action("Copy rows")] }))).toThrow(/first/);
+    expect(() =>
+      render(page({}, { actions: ["Export A", "Export B", "Export C", "Export D"].map(action) }))
+    ).toThrow(/at most 3 actions/);
+    expect(() =>
+      render(
+        page({}, { ran: { more: ["A", "B", "C", "D"].map((label) => ({ label, value: "1" })) } })
+      )
+    ).toThrow(/at most 3 facts/);
+    spy.mockRestore();
+  });
+
+  it("selects the part shown with a second control under the bar, kept in the address", async () => {
+    const user = userEvent.setup();
+    navigate.mockClear();
+    render(
+      <TestConsole>
+        {page(
+          {},
+          {
+            content: hits(["a"]),
+            views,
+            parts: {
+              label: "Image",
+              value: "1",
+              options: [
+                { value: "1", label: "Image 1" },
+                { value: "2", label: "Image 2" },
+              ],
+              hrefFor: (part: string) => `/read?image=${part}`,
+            },
+          }
+        )}
+      </TestConsole>
+    );
+    const bar = document.querySelector('[data-slot="workbench-result-bar"]') as HTMLElement;
+    const parts = screen.getByRole("radiogroup", { name: "Image" });
+    expect(bar).not.toContainElement(parts);
+    expect(order(bar, parts)).toBe(true);
+    expect(screen.getByRole("radiogroup", { name: "Result view" })).not.toBe(parts);
+    await user.click(within(parts).getByRole("radio", { name: "Image 2" }));
+    expect(navigate).toHaveBeenLastCalledWith("/read?image=2", { replace: true });
+  });
+
+  it("refuses a selector with one part or a part it does not have", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const parts = (value: string, count: number) => ({
+      label: "Image",
+      value,
+      options: Array.from({ length: count }, (_, at) => ({
+        value: `${at + 1}`,
+        label: `Image ${at + 1}`,
+      })),
+      hrefFor: () => "/",
+    });
+    expect(() => render(page({}, { parts: parts("1", 1) }))).toThrow(/at least two parts/);
+    expect(() => render(page({}, { parts: parts("9", 2) }))).toThrow(/one of its parts/);
+    spy.mockRestore();
+  });
+
+  it("holds controls that filter the shown result under the bar, with no run", async () => {
+    const user = userEvent.setup();
+    const onRun = vi.fn();
+    function Page() {
+      const [lowest, setLowest] = useState("");
+      const names = ["ant", "bee"].filter((name) => name.includes(lowest));
+      return page(
+        { onRun },
+        {
+          content: hits(names),
+          refine: (
+            <input
+              aria-label="Name contains"
+              value={lowest}
+              onChange={(event) => setLowest(event.target.value)}
+            />
+          ),
+        }
+      );
+    }
+    render(<Page />);
+    const field = screen.getByRole("textbox", { name: "Name contains" });
+    expect(field.closest("form")).toBeNull();
+    await user.type(field, "be");
+    expect(screen.queryByRole("cell", { name: "ant" })).not.toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "bee" })).toBeVisible();
+    expect(field).toHaveFocus();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("shows the pending state of an action that adds to the result, and keeps the result and the focus", () => {
+    const grow = (extending?: string) =>
+      page(
+        {},
+        {
+          extending,
+          summary: "2 nodes",
+          content: (
+            <div>
+              <button type="button">Expand neighbors</button>
+              {hits(["ada"])}
+            </div>
+          ),
+        }
+      );
+    const { rerender } = render(grow());
+    const expand = screen.getByRole("button", { name: "Expand neighbors" });
+    expand.focus();
+    rerender(grow("Adding the neighbors of ada."));
+    const result = screen.getByRole("region", { name: "Result" });
+    expect(result).toHaveAttribute("aria-busy", "true");
+    expect(document.querySelector('[data-slot="workbench-extending"]')).toHaveTextContent(
+      "Adding the neighbors of ada."
+    );
+    expect(document.querySelector('[data-slot="workbench-announcement"]')).toHaveTextContent(
+      "Adding the neighbors of ada."
+    );
+    // The result is neither blanked nor drawn again.
+    expect(screen.getByRole("button", { name: "Expand neighbors" })).toBe(expand);
+    expect(expand).toHaveFocus();
+    expect(screen.getByRole("cell", { name: "ada" })).toBeVisible();
+    expect(document.querySelector('[data-slot="workbench-stale"]')).toBeNull();
+    rerender(grow());
+    expect(result).not.toHaveAttribute("aria-busy");
+    expect(expand).toHaveFocus();
+  });
+});
+
+describe("WorkbenchResult raw view", () => {
+  const raw = { request: '{"q":"ants"}' };
+
+  it("is the last view, and shows the request before the first run", async () => {
+    const user = userEvent.setup();
+    render(page({}, { raw }));
+    const control = screen.getByRole("radiogroup", { name: "Result view" });
+    const options = within(control).getAllByRole("radio");
+    expect(options.map((option) => option.textContent)).toEqual(["Result", "Raw"]);
+    expect(screen.getByText(before)).toBeVisible();
+    await user.click(options[1] as HTMLElement);
+    expect(screen.getByRole("group", { name: "Request" })).toHaveTextContent('{"q":"ants"}');
+    expect(screen.queryByRole("group", { name: "Response" })).not.toBeInTheDocument();
+    expect(screen.queryByText(before)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy request" })).toBeVisible();
+  });
+
+  it("has no control before the first run while the form holds no request", () => {
+    render(page({}, { raw: { request: "" } }));
+    expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
+  });
+
+  it("shows the request and the response after a run, in place of the page's view", () => {
+    const withViews = (value: string) => ({
+      value,
+      options: [
+        { value: "table", label: "Table" },
+        { value: "graph", label: "Graph" },
+      ],
+      hrefFor: (view: string) => `/sql?view=${view}`,
+    });
+    function Sql({ address }: { address: URL }) {
+      return page(
+        {},
+        {
+          content: hits(["row"]),
+          views: withViews(address.searchParams.get("view") ?? "table"),
+          raw: { ...raw, response: '{"hits":1}' },
+          copy: { label: "Copy rows", value: "row" },
+        }
+      );
+    }
+    navigate.mockClear();
+    render(<TestConsole initial="/sql">{(address) => <Sql address={address} />}</TestConsole>);
+    const labels = screen.getAllByRole("radio").map((option) => option.textContent);
+    expect(labels).toEqual(["Table", "Graph", "Raw"]);
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    // The page keeps "raw" in the address as it keeps its own views.
+    expect(navigate).toHaveBeenLastCalledWith("/sql?view=raw", { replace: true });
+    expect(screen.getByRole("group", { name: "Request" })).toHaveTextContent('{"q":"ants"}');
+    expect(screen.getByRole("group", { name: "Response" })).toHaveTextContent('{"hits":1}');
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    // The actions on the drawn result go with it.
+    expect(screen.queryByRole("button", { name: "Copy rows" })).not.toBeInTheDocument();
+  });
+
+  it("lets a page with one view of its own add it, and refuses a page view named Raw", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const one = { value: "text", options: [{ value: "text", label: "Text" }], hrefFor: () => "/" };
+    render(page({}, { content: hits(["a"]), views: one, raw }));
+    expect(screen.getAllByRole("radio").map((option) => option.textContent)).toEqual([
+      "Text",
+      "Raw",
+    ]);
+    cleanup();
+    expect(() => render(page({}, { content: hits(["a"]), views: one }))).toThrow(/2 to 4 views/);
+    expect(() =>
+      render(
+        page(
+          {},
+          {
+            raw,
+            views: { ...one, options: [...one.options, { value: "raw", label: "Raw" }] },
+          }
+        )
+      )
+    ).toThrow(/template's own/);
+    spy.mockRestore();
+  });
+});
+
+describe("WorkbenchResult comparison", () => {
+  const keeping = (
+    kept: boolean,
+    extra: Partial<WorkbenchResultProps> & { content?: ReactNode } = {}
+  ) => ({
+    content: hits(["latest"]),
+    summary: "1 document",
+    keep: {
+      request: "bge-reranker, limit 10",
+      kept: kept
+        ? { request: "minilm, limit 10", summary: "3 documents", children: hits(["earlier"]) }
+        : null,
+      onKeep: vi.fn(),
+      onStop: vi.fn(),
+    },
+    ...extra,
+  });
+
+  it("offers Keep for comparison with a result, after the copy", async () => {
+    const user = userEvent.setup();
+    const props = keeping(false, { copy: { label: "Copy results", value: "a" } });
+    const { rerender } = render(page({}, { ...props, content: undefined }));
+    expect(screen.queryByRole("button", { name: "Keep for comparison" })).not.toBeInTheDocument();
+    rerender(page({}, props));
+    const keep = screen.getByRole("button", { name: "Keep for comparison" });
+    const copy = screen.getByRole("button", { name: "Copy results" });
+    expect(copy.compareDocumentPosition(keep) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(keep);
+    expect(props.keep.onKeep).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("region", { name: "Kept run" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Latest run" })).not.toBeInTheDocument();
+  });
+
+  it("holds the kept run beside the latest, each a named region under its request, until Stop comparing", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(page({}, keeping(false)));
+    const latestTable = screen.getByRole("table");
+    const props = keeping(true);
+    rerender(page({}, props));
+    const kept = screen.getByRole("region", { name: "Kept run" });
+    const latest = screen.getByRole("group", { name: "Latest run" });
+    expect(kept).toHaveTextContent("minilm, limit 10");
+    expect(kept).toHaveTextContent("3 documents");
+    expect(within(kept).getByRole("cell", { name: "earlier" })).toBeVisible();
+    expect(latest).toHaveTextContent("bge-reranker, limit 10");
+    // The latest result is the same element it was, so it is not drawn again.
+    expect(within(latest).getByRole("table")).toBe(latestTable);
+    expect(kept.compareDocumentPosition(latest) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(document.querySelector('[data-slot="workbench-announcement"]')).toHaveTextContent(
+      "1 document The kept run is shown beside it."
+    );
+    expect(screen.queryByRole("button", { name: "Keep for comparison" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stop comparing" }));
+    expect(props.keep.onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the kept run beside the previous result while the next run loads", () => {
+    const { rerender } = render(page({}, keeping(true)));
+    rerender(
+      page({ run: { label: "Run search", running: true } }, keeping(true, { content: undefined }))
+    );
+    expect(screen.getByRole("region", { name: "Kept run" })).toBeVisible();
+    expect(
+      within(screen.getByRole("group", { name: "Latest run" })).getByRole("table")
+    ).toBeVisible();
+    expect(document.querySelector('[data-slot="workbench-result-body"]')).toHaveAttribute(
+      "data-stale"
+    );
+  });
+
+  it("refuses a comparison without a line for each request, and one of an exchange", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const props = keeping(true);
+    expect(() => render(page({}, { ...props, keep: { ...props.keep, request: " " } }))).toThrow(
+      /one line that sums up its request/
+    );
+    expect(() =>
+      render(
+        page(
+          {},
+          {
+            ...props,
+            keep: { ...props.keep, kept: { request: "", children: hits(["earlier"]) } },
+          }
+        )
+      )
+    ).toThrow(/one line that sums up its request/);
+    expect(() =>
+      render(page({}, { ...keeping(false), conversation: { onClear: vi.fn() } }))
+    ).toThrow(/not kept for comparison/);
+    spy.mockRestore();
+  });
+});
+
 describe("WorkbenchPageSkeleton", () => {
   it("is the header, the request and the result, with no solid button", () => {
     render(<WorkbenchPageSkeleton />);
     expect(screen.getByRole("status", { name: "Loading" })).toBeVisible();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("takes the layout the page declares", () => {
+    const column = () => document.querySelector('[data-slot="console-page"]') as HTMLElement;
+    const { rerender } = render(<WorkbenchPageSkeleton />);
+    expect(column().innerHTML).toContain("@min-[60rem]:grid-cols-");
+    rerender(<WorkbenchPageSkeleton layout="stacked" />);
+    expect(column().innerHTML).not.toContain("grid-cols-");
+    expect(column().className).toContain("@container");
+    rerender(<WorkbenchPageSkeleton layout="conversation" />);
+    expect(column().className).toContain("max-w-5xl");
   });
 });
