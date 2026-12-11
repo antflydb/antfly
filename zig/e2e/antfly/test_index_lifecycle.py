@@ -29,8 +29,15 @@ import pytest
 import requests
 from conftest import IndexReadinessProtocolError, ready_index_status
 from helpers import assert_created_index, json_doc, upsert, wait_until
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    both_replication_backends,
+    three_by_three_backup_cluster as _cluster_fixture,
+)
 
 pytestmark = pytest.mark.reuse_antfly_process
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 def _table_name(created: dict) -> str:
@@ -407,19 +414,54 @@ def _retrying_partial_index(
 
 def test_table_index_lifecycle(table_api):
     table_name = f"index_lifecycle_{time.time_ns()}"
-    index_name = "embed_idx"
-
     created = table_api.create_table(table_name)
     assert _table_name(created) == table_name
     assert "full_text_index_v0" in created["indexes"]
+    _assert_table_index_lifecycle(table_api, table_api, table_name)
 
-    indexes = table_api.list_indexes(table_name)
+
+@both_replication_backends
+def test_distributed_table_index_lifecycle(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    writer = request.getfixturevalue("stateful_api")
+    observer = type(writer)(writer.s, cluster.data_api_urls[1], None)
+    table_name = f"distributed_index_lifecycle_{time.time_ns()}"
+
+    created = _create_cluster_table_when_admitted(
+        cluster, writer.s, table_name, {"num_shards": 1}
+    )
+    assert _table_name(created) == table_name
+    assert "full_text_index_v0" in created["indexes"]
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table_name, shard_count=1),
+        timeout_s=90,
+        interval_s=0.5,
+    ), cluster.debug_logs()
+
+    try:
+        assert wait_until(
+            lambda: _index_exists(observer, table_name, "full_text_index_v0"),
+            timeout_s=30,
+            interval_s=0.5,
+        ), "the observer never listed the built-in index"
+        _assert_table_index_lifecycle(writer, observer, table_name)
+    except (AssertionError, requests.RequestException) as exc:
+        raise AssertionError(f"{exc}\n{cluster.debug_logs()}") from exc
+
+
+def _assert_table_index_lifecycle(writer, observer, table_name):
+    index_name = "embed_idx"
+    indexes = observer.list_indexes(table_name)
     assert "full_text_index_v0" in _index_names(indexes)
 
-    full_text = table_api.get_index(table_name, "full_text_index_v0")
+    full_text = observer.get_index(table_name, "full_text_index_v0")
     assert full_text["config"]["name"] == "full_text_index_v0"
 
-    created_index = table_api.create_index(
+    created_index = writer.create_index(
         table_name,
         index_name,
         {
@@ -433,23 +475,23 @@ def test_table_index_lifecycle(table_api):
 
     assert (
         wait_until(
-            lambda: _index_exists(table_api, table_name, index_name),
+            lambda: _index_exists(observer, table_name, index_name),
             timeout_s=30.0,
             interval_s=0.5,
         )
         is not None
     )
 
-    embed_index = table_api.get_index(table_name, index_name)
+    embed_index = observer.get_index(table_name, index_name)
     assert embed_index["config"]["name"] == index_name
     assert embed_index["config"]["type"] == "embeddings"
 
-    deleted = table_api.delete_index(table_name, index_name)
+    deleted = writer.delete_index(table_name, index_name)
     assert deleted == {}
 
     assert (
         wait_until(
-            lambda: _index_missing(table_api, table_name, index_name),
+            lambda: _index_missing(observer, table_name, index_name),
             timeout_s=30.0,
             interval_s=0.5,
         )
@@ -457,7 +499,7 @@ def test_table_index_lifecycle(table_api):
     )
 
     try:
-        table_api.get_index(table_name, index_name)
+        observer.get_index(table_name, index_name)
     except requests.HTTPError as exc:
         assert exc.response is not None
         assert exc.response.status_code == 404

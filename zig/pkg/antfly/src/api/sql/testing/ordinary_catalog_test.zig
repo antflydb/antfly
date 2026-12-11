@@ -42,7 +42,7 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     locked: bool = false,
-    lose: enum { none, before, after } = .none,
+    lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
     fail_result_after_apply: ?*std.testing.FailingAllocator = null,
     forge_relation_placement: bool = false,
@@ -109,6 +109,7 @@ const Source = struct {
         const loss = self.lose;
         self.lose = .none;
         if (loss == .before) return error.MetadataMutationOutcomeUnknown;
+        if (loss == .superseded) return error.MetadataMutationNotApplied;
         try self.apply(a, command);
         self.applied += 1;
         if (self.fail_result_after_apply) |allocator| {
@@ -238,6 +239,34 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
             try std.testing.expectEqual(@as(usize, index + 1), source.attempts);
         }
     }
+}
+
+test "SQL catalog ordinary connectionless database creation returns a recoverable receipt" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/database-receipt", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    _ = try source.setup(alloc);
+    var server = source.server();
+    defer server.deinit();
+    server.cfg.setting_authority_secret = "test-catalog-secret";
+    server.cfg.setting_authority_issuer = "test-catalog";
+
+    source.lose = .after;
+    source.hide = true;
+    const outcome = try executeSql(&server, alloc, .{}, "CREATE DATABASE receipt_db");
+    const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
+    try std.testing.expectEqual(.unknown, receipt.state);
+    try std.testing.expectEqual(@as(usize, 1), source.applied);
+
+    source.hide = false;
+    const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
+    try std.testing.expectEqual(.committed, observed.state);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
 }
 
 test "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing" {
@@ -406,6 +435,12 @@ test "SQL catalog ordinary view lifecycle retains exact lost replies dependency 
         const fence = try source.setup(alloc);
         var server = source.server();
         defer server.deinit();
+        const previous_applies = source.applied;
+        const previous_observations = source.observations;
+        source.lose = .superseded;
+        try std.testing.expectError(error.MetadataMutationNotApplied, executeSql(&server, alloc, .{}, "CREATE VIEW unscoped_view AS SELECT 0::BIGINT AS id"));
+        try std.testing.expectEqual(previous_applies, source.applied);
+        try std.testing.expectEqual(previous_observations, source.observations);
         source.lose = .after;
         // Ordinary public connections retain outcomes before scope enrollment.
         const unscoped = try Lost.run(&source, &server, alloc, .{}, "CREATE VIEW unscoped_view AS SELECT 0::BIGINT AS id");

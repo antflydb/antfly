@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One leader-owned ancestor quantum. Durable root and child identities own
+//! One ancestor quantum for coordinated scope retirement. Durable root and child identities own
 //! every effect; discovery never recaptures a mutable database/schema name.
 const std = @import("std");
 const local = @import("antfly_local_sources");
@@ -22,6 +22,7 @@ const wire = @import("../metadata/retirement/scope/wire.zig");
 const roots = @import("../metadata/retirement/table/ledger.zig");
 const locks = @import("../system_catalog/lock_authority.zig");
 const Server = @import("http_server.zig").ApiHttpServer;
+const Call = @import("../system_catalog/server_call.zig").Call;
 
 pub fn step(server: *Server, after: u64, context: local.api_operation.RequestContext) !u64 {
     return stepInternal(server, after, context, null);
@@ -43,15 +44,56 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
         server.cfg.deployment_mode == .standalone;
     const drive_child = if (retained_work) |work| work.head.progress.phase == .retiring_tables else false;
     if (!leads_metadata and !drive_child) return after;
-    var arena = std.heap.ArenaAllocator.init(server.alloc);
+    return stepWithCatalog(.{
+        .alloc = server.alloc,
+        .io = server.sharedApiIo(),
+        .source = server,
+        .call = callPublicCatalog,
+        .group = group,
+        .standalone = server.cfg.deployment_mode == .standalone,
+    }, after, context, leads_metadata, retained_work, .{ .ptr = server, .step = stepPublicChild });
+}
+
+fn callPublicCatalog(raw: *anyopaque, alloc: std.mem.Allocator, context: local.api_operation.RequestContext, call: Call) anyerror![]u8 {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    return server.source.systemCatalog(alloc, context, call);
+}
+
+const PhysicalChild = struct {
+    ptr: *anyopaque,
+    step: *const fn (*anyopaque, std.mem.Allocator, scopes.Child, roots.Work, local.api_operation.RequestContext) anyerror!void,
+};
+
+fn stepPublicChild(raw: *anyopaque, alloc: std.mem.Allocator, child: scopes.Child, work: roots.Work, context: local.api_operation.RequestContext) anyerror!void {
+    const server: *Server = @ptrCast(@alignCast(raw));
+    return @import("table_retirement_coordinator.zig").stepObservedScopeChild(server, alloc, child, work, context);
+}
+
+pub const CatalogDriver = struct {
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    source: *anyopaque,
+    call: *const fn (*anyopaque, std.mem.Allocator, local.api_operation.RequestContext, Call) anyerror![]u8,
+    group: u64,
+    standalone: bool = false,
+
+    /// The replicated ledger compares the expected revision for every
+    /// publication. Competing metadata voters can drive the same durable work.
+    pub fn step(self: CatalogDriver, after: u64, context: local.api_operation.RequestContext) !u64 {
+        return stepWithCatalog(self, after, context, true, null, null);
+    }
+};
+
+fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operation.RequestContext, leads_metadata: bool, retained_work: ?scopes.Work, physical: ?PhysicalChild) !u64 {
+    var arena = std.heap.ArenaAllocator.init(driver.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const work = retained_work orelse ((try std.json.parseFromSliceLeaky(?scopes.Work, a, try server.source.systemCatalog(a, context, .{ .scope_retirement_work = after }), .{})) orelse return 0);
+    const work = retained_work orelse ((try std.json.parseFromSliceLeaky(?scopes.Work, a, try driver.call(driver.source, a, context, .{ .scope_retirement_work = after }), .{})) orelse return 0);
     const head = work.head;
     try head.validate();
-    if (head.lookup.group != group) return error.InvalidScopeRetirement;
+    if (head.lookup.group != driver.group) return error.InvalidScopeRetirement;
     var nonce: [16]u8 = undefined;
-    const io = server.sharedApiIo() orelse return error.MissingBackendRuntimeIo;
+    const io = driver.io orelse return error.MissingBackendRuntimeIo;
     try io.randomSecure(&nonce);
     const operation: @FieldType(wire.Request, "operation") = switch (head.progress.phase) {
         .draining_connections => blk: {
@@ -69,9 +111,9 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
             }
             if (head.force) {
                 const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
-                const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, try server.source.systemCatalog(a, context, .{ .sql_lock_read = .{
+                const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, try driver.call(driver.source, a, context, .{ .sql_lock_read = .{
                     .incarnation = head.metadata_incarnation,
-                    .standalone = server.cfg.deployment_mode == .standalone,
+                    .standalone = driver.standalone,
                     .actor = actor,
                     .database = head.lookup.reference.database,
                     .database_work = .{ .after = work.source_after, .wrap = true },
@@ -91,7 +133,7 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
                         .backend = source.registration.lease.backend,
                         .operation = .{ .fence = .close },
                     };
-                    const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, try server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
+                    const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, try driver.call(driver.source, a, context, .{ .sql_lock_mutate = request }), .{});
                     _ = try outcome.result();
                     return head.sequence;
                 }
@@ -103,21 +145,24 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
             const lookup: roots.Lookup = .{ .group = child.lookup.group, .table = child.table, .id = child.id };
             const receipts = @import("../metadata/retirement/table/receipt.zig");
             const expected: receipts.Request = .{ .lookup = lookup, .effect = .{ .scope_admission = child } };
-            const admitted = try std.json.parseFromSliceLeaky(receipts.Observation, a, try server.source.systemCatalog(a, context, .{ .table_retirement_receipt = expected }), .{});
+            const admitted = try std.json.parseFromSliceLeaky(receipts.Observation, a, try driver.call(driver.source, a, context, .{ .table_retirement_receipt = expected }), .{});
             try admitted.requireFor(expected);
             if (!admitted.accepted) {
                 if (!leads_metadata) return head.sequence;
                 const command = try (roots.Command{ .scope_begin = child }).encodeAlloc(a);
-                _ = try server.source.systemCatalog(a, context, .{ .table_retirement_submit = command });
+                _ = try driver.call(driver.source, a, context, .{ .table_retirement_submit = command });
                 return head.sequence;
             }
-            const bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_owner_work = lookup });
+            const bytes = try driver.call(driver.source, a, context, .{ .table_retirement_owner_work = lookup });
             const current = try std.json.parseFromSliceLeaky(roots.Work, a, bytes, .{});
             if (!std.meta.eql(current.head.scope.parent, @as(?scopes.Child, child))) return error.InvalidScopeRetirement;
             if (current.head.phase != .physical_ready) {
                 // A retiring TEMP source can drive its own admitted child
                 // after the ordinary maintenance lane has been joined.
-                if (retained_work != null) try @import("table_retirement_coordinator.zig").stepObservedScopeChild(server, a, child, current, context);
+                if (retained_work != null) {
+                    const owner = physical orelse return error.UnsupportedOperation;
+                    try owner.step(owner.ptr, a, child, current, context);
+                }
                 return head.sequence;
             }
             if (!leads_metadata) return head.sequence;
@@ -126,7 +171,7 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
         .publishing_catalog => .{ .publish = .{ .lookup = head.lookup, .expected_revision = head.progress.revision } },
         .published, .canceled => return head.sequence,
     };
-    const response = try std.json.parseFromSliceLeaky(wire.Observation, a, try server.source.systemCatalog(a, context, .{ .scope_retirement_submit = .{ .admission = .{ .nonce = nonce, .head = 0 }, .operation = operation } }), .{});
+    const response = try std.json.parseFromSliceLeaky(wire.Observation, a, try driver.call(driver.source, a, context, .{ .scope_retirement_submit = .{ .admission = .{ .nonce = nonce, .head = 0 }, .operation = operation } }), .{});
     if (response.outcome) |outcome| if (outcome.result == .rejected) switch (outcome.result.rejected) {
         .ScopeRetirementChanged, .SqlDatabaseInUse, .CatalogGenerationChanged, .CatalogPublicationProofPending => {},
         else => return outcome.result.rejected.toError(),

@@ -407,7 +407,28 @@ pub const job_state_delete_version: u16 = 264;
 /// Initial FK publication authenticates the submitting SQL command, and ordinary
 /// CREATE records backing-index name collisions before topology effects.
 pub const fenced_initial_create_version: u16 = 265;
-pub const current_version: u16 = fenced_initial_create_version;
+/// Source metadata can commit an immutable external agent placement and fence job writes.
+pub const agent_placement_version: u16 = 266;
+/// Hosts require the destination's committed source binding before dispatch.
+pub const bound_agent_placement_version: u16 = 267;
+/// All voters must decode the atomic native return placement command.
+pub const native_return_cutover_version: u16 = 269;
+/// Reserves one physical successor plan per QuePaxa predecessor epoch.
+pub const quepaxa_successor_plan_version: u16 = 270;
+// QuePaxa's restore admission uses decoder versions 271 through 273.
+pub const quepaxa_successor_readiness_version: u16 = 274;
+pub const quepaxa_successor_activation_version: u16 = 275;
+pub const quepaxa_successor_lineage_version: u16 = 276;
+/// Records support for successor operations before using a surviving majority.
+pub const quepaxa_successor_quorum_version: u16 = 277;
+/// Private placement carries the exact unpublished split attempt.
+pub const quepaxa_split_placement_version: u16 = 278;
+pub const quepaxa_split_cutover_version: u16 = 279;
+/// Split certificates bind the source configuration epoch after replacement.
+pub const quepaxa_split_successor_cutover_version: u16 = 280;
+/// Online merge catalog mutations may carry a committed QuePaxa worker token.
+pub const quepaxa_online_merge_work_version: u16 = 281;
+pub const current_version: u16 = quepaxa_successor_plan_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

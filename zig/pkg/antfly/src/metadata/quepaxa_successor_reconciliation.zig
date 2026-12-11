@@ -1,0 +1,267 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Resume a committed successor reservation using the normal data endpoints.
+const std = @import("std");
+const auth = @import("../api/internal_service_auth.zig");
+const control = @import("../replication/quepaxa_successor_control.zig");
+const authority = @import("../system_catalog/setting_authority.zig");
+const successor = @import("quepaxa_successor_plan.zig");
+const store_manager = @import("table_manager.zig");
+const jobs = @import("job_state.zig");
+const http = @import("../common/http/mod.zig");
+const time = @import("antfly_platform").time;
+
+pub const Client = struct {
+    executor: http.RequestExecutor,
+    service: auth.Config,
+    setting_secret: []const u8,
+    setting_issuer: []const u8,
+
+    fn execute(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !T {
+        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, endpoint, "/"), path });
+        const body = try std.json.Stringify.valueAlloc(a, command, .{});
+        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
+        const grant = try authority.sign(a, self.setting_secret, self.setting_issuer, .admin, body, now);
+        var response = try auth.executeRequest(a, self.executor, .{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .headers = &.{
+                .{ .name = authority.header_name, .value = grant },
+                .{ .name = "X-Antfly-Timeout-Ms", .value = "5000" },
+            },
+            .timeout_ms = 5000,
+            .max_response_bytes = control.max_request_bytes,
+            .body = body,
+        }, self.service);
+        defer response.deinit(a);
+        if (response.status != 200) return error.SuccessorControlUnavailable;
+        return std.json.parseFromSliceLeaky(T, a, response.body, .{});
+    }
+
+    fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {
+        return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return null,
+        };
+    }
+    // Any HTTP response proves the address is reachable. Local resource
+    // errors, DNS failures, and certificate errors do not prove a store died.
+    fn failedProbe(self: Client, a: std.mem.Allocator, endpoint: []const u8) !bool {
+        const uri = try std.fmt.allocPrint(a, "{s}/healthz", .{std.mem.trimEnd(u8, endpoint, "/")});
+        var response = self.executor.execute(a, .{
+            .method = .GET,
+            .uri = uri,
+            .timeout_ms = 400,
+            .max_response_bytes = 4096,
+        }) catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+            error.ConnectionRefused, error.ConnectionTimedOut, error.NetworkUnreachable, error.HostUnreachable, error.Timeout => return true,
+            else => return false,
+        };
+        response.deinit(a);
+        return false;
+    }
+};
+
+const Cursor = struct {
+    bytes: [successor.PlanPage.max_cursor_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn after(self: *const Cursor) ?[]const u8 {
+        return if (self.len == 0) null else self.bytes[0..self.len];
+    }
+
+    fn advance(self: *Cursor, next: ?[]const u8) !void {
+        const bytes = next orelse "";
+        if (bytes.len > self.bytes.len) return error.InvalidSuccessorPlan;
+        @memcpy(self.bytes[0..bytes.len], bytes);
+        self.len = bytes.len;
+    }
+};
+
+const FailureTracker = struct {
+    const grace_ns = 6 * std.time.ns_per_s;
+    const expiry_ns = 30 * std.time.ns_per_s;
+    const Observation = successor.StoreObservation;
+    const Sample = struct {
+        store: Observation,
+        first_ns: u64,
+        last_ns: u64,
+        count: u8 = 1,
+    };
+
+    samples: [Observation.max_failures]?Sample = @splat(null),
+
+    fn observe(self: *FailureTracker, store: Observation, failed: bool, now: u64) void {
+        var free: ?*?Sample = null;
+        for (&self.samples) |*slot| {
+            if (slot.*) |sample| {
+                if (sample.store.store_id == store.store_id) {
+                    if (!failed) {
+                        slot.* = null;
+                    } else if (!std.meta.eql(sample.store, store) or now -| sample.last_ns > expiry_ns) {
+                        slot.* = .{ .store = store, .first_ns = now, .last_ns = now };
+                    } else {
+                        slot.*.?.last_ns = now;
+                        slot.*.?.count +|= 1;
+                    }
+                    return;
+                }
+                if (now -| sample.last_ns <= expiry_ns) continue;
+                slot.* = null;
+            }
+            if (free == null) free = slot;
+        }
+        if (failed) {
+            if (free) |slot| slot.* = .{ .store = store, .first_ns = now, .last_ns = now };
+        }
+    }
+
+    fn confirmed(self: *const FailureTracker, now: u64, output: *[Observation.max_failures]Observation) []const Observation {
+        var count: usize = 0;
+        for (self.samples) |slot| {
+            const sample = slot orelse continue;
+            if (sample.count < 3 or now -| sample.first_ns < grace_ns or now -| sample.last_ns > expiry_ns) continue;
+            output[count] = sample.store;
+            count += 1;
+        }
+        return output[0..count];
+    }
+};
+
+pub const Reconciler = struct {
+    pending: Cursor = .{},
+    repairs: Cursor = .{},
+    probes: Cursor = .{},
+    failures: FailureTracker = .{},
+    probe_owner: ?jobs.WorkToken = null,
+
+    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !void {
+        var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cut = try group.readWorkCut(work);
+        const bytes = try group.store.pendingQuePaxaSuccessorJson(a, cut.group, self.pending.after());
+        const page = try std.json.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
+        try self.pending.advance(page.after);
+        const plan = page.plan orelse {
+            if (repair_placements or repair_failed_stores) {
+                var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
+                const planning_cut = if (repair_failed_stores) after_probes: {
+                    try self.probeStores(a, group, cut.group, work, client);
+                    break :after_probes try group.readWorkCut(work);
+                } else cut;
+                const candidates = try group.store.quepaxaRepairCandidatePageJson(a, planning_cut.group, .{
+                    .after = self.repairs.after(),
+                    .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
+                });
+                const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
+                if (repairs.plan) |candidate| try group.reserveRepairAt(planning_cut, candidate);
+                try self.repairs.advance(repairs.after);
+            }
+            return;
+        };
+        if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
+            plan.predecessor.len != 3 or plan.successor.len != 3) return error.InvalidSuccessorPlan;
+
+        _ = try group.tryEnrollSuccessorDecoder(cut);
+
+        // Once the majority proof is committed, activation needs only the
+        // catalog. The original donor may already have stopped.
+        if (try group.store.quepaxaSuccessorReadyCut(cut.group, plan.group, plan.predecessor_epoch)) |ready| {
+            _ = try group.activateSuccessorWithWork(ready, work);
+            return;
+        }
+        if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return;
+        const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return;
+        const stores = try group.store.listStores(a, cut.group);
+        const path = try std.fmt.allocPrint(a, "/internal/v1/groups/{d}/tables/{s}{s}", .{
+            plan.group,
+            try @import("http_client.zig").percentEncodePathComponent(a, table.name),
+            control.suffix,
+        });
+        var request: control.Command = .{
+            .group = plan.group,
+            .table = table.name,
+            .predecessor_epoch = plan.predecessor_epoch,
+            .plan_digest = try plan.digest(),
+            .action = .{ .seal = {} },
+        };
+
+        // Each data request is constrained to the exact reserved plan. An
+        // in-flight retry can only help finish that plan after a handoff.
+        _ = try group.readWorkCut(work);
+        const sealed = for (plan.predecessor) |member| {
+            const endpoint = endpointFor(stores, member) orelse continue;
+            const ready = (try client.attempt(successor.ReadyCut, a, endpoint, path, request)) orelse continue;
+            if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
+            break .{ .ready = ready, .donor = member.node_id };
+        } else return error.SuccessorControlUnavailable;
+
+        _ = try group.readWorkCut(work);
+        request.action = .{ .stage = .{ .donor_node = sealed.donor, .cut = sealed.ready.cut } };
+        var receipts: [3]successor.ReadyReceipt = undefined;
+        var count: usize = 0;
+        // Stage new roots first so a healthy spare is admitted before the
+        // retained roots can form a majority by themselves.
+        for ([_]bool{ false, true }) |retained| {
+            for (plan.successor) |member| {
+                const was_voter = for (plan.predecessor) |old| {
+                    if (std.meta.eql(old, member)) break true;
+                } else false;
+                if (was_voter != retained) continue;
+                const endpoint = endpointFor(stores, member) orelse continue;
+                const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
+                try receipt.verify(sealed.ready, member);
+                receipts[count] = receipt;
+                count += 1;
+                if (count == 2) {
+                    _ = try group.recordSuccessorReadinessWithWork(.{ .ready = sealed.ready, .receipts = receipts[0..count] }, work);
+                    _ = try group.activateSuccessorWithWork(sealed.ready, work);
+                    return;
+                }
+            }
+        }
+        return error.IncompleteSuccessorReadiness;
+    }
+
+    fn probeStores(self: *Reconciler, a: std.mem.Allocator, group: anytype, metadata_group: u64, work: jobs.WorkToken, client: Client) !void {
+        if (!std.meta.eql(self.probe_owner, @as(?jobs.WorkToken, work))) {
+            self.probe_owner = work;
+            self.probes = .{};
+            self.failures = .{};
+        }
+        const bytes = try group.store.quepaxaStoreProbePageJson(a, metadata_group, self.probes.after());
+        const page = try std.json.parseFromSliceLeaky(successor.ProbePage, a, bytes, .{});
+        for (page.targets) |target| {
+            const failed = (try client.failedProbe(a, target.api_url)) and (try client.failedProbe(a, target.peer_url));
+            self.failures.observe(target.observed, failed, time.monotonicNs());
+        }
+        try self.probes.advance(page.after);
+    }
+};
+
+fn endpointFor(stores: []const store_manager.StoreRecord, member: @import("initial_placement.zig").Genesis.Member) ?[]const u8 {
+    for (stores) |store| {
+        if (store.store_id != member.store_id or store.node_id != member.node_id or
+            store.replica_root_incarnation != member.root_incarnation or
+            !std.meta.eql(store.replica_root_public_key, member.root_public_key) or
+            !store.live or store.drain_requested or store.api_url.len == 0) continue;
+        return store.api_url;
+    }
+    return null;
+}

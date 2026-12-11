@@ -39410,6 +39410,14 @@ pub const TextArtifactConsumer = struct {
     }
 };
 
+/// Configurations reconstructible from the local committed document store.
+pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
+    if (config.kind != .full_text) return false;
+    const text = try parseTextConfig(alloc, config.config_json);
+    defer text.deinit(alloc);
+    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+}
+
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();

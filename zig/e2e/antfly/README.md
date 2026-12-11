@@ -152,6 +152,28 @@ tests and two distributed-recovery shards. Any test depending transitively on
 partition is exhaustive and disjoint; the aggregate E2E gate requires every lane
 to pass. Local/default and full-suite runs remain unsharded.
 
+The distributed backup and restore round trip also has a QuePaxa qualification
+case. From the Zig directory, run it with a current Antfly binary.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
+  'e2e/antfly/test_backup_restore.py::test_three_by_three_cluster_backup_restore_through_metadata_public_api[quepaxa]'
+```
+
+The same three-by-three fixture can launch dedicated server executables and
+use the focused CLI to enroll store roots. For example, from the Zig directory:
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
+  ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
+  ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
+  uv run --project e2e/antfly pytest \
+    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+```
+
+Roles without overrides use the executable selected by `ANTFLY_BIN`.
+
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
 must land on the default branch before they affect PR runs; changes to the test

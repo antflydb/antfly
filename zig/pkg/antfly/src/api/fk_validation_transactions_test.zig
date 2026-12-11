@@ -715,7 +715,7 @@ fn expectPreparedPageRestore(source: *Fixture, directory: []const u8, options: d
     }
 }
 
-fn replayValidationJournal(journal: *@import("../storage/hot_standby/primary.zig").Primary, db: *db_mod.DB, next_lsn: *u64) !void {
+fn replayValidationJournal(journal: *@import("../replication/hot_standby/primary.zig").Primary, db: *db_mod.DB, next_lsn: *u64) !void {
     while (next_lsn.* <= journal.lastLsn()) : (next_lsn.* += 1) {
         var entry = (try journal.log.entryAt(a, next_lsn.*)) orelse return error.MissingReplicationRecord;
         defer entry.deinit(a);
@@ -861,7 +861,7 @@ test "foreign key validation native snapshot restarts unaccepted coverage on the
     defer a.free(log_path);
     const slots_path = try std.fmt.allocPrintSentinel(a, "{s}/slots", .{directory.path()}, 0);
     defer a.free(slots_path);
-    var journal = try @import("../storage/hot_standby/primary.zig").Primary.open(a, log_path, slots_path, .{ .cluster_id = 71, .table_id = 300, .shard_id = 301, .timeline_id = 1, .epoch = 1 }, .{});
+    var journal = try @import("../replication/hot_standby/primary.zig").Primary.open(a, log_path, slots_path, .{ .cluster_id = 71, .table_id = 300, .shard_id = 301, .timeline_id = 1, .epoch = 1 }, .{});
     defer journal.close();
     _ = try journal.append(.{ .kind = .checkpoint, .payload_codec = .raw, .payload = "" });
     const mirror = @import("../storage/hot_standby/db_commit.zig").bindMirror(&journal, .{ .sync_policy = .{ .mode = .async } });

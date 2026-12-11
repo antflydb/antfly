@@ -20,9 +20,11 @@ const tracing = @import("../tracing/mod.zig");
 pub const catalog = @import("storage/catalog.zig");
 const backup_restore = @import("storage/backup_restore.zig");
 const backend_runtime_mod = @import("antfly_local_sources").storage_background_runtime;
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const transport = @import("transport/mod.zig");
 const snapshot_transfer = @import("transport/snapshot_transfer.zig");
+const returned = @import("return_admission.zig");
+const writes = @import("../common/replicated_write.zig");
 
 pub const default_max_inbound_messages_per_round: usize = 1024;
 pub const default_http_listener_max_connection_threads: u32 = 32;
@@ -76,14 +78,25 @@ pub const ReplicaDescriptorFactory = struct {
         build_descriptor: *const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) anyerror!raft_engine.runtime.ReplicaDescriptor,
         free_descriptor: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, desc: *raft_engine.runtime.ReplicaDescriptor) void = null,
         accepts_record: ?*const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) bool = null,
+        accepts_native_return: ?*const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) bool = null,
     };
 
     pub fn acceptsRecord(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) bool {
+        if (record.bootstrap_mode == .quepaxa_genesis) return false;
+        record.validateNativeReturn() catch return false;
+        if (record.bootstrap_mode == .native_raft_return) {
+            const accepts_return = self.vtable.accepts_native_return orelse return false;
+            return accepts_return(self.ptr, record);
+        }
         const accepts_record = self.vtable.accepts_record orelse return true;
         return accepts_record(self.ptr, record);
     }
 
     pub fn buildDescriptor(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
+        if (record.bootstrap_mode == .quepaxa_genesis) return error.WrongReplicaConsensus;
+        try record.validateNativeReturn();
+        if (record.bootstrap_mode == .native_raft_return and !self.acceptsRecord(record))
+            return error.ReplicaAdmissionRejected;
         return try self.vtable.build_descriptor(self.ptr, record);
     }
 
@@ -229,6 +242,7 @@ pub const HostMetrics = struct {
     inbound_message_enqueues: usize = 0,
     inbound_message_drains: usize = 0,
     quarantined_inbound_message_drops: usize = 0,
+    returned_inbound_proposal_drops: usize = 0,
     pending_inbound_messages: usize = 0,
     pending_inbound_snapshot_bytes: usize = 0,
     inbound_snapshot_admission_denials: usize = 0,
@@ -305,6 +319,8 @@ pub const HttpHostDeps = struct {
     snapshot_store: ?transport.http_server.SnapshotStore = null,
     snapshot_resolver: ?transport.http_snapshot.SnapshotTargetResolver = null,
     request_executor: ?transport.RequestExecutor = null,
+    /// Borrowed inbound dispatcher. Its owner must outlive the host listener.
+    quepaxa_peer: ?transport.RequestExecutor = null,
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     /// Cluster simulations may publish the transport server through a
     /// caller-owned `std.Io` listener. In that case constructing the native
@@ -578,10 +594,7 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
-            if (self.deps.data_proposal_admission) |admission|
-                descriptor.group.raft_config.proposal_admission = admission;
-        }
+        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
         // A descriptor factory may attach a scenario-local trace sink (for
         // example, VOPR's in-memory TLA export). Host configuration overrides
         // that sink explicitly; the build-wide stderr logger is only the
@@ -641,6 +654,17 @@ pub const Host = struct {
         return self.admission_conflicts.get(group_id);
     }
 
+    fn configureDataProposalAdmission(self: *Host, group_id: u64, cfg: *raft_engine.core.Config) !void {
+        if (self.cfg.metadata_group_id == group_id) return;
+        const admission = self.deps.data_proposal_admission orelse return;
+        if (returned.Guard.fromAdmission(cfg.proposal_admission)) |guard| {
+            if (!std.meta.eql(guard.downstream, @as(?raft_engine.core.ProposalAdmission, admission)))
+                return error.ConflictingRaftReturnAdmission;
+        } else {
+            cfg.proposal_admission = admission;
+        }
+    }
+
     pub fn prepareReplicaAdmissionValidation(
         self: *Host,
         record: catalog.ReplicaRecord,
@@ -648,10 +672,7 @@ pub const Host = struct {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
-            if (self.deps.data_proposal_admission) |admission|
-                descriptor.group.raft_config.proposal_admission = admission;
-        }
+        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
         if (self.cfg.trace_logger) |trace_logger| {
             descriptor.group.raft_config.trace_logger = trace_logger;
         } else if (descriptor.group.raft_config.trace_logger == null and comptime build_options.with_tla) {
@@ -864,6 +885,7 @@ pub const Host = struct {
     }
 
     fn acceptsReplicaRecord(self: *const Host, record: catalog.ReplicaRecord) bool {
+        if (record.bootstrap_mode == .quepaxa_genesis) return false;
         const factory = self.deps.descriptor_factory orelse return true;
         return factory.acceptsRecord(record);
     }
@@ -1198,13 +1220,22 @@ pub const Host = struct {
 
         var drained: usize = 0;
         for (pending.items) |item| {
+            drained += 1;
+            if (item.message.msg_type == .propose) {
+                const group = self.runtime_host.group(item.group_id) orelse continue;
+                // Forwarded proposals have no replay identity on this wire.
+                // Drop them before they can interrupt progress for the batch.
+                if (returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) != null) {
+                    self.metrics.returned_inbound_proposal_drops +|= 1;
+                    continue;
+                }
+            }
             const disposition = self.runtime_host.stepWithDisposition(item.group_id, item.message) catch |err| switch (err) {
                 error.UnknownGroup => null,
                 else => return err,
             };
             if (disposition == .quarantined)
                 self.metrics.quarantined_inbound_message_drops +|= 1;
-            drained += 1;
         }
         self.metrics.inbound_message_drains += drained;
         return drained;
@@ -1234,6 +1265,51 @@ pub const Host = struct {
     pub fn proposeWithReceipt(self: *Host, group_id: u64, data: []const u8, accepted_index: *?u64) !void {
         self.runtime_host.proposeWithReceipt(group_id, data, accepted_index) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
+    }
+
+    /// Call under the same group owner lock used by Raft progress. A later
+    /// send failure leaves the accepted entry available to normal Ready work.
+    pub fn proposeAccepted(self: *Host, group_id: u64, data: []const u8) !writes.AcceptedProposal {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        return self.acceptLocalProposal(group_id, data, null);
+    }
+
+    pub const IdentifiedProposal = union(enum) { accepted: writes.AcceptedProposal, replayed: writes.CommandResult };
+
+    /// Call under the Raft owner lock. Compare an imported command before
+    /// proposing, and carry its ID into the low-level append admission hook.
+    pub fn proposeIdentified(self: *Host, group_id: u64, command: writes.Command) !IdentifiedProposal {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
+        if (returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission)) |guard| {
+            if (try guard.outcome(command)) |original| return .{ .replayed = original };
+        }
+        return .{ .accepted = try self.acceptLocalProposal(group_id, command.bytes, command.request_id) };
+    }
+
+    /// Call under the Raft owner lock after authenticating the request.
+    /// Canonical client bytes can recover a receipt but cannot enter the log.
+    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
+        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return null;
+        return guard.lookup(request_id, .{ .canonical = canonical });
+    }
+
+    fn acceptLocalProposal(self: *Host, group_id: u64, data: []const u8, request_id: ?u128) !writes.AcceptedProposal {
+        var index: ?u64 = null;
+        const proposal = if (request_id) |id|
+            self.runtime_host.proposeIdentifiedWithReceipt(group_id, id, data, &index)
+        else
+            self.runtime_host.proposeWithReceipt(group_id, data, &index);
+        proposal catch |err| {
+            const accepted = index orelse return mapGroupActivityError(err);
+            self.notifyProgress();
+            std.log.warn("Raft proposal accepted before dispatch failure group={} index={} err={s}", .{ group_id, accepted, @errorName(err) });
+            return .{ .accepted_index = accepted };
+        };
+        self.notifyProgress();
+        return .{ .accepted_index = index orelse return error.ProposalNotAccepted };
     }
 
     pub fn proposeBatchWithReceipt(
@@ -1628,6 +1704,7 @@ pub const HttpHost = struct {
             if (deps.snapshot_store) |snapshot_store| snapshot_store else if (owned_snapshot_store) |snapshot_store| snapshot_store.store() else null,
             batch_handler.snapshotHandler(),
         );
+        server.quepaxa_peer = deps.quepaxa_peer;
 
         const listener = if (deps.listener_disabled) null else blk: {
             const owned = try alloc.create(transport.StdHttpListener);
@@ -1947,8 +2024,10 @@ test "host can ensure and remove a replica" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };

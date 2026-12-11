@@ -215,6 +215,26 @@ def internal_service_headers() -> dict[str, str]:
     return {"X-Antfly-Trusted-Principal": f"{signing_input}.{encoded_signature}"}
 
 
+def setting_authority_header(body: bytes, purpose: str) -> dict[str, str]:
+    expires = int(time.time()) + 60
+    key = hmac.digest(
+        os.environ["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
+        b"antfly/sql-setting-authority/key/v1",
+        "sha256",
+    )
+    payload = (
+        b"sql-setting-catalog-v1"
+        + os.environ["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
+        + b"\0"
+        + purpose.encode()
+        + expires.to_bytes(8, "little", signed=True)
+        + hashlib.sha256(body).digest()
+    )
+    return {
+        "X-Antfly-Setting-Grant": f"v1:{expires}:{hmac.digest(key, payload, 'sha256').hex()}"
+    }
+
+
 def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 

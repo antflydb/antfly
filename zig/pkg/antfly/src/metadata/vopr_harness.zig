@@ -52,7 +52,7 @@ const raft_reconciler = @import("../raft/reconciler.zig");
 const read_gate = @import("../raft/read_gate.zig");
 const raft_shard_ops = @import("../raft/shard_ops.zig");
 const raft_state_machine = @import("../raft/state_machine/mod.zig");
-const peer_resolver = @import("../raft/peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const raft_vopr = @import("../raft/vopr_harness.zig");
 const raft_transport = @import("../raft/transport/mod.zig");
 const transition_runtime = @import("../raft/transition_runtime.zig");
@@ -3486,8 +3486,10 @@ const TestDescriptorFactory = struct {
                 .storage = store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
+                .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => .persisted,
             },
         };
@@ -6965,6 +6967,7 @@ pub const MetadataAdminVoprSource = struct {
             .restore_coordinator_receipt,
             .restore_coordinator_apply,
             .restore_coordinator_ack,
+            .restore_worker_apply,
             .backup_cohort_read,
             .backup_cohort_first,
             .backup_cohort_write,
@@ -6974,6 +6977,14 @@ pub const MetadataAdminVoprSource = struct {
             .sql_snapshot_cohort,
             .scope_retirement_prepare,
             .store_report_basis,
+            .quepaxa_replica_admission,
+            .native_raft_return_cutover,
+            .reserve_quepaxa_successor,
+            .quepaxa_successor_plan,
+            .record_quepaxa_successor_readiness,
+            .quepaxa_successor_ready_cut,
+            .quepaxa_replacement_candidate,
+            .activate_quepaxa_successor,
             .sql_relation_boot_read,
             .sql_relation_lifetime_page,
             .sql_relation_boot_submit,

@@ -38,7 +38,7 @@ test "native topology receipts survive restart and exact standby replay without 
     defer alloc.free(log_path);
     const slots_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/native-topology-slots", .{tmp.sub_path}, 0);
     defer alloc.free(slots_path);
-    var stream = try @import("primary.zig").Primary.open(alloc, log_path, slots_path, .{ .cluster_id = 1, .timeline_id = 1, .epoch = 1, .table_id = 11, .shard_id = 12 }, .{});
+    var stream = try @import("../../replication/hot_standby/primary.zig").Primary.open(alloc, log_path, slots_path, .{ .cluster_id = 1, .timeline_id = 1, .epoch = 1, .table_id = 11, .shard_id = 12 }, .{});
     defer stream.close();
     const ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 11, .shard_id = 12, .range_id = 13 };
     const options: db_mod.OpenOptions = .{ .identity_namespace = ns, .online_source_authority = .native, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
