@@ -64,7 +64,7 @@ export async function installToolsApi(page: Page, options: ToolsApiOptions) {
     const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
     sent.push({ connection: connectionId, operation, body });
     const handler = options.operations?.[operation];
-    if (!handler) return route.fulfill({ status: 404, json: { error: "no such operation" } });
+    if (!handler) return route.fallback();
     return handler(body, route);
   };
   await page.route(/\/ai\/v1\/(rerank|embed|chunk|extract|read|transcribe)$/, (route) =>

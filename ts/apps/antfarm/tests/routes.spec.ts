@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 /**
  * The shell: every moved address answers with a redirect to its new route, the
@@ -11,7 +12,12 @@ async function installApiMocks(page: Page) {
     window.__ANTFARM_CONFIG__ = { authMode: "external" };
   });
   await page.route("**/healthz", (route) => route.fulfill({ json: { status: "ok" } }));
-  await page.route("**/ai/v1/**", (route) => route.fulfill({ json: { object: "list", data: [] } }));
+  await page.route("**/ai/v1/models", (route) =>
+    route.fulfill({ json: { allow_downloads: false } })
+  );
+  await page.route("**/ai/v1/_antfarm/readers", (route) =>
+    route.fulfill({ json: { apple_ocr: { available: false } } })
+  );
   await page.route("**/db/v1/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/db/v1/status") {
@@ -24,10 +30,18 @@ async function installApiMocks(page: Page) {
       await route.fulfill({
         json: { name: decodeURIComponent(url.pathname.split("/").pop() ?? "") },
       });
+    } else if (/^\/db\/v1\/tables\/[^/]+\/query$/.test(url.pathname)) {
+      await route.fulfill({
+        json: { responses: [{ hits: { total: { value: 0, relation: "exact" }, hits: [] } }] },
+      });
+    } else if (/^\/db\/v1\/tables\/[^/]+\/privacy$/.test(url.pathname)) {
+      await route.fulfill({ json: { configured: false } });
     } else if (url.pathname === "/db/v1/connections") {
       await route.fulfill({ json: { connections: [] } });
+    } else if (url.pathname === "/db/v1/connections/chatgpt/accounts") {
+      await route.fulfill({ json: { accounts: [] } });
     } else {
-      await route.fulfill({ json: {} });
+      await route.fallback();
     }
   });
 }

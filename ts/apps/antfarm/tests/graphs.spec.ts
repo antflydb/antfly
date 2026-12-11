@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 import { breadcrumb, content, installTablesApi } from "./tables-api";
 
 /**
@@ -103,7 +104,7 @@ async function install(page: Page, initial: Record<string, unknown> = { citation
       graphs.delete(name);
       return route.fulfill({ status: 204, body: "" });
     }
-    return route.fulfill({ status: 404, json: {} });
+    return route.fallback();
   });
   return { ...api, graphs, asked };
 }

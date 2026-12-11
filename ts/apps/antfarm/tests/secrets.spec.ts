@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 /**
  * Secrets, end to end: the list, Add secret, the Secret page and Secret
@@ -35,7 +36,6 @@ async function installApi(
   });
 
   await page.route("**/healthz", (route) => route.fulfill({ json: { status: "ok" } }));
-  await page.route("**/ai/v1/**", (route) => route.fulfill({ json: { object: "list", data: [] } }));
   await page.route("**/db/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -45,6 +45,8 @@ async function installApi(
       await route.fulfill({ json: [] });
     } else if (url.pathname === "/db/v1/connections") {
       await route.fulfill({ json: { connections: [] } });
+    } else if (url.pathname === "/db/v1/connections/chatgpt/accounts") {
+      await route.fulfill({ json: { accounts: [] } });
     } else if (url.pathname === "/db/v1/secrets") {
       if (options.status) await route.fulfill({ status: options.status, json: { error: "x" } });
       else await route.fulfill({ json: { writable: options.writable ?? true, secrets } });
@@ -69,7 +71,7 @@ async function installApi(
         await route.fulfill({ status: 405, json: { error: "x" } });
       }
     } else {
-      await route.fulfill({ json: {} });
+      await route.fallback();
     }
   });
   return { secrets, errors };

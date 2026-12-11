@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 /**
  * Sign in, end to end, and the account menu it leads to. The API is mocked:
@@ -33,7 +34,6 @@ async function installApi(page: Page, options: { signIn?: boolean } = {}) {
   });
 
   await page.route("**/healthz", (route) => route.fulfill({ json: { status: "ok" } }));
-  await page.route("**/ai/v1/**", (route) => route.fulfill({ json: { object: "list", data: [] } }));
   await page.route("**/auth/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -66,7 +66,7 @@ async function installApi(page: Page, options: { signIn?: boolean } = {}) {
     } else if (url.pathname === "/db/v1/secrets") {
       await route.fulfill({ json: { writable: true, secrets: [] } });
     } else {
-      await route.fulfill({ json: {} });
+      await route.fallback();
     }
   });
   return {
@@ -139,6 +139,20 @@ test("a wrong password is said in an alert above the form, which stays as it was
   await password.fill("admin-pass");
   await password.press("Enter");
   await expect(page).toHaveURL(/\/$/);
+  expect(api.errors()).toEqual([]);
+});
+
+test("an empty form is not sent, and says what it needs", async ({ page }) => {
+  const api = await installApi(page);
+  await page.goto("/login");
+  await content(page).getByRole("button", { name: "Sign in" }).click();
+
+  await expect(content(page).getByRole("alert")).toHaveText(
+    "Enter your username and your password."
+  );
+  await expect(page).toHaveURL(/\/login$/);
+  // Nothing was sent: the only request refused is the question whether the server wants sign-in.
+  expect(new Set(api.refused)).toEqual(new Set(["/db/v1/status"]));
   expect(api.errors()).toEqual([]);
 });
 

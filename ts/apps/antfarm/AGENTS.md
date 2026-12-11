@@ -148,6 +148,11 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 - End-to-end tests are Playwright, in `tests/`, with the API mocked by `page.route`. CI
   runs them in Chromium against `pnpm preview` of the built bundle:
   `BASE_URL=http://localhost:4173 pnpm exec playwright test --project=chromium`.
+  A spec takes `test` and `expect` from `tests/fixtures.ts`. A request to the API that
+  no mock answers gets a 501 and fails the test with its method and path, so a mock
+  answers what the page asks for and passes anything else on with `route.fallback()`.
+  `tests/tables-api.ts` keeps tables and indexes, and `tests/tools-api.ts` adds the
+  model tools.
 - The command palette's matches by meaning come from `src/data/`. Changing a sidebar
   item changes its definition there, and `src/data/README.md` says how to compute the
   embeddings again.

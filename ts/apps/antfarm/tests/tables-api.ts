@@ -41,7 +41,6 @@ export async function installTablesApi(page: Page, initial: Record<string, Table
   });
 
   await page.route("**/healthz", (route) => route.fulfill({ json: { status: "ok" } }));
-  await page.route("**/ai/v1/**", (route) => route.fulfill({ json: { object: "list", data: [] } }));
   await page.route("**/db/v1/**", async (route) => {
     const request = route.request();
     const method = request.method();
@@ -71,7 +70,7 @@ export async function installTablesApi(page: Page, initial: Record<string, Table
     const match = url.pathname.match(
       /^\/db\/v1\/tables\/([^/]+)(?:\/(schema|query|indexes)(?:\/([^/]+))?)?$/
     );
-    if (!match?.[1]) return route.fulfill({ json: {} });
+    if (!match?.[1]) return route.fallback();
     const name = decodeURIComponent(match[1]);
     const table = tables.get(name);
     const [, , part, indexPart] = match;
@@ -133,7 +132,7 @@ export async function installTablesApi(page: Page, initial: Record<string, Table
       }
       return route.fulfill({ json: indexBody(table, index) });
     }
-    return route.fulfill({ json: {} });
+    return route.fallback();
   });
   return { tables, errors };
 }

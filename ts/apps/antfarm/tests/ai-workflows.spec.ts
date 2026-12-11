@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 const browserErrors = new WeakMap<Page, string[]>();
 
@@ -195,7 +196,7 @@ async function installApiMocks(page: Page) {
     } else if (/\/db\/v1\/tables\/[^/]+\/query$/.test(url.pathname)) {
       await route.fulfill({ json: { responses: [{ status: 200, took: 1, hits: { hits: [] } }] } });
     } else {
-      await route.fulfill({ json: {} });
+      await route.fallback();
     }
   });
 }

@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
 /**
  * Users, end to end: the list, Create user, the User page with its
@@ -44,7 +45,6 @@ async function installApi(page: Page, options: { signIn?: boolean } = {}) {
     );
 
   await page.route("**/healthz", (route) => route.fulfill({ json: { status: "ok" } }));
-  await page.route("**/ai/v1/**", (route) => route.fulfill({ json: { object: "list", data: [] } }));
   await page.route("**/db/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -56,8 +56,10 @@ async function installApi(page: Page, options: { signIn?: boolean } = {}) {
       await route.fulfill({ json: [] });
     } else if (url.pathname === "/db/v1/connections") {
       await route.fulfill({ json: { connections: [] } });
+    } else if (url.pathname === "/db/v1/connections/chatgpt/accounts") {
+      await route.fulfill({ json: { accounts: [] } });
     } else {
-      await route.fulfill({ json: {} });
+      await route.fallback();
     }
   });
   await page.route("**/auth/v1/**", async (route) => {
