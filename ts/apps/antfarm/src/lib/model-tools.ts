@@ -21,7 +21,7 @@ import { formatSearchTime } from "@/lib/search";
 
 // The tools.
 
-/** The seven model tools, by the name their address and their drafts use. */
+/** The seven model tools and the gateway, by the name their address and their drafts use. */
 export type ModelTool =
   | "chunk"
   | "extract"
@@ -29,7 +29,8 @@ export type ModelTool =
   | "knowledge-graph"
   | "embed"
   | "read"
-  | "transcribe";
+  | "transcribe"
+  | "gateway";
 
 /** The address parameters every tool reads: the model, and the connection that runs it. */
 export const MODEL_PARAM = "model";

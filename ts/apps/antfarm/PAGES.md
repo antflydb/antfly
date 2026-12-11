@@ -985,14 +985,21 @@ address (`connection`), and the first connection that lists models is shown with
 
 ### Inference gateway (`/gateway`, Workbench)
 
-- **Request:** Model, Operation, the JSON request.
+- **Request:** Model (any public ID, with the server's models offered as it is typed and
+  a line on the chosen one's availability), Operation (chosen from the model's task until
+  the person chooses one), the JSON request (the operation's sample until it is edited).
+  `?model=` opens a model, as the Models page's "Open in Inference gateway" does. The
+  address keeps the operation and the request that was run, and opening it fills the form
+  without sending the request.
 - **Run:** "Run request".
-- **Result:** request ID, then the response as a code block, or audio.
-- When public inference is off, the page shows one sentence in place of the request.
+- **Result:** the response as a code block, shown as it arrives, or an audio player.
+  Facts: model, time, request ID, size. At most 2 MiB of text and 64 MiB of audio.
+- When public inference is off, the page shows one sentence in place of the request, with
+  the models installed on the server in a table.
 - **Choices:** runs: on the button / steps: one run / layout: stacked / first view:
   Response (text, or an audio player) / views: Response, Raw / comparing: none / samples:
-  one request for each operation, and for the decisions operation an image request and a
-  batch request.
+  one request for each operation, and for a deciding model a batch request and, when it
+  reads images, an image request.
 
 ### Model tools (`/tools/{tool}`, Workbench)
 

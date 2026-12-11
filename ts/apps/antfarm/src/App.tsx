@@ -70,7 +70,6 @@ import { GraphPage } from "./pages/graphs/GraphPage";
 import { GraphQueryPage } from "./pages/graphs/GraphQueryPage";
 import { GraphSettingsPage } from "./pages/graphs/GraphSettingsPage";
 import { GraphsPage } from "./pages/graphs/GraphsPage";
-import InferenceGatewayPage from "./pages/InferenceGatewayPage";
 import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
 import { IndexesPage } from "./pages/indexes/IndexesPage";
 import { IndexPage } from "./pages/indexes/IndexPage";
@@ -96,6 +95,7 @@ import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
+import { GatewayToolPage } from "./pages/tools/GatewayToolPage";
 import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
 import { ReadToolPage } from "./pages/tools/ReadToolPage";
 import { RerankToolPage } from "./pages/tools/RerankToolPage";
@@ -328,7 +328,7 @@ function AppContent() {
                         path={RUNTIME_PROFILE_SETTINGS_PATH}
                         element={<RuntimeProfileSettingsPage />}
                       />
-                      <Route path={GATEWAY_PATH} element={<InferenceGatewayPage />} />
+                      <Route path={GATEWAY_PATH} element={<GatewayToolPage />} />
                       <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
                       <Route path={TOOLS.extract} element={<ExtractToolPage />} />
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
