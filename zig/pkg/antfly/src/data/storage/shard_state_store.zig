@@ -2808,7 +2808,7 @@ pub fn appendOperationEffects(
     defer if (merge_receiver_state) |*state| state.deinit(alloc);
     var needs_raft_batch_protocol = false;
     for (operations) |op| switch (op) {
-        .finalize_split, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
+        .start_split, .finalize_split, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
         else => {},
     };
     var raft_batch_protocol_version: u16 = if (needs_raft_batch_protocol)
@@ -3116,6 +3116,7 @@ pub fn appendOperationEffects(
                 errdefer alloc.free(split_delta_seq_key);
                 removeOwnedWriteByKey(alloc, writes, split_delta_seq_key);
                 removeDeleteByKey(alloc, deletes, split_delta_seq_key);
+                if (raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version) source_delta_sequence = 0;
                 var zero_seq: [8]u8 = undefined;
                 std.mem.writeInt(u64, &zero_seq, 0, .little);
                 const zero_seq_value = try alloc.dupe(u8, &zero_seq);
@@ -3182,7 +3183,7 @@ pub fn appendOperationEffects(
                         continue;
                     }
                 }
-                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, deletes);
+                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, writes, deletes, raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version);
                 try appendSplitDeltaClears(store, alloc, group_id, deletes);
                 const split_state_key = try groupSplitStateKeyAlloc(alloc, group_id);
                 defer alloc.free(split_state_key);
@@ -4051,25 +4052,36 @@ fn appendFinalizeSplitDeletes(
     alloc: std.mem.Allocator,
     group_id: u64,
     split_state: AppliedSplitState,
+    writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
+    reclaim_staged: bool,
 ) !void {
     const lower = try groupDocumentLowerBoundAlloc(alloc, group_id, split_state.split_key);
     defer alloc.free(lower);
-    const upper = try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end);
-    defer if (upper) |bound| alloc.free(bound);
+    const upper = (try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end)) orelse blk: {
+        const prefix = try groupDocumentPrefixAlloc(alloc, group_id);
+        defer alloc.free(prefix);
+        break :blk (try internal_keys.documentRangeUpperAlloc(alloc, prefix)) orelse return error.InvalidAppliedDataRange;
+    };
+    defer alloc.free(upper);
 
-    const to_delete = try store.scanRange(alloc, lower, if (upper) |bound| bound else "");
-    defer {
-        for (to_delete) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
+    // Earlier entries in this Ready may have staged rows absent from the store.
+    var i: usize = 0;
+    while (reclaim_staged and i < writes.items.len) {
+        const key = writes.items[i].key;
+        if (std.mem.order(u8, key, lower) == .lt or std.mem.order(u8, key, upper) != .lt) {
+            i += 1;
+            continue;
         }
-        alloc.free(to_delete);
+        const removed = writes.swapRemove(i);
+        alloc.free(removed.key);
+        alloc.free(removed.value);
     }
 
-    for (to_delete) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
-    }
+    const keys = try store.scanRangeKeys(alloc, lower, upper);
+    defer alloc.free(keys);
+    errdefer for (keys) |key| alloc.free(key);
+    try deletes.appendSlice(alloc, keys);
 }
 
 fn appendSplitDeltaClears(
@@ -4080,21 +4092,16 @@ fn appendSplitDeltaClears(
 ) !void {
     const prefix = try groupSplitDeltaPrefixAlloc(alloc, group_id);
     defer alloc.free(prefix);
-    const deltas = try store.scanPrefix(alloc, prefix);
-    defer {
-        for (deltas) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
-        }
-        alloc.free(deltas);
-    }
-    for (deltas) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
+    {
+        const keys = try store.scanPrefixKeysPage(alloc, prefix, null, std.math.maxInt(usize));
+        defer alloc.free(keys);
+        errdefer for (keys) |key| alloc.free(key);
+        try deletes.appendSlice(alloc, keys);
     }
 
     const seq_key = try groupSplitDeltaSeqKeyAlloc(alloc, group_id);
-    defer alloc.free(seq_key);
-    try deletes.append(alloc, try alloc.dupe(u8, seq_key));
+    errdefer alloc.free(seq_key);
+    try deletes.append(alloc, seq_key);
 }
 
 test "data raft history control protocol guard follows ordered activation without row effects" {

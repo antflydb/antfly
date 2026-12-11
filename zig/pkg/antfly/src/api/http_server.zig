@@ -19867,7 +19867,10 @@ pub const ApiHttpServer = struct {
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
             try request.ensureActive();
-            const control = try std.json.Stringify.valueAlloc(arena, .{
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const control = try std.json.Stringify.valueAlloc(temp, .{
                 .mode = "alias_index_status",
                 .alias_target = .{ .name = index, .namespace = .{
                     .table_id = table.table_id,
@@ -19875,14 +19878,15 @@ pub const ApiHttpServer = struct {
                     .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
                 } },
             }, .{});
-            var result = (try reads.lookup(arena, table.name, range.start_key, .{
+            var result = (try reads.lookup(temp, table.name, range.start_key, .{
                 .relational_topology_json = control,
                 .execution_deadline_ns = request.deadline_ns,
                 .execution_io = request.deadline_io,
                 .cancellation = request.cancellation,
             }, .read_index)) orelse return error.Unavailable;
-            defer result.deinit(arena);
-            const stats = try std.json.parseFromSliceLeaky(db_mod.types.DBStats, arena, result.json, .{ .allocate = .alloc_always });
+            defer result.deinit(temp);
+            const observation = try std.json.parseFromSliceLeaky(db_mod.types.DBStats.AliasObservation, arena, result.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const stats = observation.asStats();
             if (stats.indexes.len != 1 or !std.mem.eql(u8, stats.indexes[0].name, index)) return error.Unavailable;
             try items.append(arena, .{ .group_id = range.group_id, .metadata = .{ .source = .live_writer_publish, .freshness = .fresh }, .stats = stats });
         }
@@ -69686,7 +69690,7 @@ test "trusted principal replication grants are explicit scoped and round trip th
 test "index alias admission requires a current response from every routed owner" {
     const Fake = struct {
         calls: usize = 0,
-        second: enum { missing, behind, caught_up } = .missing,
+        second: enum { missing, incomplete, behind, caught_up } = .missing,
         tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .indexes_json = "{\"text\":{\"type\":\"full_text\"}}" }},
         ranges: [2]metadata_table_manager.RangeRecord = .{
             .{ .group_id = 11, .table_id = 1, .start_key = "", .end_key = "m" },
@@ -69724,7 +69728,11 @@ test "index alias admission requires a current response from every routed owner"
                 .replay_catch_up_required = behind,
                 .backfill_active = behind,
             };
-            return .{ .json = try std.json.Stringify.valueAlloc(alloc, .{ .source_doc_count = @as(u64, 1), .indexes = &[_]db_mod.types.DBIndexStats{item} }, .{}), .version = 0 };
+            var indexes = [_]db_mod.types.DBIndexStats{item};
+            if (self.calls == 2 and self.second == .incomplete)
+                return .{ .json = try std.json.Stringify.valueAlloc(alloc, .{ .indexes = &indexes }, .{}), .version = 0 };
+            const observation = db_mod.types.DBStats.AliasObservation.fromStats(&.{ .source_doc_count = 1, .indexes = &indexes });
+            return .{ .json = try std.json.Stringify.valueAlloc(alloc, observation, .{}), .version = 0 };
         }
     };
     var fake: Fake = .{};
@@ -69735,6 +69743,9 @@ test "index alias admission requires a current response from every routed owner"
     defer server.deinit();
     try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    fake.calls = 0;
+    fake.second = .incomplete;
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
     for ([_]@TypeOf(fake.second){ .behind, .caught_up }) |state| {
         fake.calls = 0;
         fake.second = state;

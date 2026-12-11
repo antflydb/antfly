@@ -4134,18 +4134,27 @@ test "data raft apply store captures split handoff and replays destination delta
     try dst.applySplitDeltas(std.testing.allocator, 92, deltas);
 
     var latest_ack = ack;
-    latest_ack.delta_sequence = deltas[deltas.len - 1].sequence;
+    // Repeat a destination-visible value in the same Ready as its receipt
+    // and finalization. The source must reclaim the staged write as well.
+    latest_ack.delta_sequence = 13;
     const caught_up = try data_raft_batch.encode(alloc, "docs", .{ .split_checkpoint = latest_ack });
     defer alloc.free(caught_up);
     const retry = try raft_state_machine.encodeCommittedEntries(alloc, &.{
-        .{ .term = 1, .index = 13, .entry_type = .normal, .data = caught_up },
-        .{ .term = 1, .index = 14, .entry_type = .normal, .data = finalize },
+        .{ .term = 1, .index = 13, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
+        .{ .term = 1, .index = 14, .entry_type = .normal, .data = caught_up },
+        .{ .term = 1, .index = 15, .entry_type = .normal, .data = finalize },
     });
     defer alloc.free(retry);
-    try src.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 14, .entries_bytes = retry });
+    try src.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 15, .entries_bytes = retry });
     const terminal = (try src.currentSplitTerminal(alloc, 91)).?;
     defer shard_state_store.freeSplitTerminal(alloc, terminal);
     try std.testing.expectEqual(.finalized, terminal.outcome);
+
+    const source_rows = try src.groupState(alloc, 91);
+    defer shard_state_store.freeGroupStateEntries(alloc, source_rows);
+    try std.testing.expectEqual(@as(usize, 2), source_rows.len);
+    try std.testing.expectEqualStrings("doc:b", source_rows[0].key);
+    try std.testing.expectEqualStrings("doc:c", source_rows[1].key);
 
     const byte_range = try dst.currentRange(std.testing.allocator, 92);
     defer {

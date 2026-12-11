@@ -4842,7 +4842,7 @@ pub const ProvisionedTableReadSource = struct {
         if (consistency == .stale or group_ids.len == 0) return;
         const strict_relational = request == .scan and request.scan.opts.isRelational();
         const allow_stale_fallback = !strict_relational and !(consistency == .read_index and request == .lookup and
-            self.source().strict_read_index_absence);
+            (self.source().strict_read_index_absence or request.lookup.opts.relational_topology_json.len != 0));
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
@@ -20235,6 +20235,11 @@ fn consumerTests() type {
                 try std.testing.expect(provisioned.physicalSource().strict_read_index_absence);
                 try std.testing.expectError(error.NotLeader, provisioned.prepareGroupsForReadAdmission(std.testing.allocator, &.{7}, .{ .lookup = .{ .key = "absent", .opts = .{} } }, .read_index));
             }
+            var legacy = hosted.local_read_source.?;
+            legacy.strict_read_index_absence = false;
+            _ = provisioned.withLocalReadSource(legacy);
+            const alias_control: db_mod.types.LookupOptions = .{ .relational_topology_json = "{\"mode\":\"alias_index_status\"}" };
+            try std.testing.expectError(error.NotLeader, provisioned.prepareGroupsForReadAdmission(std.testing.allocator, &.{7}, .{ .lookup = .{ .key = "m", .opts = alias_control } }, .read_index));
             _ = provisioned.withLocalReadSource(hosted.local_read_source.?);
             try std.testing.expect(provisioned.source().strict_read_index_absence);
             try std.testing.expect(hosted.source().strict_read_index_absence);

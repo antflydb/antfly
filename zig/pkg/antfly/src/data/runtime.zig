@@ -17988,7 +17988,9 @@ pub const DataServer = struct {
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
-        if (req.split_transition) |transition| if (transition.kind == .finalize)
+        // Establish the apply contract before a new split narrows its source.
+        // Finalize must also fence attempts started by an older proposer.
+        if (req.split_transition) |transition| if (transition.kind == .prepare or transition.kind == .finalize)
             return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)

@@ -35804,17 +35804,8 @@ pub const DB = struct {
                     break :blk try self.statsForConfigsLocked(alloc, &.{config.*});
                 };
                 defer types.freeDBStats(alloc, stats_value);
-                self.overlayRuntimeStatusRuntimeBestEffort(&stats_value);
-                try stream.write(.{
-                    .indexes = stats_value.indexes,
-                    .source_doc_count = stats_value.source_doc_count,
-                    .async_indexing = stats_value.async_indexing,
-                    .enrichment = stats_value.enrichment,
-                    .graph_metric_runtime = stats_value.graph_metric_runtime,
-                    .resolution = stats_value.resolution,
-                    .promotion = stats_value.promotion,
-                    .resolver_replay = stats_value.resolver_replay,
-                });
+                self.overlayRuntimeStatus(&stats_value, .alias_target);
+                try stream.write(types.DBStats.AliasObservation.fromStats(&stats_value));
             },
             .dag_activation_index_status => {
                 var read = try self.core.store.beginReadTxn();
@@ -49457,6 +49448,10 @@ pub const DB = struct {
     /// observation may add activity, but it cannot prove that the artifact
     /// counters in the retained snapshot crossed a completion boundary.
     pub fn overlayRuntimeStatusRuntimeBestEffort(self: *DB, runtime_stats: *types.DBStats) void {
+        self.overlayRuntimeStatus(runtime_stats, .full_inventory);
+    }
+
+    fn overlayRuntimeStatus(self: *DB, runtime_stats: *types.DBStats, scope: enum { full_inventory, alias_target }) void {
         runtime_stats.async_indexing = self.snapshotAsyncIndexingStats();
         runtime_stats.enrichment = self.enrichmentStatsWithSupervisorState(runtime_stats.enrichment);
         runtime_stats.resolution = self.resolutionStageStats();
@@ -49481,14 +49476,14 @@ pub const DB = struct {
                         source.failed = source.failed or runtime.indexSourceHasIsolatedFailure(item.name, source.artifact_name);
                     }
                 }
-                self.embedding_activity.observe(self.alloc, runtime_stats.indexes, runtime, now_ms);
+                if (scope == .full_inventory) self.embedding_activity.observe(self.alloc, runtime_stats.indexes, runtime, now_ms);
                 return;
             }
             clearEmbeddingActivityObservations(runtime_stats.indexes);
             self.clearEmbeddingActivityCache();
             return;
         }
-        self.embedding_activity.retain(self.alloc, runtime_stats.indexes, now_ms);
+        if (scope == .full_inventory) self.embedding_activity.retain(self.alloc, runtime_stats.indexes, now_ms);
     }
 
     fn clearEmbeddingActivityObservations(indexes: []types.DBIndexStats) void {
@@ -81820,6 +81815,9 @@ test "db runtime-only status overlay preserves a resident enrichment worker" {
     // reconstructed for the next poll.
     const observed_epoch = indexes[0].embedding_activity.epoch;
     const observed_sequence = indexes[0].embedding_activity.sample_sequence;
+    var sibling = [_]types.DBIndexStats{.{ .name = "text", .kind = .full_text }};
+    var target_status: types.DBStats = .{ .indexes = &sibling };
+    db.overlayRuntimeStatus(&target_status, .alias_target);
     indexes[0] = .{
         .name = "semantic",
         .kind = .dense_vector,
