@@ -13406,6 +13406,15 @@ pub const HBCIndex = struct {
             null;
         var vector_directory_owned = vector_directory != null;
         errdefer if (vector_directory_owned) if (vector_directory) |*directory| directory.deinit();
+        if (builtin.is_test and builtin.os.tag == .linux and opened.segments[0].isMapped() and
+            platform.env.getenvBool("ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY"))
+        {
+            if (vector_directory) |directory| {
+                const start = platform_time.monotonicNs();
+                try @import("dense_perf_experiments.zig").primeFrozenDirectory(directory.data);
+                std.debug.print("passage_directory_prime bytes={d} wall_ns={d}\n", .{ directory.data.len, platform_time.monotonicNs() - start });
+            }
+        }
         var quantized_directory = if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
