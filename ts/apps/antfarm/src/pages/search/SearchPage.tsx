@@ -47,7 +47,7 @@ import {
   vectorIndexes,
   withLiveIndexes,
 } from "@/lib/search";
-import { groupFromQuery } from "@/lib/search-filters";
+import { groupFromQuery, queryFromGroup } from "@/lib/search-filters";
 import type { Table } from "@/lib/tables";
 import { getAntfarmRuntimeConfig } from "@/runtime-config";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
@@ -229,6 +229,7 @@ function Search({ context }: { context: SearchContext }) {
                 table={table}
                 fields={fields.searchable.map((field) => field.name)}
                 generator={generator ?? inherited}
+                current={queryFromGroup(draft.form.filter)}
                 onUse={(filter) => setForm({ ...draft.form, filter: groupFromQuery(filter) })}
               />
               <SearchFormFields

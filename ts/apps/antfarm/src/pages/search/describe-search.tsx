@@ -1,19 +1,20 @@
 import { Button, Label, Spinner, Textarea } from "@antfly/design-system";
-import { CodeValue } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
 import { useId, useState } from "react";
 import { useDescribeSearch } from "@/hooks/use-search";
 import { type SearchProposal, searchErrorMessage } from "@/lib/search";
+import { FiltersComparison } from "./filters-comparison";
 
 /**
  * "Describe a search": a model writes the filters of the request from a
- * description in words. What it wrote is shown before it is used, and using
- * it replaces the filters of the form.
+ * description in words. What it wrote is shown beside the filters the search
+ * has now before it is used, and using it replaces the filters of the form.
  */
 export function DescribeSearch({
   table,
   fields,
   generator,
+  current,
   onUse,
 }: {
   table: string;
@@ -21,6 +22,8 @@ export function DescribeSearch({
   fields: string[];
   /** The model that writes, or null for the server's own. */
   generator: GeneratorConfig | null;
+  /** The filters the form holds now, as the API takes them, or null for none. */
+  current: Record<string, unknown> | null;
   onUse: (filter: Record<string, unknown>) => void;
 }) {
   const [description, setDescription] = useState("");
@@ -89,11 +92,7 @@ export function DescribeSearch({
               ))}
             </ul>
           ) : null}
-          <CodeValue
-            value={JSON.stringify(proposal.filter, null, 2)}
-            label="Filters the model wrote"
-            copyName="filters"
-          />
+          <FiltersComparison current={current} proposed={proposal.filter} />
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"

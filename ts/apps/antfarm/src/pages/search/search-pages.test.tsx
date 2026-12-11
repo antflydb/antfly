@@ -346,9 +346,26 @@ describe("Search", () => {
       schema_fields: ["title", "words"],
     });
 
+    // The filters the search has now stand beside the ones the model wrote.
+    const now = screen.getByRole("group", { name: "Current filters" });
+    const proposed = screen.getByRole("group", { name: "Proposed filters" });
+    expect(now.textContent).toContain("{}");
+    expect(screen.getByText("The search has no filters now.")).toBeTruthy();
+    expect(proposed.textContent).toContain('"term": "river"');
+    expect(now.compareDocumentPosition(proposed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "Use filters" }));
     expect((screen.getByLabelText("Term") as HTMLInputElement).value).toBe("river");
     expect(screen.queryByText("Matches the title.")).toBeNull();
+
+    // A second proposal is compared with the filters that were just used.
+    fireEvent.click(screen.getByRole("button", { name: "Write filters" }));
+    await screen.findByText("Matches the title.");
+    expect(screen.getByRole("group", { name: "Current filters" }).textContent).toContain(
+      '"term": "river"'
+    );
+    expect(screen.queryByText("The search has no filters now.")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Use filters" })).toHaveLength(1);
   });
 
   it("says a model could not write the filters", async () => {
