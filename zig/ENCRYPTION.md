@@ -3217,10 +3217,20 @@ staging. The split-kernel call was qualified on macOS arm64 with the
 Raft recovery runner at SHA-256 prefix `adbf9c4c6448`. It used a context
 created by the exported kernel ABI, rejected a provisioning-only ticket
 and altered manifest, then staged a candidate that reopened with the
-exact successor wrappers and committed receipt. Fleet-wide rotation
-still requires fencing the retiring owner and publishing the matching
-Raft projection with the successor. The macOS arm64
-native test runner with SHA-256 prefix `11ab5b1a7f5d` reopened the staged
+exact successor wrappers and committed receipt. Rotation preparation can
+publish the resealed primary, matching encrypted apply projection, and
+encrypted Raft WAL as a single durable candidate at the authorized cut.
+The candidate path includes the reservation sequence and sealed manifest
+digest. The routine checkpoint selector uses a separate path. Fleet-wide
+rotation still requires checking the successor wrappers at cutover,
+fencing the retiring owner, and persisting the new selection so restart
+and subsequent checkpoint recovery retain the authorized wrapping policy.
+The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
+reopened all three components and verified the exact successor wrapping
+IDs and committed receipt. It rejected a cut behind the captured commit
+index, a wrong wrapping key, and a duplicate publication. The durable
+selection stayed the same throughout that test. The macOS arm64 native
+test runner at SHA-256 prefix `11ab5b1a7f5d` reopened the staged
 relational primary using only the successor wrappers. It verified fresh file and field data keys,
 the original enrollment, row version and committed operation result.
 A mismatched successor key ID left the destination absent.

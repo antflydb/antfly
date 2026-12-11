@@ -62,6 +62,14 @@ pub const Node = struct {
         return std.fmt.allocPrint(a, "{s}/cohort-recovery/cut-{d}-{d}-{d}-{x}", .{ layout.root_dir, cut.index, cut.term, cut.donor, &selection.manifest_sha256 });
     }
 
+    pub fn cohortRotationPath(self: Node, a: std.mem.Allocator, selection: CohortSelection, sequence: u64) ![]u8 {
+        const cut = selection.cut;
+        if (sequence == 0) return error.InvalidManagedApplyIdentity;
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, cut.group, self.node_id);
+        defer layout.deinit(a);
+        return std.fmt.allocPrint(a, "{s}/cohort-rotation/rotation-{d}-{d}-{d}-{d}-{x}", .{ layout.root_dir, sequence, cut.index, cut.term, cut.donor, &selection.manifest_sha256 });
+    }
+
     fn cohortSelectionIdentity(self: Node, plan: managed_file.Plan, output: []u8) !local.common_secret_record.Identity {
         if (plan.identity.node_id != self.node_id or plan.identity.store_id != self.store_id or plan.cohort_digest == null)
             return error.InvalidManagedApplyIdentity;
@@ -2440,22 +2448,65 @@ pub const Replica = struct {
         };
     }
 
-    /// Publish a complete recovery generation to an unused recipient path.
-    /// The live replica remains admitted through its existing owners until
-    /// the Raft installer selects this generation. The installer serializes
-    /// capture of the recipient's hard state with Raft progress.
+    pub const CohortGenerationInput = struct {
+        projection_path: []const u8,
+        primary_path: []const u8,
+        cut: checkpoint_wire.CohortCut,
+        hard_state: raft.HardState,
+        sealed_manifest: []const u8,
+        transfer: policy.SnapshotKeyring,
+    };
+
+    pub const CohortRotation = struct {
+        ticket: managed_file.Ticket,
+        sequence: u64,
+        file_key_id: []const u8,
+        field_key_id: []const u8,
+        catalog: ManagedFileCatalog,
+        context: RequestContext,
+    };
+
+    /// Prepare a durable recovery generation in the ordinary checkpoint lane.
     pub fn publishCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, projection_input: []const u8, primary_input: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.HardState, sealed_manifest: []const u8, transfer: policy.SnapshotKeyring) !void {
+        try self.publishCohortCandidate(a, io, node, operator_secret, destination, .{
+            .projection_path = projection_input,
+            .primary_path = primary_input,
+            .cut = expected,
+            .hard_state = hard_state,
+            .sealed_manifest = sealed_manifest,
+            .transfer = transfer,
+        }, null);
+    }
+
+    /// Prepare a durable rotation generation with a primary resealed under
+    /// the reserved wrappers, its matching projection, and an encrypted WAL.
+    /// The caller owns the returned path for later verification and selection.
+    pub fn publishCohortRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, input: CohortGenerationInput, rotation: CohortRotation) ![]u8 {
+        try rotation.context.ensureActive();
+        if (input.sealed_manifest.len == 0 or input.sealed_manifest.len > @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes)
+            return error.InvalidManagedApplyIdentity;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &digest, .{});
+        const destination = try node.cohortRotationPath(a, .{ .cut = input.cut, .manifest_sha256 = digest }, rotation.sequence);
+        errdefer a.free(destination);
+        try self.publishCohortCandidate(a, io, node, operator_secret, destination, input, rotation);
+        return destination;
+    }
+
+    fn publishCohortCandidate(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, input: CohortGenerationInput, rotation: ?CohortRotation) !void {
+        const expected = input.cut;
+        const transfer = input.transfer;
         const group = self.placement.record.group_id;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
         if (expected.group != group or node.node_id != self.placement.record.local_node_id or node.store_id != self.placement.store_id or
             !std.mem.eql(u8, &scope.cohort_digest, &expected.cohort) or
-            std.mem.indexOfScalar(u64, cohort.voters, expected.donor) == null or expected.index < hard_state.commit_index)
+            std.mem.indexOfScalar(u64, cohort.voters, expected.donor) == null or expected.index < input.hard_state.commit_index)
             return error.InvalidManagedApplyIdentity;
         const primary = self.row_owner orelse return error.InvalidManagedApplyIdentity;
         var transfer_keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
         const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = transfer_keyring.provider() };
-        const admitted = try authority.openCohortManifest(a, expected, sealed_manifest);
+        const admitted = try authority.openCohortManifest(a, expected, input.sealed_manifest);
 
         const binding: policy.Binding = .{
             .metadata_incarnation = self.placement.authority.metadata_incarnation,
@@ -2483,13 +2534,26 @@ pub const Replica = struct {
         defer a.free(primary_path);
         const apply_root = try std.fs.path.join(a, &.{ stage.path(), "managed-apply" });
         defer a.free(apply_root);
-        try primary.stageCheckpoint(operator_secret, primary_path, primary_input, admitted, transfer);
+        if (rotation) |request| {
+            try node.stageManagedFileRotation(a, io, primary, request.ticket, operator_secret, request.catalog, request.context, .{
+                .sequence = request.sequence,
+                .cut = expected,
+                .sealed_manifest = input.sealed_manifest,
+                .primary_path = input.primary_path,
+                .destination = primary_path,
+                .transfer_keys = transfer,
+                .file_key_id = request.file_key_id,
+                .field_key_id = request.field_key_id,
+            });
+        } else {
+            try primary.stageCheckpoint(operator_secret, primary_path, input.primary_path, admitted, transfer);
+        }
         {
             const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = apply_root, .context = node.storage_context } else .{ .root_dir = apply_root, .io = io };
             var candidate = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, apply_scope, keys.keyring_path, transfer);
             defer candidate.deinit();
             const cut: OrderedApplyReceipt = .{ .term = expected.term, .index = expected.index };
-            try candidate.stageCohortProjection(a, group, cut, projection_input, admitted.projection.bytes, admitted.projection.sha256);
+            try candidate.stageCohortProjection(a, group, cut, input.projection_path, admitted.projection.bytes, admitted.projection.sha256);
             try self.requireCheckpointDecoderStateFrom(&candidate, a, admitted.decoder);
             const watermark = (try candidate.latestBatch(group)) orelse return error.InvalidManagedApplyIdentity;
             if (watermark.commit_index != expected.index or watermark.last_entry_term != expected.term) return error.InvalidManagedApplyIdentity;
@@ -2497,11 +2561,11 @@ pub const Replica = struct {
         {
             const dir = try std.Io.Dir.cwd().openDir(io, stage.path(), .{});
             defer dir.close(io);
-            try dir.writeFile(io, .{ .sub_path = "cohort.manifest", .data = sealed_manifest, .flags = .{ .exclusive = true } });
+            try dir.writeFile(io, .{ .sub_path = "cohort.manifest", .data = input.sealed_manifest, .flags = .{ .exclusive = true } });
         }
-        var inputs = try authority.openCohortFiles(a, io, expected, sealed_manifest, projection_input, primary_input);
+        var inputs = try authority.openCohortFiles(a, io, expected, input.sealed_manifest, input.projection_path, input.primary_path);
         defer inputs.deinit(io);
-        try self.seedCohortWal(a, io, node, stage.path(), expected, hard_state, .{ .io = io, .files = inputs, .sealed_manifest = sealed_manifest });
+        try self.seedCohortWal(a, io, node, stage.path(), expected, input.hard_state, .{ .io = io, .files = inputs, .sealed_manifest = input.sealed_manifest });
         if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
     }
 

@@ -96786,6 +96786,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
     const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
     const checkpoint_term = try first_host.replica.wal.store.storage().term(checkpoint_index);
+    const rotation_hard_state = first_host.replica.wal.durable_hard_state;
     var rotation_manifest: []const u8 = undefined;
     var rotation_checkpoint_digest: [32]u8 = undefined;
     try std.testing.expectError(error.AppliedSnapshotIndexMismatch, first_host.replica.pinCohortCheckpoint(.{ .term = checkpoint_term + 1, .index = checkpoint_index }));
@@ -97973,6 +97974,55 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings(stage_input.file_key_id, dependencies.file_wrapping_key_id);
         try std.testing.expectEqualStrings(stage_input.field_key_id, dependencies.field_wrapping_key_id);
         try std.testing.expectEqual(receipt, (try candidate_owner.appliedReceipt()).?);
+    }
+
+    const rotation_projection = try std.fs.path.join(scratch, &.{ root_parent, "wire-recipient-projection" });
+    const candidate_input: provisioner.Replica.CohortGenerationInput = .{
+        .projection_path = rotation_projection,
+        .primary_path = archive_path,
+        .cut = stage_input.cut,
+        .hard_state = rotation_hard_state,
+        .sealed_manifest = rotation_manifest,
+        .transfer = stage_input.transfer_keys,
+    };
+    const rotation_publication: provisioner.Replica.CohortRotation = .{
+        .ticket = rotation_ticket.file,
+        .sequence = stage_input.sequence,
+        .file_key_id = stage_input.file_key_id,
+        .field_key_id = stage_input.field_key_id,
+        .catalog = rotation_catalog,
+        .context = .{},
+    };
+    const rotation_selection: provisioner.CohortSelection = .{ .cut = stage_input.cut, .manifest_sha256 = rotation_checkpoint_digest };
+    const rotation_path = try rotation_reader.cohortRotationPath(scratch, rotation_selection, stage_input.sequence);
+    const ordinary_path = try rotation_reader.cohortGenerationPath(scratch, rotation_selection);
+    const selected_before_rotation = try rotation_reader.readCohortSelection(a, io, rotation.plan);
+    var stale_input = candidate_input;
+    stale_input.hard_state.commit_index = checkpoint_index + 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, stale_input, rotation_publication));
+    var wrong_publication = rotation_publication;
+    wrong_publication.field_key_id = "field";
+    try std.testing.expectError(error.Forbidden, first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, wrong_publication));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, rotation_path, .{}));
+    const rotation_root = try first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication);
+    defer a.free(rotation_root);
+    try std.testing.expectEqualStrings(rotation_path, rotation_root);
+    try first_host.replica.verifyCohortGeneration(a, io, rotation_reader, secret, rotation_root, rotation_selection, rotation_hard_state, stage_input.transfer_keys);
+    try std.testing.expectError(error.PathAlreadyExists, first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ordinary_path, .{}));
+    try std.testing.expectEqualDeep(selected_before_rotation, try rotation_reader.readCohortSelection(a, io, rotation.plan));
+    {
+        const rotated_primary = try std.fs.path.join(scratch, &.{ rotation_root, "primary.aflite" });
+        const candidate = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
+            .checkpoint_path = rotated_primary,
+            .create_if_missing = false,
+            .read_only_existing = true,
+        });
+        defer candidate.deinit();
+        const dependencies = try candidate.selected.owner.relational.generationKeyDependencies(scratch, secret);
+        try std.testing.expectEqualStrings(rotation_publication.file_key_id, dependencies.file_wrapping_key_id);
+        try std.testing.expectEqualStrings(rotation_publication.field_key_id, dependencies.field_wrapping_key_id);
+        try std.testing.expectEqual(receipt, (try candidate.appliedReceipt()).?);
     }
 
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
