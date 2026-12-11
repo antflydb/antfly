@@ -4,6 +4,7 @@ import {
   LinkTable,
   ListFilter,
   ListPage,
+  type MenuAction,
   PageInRange,
   readTextFilter,
   type Sorters,
@@ -15,7 +16,9 @@ import { useSearchParams } from "react-router-dom";
 import { useSecrets } from "@/hooks/use-secrets";
 import {
   ADD_SECRET_PATH,
+  addSecretPath,
   NO_SECRET_STORE,
+  SECRET_PROVIDERS,
   SECRETS_PATH,
   SECRETS_READ_NOTICE,
   type Secret,
@@ -60,6 +63,19 @@ export function SecretsPage() {
   const { page, pageCount, outOfRange } = wholeListPage(searchParams, matching.length, PAGE_SIZE);
   const rows = sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
+  const unavailableReason =
+    secrets.isLoading || secrets.isError || secrets.writable ? undefined : NO_SECRET_STORE;
+  // The known providers whose key is not set yet, each a link to Add secret with it chosen.
+  const quickAdd: MenuAction[] = secrets.isLoading
+    ? []
+    : SECRET_PROVIDERS.filter(
+        (entry) => !secrets.secrets.some((secret) => secret.key === entry.key)
+      ).map((entry) => ({
+        label: `Add ${entry.label} key`,
+        href: addSecretPath(entry.key),
+        unavailableReason,
+      }));
+
   return (
     <>
       <PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />
@@ -69,9 +85,9 @@ export function SecretsPage() {
         create={{
           label: "Add secret",
           href: ADD_SECRET_PATH,
-          unavailableReason:
-            secrets.isLoading || secrets.isError || secrets.writable ? undefined : NO_SECRET_STORE,
+          unavailableReason,
         }}
+        more={quickAdd}
         notice={!admin || secrets.denied ? SECRETS_READ_NOTICE : undefined}
         empty="No secrets yet. A secret holds an API key or credential that models and connections use."
         loading={secrets.isLoading}

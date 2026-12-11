@@ -9,9 +9,10 @@ import {
 } from "@antfly/design-system";
 import { CreatePage, CreatePageSkeleton, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { usePutSecret, useSecrets } from "@/hooks/use-secrets";
 import {
+  chosenSecretProvider,
   NO_SECRET_STORE,
   SECRET_KEY_RULE,
   SECRET_PROVIDERS,
@@ -41,7 +42,9 @@ export function AddSecretPage() {
   const keyId = useId();
   const keyHelpId = useId();
 
-  const [provider, setProvider] = useState("");
+  const [searchParams] = useSearchParams();
+  // Secrets offers each known provider's key, and opens this page with it chosen.
+  const [provider, setProvider] = useState(() => chosenSecretProvider(searchParams));
   const [customKey, setCustomKey] = useState("");
   const [value, setValue] = useState("");
   const [showErrors, setShowErrors] = useState(false);

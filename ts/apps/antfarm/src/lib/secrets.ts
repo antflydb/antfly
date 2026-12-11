@@ -92,6 +92,17 @@ export const SECRET_PROVIDERS = [
   { key: "openrouter.api_key", label: "OpenRouter" },
 ] as const;
 
+/** Add secret with a provider's key chosen, or with nothing chosen. */
+export function addSecretPath(provider?: string): string {
+  return provider ? `${ADD_SECRET_PATH}?provider=${encodeURIComponent(provider)}` : ADD_SECRET_PATH;
+}
+
+/** The provider key an address of Add secret chose, when it is one Antfly knows. */
+export function chosenSecretProvider(params: URLSearchParams): string {
+  const key = params.get("provider") ?? "";
+  return SECRET_PROVIDERS.some((entry) => entry.key === key) ? key : "";
+}
+
 /** The rule a key follows, stated under the field. */
 export const SECRET_KEY_RULE = "Use letters, numbers, dots, dashes or underscores.";
 

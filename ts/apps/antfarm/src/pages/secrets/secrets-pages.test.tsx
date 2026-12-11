@@ -139,6 +139,24 @@ describe("Secrets", () => {
     );
   });
 
+  it("offers a link to add each known provider's key that is not set", async () => {
+    fakeServer([stored, fromEnvironment, fromOutside]);
+    renderConsole(routes, "/secrets");
+    await screen.findByRole("table", { name: "Secrets" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "Add Anthropic key",
+      "Add Gemini key",
+      "Add OpenRouter key",
+    ]);
+    const anthropic = items[0]?.closest("a") ?? items[0]?.querySelector("a");
+    expect(anthropic?.getAttribute("href")).toBe("/secrets/new?provider=anthropic.api_key");
+  });
+
   it("sorts by a column and keeps the order in the address", async () => {
     fakeServer([stored, fromEnvironment, fromOutside]);
     renderConsole(routes, "/secrets");
@@ -248,6 +266,17 @@ describe("Add secret", () => {
     expect(screen.getByText("Enter the value.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Value"), { target: { value: "sk-test" } });
     expect(screen.getByRole("button", { name: "Add secret" })).toHaveProperty("disabled", false);
+  });
+
+  it("opens with the provider an address chose, and ignores one it does not know", async () => {
+    fakeServer([]);
+    renderConsole(routes, "/secrets/new?provider=gemini.api_key");
+    expect(await screen.findByText("gemini.api_key")).toBeTruthy();
+    expect(screen.getByLabelText("Value").matches(":disabled")).toBe(false);
+    cleanup();
+    fakeServer([]);
+    renderConsole(routes, "/secrets/new?provider=evil");
+    expect(await screen.findByText("Choose a provider, or a custom key.")).toBeTruthy();
   });
 
   it("stores the value and lands on the new secret's page", async () => {

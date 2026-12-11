@@ -1174,12 +1174,13 @@ The API never returns a value, so no page shows one.
   value is in use: This server, Environment, or the name of an outside source),
   Environment variable, Updated. Key, Configured in, Source and Updated sort. Create: "Add
   secret". When the server has no writable secret store the button is disabled with that
-  reason.
+  reason. Menu: "Add {provider} key" for each known provider whose key is not listed,
+  opening Add secret with that provider chosen (`?provider={key}`).
 - **Filter:** by key, shown when the list is long enough to need it.
 - **Empty:** "No secrets yet. A secret holds an API key or credential that models and
   connections use."
 - **Add secret:** 1. Provider: OpenAI, Anthropic, Gemini, Cohere, OpenRouter, or a custom
-  key, which adds a Key field. 2. Value, hidden until "Show value" is checked. A warning
+  key, which adds a Key field. A known key in `?provider=` is chosen when the page opens. 2. Value, hidden until "Show value" is checked. A warning
   when the page is served over HTTP from another machine. A key this server already
   stores is not replaced here: the page says to use the secret's settings. Cancel returns
   to Secrets. Success lands on the secret's page.
