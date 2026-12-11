@@ -1347,6 +1347,8 @@ pub const Detail = enum(c_int) {
     native_restore_manifest_required = 1255,
     invalid_lite_write_cipher_policy = 1256,
     lite_write_cipher_policy_mismatch = 1257,
+    backup_write_cipher_policy_mismatch = 1258,
+    remote_unavailable = 1259,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2406,6 +2408,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.NativeRestoreManifestRequired => status(.unavailable, .native_restore_manifest_required),
         error.InvalidLiteWriteCipherPolicy => status(.invalid_argument, .invalid_lite_write_cipher_policy),
         error.LiteWriteCipherPolicyMismatch => status(.invalid_argument, .lite_write_cipher_policy_mismatch),
+        error.BackupWriteCipherPolicyMismatch => status(.unavailable, .backup_write_cipher_policy_mismatch),
+        error.RemoteUnavailable => status(.unavailable, .remote_unavailable),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -3695,6 +3699,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .native_restore_manifest_required => "NativeRestoreManifestRequired",
         .invalid_lite_write_cipher_policy => "InvalidLiteWriteCipherPolicy",
         .lite_write_cipher_policy_mismatch => "LiteWriteCipherPolicyMismatch",
+        .backup_write_cipher_policy_mismatch => "BackupWriteCipherPolicyMismatch",
+        .remote_unavailable => "RemoteUnavailable",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",
@@ -4139,6 +4145,15 @@ test "signed native restore admission refusal retains its exact callback identit
     try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
     try std.testing.expectEqual(@as(c_int, 1255), wire.detail);
     try std.testing.expectEqual(rejected, errorFromStatus(wire));
+}
+
+test "native archive streaming preserves retryable callback identities" {
+    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1258..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
+    }
 }
 
 test "stable status has a C layout" {

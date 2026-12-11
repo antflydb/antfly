@@ -292,7 +292,7 @@ pub const Coordinator = struct {
                     .minimum_index = route.mounted.index,
                     .timeout_ms = (try context.remainingTimeoutMs()).?,
                 }, destination, required_cipher, context) catch |err| switch (err) {
-                    error.ReadUnavailable, error.UnsupportedOperation => continue,
+                    error.ReadUnavailable, error.RemoteUnavailable, error.UnsupportedOperation => continue,
                     error.BackupWriteCipherPolicyMismatch => {
                         mismatched_cipher = true;
                         continue;

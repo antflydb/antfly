@@ -166,8 +166,9 @@ test "native backup transfer checks a split cipher prefix before accepting the b
     var archive: [codec.cipher_prefix_bytes + 4]u8 = undefined;
     @memcpy(archive[0..codec.magic.len], codec.magic);
     @memcpy(archive[codec.cipher_prefix_bytes..], "body");
-    for (std.enums.values(codec.Cipher)) |cipher| {
-        std.mem.writeInt(u16, archive[codec.magic.len..][0..2], @backingInt(cipher), .little);
+    for ([_]?codec.Cipher{ .xchacha20_poly1305, .aes256_gcm, null }) |cipher| {
+        const version = if (cipher) |suite| @backingInt(suite) else std.math.maxInt(u16);
+        std.mem.writeInt(u16, archive[codec.magic.len..][0..2], version, .little);
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
         var receipt: birth.BackupReceipt = undefined;
@@ -189,8 +190,9 @@ test "native backup transfer checks a split cipher prefix before accepting the b
             Sha256.hash(&archive, &expected, .{});
             try std.testing.expectEqual(expected, receiver.hasher.finalResult());
         } else {
-            try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, Receiver.write(&receiver, archive[split..]));
-            try std.testing.expect(receiver.mismatched_cipher);
+            const expected = if (cipher == null) error.BackupIntegrityFailure else error.BackupWriteCipherPolicyMismatch;
+            try std.testing.expectError(expected, Receiver.write(&receiver, archive[split..]));
+            try std.testing.expectEqual(cipher != null, receiver.mismatched_cipher);
             try std.testing.expectEqualSlices(u8, archive[0..split], output.written());
         }
     }
@@ -244,9 +246,12 @@ const Receiver = struct {
             const offset: usize = @intCast(self.bytes);
             const len = @min(bytes.len, self.cipher_prefix.len - offset);
             @memcpy(self.cipher_prefix[offset..][0..len], bytes[0..len]);
-            if (offset + len == self.cipher_prefix.len and try codec.declaredCipher(&self.cipher_prefix) != required) {
-                self.mismatched_cipher = true;
-                return error.BackupWriteCipherPolicyMismatch;
+            if (offset + len == self.cipher_prefix.len) {
+                const suite = codec.declaredCipher(&self.cipher_prefix) catch return error.BackupIntegrityFailure;
+                if (suite != required) {
+                    self.mismatched_cipher = true;
+                    return error.BackupWriteCipherPolicyMismatch;
+                }
             }
         };
         try self.sink.writeAll(bytes);
