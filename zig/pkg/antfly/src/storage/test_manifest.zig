@@ -93,9 +93,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_native_projection_owner;
     _ = @import("antfly_local_sources").storage_db_runtime_restart_owner;
     _ = @import("antfly_local_sources").storage_db_cleanup_job_owner;
-    _ = @import("antfly_local_sources").storage_backend_scan;
-    _ = @import("antfly_local_sources").storage_db_core;
-    _ = @import("antfly_local_sources").storage_sim_fixture;
     _ = @import("antfly_local_sources").storage_db_query_predicate;
     _ = @import("antfly_local_sources").storage_db_query_visibility;
 
@@ -226,6 +223,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_backup_bundle;
     _ = @import("antfly_local_sources").storage_backup_bundle_io;
     _ = @import("backup_repository.zig");
+    _ = @import("backup_manifest_attestation.zig");
+    _ = @import("native_backup_signers.zig");
     _ = @import("antfly_local_sources").storage_coverage_identity;
     _ = @import("data_raft_projection_wire.zig");
     _ = @import("db_split_vopr.zig");
