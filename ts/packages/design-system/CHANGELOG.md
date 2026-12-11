@@ -62,6 +62,12 @@
 - `Alert` has `role="alert"` only for the destructive variant. Every other variant has
   `role="status"`. A caller's own `role` still wins.
 
+### Command
+
+- `CommandDialog` takes an optional `filter` that scores each item for the typed text.
+  Without one, matching is unchanged. `commandScore` is the default scorer and
+  `CommandFilter` is the type of a `filter`.
+
 ### DataTable
 
 - The pager is shown only when there is more than one page. Its buttons are named
