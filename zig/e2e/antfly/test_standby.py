@@ -1589,6 +1589,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
         )
 
     written = {}
+    promoted = None
     for case, proxy_group, control_ca, proxy_pem, standby_ca, expected_failure in cases:
         if standby_ca is None:
             monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
@@ -1667,6 +1668,25 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             ]
                             == title
                         )
+                    if case == "replacement":
+                        # Keep the verified upstream available until the
+                        # promotion decision is backed by the durable cut.
+                        required_lsn = _primary_lsn(ha_cluster)
+                        fence = _promotion_fence_request(ha_cluster, required_lsn)
+                        ha_cluster.primary.admin_post("/fence", fence)
+                        ha_cluster.standby.admin_post("/fence", fence)
+                        promoted = ha_cluster.standby.admin_post(
+                            "/promotion/current-fence", {}
+                        )["promotion"]
+                        assert promoted["data_loss_possible"] is False
+                        assert promoted["switch_lsn"] == required_lsn + 1
+                        old_primary_write = ha_cluster.primary.batch_write_response(
+                            table_name, {"doc:fenced": {"title": "must not commit"}}
+                        )
+                        assert old_primary_write.status_code >= 400, (
+                            old_primary_write.text
+                        )
+                        ha_cluster.standby.stop()
                 finally:
                     proxy.terminate()
                     try:
@@ -1674,6 +1694,28 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                     except subprocess.TimeoutExpired:
                         proxy.kill()
                         proxy.wait()
+
+    if not pq_authentication:
+        return
+
+    assert promoted is not None
+    ha_cluster.primary.stop()
+    # Use the normal standby startup configuration. The persisted promotion
+    # must take effect before the first fetch to the now-offline upstream.
+    ha_cluster.standby.start()
+
+    write_check = _wait_for_promoted_write_check(
+        ha_cluster,
+        {
+            "role": "standby",
+            "expected_identity": promoted["new_identity"],
+        },
+    )
+    assert write_check["decision"]["action"] == "open_promoted_primary"
+    assert write_check["decision"]["durable_lsn"] == promoted["switch_lsn"]
+    _wait_for_promoted_primary_missing_lookup(ha_cluster, table_name, "doc:fenced")
+    for key, title in written.items():
+        assert ha_cluster.standby.lookup_key(table_name, key)["title"] == title
 
 
 def test_standby_streams_public_writes_restarts_and_rejects_writes(

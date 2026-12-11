@@ -1172,6 +1172,15 @@ The integrated arm64 package with SHA-256 prefix `7abef20537fa` passed
 the strict standby test, including CA rollover and rejection of the retired
 issuer.
 
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+also fenced the original primary after the strict issuer rollover and
+promoted at the last acknowledged WAL cut. After the original primary
+and the replacement proxy stopped, normal standby startup reopened the
+same promotion and served every row from before and after the rollover.
+A write rejected by the fenced primary was absent after recovery. The
+two TLS profiles and the empty-seed promotion regression passed in
+16.06 seconds.
+
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
   zig/e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca
