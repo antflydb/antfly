@@ -3559,6 +3559,15 @@ from before and after compaction. Snapshots retained outside the
 supported layout, larger fleets and rolling versions remain to be
 qualified. [Packaged compaction drill](e2e/antfly/test_managed_enrollment.py)
 
+The relational variant passed in 603.37 seconds on the same stripped
+package with AES-256-GCM and strict post-quantum TLS. A restarted
+recipient fetched the compacted checkpoint from its donor and served
+rows written before and after compaction. The detached audit included an
+additional donor checkpoint copy in `snapshots/retained/` to exercise
+that layout after transport could release its pins. It matched an
+independent digest, authenticated all four wrapping-key roles for each
+checkpoint, and rejected an omitted or damaged retained copy.
+
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation
