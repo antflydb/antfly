@@ -263,6 +263,7 @@ pub fn layerSpec(
         .intermediate_size = @intCast(shared_intermediate_size),
         .kv_layer_index = if (shares_kv) config.kvDonorLayerIndex(layer).? else layer,
         .shares_kv = shares_kv,
+        .tied_kv_projection = config.layerOmitsVProj(layer),
         .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0,
         .rope_dim = @intCast(config.layerRopeFrequencyDim(layer)),
         .rope_active_dim = @intCast(config.layerRopeActiveDim(layer)),
@@ -333,6 +334,7 @@ pub fn layerSpecConfigFingerprint(config: gpt_mod.Config, configured_layer_count
     std.hash.autoHash(&hasher, config.sliding_window);
     std.hash.autoHash(&hasher, config.num_kv_shared_layers);
     std.hash.autoHash(&hasher, config.global_head_dim);
+    std.hash.autoHash(&hasher, config.attention_k_eq_v);
     std.hash.autoHash(&hasher, config.num_global_key_value_heads);
     std.hash.autoHash(&hasher, config.shared_layer_intermediate_size);
     std.hash.autoHash(&hasher, config.ple_hidden_size);
@@ -402,6 +404,9 @@ test "gemma4 layer spec fingerprint changes with spec shaping fields" {
         .ple_hidden_size = 256,
     };
     const base = layerSpecConfigFingerprint(config, 35, true);
+    config.attention_k_eq_v = true;
+    try std.testing.expect(base != layerSpecConfigFingerprint(config, 35, true));
+    config.attention_k_eq_v = false;
     config.rope_partial_factor = 0.5;
     try std.testing.expect(base != layerSpecConfigFingerprint(config, 35, true));
     config.rope_partial_factor = 1.0;

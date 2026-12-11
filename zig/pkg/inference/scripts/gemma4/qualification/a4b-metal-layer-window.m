@@ -25,7 +25,7 @@
 static atomic_uint commits;
 static char function_key;
 static id<MTLCounterSet> timestamps;
-static bool sublayers, pinned;
+static bool sublayers, pinned, globalWindows;
 typedef void (^Binding)(id<MTLComputeCommandEncoder>);
 @interface LayerWindow : NSProxy {
 @public
@@ -123,6 +123,40 @@ typedef void (^Binding)(id<MTLComputeCommandEncoder>);
   start = count;
 }
 - (void)boundary {
+  if (globalWindows) {
+    // Command ordinals come from the frozen native and pinned 870-token traces.
+    // Pinned gathers a single row before and after its final global attention.
+    for (unsigned i = 0; i < 5; i++) {
+      unsigned base = pinned ? 75 + 221 * i : 107 + 128 * i;
+      unsigned attention = base + (pinned ? 10 + (i == 4) : 8);
+      NSString *expected = nil;
+      if (count == base)
+        expected = pinned ? @"kernel_rms_norm_mul_f32_4"
+                          : @"antfly_apply_rms_norm_1x_reduce";
+      else if (count == base + (pinned ? 3 : 4))
+        expected = pinned ? @"kernel_rms_norm_mul_f32_4"
+                          : @"antfly_apply_head_rms_rope";
+      else if (count == attention)
+        expected = pinned ? @"kernel_flash_attn_ext_vec_f16_dk512_dv512"
+                          : @"antfly_paged_attention_kv_decode_gqa_split_stage";
+      else if (count == attention + 2)
+        expected = pinned ? @"kernel_mul_mv_q4_0_f32"
+                          : @"antfly_q4_0_linear_1x_reduce";
+      else if (count == attention + 3)
+        expected = pinned ? (i == 4 ? @"kernel_get_rows_f32"
+                                    : @"kernel_rms_norm_mul_add_f32_4")
+                          : @"antfly_apply_rms_norm_add_scale_simd4";
+      if (expected) {
+        if (![pipeline isEqualToString:expected])
+          abort();
+        [self finishRange];
+        [self open];
+        break;
+      }
+    }
+    count++;
+    return;
+  }
   const unsigned begin = pinned ? 38 : 86, middle = pinned ? 75 : 107,
                  end = pinned ? 111 : 130;
   const bool phase =
@@ -184,7 +218,8 @@ typedef void (^Binding)(id<MTLComputeCommandEncoder>);
 }
 - (void)endEncoding {
   [self finishRange];
-  if (count != (pinned ? 1002 : 646) || copies.count != (pinned ? 0 : 2))
+  if (count != (pinned ? 1002 : 646) ||
+      copies.count != (pinned || globalWindows ? 0 : 2))
     abort();
   // Hold only the sample data across completion.
   NSArray *spans = [ranges copy], *outputs = [copies copy];
@@ -245,7 +280,7 @@ static id wrap(id<MTLCommandBuffer> cb, MTLDispatchType type) {
   w->ranges = [NSMutableArray new];
   MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
   d.counterSet = timestamps;
-  d.sampleCount = 16;
+  d.sampleCount = globalWindows ? 52 : 16;
   d.storageMode = MTLStorageModeShared;
   w->counters = [cb.device newCounterSampleBufferWithDescriptor:d error:nil];
   if (!w->counters)
@@ -255,6 +290,7 @@ static id wrap(id<MTLCommandBuffer> cb, MTLDispatchType type) {
 }
 __attribute__((constructor)) static void install(void) {
   @autoreleasepool {
+    globalWindows = getenv("A4B_GLOBAL_WINDOWS") != NULL;
     pinned = getenv("A4B_LAYER_PINNED") != NULL;
     sublayers = getenv("A4B_LAYER_SUBLAYERS") != NULL;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice();

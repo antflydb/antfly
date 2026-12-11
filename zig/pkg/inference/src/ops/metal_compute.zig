@@ -35405,29 +35405,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     request.hidden_size,
                     kv_dim,
                 )) orelse return null;
-                self.beginA4bRooflineOp(
-                    request,
-                    .attention_v_linear,
-                    layer_index,
-                    kv_position,
-                    &.{ 1, @intCast(request.hidden_size), @intCast(kv_dim) },
-                    rooflineQ4LinearBytes(1, request.hidden_size, kv_dim),
-                );
-                v_projected = (try metal_runtime.tryApplyQuantizedRuntimeLinear(
-                    self.provider_impl,
-                    layer.v_linear_slot,
-                    projection_input_mt,
-                    1,
-                    request.hidden_size,
-                    kv_dim,
-                )) orelse (try metal_runtime.tryApplyDenseRuntimeLinear(
-                    self.provider_impl,
-                    layer.v_linear_slot,
-                    projection_input_mt,
-                    1,
-                    request.hidden_size,
-                    kv_dim,
-                )) orelse return null;
+                if (layer.tied_kv_projection and getenvBool("ANTFLY_INFERENCE_METAL_REUSE_TIED_KV")) {
+                    v_projected = try k_projected.?.retainedCopy();
+                } else {
+                    self.beginA4bRooflineOp(
+                        request,
+                        .attention_v_linear,
+                        layer_index,
+                        kv_position,
+                        &.{ 1, @intCast(request.hidden_size), @intCast(kv_dim) },
+                        rooflineQ4LinearBytes(1, request.hidden_size, kv_dim),
+                    );
+                    v_projected = (try metal_runtime.tryApplyQuantizedRuntimeLinear(
+                        self.provider_impl,
+                        layer.v_linear_slot,
+                        projection_input_mt,
+                        1,
+                        request.hidden_size,
+                        kv_dim,
+                    )) orelse (try metal_runtime.tryApplyDenseRuntimeLinear(
+                        self.provider_impl,
+                        layer.v_linear_slot,
+                        projection_input_mt,
+                        1,
+                        request.hidden_size,
+                        kv_dim,
+                    )) orelse return null;
+                }
             } else {
                 var qkv = if (qkv_planned)
                     try metal_runtime.tryApplyGroupedQuantizedLinearQkv(
@@ -37259,6 +37263,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             std.hash.autoHash(&hasher, layer.q_linear_slot);
             std.hash.autoHash(&hasher, layer.k_linear_slot);
             std.hash.autoHash(&hasher, layer.v_linear_slot);
+            std.hash.autoHash(&hasher, layer.tied_kv_projection);
             std.hash.autoHash(&hasher, layer.attention_linear_slot);
             std.hash.autoHash(&hasher, layer.gate_ffn_linear_slot);
             std.hash.autoHash(&hasher, layer.up_ffn_linear_slot);
