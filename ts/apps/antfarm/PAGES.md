@@ -359,6 +359,8 @@ default names its type in `_type`.
   document."
 - **Nothing returned:** the API answers a key it does not hold and a document with no
   artifacts alike, so the sentence names both.
+- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Table /
+  views: Table, Raw / comparing: none / samples: none.
 
 ### Artifact (`T/documents/{key}/artifacts/{artifact}`, Detail)
 
@@ -499,6 +501,9 @@ them.
   the form says which, and a request written as JSON must name its fields.
 - A refused search shows one sentence chosen by its status. When the request was written
   as JSON, the server's own message is shown as data under the alert.
+- **Choices:** runs: on the button / steps: one run, and "Use filters and run" accepts the
+  model's filters and runs / layout: beside / first view: List (text) / views: List,
+  Table, JSON, Trace, Raw / comparing: none / samples: none.
 
 ### Search component (`T/search/component`, Workbench)
 
@@ -511,6 +516,9 @@ them.
 - **Address:** the component that was built (`component`) and the view (`view`).
 - **Result:** Views: Preview (the working component, which searches the table as a
   person types), Code (the React code, with copy).
+- **Choices:** runs: when a field changes / steps: one run / layout: beside / first view:
+  Preview (the working component) / views: Preview, Code, Raw / comparing: none / samples:
+  none.
 
 ### Ask (`T/ask`, Workbench, conversation)
 
@@ -534,6 +542,9 @@ them.
 - **Header:** "Reset request" empties the question and puts the options back.
 - A refused question shows one sentence chosen by its status, and the question stays in
   the form.
+- **Choices:** runs: on the button, and Enter / steps: one run, and a follow-up question
+  or an answer to the model's question is asked when it is chosen / layout: conversation /
+  first view: text / views: none but Raw / comparing: none / samples: none.
 
 ### Answer pipeline (`T/ask/pipeline`, Workbench)
 
@@ -546,6 +557,8 @@ them.
   it produced). A follow-up question is put in the request when it is chosen.
 - Changing an option stops a running request and takes the trace away, so a trace is
   always of the options on the page. "Reset request" does the same and empties the form.
+- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Steps
+  (table) / views: Steps, Diagram, Raw / comparing: none / samples: none.
 
 ### Time series (`T/time-series`, Workbench)
 
@@ -565,6 +578,9 @@ them.
   hundred buckets at a time; then the JSON and SQL requests and the query profile as code
   blocks. A series with a missing measurement breaks its line there.
 - A refresh runs the request of the address again and keeps the result in place.
+- **Choices:** runs: on the button, and again every 10 seconds when the option is on /
+  steps: one run / layout: beside / first view: Charts (one drawn chart for each series,
+  with its values as a table) / views: Charts, Raw / comparing: none / samples: none.
 
 ### Graph index (`T/graph-index`, Workbench)
 
@@ -586,6 +602,9 @@ them.
 - **Header:** "View index" opens the chosen index, which shows its configuration.
 - A table with no graph index shows one sentence and "Create index" in place of the
   request.
+- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Graph
+  (the drawn graph with its inspector) / views: Graph, Table, Raw / comparing: none /
+  samples: the first five document keys of the table.
 
 ### Eval sets (`T/evals`, List)
 
@@ -648,6 +667,9 @@ found", with the way back to Eval sets.
   stops the evaluation and is shown in place of the result.
 - Changing the index or a model takes the result away, so a result is always of the
   options on the page. A result is kept only while the page is open.
+- **Choices:** runs: on the button / steps: one run / layout: beside, with the set's items
+  after the request and "Edit items" / first view: Table / views: Table, Answers, JSON,
+  Raw / comparing: none / samples: none.
 
 ### Embedding explorer (`T/explore/embeddings`, Workbench)
 
@@ -661,6 +683,8 @@ found", with the way back to Eval sets.
 - **Header:** "Reset request" empties the form and the address.
 - A table with no vector index shows one sentence and "Create index" in place of the
   request.
+- **Choices:** runs: on the button / steps: one run / layout: beside / first view: Table
+  (with score bars) / views: Table, JSON, Raw / comparing: none / samples: none.
 
 ### Reranking explorer (`T/explore/reranking`, Workbench)
 
@@ -678,6 +702,10 @@ found", with the way back to Eval sets.
   places"), Rerank score, Search score, Document. The summary says how long the search
   and the model took.
 - **Header:** "Reset request".
+- **Choices:** runs: on the button / steps: two steps, "Search documents", then "Rerank
+  results" / layout: beside / first view: Table (with score bars) / views: Table, Raw /
+  comparing: before and after inside one result: the search order beside the reranked
+  order, with how far each document moved / samples: none.
 
 ### Chunking explorer (`T/explore/chunking`, Workbench)
 
@@ -696,6 +724,10 @@ found", with the way back to Eval sets.
   Text), Text (the document's text with each chunk marked and numbered), Configuration
   (the chunker configuration as a code block, with copy).
 - **Header:** "Reset request". Text that is not in a table is chunked on Chunk text.
+- **Choices:** runs: on the button / steps: two steps, "Find documents", then "Chunk
+  documents", which chunks the documents chosen from the ones found / layout: beside /
+  first view: Text (the document's text with each chunk marked) / views: Text, Table,
+  Configuration, Raw / comparing: none / samples: none.
 
 The explorers run models at the inference address in use, which Preferences sets. When
 the server does not run models for the console, a run says so in its error.
@@ -730,6 +762,8 @@ the server does not run models for the console, a run says so in its error.
   with the reason at the run button and an alert above the request. "Allow new
   statements" in the header lets them run again, once the person has checked.
 - Another connection, or another signed-in person, starts with no session and no result.
+- **Choices:** runs: on the button / steps: one run / layout: stacked / first view: Table
+  / views: Table, Graph, JSON, Raw / comparing: none / samples: none.
 
 ### Graphs (`/graphs`, List; Create, Detail, Settings)
 
@@ -776,6 +810,9 @@ the server does not run models for the console, a run says so in its error.
   has no retry, and other statements are held with the reason at the run button until
   "Inspect transaction" has read what became of it.
 - With no graphs, the page shows one sentence and "Create graph" in place of the request.
+- **Choices:** runs: on the button / steps: one run, with "Explain statement" and "Profile
+  statement" beside the run button / layout: stacked / first view: Table / views: Table,
+  Graph, JSON, Plan, Raw / comparing: none / samples: none.
 
 ### Models (`/models`, List)
 
@@ -839,6 +876,10 @@ address (`connection`), and the first connection that lists models is shown with
 - **Run:** "Run request".
 - **Result:** request ID, then the response as a code block, or audio.
 - When public inference is off, the page shows one sentence in place of the request.
+- **Choices:** runs: on the button / steps: one run / layout: stacked / first view:
+  Response (text, or an audio player) / views: Response, Raw / comparing: none / samples:
+  one request for each operation, and for the decisions operation an image request and a
+  batch request.
 
 ### Model tools (`/tools/{tool}`, Workbench)
 
@@ -853,6 +894,34 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 | Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
 | Read image | Reader, prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions, JSON |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |
+
+The choices each tool declares. A tool keeps what was typed and not sent in the browser,
+as a draft.
+
+- **Chunk text.** runs: on the button / steps: one run / layout: beside / first view: Text
+  (the text with each chunk marked, and the chunks listed) / views: Text, Table, Raw /
+  comparing: none / samples: Technical documentation, Wikipedia excerpt, Legal contract.
+- **Extract.** runs: on the button, and the confidence threshold filters the entities
+  shown without a run / steps: one run / layout: beside / first view: Text (the text with
+  each entity marked, or the extracted data) / views: Text, Table, JSON, Raw / comparing:
+  none / samples: Tech news, Scientific text, Product review for entities, and People and
+  companies for structured data.
+- **Rerank.** runs: on the button / steps: one run / layout: beside / first view: Table
+  (with score bars) / views: Table, Raw / comparing: before and after inside one result:
+  each document's original position beside its rank / samples: Photosynthesis.
+- **Knowledge graph.** runs: on the button / steps: one run / layout: beside / first view:
+  Graph (the drawn graph, with what a chosen node or edge holds) / views: Graph, Table,
+  Raw / comparing: none / samples: Tech companies.
+- **Embed.** runs: on the button / steps: one run / layout: beside / first view: Table
+  (with score bars, and each vector as a sparkline that "Show vectors" shows and hides) /
+  views: Table, Raw / comparing: none / samples: Photosynthesis.
+- **Read image.** runs: on the button / steps: one run / layout: beside / first view: Text
+  / views: Text, Fields, Regions (boxes over the image, with their table), JSON, Raw, and
+  "Image 1", "Image 2" select the image shown / comparing: none / samples: Sample invoice.
+- **Transcribe.** runs: on the button / steps: one run / layout: beside / first view: Text
+  (the segments, shown as each arrives) / views: Text, Raw / comparing: before and after
+  inside one result: the transcript as heard beside the transcript after cleanup /
+  samples: none.
 
 ### Connections (`/connections`, List; `/connections/{connection}`, Detail)
 
@@ -1011,6 +1080,11 @@ All of it is kept in this browser. It is reached from the account menu.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   every page names the table and itself, and the navigation names "Tables" before them.
   For an instance screen that is not rebuilt yet, the navigation names the sidebar item.
+- **Workbench choices.** Every Workbench entry ends with the choices it declares, in the
+  order of the grammar: how it runs, its steps, its layout, its first view, its views, what
+  it compares and its samples. "Raw" is the view the template adds. A built page that
+  differs from its line is brought to it when the workbench pages are rebuilt on the
+  frame.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
