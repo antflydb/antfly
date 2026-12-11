@@ -19489,6 +19489,7 @@ pub const DataServer = struct {
         if (leader_term != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
         } else {
+            if (request.request_mldsa87) return error.GroupLeaderUnavailable;
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
             if (self.api_server_cfg.deployment_mode != .standalone or
                 self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
@@ -19677,7 +19678,9 @@ pub const DataServer = struct {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(scratch, io, self.write_source.replica_root_dir);
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
             var point = blk: {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
@@ -19691,13 +19694,21 @@ pub const DataServer = struct {
             const record = point.record orelse return error.ReplicaCatalogUnavailable;
             if (record.local_node_id != registration.node_id or record.group_id != group_id or record.initial_fk_root_generation == 0)
                 return error.InitialChildPublicationChanged;
-            receipt.root_attestation = try (@import("../metadata/initial_child_root_attestation.zig").Attestation{
+            const logical_digest = receipt.digest();
+            var proof = try (@import("../metadata/initial_child_root_attestation.zig").Attestation{
                 .identity = .{ .metadata_incarnation = decision.metadata_incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
                 .reporter_incarnation = self.reporter_incarnation,
                 .replica_id = record.replica_id,
                 .root_generation = record.initial_fk_root_generation,
                 .signature = undefined,
-            }).sign(root, receipt.digest());
+            }).sign(root, logical_digest);
+            if (request.request_mldsa87) {
+                var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
+                    return error.StoreRootEnrollmentChanged;
+                defer std.crypto.secureZero(u8, &pq.seed);
+                try proof.countersign(&pq, logical_digest);
+            }
+            receipt.root_attestation = proof;
         }
         try receipt.validate(request);
         return receipt;

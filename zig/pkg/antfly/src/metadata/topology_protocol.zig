@@ -476,7 +476,9 @@ pub const native_primary_restore_verification_version: u16 = 301;
 pub const native_primary_restore_cleanup_version: u16 = 302;
 /// Signed restore jobs persist the verifier identities alongside the archive.
 pub const signed_native_backup_restore_version: u16 = 303;
-pub const current_version: u16 = signed_native_backup_restore_version;
+/// Hosted initial FK child receipts can require an enrolled ML-DSA-87 verifier.
+pub const initial_child_mldsa87_version: u16 = 304;
+pub const current_version: u16 = initial_child_mldsa87_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

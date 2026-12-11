@@ -5904,6 +5904,41 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     }
 }
 
+test "initial child ML-DSA policy survives Raft snapshots and refuses rollback" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/initial-child-policy", .{tmp.sub_path});
+    var source = try RaftApplyStore.init(alloc, .{ .root_dir = root });
+    defer source.deinit();
+    const replica_root = try std.fmt.allocPrint(a, "{s}-replica", .{root});
+    var replica = try RaftApplyStore.init(alloc, .{ .root_dir = replica_root });
+    defer replica.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const prior = try source.snapshotBuilder().buildSnapshot(a, group);
+    const attest = @import("../initial_child_root_attestation.zig");
+    {
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        var buf: [96]u8 = undefined;
+        try txn.put(try attest.pqRequiredKey(&buf, group), attest.pq_required_marker);
+        try txn.commit();
+    }
+    const current = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, current));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, replica.snapshotBuilder().installSnapshot(a, group, 2, prior));
+    var read = try replica.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try replica.initialChildMldsa87RequiredTxn(&read, group));
+}
+
 fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encoded_len]u8 {
     var bytes: [checkpoint_encoded_len]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], value.commit_index, .little);
@@ -5984,6 +6019,36 @@ test "initial child root receipt requires enrollment current reporter and exact 
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
         try txn.delete(live_key);
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+    }
+    var pq_arena = std.heap.ArenaAllocator.init(alloc);
+    defer pq_arena.deinit();
+    const a = pq_arena.allocator();
+    var pq_pair = try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    var pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+    defer std.crypto.secureZero(u8, &pq.seed);
+    var hybrid = receipt;
+    try hybrid.root_attestation.?.countersign(&pq, hybrid.digest());
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+    }
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const http = @import("../../api/store_root_enrollment_http.zig");
+    const enrolled_pq = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+    try store.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try enrolled_pq.toDomain(), .{}) });
+    {
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid);
+        const attest = @import("../initial_child_root_attestation.zig");
+        var policy_buf: [96]u8 = undefined;
+        try txn.put(try attest.pqRequiredKey(&policy_buf, group_id), attest.pq_required_marker);
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid);
     }
     current.reporter_incarnation += 1;
     try store.applyStandaloneCommand(group_id, .{ .register_store = current });
@@ -29248,7 +29313,10 @@ pub const RaftApplyStore = struct {
             publication.value.phase == .published or publication.value.phase == .canceled)
             return error.InvalidGenerationPublication;
         try publication.value.validateState(self.alloc);
-        return std.json.Stringify.valueAlloc(alloc, (try publication.value.nextWork()) orelse return error.InvalidGenerationPublication, .{});
+        var work = (try publication.value.nextWork()) orelse return error.InvalidGenerationPublication;
+        if (publication.value.plan.retirement_scope == .hosted_store and work.target == .child and work.target.child.action != .cancel)
+            work.request_mldsa87 = try self.initialChildMldsa87RequiredTxn(&txn, group_id);
+        return std.json.Stringify.valueAlloc(alloc, work, .{});
     }
 
     pub fn fkInitialParentDecisionJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: fk_generation_publication.DecisionRequest) ![]u8 {
@@ -29296,13 +29364,33 @@ pub const RaftApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, decision, .{});
     }
 
+    fn initialChildMldsa87RequiredTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+        const attest = @import("../initial_child_root_attestation.zig");
+        var buf: [96]u8 = undefined;
+        const marker = (try stagingGet(txn, try attest.pqRequiredKey(&buf, group))) orelse return false;
+        if (!std.mem.eql(u8, marker, attest.pq_required_marker)) return error.InvalidCatalogRecord;
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.initial_child_mldsa87_version);
+        return true;
+    }
+
     fn requireInitialChildRootReceiptTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
         const proof = receipt.root_attestation orelse return error.InitialChildRootReceiptChanged;
-        proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
-        self.requireStoreRootEnrollmentTxn(txn, group_id, proof.identity) catch |err| switch (err) {
+        const enrolled = (self.storeRootEnrollmentTxn(txn, group_id, proof.identity) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
+        }) orelse return error.InitialChildRootReceiptChanged;
+        const verifier = self.storeRootPqKeyTxn(txn, group_id, enrolled) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
+            else => return err,
         };
+        if (proof.mldsa87 != null) {
+            _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.initial_child_mldsa87_version);
+            proof.verifyPq(verifier orelse return error.InitialChildRootReceiptChanged, receipt.digest()) catch
+                return error.InitialChildRootReceiptChanged;
+        } else {
+            if (try self.initialChildMldsa87RequiredTxn(txn, group_id)) return error.InitialChildRootReceiptChanged;
+            proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
+        }
         const current = (try self.loadStoreHeaderTxn(txn, group_id, proof.identity.store_id)) orelse return error.InitialChildRootReceiptChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (!current.live or current.node_id != proof.identity.node_id or current.reporter_incarnation != proof.reporter_incarnation or
@@ -29544,14 +29632,16 @@ pub const RaftApplyStore = struct {
                     try @import("antfly_local_sources").common_topology_records.RelationPersistence.requireForeignKeyClasses(sealed.child.sql_persistence, parent.table.sql_persistence);
                 }
             }
-            if (command.child_receipt) |receipt| if (previous.plan.retirement_scope == .hosted_store) {
+            const hybrid_child = command.hasHybridChildProof();
+            if (command.child_receipt) |receipt| {
                 // Logical cancellation does not retire a physical replica:
                 // every historical placement still needs its unlink ACK.
                 // Public visibility, in contrast, requires an enrolled live
                 // root with the exact current placement generation.
-                if (receipt.action != .cancel)
+                if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
-            };
+                } else if (hybrid_child) return error.InitialChildRootReceiptChanged;
+            }
             // A competing proposer may already have committed this revision.
             // This check precedes all writes; committed Raft replay can skip
             // only that stale command while preserving all other validation.
@@ -29567,6 +29657,10 @@ pub const RaftApplyStore = struct {
                     else => return error.GenerationAdmissionPending,
                 };
             } else try previous.apply(a, command);
+            if (hybrid_child and !try self.initialChildMldsa87RequiredTxn(txn, group_id)) {
+                const attest = @import("../initial_child_root_attestation.zig");
+                try txn.put(try attest.pqRequiredKey(&key_buf, group_id), attest.pq_required_marker);
+            }
             if (command.action == .seal_support or publication.phase == .canceled) {
                 // The support-seal changes the immutable plan digest before
                 // any hidden owner may be placed. Cancellation converts each
@@ -42160,6 +42254,7 @@ pub const RaftApplyStore = struct {
         sql_sequence_counters,
         sql_prepared_transactions,
         replication_bootstrap_pq_floor,
+        initial_child_pq_floor,
         sql_publication_decision_journal,
         sql_lock_scopes,
         sql_lock_work,
@@ -42201,6 +42296,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .sql_lock_ledger, .key = .{ .prefix = SqlLocks.ledgerPrefixForGroup } },
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
         .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = @import("../replication_initialization_attestation.zig").pqRequiredKey } },
+        .{ .projection = .initial_child_pq_floor, .key = .{ .point = @import("../initial_child_root_attestation.zig").pqRequiredKey } },
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -42402,7 +42498,7 @@ pub const RaftApplyStore = struct {
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_candidates) | metadataSnapshotProjectionBit(.relation_live),
             .apply_sql_completion_reference => metadataSnapshotProjectionBit(.sql_completion_reference),
             .apply_fk_generation_publication => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_generation_publication) | metadataSnapshotProjectionBit(.fk_generation_work) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
-            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision),
+            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision) | metadataSnapshotProjectionBit(.initial_child_pq_floor),
             .initialize_metadata_incarnation => metadataSnapshotProjectionBit(.metadata_incarnation) |
                 metadataSnapshotProjectionBit(.catalog_revision),
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
@@ -66226,8 +66322,10 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     defer pins.deinit(alloc);
     var policy_buf: [96]u8 = undefined;
     const policy = try @import("../replication_initialization_attestation.zig").pqRequiredKey(&policy_buf, group);
+    var child_policy_buf: [96]u8 = undefined;
+    const child_policy = try @import("../initial_child_root_attestation.zig").pqRequiredKey(&child_policy_buf, group);
     for (existing) |row| {
-        if (std.mem.eql(u8, row.key, policy)) {
+        if (std.mem.eql(u8, row.key, policy) or std.mem.eql(u8, row.key, child_policy)) {
             try pins.put(alloc, row.key, row.value);
             continue;
         }
@@ -66270,20 +66368,23 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
     }
-    const replication_attest = @import("../replication_initialization_attestation.zig");
     var policy_buf: [256]u8 = undefined;
-    if (seen.get(try replication_attest.pqRequiredKey(&policy_buf, group_id))) |marker| {
-        if (!std.mem.eql(u8, marker, replication_attest.pq_required_marker)) return error.InvalidMetadataSnapshot;
+    const pq_policies = .{
+        .{ @import("../replication_initialization_attestation.zig"), topology_protocol.replication_bootstrap_mldsa87_version },
+        .{ @import("../initial_child_root_attestation.zig"), topology_protocol.initial_child_mldsa87_version },
+    };
+    inline for (pq_policies) |policy| if (seen.get(try policy[0].pqRequiredKey(&policy_buf, group_id))) |marker| {
+        if (!std.mem.eql(u8, marker, policy[0].pq_required_marker)) return error.InvalidMetadataSnapshot;
         const bytes = seen.get(try RaftApplyStore.topologyActivationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const cluster_raw = seen.get(try metadataIncarnationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        if (activation.value.version < topology_protocol.replication_bootstrap_mldsa87_version or
+        if (activation.value.version < policy[1] or
             activation.value.version > topology_protocol.current_version or
             activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
             !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(cluster_raw)).incarnation))
             return error.InvalidMetadataSnapshot;
-    }
+    };
     var checkpoint_floor_buf: [96]u8 = undefined;
     var checkpoint_rollout_buf: [96]u8 = undefined;
     const floor_prefix = try checkpoint_policy.keyPrefix(&checkpoint_floor_buf, group_id);
