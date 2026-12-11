@@ -5919,7 +5919,9 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
 fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
     if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
     std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
-    defer std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+    defer if (!@import("dense_perf_experiments.zig").FrozenMappingAdvice.normal(.vector)) {
+        std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+    };
     return validateBlockBytes(bytes, descriptor);
 }
 

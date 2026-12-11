@@ -220,7 +220,20 @@ fn now(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 pub const Placement = enum { packed_file, native };
-pub const Advice = enum { normal, random };
+pub const Advice = enum {
+    normal,
+    random,
+    posting_normal,
+    vector_normal,
+
+    fn randomForPosting(self: Advice) bool {
+        return self == .random or self == .vector_normal;
+    }
+
+    fn randomForVector(self: Advice) bool {
+        return self == .random or self == .posting_normal;
+    }
+};
 
 pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u8, manifest: []const u8, mode: []const u8, width: usize, placement: Placement, advice: Advice) !void {
     if (width != 1 and width != 8) return error.InvalidWidth;
@@ -255,14 +268,14 @@ pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u
         }
     }
     try base.evict(std.heap.smp_allocator);
-    if (advice == .random) try std.posix.madvise(base.bytes.ptr, base.bytes.len, std.posix.MADV.RANDOM);
+    if (advice.randomForPosting()) try std.posix.madvise(base.bytes.ptr, base.bytes.len, std.posix.MADV.RANDOM);
     if (placement == .packed_file) {
         try exact.evict(std.heap.smp_allocator);
-        if (advice == .random) try std.posix.madvise(exact.bytes.ptr, exact.bytes.len, std.posix.MADV.RANDOM);
+        if (advice.randomForVector()) try std.posix.madvise(exact.bytes.ptr, exact.bytes.len, std.posix.MADV.RANDOM);
     }
     for (files) |m| if (m) |mapped| {
         try mapped.evict(std.heap.smp_allocator);
-        if (advice == .random) try std.posix.madvise(mapped.bytes.ptr, mapped.bytes.len, std.posix.MADV.RANDOM);
+        if (advice.randomForVector()) try std.posix.madvise(mapped.bytes.ptr, mapped.bytes.len, std.posix.MADV.RANDOM);
     };
     var reader = try dir.VerifiedReader.init(std.heap.smp_allocator, base.bytes);
     defer reader.deinit();
