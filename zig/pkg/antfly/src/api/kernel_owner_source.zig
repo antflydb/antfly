@@ -430,7 +430,8 @@ test "query joins cold owner recovery and reads its acknowledged document before
     const coordinator = @import("antfly_source_root").antfly_sources.table_reads;
     var routed = coordinator.ProvisionedTableReadSource.init(root, catalog, barrier);
     _ = routed.withLocalReadSource(reader.readSource());
-    var probe: @import("httpx_handler.zig").RecoveryDocumentProbe = undefined;
+    const probe = try a.create(@import("httpx_handler.zig").RecoveryDocumentProbe);
+    defer a.destroy(probe);
     try probe.init(routed.source());
     defer probe.deinit();
     reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
