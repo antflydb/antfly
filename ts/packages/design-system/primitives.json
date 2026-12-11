@@ -57,7 +57,9 @@
       "need": "Choosing several",
       "components": ["Checkbox", "MultiSelect", "StepChecklist"],
       "from": "root",
-      "also": { "StepChecklist": "console" },
+      "also": {
+        "StepChecklist": "console"
+      },
       "use": "`Checkbox` rows for a short list, `MultiSelect` for a long one, `StepChecklist` in a create step.",
       "avoid": "Not for one yes or no setting: use `Switch`."
     },
@@ -90,7 +92,9 @@
       "need": "A link styled as a button",
       "components": ["Button", "ConsoleLink"],
       "from": "root",
-      "also": { "ConsoleLink": "console" },
+      "also": {
+        "ConsoleLink": "console"
+      },
       "use": "`<Button asChild>` around a `ConsoleLink`, so it is a link to a browser and a button to the eye.",
       "avoid": "Not for something that changes data: that is a `Button`."
     },
@@ -152,7 +156,9 @@
       "need": "A status",
       "components": ["StatusLabel", "StatusDot"],
       "from": "console",
-      "also": { "StatusDot": "root" },
+      "also": {
+        "StatusDot": "root"
+      },
       "use": "`StatusLabel` is the dot with its word. `StatusDot` alone is for a legend or a tight row that names the status elsewhere.",
       "avoid": "Not for a category that is not a state: write it as plain text."
     },
@@ -169,7 +175,10 @@
       "need": "A notice",
       "components": ["Alert", "AlertTitle", "AlertDescription", "DetailAlert", "Unavailable"],
       "from": "root",
-      "also": { "DetailAlert": "console", "Unavailable": "console" },
+      "also": {
+        "DetailAlert": "console",
+        "Unavailable": "console"
+      },
       "use": "`DetailAlert` is the one alert of a detail page. `Unavailable` is the line beside a disabled control saying who can use it.",
       "avoid": "Not for something that just happened because of a click: use a toast."
     },
@@ -248,7 +257,10 @@
       "need": "A skeleton",
       "components": ["Skeleton", "PageSkeleton", "TableSkeleton"],
       "from": "root",
-      "also": { "PageSkeleton": "console", "TableSkeleton": "console" },
+      "also": {
+        "PageSkeleton": "console",
+        "TableSkeleton": "console"
+      },
       "use": "Each page type has its own (`ListPageSkeleton` and the rest) in `@antfly/design-system/console`.",
       "avoid": "Not for a request a person started with a button: show the button as working."
     },
@@ -257,7 +269,9 @@
       "need": "An empty state",
       "components": ["ListEmpty", "EmptyState"],
       "from": "console",
-      "also": { "EmptyState": "root" },
+      "also": {
+        "EmptyState": "root"
+      },
       "use": "`ListEmpty` inside a list or a section, with the one action that fills it. `EmptyState` for a whole region.",
       "avoid": "Not for a filter that matched nothing: say so in a line and offer to clear the filter."
     },
@@ -287,8 +301,8 @@
   "rules": [
     {
       "id": "raw-element",
-      "fails": "A raw `input`, `textarea`, `select`, `button`, `label`, `table`, `thead`, `tbody`, `tfoot`, `tr`, `td`, `th`, `pre`, `details`, `summary`, `dialog`, `progress` or `meter` in JSX.",
-      "allows": "Every other element, including all SVG drawing elements.",
+      "fails": "A raw `input`, `textarea`, `select`, `button`, `label`, `table`, `thead`, `tbody`, `tfoot`, `tr`, `td`, `th`, `pre`, `details`, `summary`, `dialog`, `progress` or `meter`, written as a JSX tag, made with `React.createElement` or `createElement`, held in a name used as a tag (`const Tag = \"button\"` then `<Tag>`, or a prop default such as `{ as: Tag = \"button\" }`), or given to an `as` prop (`as=\"button\"`).",
+      "allows": "Every other element, including all SVG drawing elements. `document.createElement` is not read.",
       "elements": {
         "input": ["text-input", "field", "slider", "secret-input"],
         "textarea": ["text-input", "field"],
@@ -312,9 +326,16 @@
     },
     {
       "id": "field-wrapper",
-      "fails": "An element whose direct children are a `Label` and a control (`Input`, `Textarea`, `Select`, `Slider`, `MultiSelect`, `RadioGroup` or `ToggleGroup`). The control may be written out, chosen by a condition, or drawn by a function the element calls: a field built by hand.",
+      "fails": "An element whose direct children are a `Label` or a `FieldLabel` and a control (`Input`, `Textarea`, `Select`, `Slider`, `MultiSelect`, `RadioGroup` or `ToggleGroup`). The control may be written out, chosen by a condition, or drawn by a function the element calls: a field built by hand. A component imported under another name (`Label as L`) or read from a namespace import (`DS.Label`) counts as itself.",
       "allows": "A `Label` beside a `Checkbox`, a `RadioGroupItem` or a `Switch`, and a `Label` whose control is not its sibling.",
       "rows": ["field"]
+    },
+    {
+      "id": "control-name",
+      "fails": "A control of the design system (`Input`, `Textarea`, `SelectTrigger`, `Checkbox`, `Switch`, `Slider`, `RadioGroup`, `MultiSelectTrigger`, `InputGroupInput`, `InputGroupTextarea`) that the file shows has no accessible name: it has no `aria-label` or `aria-labelledby`, no `Label`, `FieldLabel` or `label` is around it, and either it has no `id` or no `htmlFor` in the file matches its fixed `id`. A `FieldLabel` or a `Label` with no `htmlFor` beside it names nothing, and the message says so. `FormField` names its child when its `htmlFor` matches the child's `id`, or when the child is a function that spreads the props it is given.",
+      "allows": "A control the file cannot decide: props spread on it, an `id` computed at run time, a computed `htmlFor` anywhere in the file, a control given as a prop or as the direct child of a component outside the design system, a control inside `FormControl`, and a control that is the whole of what a function returns, which its caller labels. A control imported from outside the design system, and `type=\"hidden\"`, are not read.",
+      "advice": "Give the control an accessible name: put it in `FormField` with `htmlFor` set to its `id` (or as a function child that spreads the props it is given), tie a `Label` to it with `htmlFor`, or give it an `aria-label`.",
+      "rows": ["field", "inline-label"]
     },
     {
       "id": "inline-style",
@@ -326,8 +347,8 @@
     },
     {
       "id": "color-literal",
-      "fails": "A color written in any text of the code: a hex color (`#fff`, `#1a2b3c`), `rgb(`, `rgba(`, `hsl(`, `hsla(`, `oklch(` or `oklab(`, a Tailwind palette utility (`bg-red-500`, `text-green-600/50`, `dark:border-zinc-800`), or a `white` or `black` utility (`text-white`, `bg-black/50`).",
-      "allows": "Theme token utilities (`bg-muted`, `text-destructive`, `border-border`), `var(--…)`, and a color function whose first argument is `var(--…)`. Import paths are not read.",
+      "fails": "A color written in any text of the code: `rgb(`, `rgba(`, `hsl(`, `hsla(`, `oklch(` or `oklab(`; a Tailwind palette utility (`bg-red-500`, `text-green-600/50`, `dark:border-zinc-800`) or a `white` or `black` utility (`text-white`, `bg-black/50`); a CSS named color inside a Tailwind arbitrary value (`bg-[red]`, `shadow-[0_0_0_1px_black]`), or as the whole value of a color attribute of a lower-case element (`fill=\"red\"`, `stroke=\"black\"`, `stopColor=\"white\"`). A hex color (`#fff`, `#1a2b3c`) fails where the text shows it is a color: the whole text is the hex; the text is a CSS value of lengths, a few keywords and colors (`\"1px solid #e5e7eb\"`); the hex is inside a Tailwind arbitrary value (`bg-[#fff]`); it follows a CSS property that takes a color (`color: #fff`, `--accent: #fff`); or it is an argument of a CSS function that takes colors (`linear-gradient(#fff, #000)`).",
+      "allows": "Theme token utilities (`bg-muted`, `text-destructive`, `border-border`), `var(--…)`, and a color function whose first argument is `var(--…)`. A `#` with hex digits in other text, such as an issue number in a sentence (`\"see #123\"`, `\"fixes #abc\"`), is not a color. `transparent` and `currentColor` are not named colors. Import paths are not read.",
       "advice": "Use a theme token: a utility such as `bg-muted`, `text-muted-foreground`, `text-destructive` or `border-border`, or a variable such as `var(--chart-1)`.",
       "rows": ["status"]
     },

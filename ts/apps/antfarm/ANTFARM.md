@@ -117,8 +117,8 @@ Playwright's own browser.
 
 `pnpm --filter antfarm lint:design-system` runs `ts/scripts/lint-design-system.mjs`
 with `design-system-lint.config.mjs`. It fails a raw control where a design-system
-component exists, a field built by hand, an inline color or pixel size, a color written
-in code, and a clicked `div`. An exception is a comment on the line before that names
+component exists, a field built by hand, a control with no accessible name, an inline
+color or pixel size, a color written in code, and a clicked `div`. An exception is a comment on the line before that names
 the rule and gives a reason:
 
 ```tsx

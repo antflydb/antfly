@@ -4,7 +4,8 @@
 /**
  * Tests of the design-system check. Each rule has four fixtures: one that
  * fails, one that passes, one suppressed with a reason, and one whose
- * suppression is bare and fails. Run with `node --test` from `ts/`.
+ * suppression is bare and fails. Some rules have more, named for what they
+ * read. Run with `node --test` from `ts/`.
  */
 
 import assert from "node:assert/strict";
@@ -31,10 +32,32 @@ function rulesOf(result) {
 const expectedFailures = {
   "raw-element": 3,
   "field-wrapper": 1,
+  "control-name": 6,
   "inline-style": 3,
   "color-literal": 5,
   "clickable-without-role": 1,
 };
+
+/**
+ * Fixtures beyond the four of each rule, one for each way a rule reads the
+ * code: `<rule>.<what>.fail.*` fails that rule the given number of times and
+ * no other, and `<rule>.<what>.pass.*` passes.
+ */
+const moreFailures = {
+  "raw-element.indirect.fail.tsx": 6,
+  "raw-element.module.fail.mts": 1,
+  "raw-element.module.fail.cts": 1,
+  "field-wrapper.alias.fail.tsx": 3,
+  "color-literal.context.fail.tsx": 5,
+  "color-literal.named.fail.tsx": 7,
+};
+const morePasses = [
+  "raw-element.indirect.pass.tsx",
+  "field-wrapper.alias.pass.tsx",
+  "control-name.computed.pass.tsx",
+  "color-literal.prose.pass.tsx",
+  "color-literal.named.pass.tsx",
+];
 
 for (const rule of primitives.rules.map((entry) => entry.id)) {
   describe(rule, () => {
@@ -66,6 +89,82 @@ for (const rule of primitives.rules.map((entry) => entry.id)) {
     });
   });
 }
+
+describe("more fixtures", () => {
+  for (const [name, count] of Object.entries(moreFailures)) {
+    it(`${name} fails ${count} times`, () => {
+      const rule = name.split(".")[0];
+      const result = check(name);
+      assert.deepEqual(
+        rulesOf(result),
+        Array(count).fill(rule),
+        JSON.stringify(result.violations, null, 2)
+      );
+    });
+  }
+  for (const name of morePasses) {
+    it(`${name} passes`, () => {
+      assert.deepEqual(check(name).violations, []);
+    });
+  }
+});
+
+describe("what each detection reads", () => {
+  const violations = (text, rule) =>
+    checkSource("page.tsx", text).violations.filter((violation) => violation.rule === rule);
+
+  it("reads createElement from React, and not from the document", () => {
+    assert.equal(violations('React.createElement("button");', "raw-element").length, 1);
+    assert.equal(violations('createElement("select");', "raw-element").length, 1);
+    assert.equal(violations('document.createElement("button");', "raw-element").length, 0);
+  });
+
+  it("reads a tag held in a name and a tag given to as", () => {
+    assert.equal(violations('const T = "pre"; const a = <T />;', "raw-element").length, 1);
+    assert.equal(violations('const a = <Text as="label" />;', "raw-element").length, 1);
+    assert.equal(violations('const T = "section"; const a = <T />;', "raw-element").length, 0);
+    const scoped = violations(
+      'function A() { const T = "a"; return <T />; }\nfunction B() { const T = "button"; return <T />; }',
+      "raw-element"
+    );
+    assert.deepEqual(
+      scoped.map((violation) => violation.line),
+      [2]
+    );
+  });
+
+  it("reads a hex as a color only where the text shows it is one", () => {
+    const hex = (text) => violations(text, "color-literal").length;
+    assert.equal(hex('const a = "#fff";'), 1);
+    assert.equal(hex('const a = "border: 1px solid #000";'), 1);
+    assert.equal(hex('const a = "--accent: #123456";'), 1);
+    assert.equal(hex('const a = "shadow-[0_0_0_1px_#000]";'), 1);
+    assert.equal(hex('const a = "color-mix(in oklch, #fff 50%, transparent)";'), 1);
+    assert.equal(hex('const a = "see #123";'), 0);
+    assert.equal(hex('const a = "fixes #abc in a sentence";'), 0);
+    assert.equal(hex('const a = "the #fed rule";'), 0);
+    assert.equal(hex('const a = "Note: see #123";'), 0);
+  });
+
+  it("names the label beside a control that names nothing", () => {
+    const [found] = violations(
+      "const a = <Field><FieldLabel>Model</FieldLabel><Select><SelectTrigger /></Select></Field>;",
+      "control-name"
+    );
+    assert.match(found.message, /The FieldLabel beside it has no htmlFor/);
+  });
+
+  it("reads a control passed to a function as undecided", () => {
+    assert.equal(violations("const a = <div>{wrap(<Input />)}</div>;", "control-name").length, 0);
+    assert.equal(
+      violations(
+        "const a = <div>{items.map((item) => <Input key={item} />)}</div>;",
+        "control-name"
+      ).length,
+      1
+    );
+  });
+});
 
 describe("messages", () => {
   const message = (text, rule) =>
@@ -147,6 +246,8 @@ describe("files", () => {
     assert.ok(!checked.includes("raw-element.fail.tsx"));
     assert.ok(!checked.includes("color-literal.fail.tsx"));
     assert.ok(checked.includes("raw-element.pass.tsx"));
+    assert.ok(checked.includes("raw-element.module.fail.mts"));
+    assert.ok(checked.includes("raw-element.module.fail.cts"));
     assert.deepEqual(missing, []);
   });
 

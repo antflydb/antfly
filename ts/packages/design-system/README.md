@@ -730,18 +730,18 @@ kept run without the line that sums up its request, a page view named "Raw" besi
 it, with its import path and when not to use it. The design-system check reads a
 workspace's TSX with the TypeScript compiler and fails on what the table replaces: a raw
 control (`input`, `button`, `table`, `pre`, `details` and the rest), a `Label` and a
-control wrapped by hand in place of `FormField`, a color or a fixed pixel size in a
-`style` prop, a color written in code instead of a theme token, and a `div` or `span`
-with `onClick` and no `role`. Each message names the component to use. `PRIMITIVES.md`
-lists exactly what each rule allows.
+control wrapped by hand in place of `FormField`, a control with no accessible name, a
+color or a fixed pixel size in a `style` prop, a color written in code instead of a theme
+token, and a `div` or `span` with `onClick` and no `role`. Each message names the
+component to use. `PRIMITIVES.md` lists exactly what each rule allows.
 
 The table and the rules are one file, `primitives.json`. `PRIMITIVES.md` and the
 messages are both made from it: after a change to it, run `node
 scripts/lint-design-system.mjs --write-table` from `ts/`.
 
 In this repository the check runs as `lint:design-system` in Antfarm, in this package
-(on `src/console`) and in the playground (on the workbench examples), and each
-package's `lint` runs it. A workspace names what it checks in
+(on `src/console`), in the playground (on the workbench examples) and in
+`@antfly/graph`, and each package's `lint` runs it. A workspace names what it checks in
 `design-system-lint.config.mjs` beside its `package.json`:
 
 ```js
@@ -770,7 +770,8 @@ comment without a reason, or one that matches nothing, fails. Run the check with
 
 The check's own tests are `scripts/lint-design-system.test.mjs`, with a fixture for each
 rule that fails, one that passes, one suppressed with a reason and one with a bare
-suppression. This package's `test` runs them.
+suppression, and more fixtures named for what a rule reads. This package's `test` runs
+them.
 
 ### Tests
 
