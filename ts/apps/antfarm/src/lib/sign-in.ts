@@ -126,7 +126,12 @@ export function signInAddress(target: SignInTarget): string {
 
 /** What to say when signing in is refused. Text from the server is never shown. */
 export function signInErrorMessage(error: unknown, target?: SignInTarget): string {
-  if (error instanceof ApiRequestError && error.status === null) {
+  // A proxy in front of the server (Antfarm's own, in development) answers 502
+  // or 504 when nothing answers behind it, which is the same as no answer.
+  const status = statusOfError(error);
+  const unanswered =
+    (error instanceof ApiRequestError && error.status === null) || status === 502 || status === 504;
+  if (unanswered) {
     if (!target) {
       return "The server could not be reached. Check that Antfly is running, then try again.";
     }
@@ -136,7 +141,7 @@ export function signInErrorMessage(error: unknown, target?: SignInTarget): strin
       ? `No Antfly server answered at ${address}. ${start} To use a server at another address, restart Antfarm with ANTFARM_API_PROXY_TARGET set to it.`
       : `No Antfly server answered at ${address}. ${start}`;
   }
-  switch (statusOfError(error)) {
+  switch (status) {
     case 401:
     case 403:
       return "The username or the password is not right.";

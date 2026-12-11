@@ -42,6 +42,18 @@ describe("signing in", () => {
     );
   });
 
+  it("takes a proxy's 502 or 504 as no answer from the server behind it", () => {
+    const target = { apiUrl: "/db/v1", proxyTarget: "http://127.0.0.1:8080" };
+    for (const status of [502, 504]) {
+      expect(signInErrorMessage(new ApiRequestError(`HTTP ${status}`, status), target)).toContain(
+        "No Antfly server answered at http://127.0.0.1:8080/auth/v1."
+      );
+    }
+    expect(signInErrorMessage(new ApiRequestError("HTTP 500", 500), target)).toBe(
+      "Signing in failed. Try again in a moment."
+    );
+  });
+
   it("says the server could not be reached when no answer came", () => {
     expect(signInErrorMessage(new ApiRequestError("unreachable", null))).toContain(
       "could not be reached"
