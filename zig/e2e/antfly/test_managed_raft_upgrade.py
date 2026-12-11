@@ -75,6 +75,7 @@ def managed_raft_driver():
             "--",
             "build",
             "install-managed-raft-recovery-tests",
+            "-Dstrip=true",
             "-j2",
         ],
         cwd=ZIG_ROOT,
