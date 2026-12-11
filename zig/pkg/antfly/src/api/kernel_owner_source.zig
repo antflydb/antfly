@@ -377,7 +377,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
             return snapshot;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-        fn expectReport(cache: *runtime_status.TableRuntimeSnapshotCache, reported: usize) !void {
+        fn reportedGroups(cache: *runtime_status.TableRuntimeSnapshotCache) !usize {
             const alloc = std.testing.allocator;
             const snapshot = try admin(undefined);
             var statuses = try cache.snapshot(alloc, "docs");
@@ -388,8 +388,10 @@ test "query joins cold owner recovery and reads its acknowledged document before
             var parsed = try std.json.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.status.expected_groups);
-            try std.testing.expectEqual(reported, parsed.value.status.reported_groups);
+            const reported = parsed.value.status.reported_groups;
+            try std.testing.expect(reported <= 1);
             try std.testing.expectEqual(1 - reported, parsed.value.status.missing_groups);
+            return reported;
         }
         fn waitReadSafe(ptr: *anyopaque, group: u64, _: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -448,12 +450,12 @@ test "query joins cold owner recovery and reads its acknowledged document before
     if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
     defer std.testing.log_level = previous_log_level;
     Source.publishRuntimeStatuses(&reader);
-    try Fixture.expectReport(&cache, 0);
+    try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
     try probe.check("?consistency=stale", false);
     try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
     try probe.check("", false);
     try std.testing.expect(f.proof_calls >= 6);
-    try Fixture.expectReport(&cache, 0);
+    try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
     f.proof_available = false;
     const previous_calls = f.proof_calls;
     try probe.check("", true);
@@ -462,16 +464,19 @@ test "query joins cold owner recovery and reads its acknowledged document before
     try probe.check("?consistency=stale", false);
     try std.testing.expectEqual(failed_calls, f.proof_calls);
     try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
-    try Fixture.expectReport(&cache, 0);
+    try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
     try std.testing.expect(!f.expired.load(.acquire));
     f.proof_available = true;
     f.done.set(io);
-    {
-        var ready = try reader.acquire(2, "docs");
-        defer ready.deinit();
-        reader.refreshMaintenanceStatus(&ready);
+    // The periodic publisher can decline a busy DB observation. Exercise its
+    // normal retry after releasing recovery, with no lease held between turns.
+    const report_deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (true) {
+        Source.publishRuntimeStatuses(&reader);
+        if (try Fixture.reportedGroups(&cache) == 1) break;
+        if (platform_time.monotonicNs() >= report_deadline) return error.RecoveredGroupDidNotReport;
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
-    try Fixture.expectReport(&cache, 1);
     try probe.check("", false);
     try probe.check("?consistency=stale", false);
     try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
