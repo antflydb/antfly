@@ -1444,6 +1444,28 @@ pub const VerifiedReader = struct {
     }
 };
 
+/// Experimental scheduler for benchmarks sharing one pinned immutable reader.
+pub const WavePostingHints = struct {
+    pending: std.DynamicBitSetUnmanaged,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn register(self: *@This(), io: std.Io, selected: std.DynamicBitSetUnmanaged) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.pending.setUnion(selected);
+    }
+
+    pub fn advise(self: *@This(), io: std.Io, reader: *const VerifiedReader, slot: usize) @import("mapped_checksum_read.zig").Hint {
+        if (!reader.canGroupColdEntry(slot)) return .{};
+        const span = planned: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            break :planned reader.planAdjacentSpan(&self.pending, slot);
+        };
+        return reader.adviseAdjacent(slot, span);
+    }
+};
+
 const TestingSink = struct {
     alloc: Allocator,
     out: std.ArrayListUnmanaged(u8) = .empty,

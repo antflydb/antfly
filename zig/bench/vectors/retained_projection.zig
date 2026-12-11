@@ -157,6 +157,8 @@ const Worker = struct {
     exact: Map,
     native_files: []const ?Map,
     bounded: bool,
+    adjacent: bool,
+    wave_hints: ?*dir.WavePostingHints,
     gate: *std.Io.Event,
     ready: *std.atomic.Value(usize),
     failure: ?anyerror = null,
@@ -185,8 +187,31 @@ const Worker = struct {
         const norm = vec.projectionQueryNormUpper(&q.vector);
         const lower = try a.alloc(f64, q.rows.len);
         const upper = try a.alloc(f64, q.rows.len);
+        var selected = std.DynamicBitSetUnmanaged{};
+        if (w.adjacent and q.rows.len > 1) {
+            selected = try std.DynamicBitSetUnmanaged.initEmpty(a, w.reader.reader.posting_count);
+            for (q.rows) |row| {
+                const slot = w.reader.resolveIndex(row.leaf) orelse return error.MissingLeaf;
+                if (w.reader.canGroupColdEntry(slot)) selected.set(slot);
+            }
+        }
+        const cold_hints = selected.bit_length != 0 and selected.count() != 0;
+        if (cold_hints) {
+            if (w.wave_hints) |hints| hints.register(w.io, selected);
+        }
         for (q.rows, 0..) |r, i| {
-            const view = try w.reader.get(r.leaf) orelse return error.MissingLeaf;
+            const index = w.reader.resolveIndex(r.leaf) orelse return error.MissingLeaf;
+            const view = read: {
+                if (cold_hints) {
+                    var hint = if (w.wave_hints) |hints|
+                        hints.advise(w.io, w.reader, index)
+                    else
+                        w.reader.adviseAdjacent(index, w.reader.planAdjacentSpan(&selected, index));
+                    defer hint.release();
+                    break :read try w.reader.getAt(index, r.leaf);
+                }
+                break :read try w.reader.getAt(index, r.leaf);
+            };
             if (r.slot >= view.member_ids.len or view.member_ids[r.slot] != r.id) return error.MemberMismatch;
             if (w.bounded) {
                 const plane = view.projections orelse return error.MissingProjection;
@@ -238,7 +263,9 @@ pub const Advice = enum {
 pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u8, manifest: []const u8, mode: []const u8, width: usize, placement: Placement, advice: Advice) !void {
     if (width != 1 and width != 8) return error.InvalidWidth;
     const bounded = std.mem.eql(u8, mode, "bounded");
-    if (!bounded and !std.mem.eql(u8, mode, "exact")) return error.InvalidMode;
+    const shared_adjacent = std.mem.eql(u8, mode, "exact_shared_adjacent");
+    const adjacent = shared_adjacent or std.mem.eql(u8, mode, "exact_adjacent");
+    if (!bounded and !adjacent and !std.mem.eql(u8, mode, "exact")) return error.InvalidMode;
     const a = init.arena.allocator();
     const io = init.io;
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, manifest, a, .limited(16 * 1024 * 1024));
@@ -282,6 +309,11 @@ pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u
     if (reader.reader.dims != dims) return error.InvalidFixture;
     reader.mapped_checksum_reads = true;
     for ([_]bool{ false, true }) |warm| {
+        var wave_hints: ?dir.WavePostingHints = if (shared_adjacent)
+            .{ .pending = try std.DynamicBitSetUnmanaged.initEmpty(a, reader.reader.posting_count) }
+        else
+            null;
+        defer if (wave_hints) |*hints| hints.pending.deinit(a);
         var gate = std.Io.Event.unset;
         var ready = std.atomic.Value(usize).init(0);
         var workers: [8]Worker = undefined;
@@ -292,7 +324,7 @@ pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u
             for (threads[0..started]) |t| t.join();
         }
         for (plan.queries[0..width], 0..) |q, i| {
-            workers[i] = .{ .io = io, .q = q, .exact = exact, .native_files = files, .bounded = bounded, .gate = &gate, .ready = &ready, .reader = &reader };
+            workers[i] = .{ .io = io, .q = q, .exact = exact, .native_files = files, .bounded = bounded, .adjacent = adjacent, .wave_hints = if (wave_hints) |*hints| hints else null, .gate = &gate, .ready = &ready, .reader = &reader };
             threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
             started += 1;
         }
