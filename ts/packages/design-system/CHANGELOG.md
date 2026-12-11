@@ -1,0 +1,80 @@
+# Changelog
+
+## Unreleased
+
+### Console entry
+
+- A new entry, `@antfly/design-system/console`, holds the templates for the console's
+  page types (`ListPage`, `DetailPage`, `CreatePage`, `SettingsPage`, `Catalog`,
+  `EntryPage` with `EntryShell`, and `WorkbenchPage`) and the parts they are built from:
+  `ConfirmDialog`, `SecretRevealDialog`, `Danger` and `DangerAction`, `RecordsTable` and
+  `LinkTable`, `FormField`, `RepeatingGroup`, `StepChecklist`, `HiddenValueField`,
+  `CodeValue`, `CopyValue`, `StatusLabel`, `Facts`, `Log`, `Chart` and `Charts`,
+  `ListFilter`, `HighlightedText`, `HeaderBreadcrumb`, `PageError`, skeletons for each
+  page type, and helpers for dates, sorting and paging kept in the address.
+- `ConsoleProvider` gives the templates the app's link component, its navigation and the
+  current path. Without a provider, links are plain anchors and the path is read from the
+  browser's address.
+- Every console page's column starts at the left edge of the content area, so a title
+  stands in the same place from one page to the next. A workbench uses the full width of
+  the content area. `EntryShell`, which has no sidebar, centers its page.
+
+### DataTable
+
+- The pager is shown only when there is more than one page. Its buttons are named
+  "Previous page" and "Next page", and their icons are hidden from assistive technology.
+- Columns sort by one default comparator unless a column names its own `sortingFn`: text
+  without regard to case and with the numbers in it in numeric order ("item 9" before
+  "item 10"), numbers and dates by amount, missing values (`null`, `undefined`, `NaN`)
+  last in both directions, and equal rows in the order they came.
+- One column sorts at a time. Shift-click no longer adds a second sorted column.
+- A sort button goes ascending, descending, then back to the order the rows came in. Its
+  arrow shows the current direction, its `title` says what the next click does, and its
+  accessible name is the column's label alone.
+- A column whose definition sets `enableSorting: true` and whose `header` is text gets a
+  sort button in its header without rendering `DataTableSortButton`.
+- Every header cell has `scope="col"`. A sorted column's header has `aria-sort` with its
+  direction, and a column marked `enableSorting: true` that is not sorted has
+  `aria-sort="none"`.
+- New props: `label` names the table for assistive technology; `sorting` with
+  `onSortingChange`, and `pagination` with `onPaginationChange`, let the caller keep the
+  order and the page (a table whose page is kept by the caller draws no pager);
+  `onFilteredRowCountChange` reports the number of rows the filter leaves; `paginate`
+  set to false shows every row given; `bordered` set to false draws no border;
+  `rowHref` and `rowLinkColumn` make one cell a link that covers its row, with the
+  controls in other cells kept above it.
+- The filter input is named by its placeholder for assistive technology.
+- `SortingState`, `PaginationState` and `OnChangeFn` are exported beside `ColumnDef`.
+- `DataTableSortButton` takes any column with `getIsSorted` and `toggleSorting`;
+  `clearSorting` is optional. A column without it goes from descending back to
+  ascending. The type it accepts is exported as `DataTableSortableColumn`, so a column
+  built by hand can be typed against it.
+
+### Sidebar
+
+- At phone width, the sidebar sheet closes when the page changes and when a link inside
+  it is followed, including a link to the page already shown. A press with a modifier
+  key, which opens the link elsewhere, leaves it open.
+- `SidebarSwitcherTrigger` takes `size` (`"lg"`, the default, or `"default"`, the height
+  of a sidebar item) and `iconBox` (`"fixed"`, a square the width of a sidebar icon, or
+  `"content"`, the icon's own size). `iconBox` defaults to `"fixed"` for `"lg"` and
+  `"content"` for `"default"`. The icon's wrapper has `data-slot="sidebar-switcher-icon"`.
+
+### Primitives
+
+- `Progress` passes its `value` to its root, so the bar reports its value to assistive
+  technology and its `data-state` follows it.
+- `Slider` with one thumb gives the thumb the `aria-label` or `aria-labelledby` it was
+  given, so a screen reader names the control it lands on. A slider with several thumbs
+  keeps the name on its root.
+
+### Design-system check
+
+- The package ships `DESIGN.md`, the grammar for console pages, and `PRIMITIVES.md` with
+  `primitives.json`, the table from what a page needs to the component that meets it and
+  its import path.
+- The repository's design-system check (`scripts/lint-design-system.mjs`) reads
+  `primitives.json` and fails a raw control, a field built by hand, an inline color or
+  pixel size, a color written in a class name, and a clicked `div`. Its messages name the
+  component from the same table. An exception is a comment of the form
+  `// design-system: allow <rule> because <reason>`.
