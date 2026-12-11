@@ -51,7 +51,8 @@ fn exportTextBoxes(a: Allocator, items: []const std.json.Value) !std.json.Value 
     return .{ .array = out };
 }
 
-/// Stored transcript phrases with their speaker as the write names it.
+/// Stored transcript phrases with their speakers as the write names them:
+/// the stored dense indices become `SPEAKER_NN` labels.
 fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.Value {
     var out = std.json.Array.init(a);
     for (items) |item| {
@@ -60,11 +61,22 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         inline for (.{ "char_start", "char_end", "start_ms", "end_ms" }) |field| {
             if (item.object.get(field)) |value| try span.put(a, field, value);
         }
-        if (item.object.get("speaker")) |value| if (value != .null) try span.put(a, "speaker", value);
-        if (item.object.get("speakers")) |value| if (value != .null) try span.put(a, "speakers", value);
+        if (item.object.get("speaker_index")) |value| if (value == .integer) {
+            try span.put(a, "speaker", .{ .string = try speakerLabel(a, value.integer) });
+        };
+        if (item.object.get("speakers")) |value| if (value == .integer and value.integer != 0) {
+            var labels = std.json.Array.init(a);
+            var bits: u64 = @intCast(value.integer & 0xff);
+            while (bits != 0) : (bits &= bits - 1) try labels.append(.{ .string = try speakerLabel(a, @ctz(bits)) });
+            try span.put(a, "speakers", .{ .array = labels });
+        };
         try out.append(.{ .object = span });
     }
     return .{ .array = out };
+}
+
+fn speakerLabel(a: Allocator, index: i64) ![]const u8 {
+    return std.fmt.allocPrint(a, "SPEAKER_{d:0>2}", .{index});
 }
 
 fn decodeRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
