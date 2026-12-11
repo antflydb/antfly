@@ -679,6 +679,23 @@ pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: ba
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {
     var result = base;
+    const metal_projector = backend == .metal and man.hasQwen3VlGgufProjector();
+    if ((backend == .native and man.hasLightOnOcr3GgufProjector()) or metal_projector) {
+        var mapped = try @import("mapped_gguf.zig").MappedGguf.open(man.allocator, man.gguf_projector_path.?);
+        mapped.region.preserveFileCacheOnDeinit();
+        defer mapped.deinit(man.allocator);
+        const projector = try @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights.footprint(man.allocator, &mapped.parsed, metal_projector);
+        const load_bytes = std.math.add(usize, mapped.region.data.len, projector.host_staging) catch return error.ResourceLimitExceeded;
+        const peak_bytes = std.math.add(usize, projector.host_resident, load_bytes) catch return error.ResourceLimitExceeded;
+        result.resident = try result.resident.merge(.{
+            .host_weight_bytes = projector.host_resident,
+            .backend_weight_bytes = projector.backend_resident,
+        });
+        result.peak = try result.peak.merge(.{
+            .host_weight_bytes = peak_bytes,
+            .backend_weight_bytes = projector.backend_resident,
+        });
+    }
     // Admit mirrors from the parsed donor inventory. Automatic mirrors can
     // fall back under pressure. A requested BF16 plan must fund its storage.
     const native_plan = @import("../execution/gemma4_native_plan.zig");
@@ -845,6 +862,28 @@ pub fn estimateBaseModelLoadAdmission(
         };
     }
     const weights = try estimateModelArtifactBytes(man);
+    if (man.native_arch_hint == .parakeet) {
+        const backend = switch (backend_runtime.backend) {
+            .native => @import("../native_parakeet.zig").Backend.native,
+            .metal => .metal,
+            .cuda => .cuda,
+            .pjrt, .wasm => return error.UnsupportedBackend,
+        };
+        // Position projections grow on first use up to the cache limit.
+        // Metal can retain mapped F32 weights alongside device allocations
+        // and runs the TDT predictor against host checkpoint rows.
+        var plan = try nativeModelLoadAdmission(weights, backend_runtime.backend, .{});
+        const resident = if (backend == .native) &plan.resident.host_weight_bytes else &plan.resident.backend_weight_bytes;
+        const peak = if (backend == .native) &plan.peak.host_weight_bytes else &plan.peak.backend_weight_bytes;
+        const runtime_bytes = backend.positionCacheLimit() + (32 << 20);
+        resident.* = try std.math.add(usize, resident.*, runtime_bytes);
+        peak.* = try std.math.add(usize, peak.*, runtime_bytes + (32 << 20));
+        if (backend == .metal) {
+            plan.resident.host_weight_bytes = weights;
+            plan.peak.host_weight_bytes = try std.math.add(usize, plan.peak.host_weight_bytes, weights);
+        }
+        return plan;
+    }
     if (man.isQwen4()) {
         if (backend_runtime.backend != .cuda or !man.hasQwen4CudaWeights()) return error.UnsupportedBackend;
         const qwen = @import("../architectures/qwen4_graph.zig");

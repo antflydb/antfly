@@ -18,7 +18,9 @@
 const program = @import("../../native_program.zig");
 const metal_phases = @import("metal_phases.zig");
 
-const vector_dot =
+// The ordered schedule keeps the scalar lane traversal and the five descending
+// additions that produce lane zero. All 32 lanes belong to one SIMD group.
+const row_reduction =
     \\#ifdef ANTFLY_F32_VECTOR_DOT_2816_128
     \\    if (p.in_dim == 2816u && p.out_dim == 128u) {
     \\        if (group >= 128u) return;
@@ -30,6 +32,17 @@ const vector_dot =
     \\        if (lane == 0u) output[group] = total;
     \\        return;
     \\    }
+    \\#elif defined(ANTFLY_F32_ORDERED_DOT_2816_128)
+    \\    if (p.in_dim == 2816u && p.out_dim == 128u) {
+    \\        if (group >= 128u) return;
+    \\        device const float *w = weight + group * 2816u;
+    \\        float acc = lane == 0u ? bias[group] : 0.0f;
+    \\#pragma clang loop unroll_count(4)
+    \\        for (uint i = lane; i < 2816u; i += 32u) acc += input[i] * w[i];
+    \\        for (ushort delta = 16u; delta > 0u; delta >>= 1u) acc += simd_shuffle_down(acc, delta);
+    \\        if (lane == 0u) output[group] = acc;
+    \\        return;
+    \\    }
     \\#endif
     \\
 ;
@@ -37,6 +50,6 @@ const vector_dot =
 pub const source_0 = program.metal(program.render(metal_phases.dense_row, .{
     .scalar_name = "antfly_apply_linear_1x",
     .reduce_name = "antfly_apply_linear_1x_reduce",
-    .specialization = vector_dot,
+    .specialization = row_reduction,
     .weight_type = "float",
 }));

@@ -5058,6 +5058,9 @@ pub const CudaCompute = struct {
     shared_operation_owner: ?*@import("../../execution/operation_owner.zig").Owner = null,
     storage_retirement: ?*CudaStorageRetirement = null,
     strict_f32_weights: bool = false,
+    /// Admit the existing FP32 vendor route for wide short-row projections.
+    wide_f32_vendor: bool = false,
+    fused_residual_layer_norm: bool = false,
     gliner: gliner_family.State = .{},
     glide: glide_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
@@ -5083,6 +5086,8 @@ pub const CudaCompute = struct {
 
     ctx: context_mod.CudaContext,
     scalar_clamp_kernel: @import("scalar_clamp.zig").Kernel = .{},
+    relative_score_softmax: RelativeScoreSoftmax = .{},
+    relative_score_softmax_launches: u64 = 0,
     row_selection_stats: @import("row_selection_stats.zig").Module = .{},
     // Immutable publication fact: resolved once at actual construction, never
     // read environment variables on a scalar decoder step.
@@ -7390,6 +7395,7 @@ pub const CudaCompute = struct {
         var auxiliary_quotas = self.detachAuxiliaryCacheData(current) catch platform.inference_process_supervisor.restartWorker();
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
+        self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("FLORENCE2 cuda_fused_attention_input_calls={d}\nFLORENCE2 cuda_fused_qkv_split_calls={d}\n", .{ self.florence.fused.attention_input_calls, self.florence.fused.split_calls });
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -7521,6 +7527,9 @@ pub const CudaCompute = struct {
             std.debug.print("OCR_CUDA pinned_input_uploads={d} pinned_input_wraps={d}\n", .{ self.ocr_pinned_input_uploads, self.ocr_pinned_input_wraps });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("OCR_CUDA pinned_metadata_event_uploads={d} pinned_metadata_event_wraps={d} pinned_metadata_scalar_wrap_syncs={d}\n", .{ self.ocr_pinned_metadata_event_uploads, self.ocr_pinned_metadata_arena.wraps, self.stats.pinned_scalar_upload_wrap_syncs });
+        if (self.dispatch_stats.enabled and self.relative_score_softmax_launches != 0) {
+            std.debug.print("ANTFLY_CUDA relative_score_softmax_f32_warp32={d}\n", .{self.relative_score_softmax_launches});
+        }
         self.dispatch_stats.printIfEnabled(self.q4_route_census_enabled);
         self.dispatch_stats.deinit(self.allocator);
         deinitProfilePool(self);
@@ -14152,7 +14161,7 @@ fn weightBf16MirrorForRows(self: *const CudaCompute, weight: *const CudaTensor, 
 // retains its historical zero-workspace policy; qualification grants the
 // configured generic bound, without allocating/growing any backend arena here.
 fn cublasLtF32WorkspaceBytes(self: *const CudaCompute) usize {
-    return if (self.qualified_span_fp32 or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false)) self.runtime_policy.workspace_bytes else if (self.qualified_decide_fp32 or self.gliner.boundary_inference) @min(self.runtime_policy.workspace_bytes, @import("../../models/gliner_specialty_qualification.zig").cuda_matmul_workspace_bytes) else 0;
+    return if (self.wide_f32_vendor or self.qualified_span_fp32 or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false)) self.runtime_policy.workspace_bytes else if (self.qualified_decide_fp32 or self.gliner.boundary_inference) @min(self.runtime_policy.workspace_bytes, @import("../../models/gliner_specialty_qualification.zig").cuda_matmul_workspace_bytes) else 0;
 }
 
 pub fn cublasLtWorkspace(self: *CudaCompute) buffer_mod.DeviceBuffer {
@@ -14905,7 +14914,7 @@ fn tryGliner25F32BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, in
 
 fn f32VendorRowsEligible(self: *const CudaCompute, rows: usize, in_dim: usize, out_dim: usize) bool {
     if (rows == 0 or in_dim < 64 or out_dim < 64) return false;
-    const short_rows = if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false;
+    const short_rows = self.wide_f32_vendor or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false);
     return self.strict_f32_weights or
         @import("../dense_projection_policy.zig").f32VendorRows(rows, in_dim, out_dim, short_rows);
 }
@@ -22304,7 +22313,8 @@ const planBatchedDotGeneral = @import("../kernel_geometry.zig").planBatchedDotGe
 // Allocating and assigned batched dots must preserve the selected strict F32
 // training implementation and express transposes through its original flags.
 fn launchBatchedDotInto(self: *CudaCompute, output: buffer_mod.DeviceBuffer, lhs: buffer_mod.DeviceBuffer, rhs: buffer_mod.DeviceBuffer, plan: kernel_geometry.BatchedDotGeneralPlan) !void {
-    if (self.training_blas) |*blas| {
+    const vendor = if (self.training_blas) |*blas| blas else if (self.wide_f32_vendor and self.graph_blas != null) &self.graph_blas.? else null;
+    if (vendor) |blas| {
         try self.ctx.makeCurrent();
         try blas.batched(self.ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(lhs.ptr), @ptrFromInt(rhs.ptr), plan.batch_count, plan.m, plan.k, plan.n, !plan.lhs_contract_last, plan.rhs_contract_last);
     } else try self.kernels.launchPrimitiveBatchedDotF32(&self.ctx, output, lhs, rhs, plan.batch_count, plan.m, plan.n, plan.k, plan.lhs_contract_last, plan.rhs_contract_last);
@@ -22528,6 +22538,66 @@ fn primDotGeneralOp(
     output_tensor.shape = output_shape;
     output_tensor.owns_shape = true;
     return output;
+}
+
+const relative_score_catalog = @import("../../tile/cuda_standalone.zig");
+const RelativeScoreSoftmax = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @import("embedded_module.zig").profile(relative_score_catalog.relative_score_softmax).image;
+}, relative_score_catalog.relative_score_softmax_entries);
+
+fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?ops.RelativeScoreSoftmax {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.relative_score_softmax.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    const content = tensorFromCt(content_ct);
+    const relative = tensorFromCt(relative_ct);
+    try ensureF32(content);
+    try ensureF32(relative);
+    if (!geometry.shapeMatches(content.shape, relative.shape)) return error.InvalidShape;
+    var output = try OwnedF32Output.alloc(self, content.shape, content.elem_count);
+    defer output.deinit();
+    var mass = if (publish_mass) try OwnedF32Output.alloc2(self, geometry.heads, geometry.queries, geometry.rows) else null;
+    defer if (mass) |*value| value.deinit();
+    try self.relative_score_softmax.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var content_ptr = content.buffer.ptr;
+    var relative_ptr = relative.buffer.ptr;
+    var rows = geometry.rows;
+    var queries = geometry.queries;
+    var keys = geometry.keys;
+    var factor = scale;
+    var mass_ptr = if (mass) |value| value.buffer.ptr else 0;
+    var args = [_]?*anyopaque{ &dst, &content_ptr, &relative_ptr, &rows, &queries, &keys, &factor, &mass_ptr };
+    try self.relative_score_softmax.launch(&self.ctx, .rows, (rows + 3) / 4, 1, 128, &args);
+    self.relative_score_softmax_launches +|= 1;
+    return .{ .probabilities = output.intoTensor(), .log_mass = if (mass) |*value| value.intoTensor() else null };
+}
+
+fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // The score stage loaded the shared module before publishing its states.
+    if (self.relative_score_softmax.module == null) return null;
+    const context_shape = [_]i64{ heads, queries, dim };
+    const mass_shape = [_]i64{ heads, queries };
+    const inputs = .{ previous.context, next.context, previous.log_mass, next.log_mass };
+    var pointers: [4]driver_mod.CUdeviceptr = undefined;
+    inline for (inputs, 0..) |value, index| {
+        const tensor = tensorFromCt(value);
+        try ensureF32(tensor);
+        if (!std.mem.eql(i64, tensor.shape, if (index < 2) &context_shape else &mass_shape)) return error.InvalidShape;
+        pointers[index] = tensor.buffer.ptr;
+    }
+    var rows = heads * queries;
+    var width = dim;
+    var output = try OwnedF32Output.alloc(self, &context_shape, @as(usize, rows) * width);
+    defer output.deinit();
+    var mass = try OwnedF32Output.alloc(self, &mass_shape, rows);
+    defer mass.deinit();
+    var dst = output.buffer.ptr;
+    var dst_mass = mass.buffer.ptr;
+    var args = [_]?*anyopaque{ &dst, &dst_mass, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &rows, &width };
+    try self.relative_score_softmax.launch(&self.ctx, .merge, (rows + 3) / 4, 1, 128, &args);
+    return .{ .context = output.intoTensor(), .log_mass = mass.intoTensor() };
 }
 
 fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum { softmax, log_softmax, persistent }) anyerror!CT {
@@ -28112,7 +28182,8 @@ fn layerNorm(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f
 
 fn reducedAddLayerNormSum(ctx: *anyopaque, a_ct: CT, b_ct: CT, gamma_ct: CT, beta_ct: CT, dim: usize, eps: f32) anyerror!?ops.AddLayerNormSumResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.capability_profile != .transformer_seq2seq or !self.runtime_policy.seq2seq.residual_sum or self.kernels.add_layer_norm_sum_f32 == null) return null;
+    const enabled = self.fused_residual_layer_norm or (self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.residual_sum);
+    if (!enabled or self.kernels.add_layer_norm_sum_f32 == null) return null;
     if (dim == 0 or !std.math.isFinite(eps) or eps < 0) return null;
     const a = tensorFromCt(a_ct);
     const b = tensorFromCt(b_ct);
@@ -35959,6 +36030,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .gatherOp = &primGatherOp,
     .sliceOp = &primSliceOp,
     .concatPrimOp = &primConcatPrimOp,
+    .relativeScoreSoftmaxF32 = &relativeScoreSoftmaxF32Op,
+    .mergeRelativeAttentionF32 = &mergeRelativeAttentionF32Op,
     .softmaxOp = &primSoftmaxOp,
     .logSoftmaxOp = &primLogSoftmaxOp,
     .selectedTokenLogprobs = &selectedTokenLogprobsOp,
@@ -52855,6 +52928,18 @@ test "CUDA stage snapshot metadata OOM preserves real source before SDK allocati
     const host = try cb.toFloat32(input, a);
     defer a.free(host);
     try std.testing.expectEqualSlices(f32, &.{ 1, -2, 3, 4 }, host);
+}
+
+test "CUDA relative score softmax matches the rectangular row oracle" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major * 10 + compute.ctx.info.compute_minor < 75) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    try @import("../relative_score_softmax_test.zig").check(&cb);
 }
 
 test "CUDA dense seq2seq policy refuses wrong owner before context and leaves default F32" {

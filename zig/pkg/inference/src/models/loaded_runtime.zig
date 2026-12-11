@@ -1707,6 +1707,7 @@ pub const Runtime = struct {
     pub fn ensureProjectorStoreWithControl(self: *LoadedModel, control: ?InferenceExecutionControl) !?*gemma4_projector.ProjectorStore {
         try self.checkOwnerSelection(control);
         if (control) |active| try active.check();
+        if (session_factory.getSessionProjector(self.session) != null) return null;
         const path = self.manifest.gguf_projector_path orelse return null;
         platform.sync.lockYielding(&self.projector_store_mutex);
         defer self.projector_store_mutex.unlock();

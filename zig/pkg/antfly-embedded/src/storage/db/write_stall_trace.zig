@@ -20,15 +20,38 @@ const std = @import("std");
 const platform = @import("antfly_platform");
 var enabled_cache = std.atomic.Value(u8).init(0);
 threadlocal var current: ?u64 = null;
+threadlocal var activity: []const u8 = "storage";
+var sequence = platform.atomic.Value(u64).init(1);
+
+pub fn nextId() u64 {
+    return sequence.fetchAdd(1, .monotonic);
+}
+
+pub fn currentBatch() ?u64 {
+    return current;
+}
+
+pub fn currentActivity() []const u8 {
+    return if (current != null) "batch" else activity;
+}
+
+pub fn enterActivity(name: []const u8) []const u8 {
+    const previous = activity;
+    activity = name;
+    return previous;
+}
+
+pub fn enabled() bool {
+    var cached = enabled_cache.load(.monotonic);
+    if (cached == 0) {
+        cached = if (platform.env.getenvBool("ANTFLY_BENCH_WRITE_STALL_TRACE")) 2 else 1;
+        enabled_cache.store(cached, .monotonic);
+    }
+    return cached == 2;
+}
 
 pub fn batch(writes: anytype) ?u64 {
-    if (writes.len == 0) return null;
-    var enabled = enabled_cache.load(.monotonic);
-    if (enabled == 0) {
-        enabled = if (platform.env.getenvBool("ANTFLY_BENCH_WRITE_STALL_TRACE")) 2 else 1;
-        enabled_cache.store(enabled, .monotonic);
-    }
-    if (enabled != 2) return null;
+    if (writes.len == 0 or !enabled()) return null;
     var first = writes[0].key;
     for (writes[1..]) |write| if (std.mem.order(u8, write.key, first) == .lt) {
         first = write.key;
@@ -45,7 +68,7 @@ pub fn enter(id: ?u64) ?u64 {
 }
 
 pub fn phase(id: ?u64, comptime name: []const u8) void {
-    if (id) |value| std.log.info("antfly_stall_phase batch={d} phase={s}", .{ value, name });
+    if (id) |value| std.log.info("antfly_stall_phase batch={d} phase={s} at_ns={d}", .{ value, name, platform.time.monotonicNs() });
 }
 
 pub fn sourcePhase(comptime name: []const u8) void {

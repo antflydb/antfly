@@ -2346,8 +2346,9 @@ pub const Adapter = struct {
         if (table.private_generation != null) return;
         const source = self.server.table_reads orelse return;
         if (source.vtable.privacy_policy_version == null) return;
-        const native_context = try self.context.platformDeadline();
-        const version = try source.privacyPolicyVersion(alloc, table.physical_name, native_context.deadline_ns);
+        const request = self.context;
+        try request.ensureActive();
+        const version = try source.privacyPolicyVersionWithBudget(alloc, table.physical_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
         if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedSqlExecution;
     }
 
@@ -7947,7 +7948,7 @@ test "privacy SQL effect target and typed preparation reject before preimages or
     const Reads = @import("antfly_local_sources").api_table_read_source;
     const Fake = struct {
         captures: usize = 0,
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, _: ?u64) anyerror![64]u8 {
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) anyerror![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqualStrings("physical", table);
             self.captures += 1;

@@ -417,6 +417,11 @@ pub const VirtualHttpNetwork = struct {
         self.serialize_drains = true;
     }
 
+    /// True while a serialized drain is in progress.
+    pub fn serializedDrainBusy(self: *const VirtualHttpNetwork) bool {
+        return self.serialize_drains and self.drain_in_progress.load(.acquire);
+    }
+
     pub fn queuedCount(self: *const VirtualHttpNetwork) usize {
         return self.queued_requests.items.len;
     }

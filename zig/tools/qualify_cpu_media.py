@@ -493,7 +493,7 @@ def main():
     for name in ("binary", "config", "models-dir", "cases", "report"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--blas", choices=("auto", "openblas", "off"), default="auto")
+    parser.add_argument("--blas", choices=("auto", "openblas", "off"), default="off")
     parser.add_argument("--process-memory-mib", type=int, default=32768)
     parser.add_argument("--abort-pss-mib", type=int, default=30720)
     parser.add_argument("--trials", type=int, default=3)

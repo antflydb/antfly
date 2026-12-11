@@ -90,6 +90,7 @@ pub const beginMetalWorkloadProfile = implementation.beginMetalWorkloadProfile;
 pub const endMetalWorkloadProfile = implementation.endMetalWorkloadProfile;
 pub const getRecurrentExecution = implementation.getRecurrentExecution;
 pub const getGptConfig = implementation.getGptConfig;
+pub const getSessionProjector = implementation.getSessionProjector;
 pub const getEmbeddingGemma2ResidentConfig = implementation.getEmbeddingGemma2ResidentConfig;
 pub const loadGptConfigFromModelDir = implementation.loadGptConfigFromModelDir;
 pub const loadGptConfigMetadataFromModelDir = implementation.loadGptConfigMetadataFromModelDir;

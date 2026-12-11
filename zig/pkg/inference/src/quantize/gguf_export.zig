@@ -16,6 +16,7 @@
 const std = @import("std");
 
 const native_export_gguf = @import("../native_export_gguf.zig");
+const native_parakeet = @import("../native_parakeet.zig");
 const manifest_mod = @import("../models/manifest.zig");
 const constants = @import("constants.zig");
 const options = @import("options.zig");
@@ -24,6 +25,22 @@ const Allocator = std.mem.Allocator;
 
 pub fn run(allocator: Allocator, io: std.Io, opts: options.Options) !void {
     if (opts.min_elements != constants.default_min_elements) return error.InvalidArguments;
+    if (native_parakeet.isModelDir(allocator, opts.model_dir)) {
+        const precision = native_parakeet.Precision.parse(opts.format) orelse return error.InvalidArguments;
+        if (opts.quantize_include_prefixes != null or opts.quantize_exclude_prefixes != null or
+            opts.projector_output_path != null or opts.projector_format != null)
+            return error.UnsupportedParakeetExportOptions;
+        if (opts.dry_run) {
+            _ = try native_parakeet.loadConfig(allocator, opts.model_dir);
+            const source = try native_parakeet.weightsPath(allocator, opts.model_dir, .f32);
+            defer allocator.free(source);
+            if (!std.mem.endsWith(u8, source, ".safetensors")) return error.UnsupportedParakeetWeights;
+            return;
+        }
+        const written = try native_parakeet.exportVariant(allocator, io, opts.model_dir, precision, opts.output_path);
+        allocator.free(written);
+        return;
+    }
 
     var argv = std.ArrayListUnmanaged([]const u8).empty;
     defer argv.deinit(allocator);

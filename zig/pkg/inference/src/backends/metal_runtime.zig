@@ -3503,7 +3503,29 @@ pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?Met
 }
 
 pub const QkvHeadResult = struct { q: MetalTensor, k: MetalTensor, v: MetalTensor };
-const HeadBufferView = extern struct { handle: ?*anyopaque, offset: usize, bytes: usize };
+pub const HeadBufferView = extern struct {
+    handle: ?*anyopaque,
+    offset: usize,
+    bytes: usize,
+
+    pub fn from(tensor: MetalTensor) HeadBufferView {
+        return .{ .handle = tensor.deviceHandle(), .offset = tensor.deviceByteOffset(), .bytes = tensor.deviceByteLen() };
+    }
+};
+pub const PrefillSplitHeads = extern struct {
+    query: HeadBufferView,
+    query_weight: HeadBufferView,
+    key_weight: HeadBufferView,
+    query_output: HeadBufferView,
+    rotary_width: u32,
+    position: u32,
+    theta: f32,
+    freq_scale: f32,
+    eps: f32,
+    query_scale: f32,
+};
+pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
+pub extern fn antfly_metal_append_prefill_split_heads(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, total: usize, rows: usize, kv_heads: usize, width: usize, position_offset: usize, table: [*]const u32, blocks: usize, page: usize, heads: *const PrefillSplitHeads) c_int;
 extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
 
@@ -6895,6 +6917,78 @@ fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, acti
         output.tensor.deviceByteOffset(),
     );
     return output.finish(rc);
+}
+
+pub const RelativeSoftmaxOutput = struct { probabilities: MetalTensor, log_mass: ?MetalTensor };
+
+pub fn decoderRuntimeRelativeScoreSoftmaxF32(self: anytype, content: MetalTensor, relative: MetalTensor, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) !?RelativeSoftmaxOutput {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (content.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or
+        relative.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+    const count = @as(usize, geometry.rows) * geometry.keys;
+    const bytes = count * @sizeOf(f32);
+    const relative_bytes = @as(usize, geometry.rows) * geometry.relative_width * @sizeOf(f32);
+    if (content.deviceByteLen() != bytes or relative.deviceByteLen() != relative_bytes) return error.InvalidShape;
+    var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, content.shape());
+    errdefer output.deinit();
+    var mass = if (publish_mass) try MetalTensor.deviceAllocate(runtime, @as(usize, geometry.rows) * @sizeOf(f32), .private, &.{ @intCast(geometry.heads), @intCast(geometry.queries) }) else null;
+    errdefer if (mass) |*tensor| tensor.deinit();
+    const status = antfly_metal_decode_runtime_relative_score_softmax_f32(
+        runtime,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+        content.deviceHandle(),
+        content.deviceByteOffset(),
+        relative.deviceHandle(),
+        relative.deviceByteOffset(),
+        geometry.rows,
+        geometry.queries,
+        geometry.keys,
+        scale,
+        if (mass) |tensor| tensor.deviceHandle() else null,
+        if (mass) |tensor| tensor.deviceByteOffset() else 0,
+    );
+    if (status == -2) {
+        output.deinit();
+        if (mass) |*tensor| tensor.deinit();
+        return null;
+    }
+    if (status != 0) return error.MetalRelativeScoreSoftmaxFailed;
+    return .{ .probabilities = output, .log_mass = mass };
+}
+
+pub const RelativeAttentionState = struct { context: MetalTensor, log_mass: MetalTensor };
+
+pub fn decoderRuntimeMergeRelativeAttentionF32(self: anytype, previous: RelativeAttentionState, next: RelativeAttentionState, heads: u32, queries: u32, width: u32) !?RelativeAttentionState {
+    const runtime = self.raw_decode_runtime orelse return null;
+    const rows = heads * queries;
+    const mass_bytes = @as(usize, rows) * @sizeOf(f32);
+    const context_bytes = mass_bytes * width;
+    const inputs = [4]MetalTensor{ previous.context, next.context, previous.log_mass, next.log_mass };
+    for (inputs, 0..) |tensor, index| {
+        if (tensor.dtype != .f32 or tensor.device == null or
+            tensor.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        if (tensor.deviceByteLen() != (if (index < 2) context_bytes else mass_bytes)) return error.InvalidShape;
+    }
+    var context = try MetalTensor.deviceAllocate(runtime, context_bytes, .private, previous.context.shape());
+    errdefer context.deinit();
+    var mass = try MetalTensor.deviceAllocate(runtime, mass_bytes, .private, previous.log_mass.shape());
+    errdefer mass.deinit();
+    const tensors = [2]MetalTensor{ context, mass } ++ inputs;
+    var handles: [6]?*anyopaque = undefined;
+    var offsets: [6]usize = undefined;
+    for (tensors, &handles, &offsets) |tensor, *handle, *offset| {
+        handle.* = tensor.deviceHandle();
+        offset.* = tensor.deviceByteOffset();
+    }
+    const status = antfly_metal_decode_runtime_merge_relative_attention_f32(runtime, &handles, &offsets, rows, width);
+    if (status == -2) {
+        mass.deinit();
+        context.deinit();
+        return null;
+    }
+    if (status != 0) return error.MetalRelativeAttentionMergeFailed;
+    return .{ .context = context, .log_mass = mass };
 }
 
 pub fn decoderRuntimeApplySoftmaxDeviceInto(self: anytype, input: MetalTensor, rows: usize, dim: usize, log_softmax: bool, output: MetalTensor) !bool {
@@ -23145,6 +23239,28 @@ pub extern fn antfly_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
     gelu_output_offset: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
+) c_int;
+extern fn antfly_metal_decode_runtime_relative_score_softmax_f32(
+    runtime: ?*RawMetalDecodeRuntime,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+    content_handle: ?*anyopaque,
+    content_offset: usize,
+    relative_handle: ?*anyopaque,
+    relative_offset: usize,
+    rows: u32,
+    queries: u32,
+    keys: u32,
+    scale: f32,
+    mass_handle: ?*anyopaque,
+    mass_offset: usize,
+) c_int;
+extern fn antfly_metal_decode_runtime_merge_relative_attention_f32(
+    runtime: ?*RawMetalDecodeRuntime,
+    handles: *const [6]?*anyopaque,
+    offsets: *const [6]usize,
+    rows: u32,
+    width: u32,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_softmax_device(
     runtime: ?*RawMetalDecodeRuntime,
