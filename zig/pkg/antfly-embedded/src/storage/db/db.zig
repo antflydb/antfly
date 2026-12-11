@@ -161044,9 +161044,16 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     var db = try DB.open(a, path, opts);
     defer db.close();
+    const Wave = struct {
+        width: usize,
+        arrived: std.atomic.Value(usize) = .init(0),
+        ready: std.Io.Event = .unset,
+        start: std.Io.Event = .unset,
+    };
     const Reader = struct {
         db: *DB,
-        gate: *std.Io.Event,
+        wave: *Wave,
+        finished_ns: u64 = 0,
         target: usize,
         err: ?anyerror = null,
         elapsed: u64 = 0,
@@ -161054,7 +161061,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
         inner: u64 = 0,
         projection: u64 = 0,
         fn run(r: *@This()) void {
-            r.gate.waitUncancelable(std.testing.io);
+            if (r.wave.arrived.fetchAdd(1, .acq_rel) + 1 == r.wave.width)
+                r.wave.ready.set(std.testing.io);
+            r.wave.start.waitUncancelable(std.testing.io);
             r.check() catch |err| {
                 r.err = err;
             };
@@ -161074,7 +161083,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 .profile = true,
                 .dense = .{ .vector = &vector, .k = 100 },
             });
-            r.elapsed = platform_time.monotonicNs() - started;
+            r.finished_ns = platform_time.monotonicNs();
+            r.elapsed = r.finished_ns - started;
             defer result.result.deinit();
             const profile = result.dense_profile orelse return error.MissingDenseProfile;
             try std.testing.expect(profile.db_request_ns >= profile.total_ns);
@@ -161102,27 +161112,41 @@ test "filtered passage page projects top 100 with bounded source reads" {
             try std.testing.expectEqual(@as(u64, 1), profile.projected_document_batches);
         }
     };
-    var gate: std.Io.Event = .unset;
-    var readers: [8]Reader = undefined;
-    var threads: [8]std.Thread = undefined;
-    var spawned: usize = 0;
-    {
-        defer {
-            gate.set(std.testing.io);
-            for (threads[0..spawned]) |t| t.join();
+    const configured_width = platform.env.getenv("ANTFLY_BENCH_PASSAGE_CALLERS");
+    const width = if (configured_width) |value| try std.fmt.parseInt(usize, value, 10) else 8;
+    if (width != 1 and width != 8) return error.InvalidPassageCallerCount;
+    const waves: usize = if (configured_width != null) 2 else 1;
+    for (0..waves) |repetition| {
+        var wave: Wave = .{ .width = width };
+        var readers: [8]Reader = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        var released_ns: u64 = 0;
+        {
+            defer {
+                // Release any waiting callers if thread creation failed partway.
+                wave.start.set(std.testing.io);
+                for (threads[0..spawned]) |t| t.join();
+            }
+            for (readers[0..width], threads[0..width], 0..) |*reader, *t, i| {
+                reader.* = .{ .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254 };
+                t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
+                spawned += 1;
+            }
+            wave.ready.waitUncancelable(std.testing.io);
+            released_ns = platform_time.monotonicNs();
         }
-        for (&readers, &threads, 0..) |*reader, *t, i| {
-            reader.* = .{ .db = &db, .gate = &gate, .target = if (i % 2 == 0) 0 else 254 };
-            t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
-            spawned += 1;
+        var slowest = readers[0];
+        var last_ns: u64 = 0;
+        for (readers[0..width]) |r| {
+            if (r.err) |err| return err;
+            if (r.elapsed > slowest.elapsed) slowest = r;
+            last_ns = @max(last_ns, r.finished_ns);
         }
+        const wave_ns = last_ns - released_ns;
+        try std.testing.expect(wave_ns >= slowest.elapsed);
+        std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
-    var slowest = readers[0];
-    for (readers) |r| {
-        if (r.err) |err| return err;
-        if (r.elapsed > slowest.elapsed) slowest = r;
-    }
-    std.debug.print("PASSAGE_PAGE callers=8 hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d}\n", .{ slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection });
 }
 
 test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {
