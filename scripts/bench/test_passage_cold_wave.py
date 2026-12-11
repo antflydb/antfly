@@ -50,6 +50,7 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                         db_wave(path, plan, 1)
             self.assertIsNone(stats["primary_pages_evicted_by_fixture"])
             primary = "passage_primary_eviction pages=55\n"
+            primary = "1/1 storage.db.db.test.filtered passage page..." + primary
             path.write_text(primary + receipt)
             self.assertEqual(
                 db_wave(path, plan, 1)[2]["primary_pages_evicted_by_fixture"], 55
