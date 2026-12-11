@@ -1200,3 +1200,21 @@ The standalone fixture emits one `passage_freshness_probe` receipt per
 probe with its first dispatch offset after acknowledgement, attempt count,
 first and maximum service time, last completed miss and first completed
 match. These distinguish a slow request from repeated quick misses.
+
+The isolated retained serving shard also exercised adjacent leaf read-ahead
+through the DB entry point, using the same Linux executable on both sides,
+all callers profiled, verified primary eviction and a 300-IOPS cap. Each
+arm had two cold starts and immediate warm repeats. The source oracle
+matched all ordered scoped projections, including the warm repeats.
+
+| Callers | Control / adjacent cold p95 | Control / adjacent wave | Control / adjacent device reads |
+|---|---:|---:|---:|
+| One | 9.807 / 7.599 s | 9.805–9.807 / 7.511–7.599 s | 2,939–2,942 / 2,261–2,271 |
+| Eight | 26.406 / 24.411 s | 26.692 / 24.500–24.701 s | 7,996–8,017 / 7,368–7,395 |
+
+For eight callers, each arm read 112.68–112.80 MB and every warm repeat
+issued zero device reads. On the slowest caller, ordinal zero, leaf lookup
+fell from 5.16–5.18 s to 3.37–3.38 s. Rerank vector loading still took
+14.70–14.79 s with the change. The controlled improvement exceeds the
+observed trial ranges, but neither width met the 2 s cold p95 gate.
+This component comparison ran without concurrent recovery.
