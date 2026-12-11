@@ -72,6 +72,14 @@ class ColdWaveTest(unittest.TestCase):
                 )
                 for i in range(8)
             ]
+            oracle = {str(i): "a" * 64 for i in range(8)}
+            for row in rows:
+                row["ordered_digest"] = "a" * 64
+            rows[7]["ordered_digest"] = "b" * 64
+            p.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            _, _, result = wave(p, oracle)
+            self.assertEqual(result["correct"], 7)
+            self.assertEqual(result["failures"][0]["reason"], "source_oracle_mismatch")
             rows[0].update(http_status=503, query_status=None, failure="RequestFailed")
             rows[1].update(http_status=200, query_status=503, failure="RequestFailed")
             rows[2].update(rank_and_scope_match=False)

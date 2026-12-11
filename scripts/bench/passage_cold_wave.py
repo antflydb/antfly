@@ -21,12 +21,21 @@ import math
 from pathlib import Path
 
 
-def wave(path):
+def wave(path, oracle=None):
     with path.open() as f:
         rows = [r for r in map(json.loads, f) if r["warm"] is False]
     ids = [r["ordinal"] for r in rows]
     if len(ids) != 8 or len(set(ids)) != 8:
         raise ValueError(f"{path.name} requires eight distinct cold ordinals")
+    if oracle is not None and set(oracle) != {str(i) for i in ids}:
+        raise ValueError("oracle and cold wave ordinals differ")
+    if oracle is not None and any(
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+        for digest in oracle.values()
+    ):
+        raise ValueError("invalid oracle digest")
     timings = [r["seconds"] for r in rows]
     ends = [r["completed_from_wave_start_s"] for r in rows]
     if not all(math.isfinite(t) and t >= 0 for t in timings + ends):
@@ -47,6 +56,11 @@ def wave(path):
             reason = "missing_query_status"
         elif row.get("scope_match") is False:
             reason = "scope_mismatch"
+        elif (
+            oracle is not None
+            and row.get("ordered_digest") != oracle[str(row["ordinal"])]
+        ):
+            reason = "source_oracle_mismatch"
         elif row.get("rank_and_scope_match") is not True:
             reason = (
                 "ranking_mismatch"
@@ -76,7 +90,7 @@ def wave(path):
     )
 
 
-def compare(control, candidate):
+def compare(control, candidate, oracle=None):
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
@@ -85,7 +99,7 @@ def compare(control, candidate):
         timings = []
         waves = []
         for path in paths:
-            ids, elapsed, metrics = wave(path)
+            ids, elapsed, metrics = wave(path, oracle)
             if canonical is None:
                 canonical = ids
             elif ids != canonical:
@@ -121,11 +135,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("control", "candidate"):
         parser.add_argument("--" + name, nargs="+", type=Path, required=True)
+    parser.add_argument(
+        "--oracle", type=Path, help="source-derived ordinal to ordered digest map"
+    )
     args = parser.parse_args()
     paths = [p.resolve() for p in args.control + args.candidate]
     if len(set(paths)) != len(paths):
         parser.error("a receipt may be counted only once")
-    result = compare(args.control, args.candidate)
+    result = compare(
+        args.control,
+        args.candidate,
+        json.loads(args.oracle.read_text()) if args.oracle else None,
+    )
     print(json.dumps(result, indent=2))
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
         raise SystemExit(1)
