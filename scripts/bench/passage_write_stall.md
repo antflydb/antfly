@@ -1718,3 +1718,18 @@ five-second cold-wave target remains unmet. The fixture computed the alias
 table before evicting pages and dispatching queries. This measures the cost
 of constructing an in-memory alias table on an existing frozen generation.
 It does not measure a persisted generation format or eliminate bytes on disk.
+
+### Physical reads after exact-payload sharing
+
+On the matched 4-vCPU, 8-GiB VM, one additional traced eight-query shared wave on `2a91ba349a` took 17.11 s from dispatch to the last response. Recovery stayed paused during serving. The serving cgroup charged 5,120 reads and 78,548,992 bytes. The device issued 4,949 reads for the same byte total in the execution interval. These counters observe different layers. The immediate warm wave charged zero reads. The companion reached applied = target = 8560 at the sample 167.10 s after the wave.
+
+| Physical location | Device reads | Bytes |
+|---|---:|---:|
+| Entirely inside exact float32 vector payloads | 2,367 | 15,724,544 |
+| Dense posting segments | 1,020 | 33,665,024 |
+| Primary store | 974 | 26,750,976 |
+| Text index | 588 | 2,408,448 |
+
+The exact-vector requests covered 2,165 disjoint sector runs without rereading any sectors. Packing identical payloads once at immutable generation creation is the next placement experiment. Compare against the shared-address reader, using the entire generation to choose byte-verified representatives and their order before opening the frozen queries. Preserve independent artifact identity, member versions, tenant visibility, and ordered score digests. Measure generation write/open time, memory, total disk footprint and sparse and broad waves at widths one and eight. Even removing all 2,367 vector requests would leave 2,582 device requests, about 8.6 s at a sustained 300 IOPS.
+
+Of the primary-store accesses, issue-time stacks identified 634 projection reads, 77 constraint vector-ID reads and 58 result-ordinal reads. Overall 3,109 of 4,949 device issues lacked a classifiable stack. The physical extent map accounts for all 4,949. The 3.30 s profiled ordinal lookup therefore does not establish that ordinal mapping dominates physical I/O. For the 989 reads wholly inside quantized posting leaves, grouping adjacent same-file extents in offline 10 ms windows with a 128 KiB limit produced 731 reads at the same byte count. This is a placement and scheduling opportunity, not a measured latency reduction.
