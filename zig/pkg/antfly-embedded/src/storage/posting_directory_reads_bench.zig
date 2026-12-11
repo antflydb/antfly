@@ -25,7 +25,7 @@ const OpeningPlan = [8][opening_leaves]u16;
 
 const Plane = enum { original, posting, centroid, together };
 
-fn buildSegment(include_centroids: bool) ![]u8 {
+fn buildSegment(include_centroids: bool, singleton_count: usize) ![]u8 {
     var c = try vi.centroid_directory.Writer.init(a, dims, 1, 64);
     defer c.deinit();
     var q = try vi.quantized_directory.Writer.init(a, dims, 2);
@@ -61,8 +61,17 @@ fn buildSegment(include_centroids: bool) ![]u8 {
     if (include_centroids) {
         const cb = try c.build();
         defer a.free(cb);
-        try segment.appendValueBorrowedAt(0, .centroid_directory, 1, cb);
-        return segment.build();
+        try segment.appendValueAt(0, .centroid_directory, 1, cb);
+    }
+    for (0..singleton_count) |slot| {
+        const id = leaves + slot + 1;
+        var single = try vi.quantized_directory.Writer.init(a, dims, 2);
+        defer single.deinit();
+        codes[0] = id;
+        try single.append(id, &.{ .metric = .cosine, .centroid = &centroid, .codes = .{ .count = rows, .width = dims / 64, .data = &codes }, .code_counts = &counts, .centroid_distances = &values, .quantized_dot_products = &values, .centroid_dot_products = &values, .centroid_norm = 1 });
+        const encoded = try single.build();
+        defer a.free(encoded);
+        try segment.appendValueAt(id, .quantized_directory, 1, encoded);
     }
     return segment.build();
 }
@@ -73,7 +82,9 @@ const Caller = struct {
     failure: ?anyerror = null,
     sparse: bool,
     opening_effort: bool = false,
+    adjacent_on_access: bool = false,
     opening_plan: ?*const OpeningPlan = null,
+    singletons: []vi.quantized_directory.VerifiedReader = &.{},
     metadata_only: bool,
     plane: Plane,
     segment: *vi.posting_segment.VerifiedReader,
@@ -145,17 +156,19 @@ const Caller = struct {
         }
         if (self.opening_plan) |plan| {
             const slots = &plan[self.id];
-            for (slots[0..if (self.sparse) 1 else slots.len]) |slot| try checkPosting(q, @as(usize, slot) + 1);
+            try self.consumeSlots(q, slots[0..if (self.sparse) 1 else slots.len]);
         } else if (self.opening_effort and !self.sparse) {
             // Each frozen query visits 1,212 leaves. A flat frontier visits
             // each leaf at most once. Use a private, repeatable permutation.
             var order: [leaves]usize = undefined;
             for (&order, 0..) |*leaf, i| leaf.* = i + 1;
-            for (0..opening_leaves) |i| {
+            var slots: [opening_leaves]u16 = undefined;
+            for (&slots, 0..) |*slot, i| {
                 const j = i + random.uintLessThan(usize, leaves - i);
                 std.mem.swap(usize, &order[i], &order[j]);
-                try checkPosting(q, order[i]);
+                slot.* = @intCast(order[i] - 1);
             }
+            try self.consumeSlots(q, &slots);
         } else {
             for (0..if (self.sparse) @as(usize, 1) else 64) |_| {
                 try checkPosting(q, 1 + random.uintLessThan(usize, leaves));
@@ -168,6 +181,50 @@ const Caller = struct {
             if (std.mem.readInt(u64, value[0..8], .little) != id) return error.WrongMetadata;
         }
     }
+    fn consumeSlots(self: *const Caller, q: *vi.quantized_directory.VerifiedReader, slots: []const u16) !void {
+        if (self.adjacent_on_access and slots.len > 1) {
+            var remaining: [leaves]bool = @splat(false);
+            for (slots) |slot| {
+                if (slot < leaves) remaining[slot] = true;
+            }
+            const base = @intFromPtr(q.encodedBytes().ptr);
+            for (slots) |slot| {
+                if (slot >= leaves) {
+                    try checkPosting(&self.singletons[slot - leaves], @as(usize, slot) + 1);
+                    continue;
+                }
+                if (remaining[slot] and q.needsVerificationAt(slot)) {
+                    var first: usize = slot;
+                    var last: usize = slot;
+                    const entry = q.entryLocation(first + 1) orelse return error.MissingPosting;
+                    var start = base + entry.offset;
+                    var end = start + entry.len;
+                    while (first > 0 and remaining[first - 1]) {
+                        const prev = q.entryLocation(first) orelse return error.MissingPosting;
+                        const prev_start = base + prev.offset;
+                        if (prev_start + prev.len != start or end - std.mem.alignBackward(usize, prev_start, std.heap.pageSize()) > 128 * 1024) break;
+                        start = prev_start;
+                        first -= 1;
+                    }
+                    const aligned = std.mem.alignBackward(usize, start, std.heap.pageSize());
+                    while (last + 1 < leaves and remaining[last + 1]) {
+                        const next = q.entryLocation(last + 2) orelse return error.MissingPosting;
+                        const next_start = base + next.offset;
+                        if (next_start != end or next_start + next.len - aligned > 128 * 1024) break;
+                        end += next.len;
+                        last += 1;
+                    }
+                    if (first != last) try std.posix.madvise(@ptrFromInt(aligned), end - aligned, std.posix.MADV.WILLNEED);
+                    @memset(remaining[first .. last + 1], false);
+                }
+                remaining[slot] = false;
+                try checkPosting(q, @as(usize, slot) + 1);
+            }
+            return;
+        }
+        for (slots) |slot| try checkPosting(if (slot < leaves) q else &self.singletons[slot - leaves], @as(usize, slot) + 1);
+    }
+
     fn checkPosting(q: *vi.quantized_directory.VerifiedReader, leaf: usize) !void {
         const view = (try q.get(leaf)) orelse return error.MissingPosting;
         if (view.count != rows or view.codes[0] != leaf) return error.WrongPosting;
@@ -196,16 +253,9 @@ test "cold posting directory traversal benchmark" {
         std.meta.stringToEnum(Plane, std.mem.span(raw)) orelse return error.UnknownPlane
     else
         .original;
-    const size = blk: {
-        const segment = try buildSegment(plane != .original);
-        defer a.free(segment);
-        try file.writeStreamingAll(io, segment);
-        try file.sync(io);
-        break :blk segment.len;
-    };
     const Mode = enum { random, normal, checksum, directory };
     const sparse = std.c.getenv("ANTFLY_BENCH_POSTING_SPARSE") != null;
-    const Verification = enum { fresh, fresh_demand, validated };
+    const Verification = enum { fresh, fresh_demand, validated, adjacent };
     const verification = if (std.c.getenv("ANTFLY_BENCH_POSTING_VERIFICATION")) |value|
         std.meta.stringToEnum(Verification, std.mem.span(value)) orelse return error.InvalidVerificationMode
     else
@@ -215,6 +265,7 @@ test "cold posting directory traversal benchmark" {
     else
         8;
     const opening_effort = std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_EFFORT") != null;
+    var singleton_count: usize = 0;
     const opening = if (std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_PLAN")) |path| blk: {
         if (!opening_effort) return error.InvalidVerificationWorkload;
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(path), a, .limited(256 * 1024));
@@ -222,16 +273,18 @@ test "cold posting directory traversal benchmark" {
         const parsed = try std.json.parseFromSlice(OpeningPlan, a, raw, .{});
         errdefer parsed.deinit();
         for (&parsed.value) |*slots| {
-            var seen: [leaves]bool = @splat(false);
+            var seen: [2 * leaves]bool = @splat(false);
             for (slots) |slot| {
-                if (slot >= leaves or seen[slot]) return error.InvalidPostingSlot;
+                if (slot >= seen.len or seen[slot]) return error.InvalidPostingSlot;
                 seen[slot] = true;
+                if (slot >= leaves) singleton_count = @max(singleton_count, @as(usize, slot) + 1 - leaves);
             }
         }
         break :blk parsed;
     } else null;
     defer if (opening) |plan| plan.deinit();
     const opening_plan = if (opening) |*plan| &plan.value else null;
+    if (verification == .adjacent and !opening_effort) return error.InvalidVerificationWorkload;
     if (opening_effort and verification == null) return error.InvalidVerificationWorkload;
     const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
     const metadata_only = std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
@@ -241,6 +294,13 @@ test "cold posting directory traversal benchmark" {
     if (mixed and sparse) return error.ConflictingBenchShapes;
     const depth = if (std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS")) |raw| try std.fmt.parseInt(usize, std.mem.span(raw), 10) else 0;
     if (depth > 4 or (depth != 0 and !metadata_only)) return error.InvalidDeltaDepth;
+    const size = blk: {
+        const segment = try buildSegment(plane != .original, singleton_count);
+        defer a.free(segment);
+        try file.writeStreamingAll(io, segment);
+        try file.sync(io);
+        break :blk segment.len;
+    };
     var files: [4]std.Io.File = undefined;
     var sizes: [4]usize = undefined;
     var opened: usize = 0;
@@ -298,6 +358,16 @@ test "cold posting directory traversal benchmark" {
         defer v.deinit();
         v.mapped_checksum_reads = mode == .checksum;
         q.mapped_checksum_reads = mode == .checksum and verification != .fresh_demand;
+        const singletons = try a.alloc(vi.quantized_directory.VerifiedReader, singleton_count);
+        defer a.free(singletons);
+        var singletons_open: usize = 0;
+        defer for (singletons[0..singletons_open]) |*single| single.deinit();
+        for (singletons, 0..) |*single, i| {
+            const bytes = (try segment.getNestedContainer(leaves + i + 1, .quantized_directory)) orelse return error.MissingPosting;
+            single.* = try vi.quantized_directory.VerifiedReader.init(a, bytes);
+            singletons_open += 1;
+            single.mapped_checksum_reads = q.mapped_checksum_reads;
+        }
         if (mode == .directory) {
             // Start all three readers with random advice. Isolate changing
             // the nested metadata mapping after opening and validating roots.
@@ -320,7 +390,7 @@ test "cold posting directory traversal benchmark" {
             const pages = try @import("benchmark_device_io.zig").evictMappedFile(a, file, map);
             if (before) |first| {
                 const last = (try Device.sample()).?;
-                std.debug.print("POSTING_VERIFICATION state={s} callers={d} leaves_per_caller={d} captured_slots={} prepare_ns={d} setup_reads={d} setup_bytes={d} evicted_pages={d}\n", .{ @tagName(state), width, if (sparse) @as(usize, 1) else if (opening_effort) opening_leaves else @as(usize, 64), opening_plan != null, elapsed, last.reads - first.reads, last.bytes - first.bytes, pages });
+                std.debug.print("POSTING_VERIFICATION state={s} callers={d} leaves_per_caller={d} captured_slots={} singleton_dirs={d} prepare_ns={d} setup_reads={d} setup_bytes={d} evicted_pages={d}\n", .{ @tagName(state), width, if (sparse) @as(usize, 1) else if (opening_effort) opening_leaves else @as(usize, 64), opening_plan != null, singleton_count, elapsed, last.reads - first.reads, last.bytes - first.bytes, pages });
             }
         }
         if (open_device) |begin| {
@@ -343,7 +413,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .opening_plan = opening_plan, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
