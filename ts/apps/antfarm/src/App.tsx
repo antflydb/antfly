@@ -56,6 +56,7 @@ import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
 import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
 import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
 import GraphCatalogPage from "./pages/GraphCatalogPage";
+import { GraphIndexPage } from "./pages/graph-index/GraphIndexPage";
 import InferenceGatewayPage from "./pages/InferenceGatewayPage";
 import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
 import { IndexesPage } from "./pages/indexes/IndexesPage";
@@ -76,13 +77,13 @@ import { AddSecretPage } from "./pages/secrets/AddSecretPage";
 import { SecretPage } from "./pages/secrets/SecretPage";
 import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
 import { SecretsPage } from "./pages/secrets/SecretsPage";
-import TableDetailsPage from "./pages/TableDetailsPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
 import { CreateTablePage } from "./pages/tables/CreateTablePage";
 import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TableNotFound, useTableName } from "./pages/tables/use-table-page";
+import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
 import { UserPage } from "./pages/users/UserPage";
@@ -99,16 +100,6 @@ function SQLWorkbenchRoute() {
   );
 }
 
-/**
- * The pages of a table that the table screen draws as sections, by the part of
- * the address that follows the table. They share one screen, so moving between
- * them keeps what was typed.
- */
-const TABLE_SECTIONS: Record<string, "time-series" | "graph"> = {
-  [TABLE_PAGES.timeSeries]: "time-series",
-  [TABLE_PAGES.graphIndex]: "graph",
-};
-
 /** The pages of a table that have a screen of their own. */
 const TABLE_SCREENS: Record<string, () => ReactNode> = {
   [TABLE_PAGES.evals]: () => <EvalsPlaygroundPage />,
@@ -118,23 +109,22 @@ const TABLE_SCREENS: Record<string, () => ReactNode> = {
 };
 
 /**
- * A page under `/tables/{table}` that the table screen or a screen of its own
- * still draws. Under a table the instance does not have, it says so.
+ * A page under `/tables/{table}` that a screen of its own still draws. Under
+ * a table the instance does not have, it says so.
  */
 function TableRoute() {
   const rest = (useParams()["*"] ?? "").replace(/\/+$/, "");
   const table = useTable(useTableName());
-  const section = TABLE_SECTIONS[rest];
   const screen = TABLE_SCREENS[rest];
   // The first screen is drawn once the table is known to be there. Moving on
   // to another table keeps the screen, and so what was typed into it.
   const drawn = useRef(false);
-  if (!section && !screen) return <Navigate to={getDefaultRoute()} replace />;
+  if (!screen) return <Navigate to={getDefaultRoute()} replace />;
   if (table.isLoading && !drawn.current) return <PageSkeleton />;
   const missing = !table.isLoading && !table.isError && !table.denied && table.table === null;
   if (missing) return <TableNotFound />;
   drawn.current = true;
-  return section ? <TableDetailsPage currentSection={section} /> : screen?.();
+  return screen();
 }
 
 /** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
@@ -250,6 +240,14 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.answerPipeline}`}
                         element={<AnswerPipelinePage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.timeSeries}`}
+                        element={<TimeSeriesPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.graphIndex}`}
+                        element={<GraphIndexPage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

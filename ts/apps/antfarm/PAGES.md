@@ -549,18 +549,40 @@ them.
 ### Time series (`T/time-series`, Workbench)
 
 - **Request:** Timestamp field, Measurement, Group by, Interval, Start, End, Dimension
-  filters (a repeating group). Options: fill and refresh.
-- **Run:** "Run query".
-- **Result:** one chart per series with its unit, each with its values as a table (UTC
-  bucket, Count, Average, Min, Max); the SQL and JSON requests and the query profile as
-  code blocks.
+  filters (a repeating group of a field and a value). Options: Alignment origin, "Show a
+  missing measurement as zero" and "Run the query again every 10 seconds".
+- **Interval:** a length such as `30s`, `5m` or `1h`, or a calendar unit (minute, hour,
+  day, week, month, quarter, year), which follows UTC. The alignment origin applies to a
+  length alone.
+- **Run:** "Run query". It is held until the form holds a whole request, and says what
+  is missing.
+- **Address:** the request that was run: `timestamp`, `measurement`, `group`,
+  `interval`, `origin`, `start`, `end`, `filter` (one for each dimension filter) and
+  `fill`. An address that holds a request runs it.
+- **Result:** up to 20 series. One chart per series with its unit, each with its values
+  as a table (UTC bucket, Count, Average, Min, Max) that is drawn while it is open, a
+  hundred buckets at a time; then the JSON and SQL requests and the query profile as code
+  blocks. A series with a missing measurement breaks its line there.
+- A refresh runs the request of the address again and keeps the result in place.
 
 ### Graph index (`T/graph-index`, Workbench)
 
-- **Request:** Graph index, Mode (Neighbors, Traverse, Path), Start key, Target key,
-  Depth, Limit, Minimum weight, Edge types.
+- **Request:** Graph index, Mode (Neighbors, Traverse, Path), Start key with "Load sample
+  keys", Target key (Path), Depth (Traverse and Path), Limit (Neighbors and Traverse),
+  Best path (Path), Minimum weight, Edge types. Options: "Return the path to every
+  document" (Neighbors and Traverse).
+- **"Load sample keys"** reads the keys of a few of the table's documents and offers the
+  first five, each a button that puts the key in Start key.
+- **Graph index** says how many edges the index holds, and that a result can be
+  incomplete while the index is rebuilt. Each edge type is named with its count.
 - **Run:** "Run query".
-- **Result:** Views: Table (nodes and edges), Graph.
+- **Address:** the request that was run: `index`, `mode`, `start`, `target`, `depth`,
+  `limit`, `objective`, `weight`, `type` (one for each edge type) and `paths`; and the
+  view (`view`). An address that holds a request runs it.
+- **Result:** Views: Table (the nodes with their key, name, table, depth and path, and
+  the edges with their ends, type and weight), Graph (the working graph, where a
+  document opens its key, depth, path and document as JSON).
+- **Header:** "View index" opens the chosen index, which shows its configuration.
 - A table with no graph index shows one sentence and "Create index" in place of the
   request.
 
@@ -893,7 +915,7 @@ then its address lands on Tables like any unknown address.
 | 17 | Connections | Connections, Connection. |
 | 18 | Model tools and gateway | The seven tools and Inference gateway. |
 | 19 | Cluster | Cluster, Nodes, Ranges. |
-| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 10, 12 and 13, `TableDetailsPage`, which by then draws nothing, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
+| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 12 and 13, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
 
 ## 9. What the API needs
 

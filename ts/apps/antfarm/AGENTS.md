@@ -53,7 +53,11 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   result views: `src/lib/search.ts` with `search-filters.ts`, `search-request.ts` and
   `search-component.ts`, `src/hooks/use-search.ts`, `src/pages/search/`. Ask is the noun
   to copy from for a conversation workbench and for a result that arrives in parts:
-  `src/lib/ask.ts`, `src/hooks/use-ask.ts`, `src/pages/ask/`.
+  `src/lib/ask.ts`, `src/hooks/use-ask.ts`, `src/pages/ask/`. Time series and Graph
+  index are the nouns to copy from for a workbench with a drawn result: a chart with its
+  values as a table (`src/lib/time-series.ts`, `src/pages/time-series/`), and a working
+  component of another package framed in a result (`src/lib/graph-index.ts`,
+  `src/pages/graph-index/`).
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
   refusal without its HTTP status (users). A refusal carries its HTTP status. A request a
@@ -76,11 +80,9 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   for what needs the Write permission. A settings section a person may not save keeps
   its form and takes the line as `saveDeniedReason`.
 - `src/components/table-provider.tsx` holds the table and the index chosen for the
-  screens that are not rebuilt yet: Eval sets and the three explorers read them from it,
-  and it keeps `?index=` in the address of Time series and Graph index, which
-  `src/pages/TableDetailsPage.tsx` still draws. A page built from a template reads the
-  table from its address with `useTablePage` and never from the provider, and an `index`
-  in its address is its own.
+  screens that are not rebuilt yet: Eval sets and the three explorers read them from it.
+  A page built from a template reads the table from its address with `useTablePage` and
+  never from the provider, and an `index` in its address is its own.
 - A streamed request goes through the shared client of `@antfly/sdk`
   (`streamAnswer` in `src/lib/ask.ts`), which carries the session. The page keeps what
   has arrived in state, and a hook built on a mutation starts and stops the request.
