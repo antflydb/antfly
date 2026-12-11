@@ -12105,6 +12105,7 @@ fn implementationTests() type {
             const keys = @import("../common/directory_key.zig");
             const backups = @import("../common/backup_files.zig");
             const manifest_set = repository_mod.manifest_set;
+            const cuts = @import("db/managed_primary_transfer.zig");
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
@@ -12231,7 +12232,21 @@ fn implementationTests() type {
                 defer a.free(old_copy);
                 _ = try cut.materialize(io, old_copy, .none);
 
-                for ([_][]const u8{ copy, old_copy }) |path| {
+                const cut_identity: cuts.IndexCheckpoint = .{ .envelope = envelope, .lsm_scope = scope_type, .index_name = "profiles" };
+                for ([_][]const u8{ copy, old_copy }, [_][]const u8{ "aes256-gcm", "xchacha20-poly1305" }) |path, manifest_suite| {
+                    const report = try cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, cut_identity);
+                    defer a.free(report);
+                    const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+                    defer parsed.deinit();
+                    try std.testing.expectEqualStrings("directory_index_checkpoint", parsed.value.object.get("format").?.string);
+                    try std.testing.expectEqualStrings(@tagName(scope_type), parsed.value.object.get("lsm_scope").?.string);
+                    try std.testing.expectEqualStrings("profiles", parsed.value.object.get("index_name").?.string);
+                    try std.testing.expectEqualStrings(manifest_suite, parsed.value.object.get("manifest_cipher").?.string);
+                    try std.testing.expectEqual(@as(i64, @intCast(cut.run_ids.len)), parsed.value.object.get("aes256_gcm_runs").?.integer);
+                    var wrong_identity = cut_identity;
+                    wrong_identity.index_name = "another-index";
+                    try std.testing.expectError(error.AuthenticationFailed, cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, wrong_identity));
+                    try std.testing.expectError(error.BackupInputLimitExceeded, cuts.verifyIndexCheckpoint(a, io, path, managed, 1024, cut_identity));
                     var restored = try Backend.open(a, path, .{ .wal_protection = &scope, .backend = .{ .read_only = true, .create_if_missing = false } });
                     defer restored.close();
                     var txn = try restored.beginRead();

@@ -1677,11 +1677,13 @@ cipher. A native test verified AES-GCM output and rejected a mismatched
 index name or shard in all four formats.
 [Retained index artifact audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
-Use the index LSM scope and logical name to audit runs, live manifests
-and retained WAL segments for the full-text catalog and update store,
-sparse indexes, and the HBC compatibility LSM. Their verifier uses the
-same domain-specific keys as their writers. The native HBC posting log
-and exact-vector log use separate transaction framing.
+Use the index LSM scope and logical name to audit runs, live manifests,
+retained WAL segments and sealed checkpoints for the full-text catalog
+and update store, sparse indexes, and the HBC compatibility LSM. The
+sealed checkpoint audit binds the parent envelope, index identity,
+manifest and all authenticated run ciphertext to the inventory digest.
+The native HBC posting log and exact-vector log use separate transaction
+framing.
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

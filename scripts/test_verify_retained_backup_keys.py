@@ -410,18 +410,28 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         ("aes256-gcm", "different_digest", 2, "unverified"),
     ],
 )
-def test_directory_primary_checkpoint_audits_manifest_and_runs(
-    tmp_path, monkeypatch, capsys, retiring, mode, exit_code, status
+@pytest.mark.parametrize("scope", [None, "text_catalog"])
+def test_directory_checkpoint_audits_manifest_and_runs(
+    tmp_path, monkeypatch, capsys, retiring, mode, exit_code, status, scope
 ):
     source = tmp_path / "checkpoint"
     runs = source / "runs"
     runs.mkdir(parents=True)
     run = runs / "1.tbl"
-    for item in (source / "directory.key", source / "manifest.bin", run):
+    envelope = tmp_path / "directory.key" if scope else source / "directory.key"
+    for item in (envelope, source / "manifest.bin", run):
         item.write_bytes(b"ciphertext")
     ring = tmp_path / "keyring"
     ring.touch()
     inventory = tmp_path / "inventory.json"
+    checkpoint_format = (
+        "directory_index_checkpoint" if scope else "directory_primary_checkpoint"
+    )
+    identity = (
+        {"lsm_scope": scope, "index_name": "profiles", "envelope_sha256": "ef" * 32}
+        if scope
+        else {}
+    )
     inventory.write_text(
         json.dumps(
             {
@@ -430,9 +440,10 @@ def test_directory_primary_checkpoint_audits_manifest_and_runs(
                     {
                         "ref": "cut1",
                         "path": source.name,
-                        "format": "directory_primary_checkpoint",
+                        "format": checkpoint_format,
                         "owner": "primary",
                         "sha256": "ab" * 32,
+                        **({"envelope": envelope.name, **identity} if scope else {}),
                     }
                 ],
             }
@@ -440,27 +451,34 @@ def test_directory_primary_checkpoint_audits_manifest_and_runs(
     )
 
     def scan(command, **kwargs):
-        assert command[1:] == [
+        expected = [
             "storage",
-            "verify-directory-checkpoint",
+            "verify-directory-index-checkpoint"
+            if scope
+            else "verify-directory-checkpoint",
             source,
-            "primary",
-            str(ring),
-            "--max-input-bytes",
-            "100",
         ]
+        if scope:
+            expected.append(envelope)
+        expected.extend(("primary", str(ring)))
+        if scope:
+            expected.extend(("--lsm-scope", scope, "--index-name", "profiles"))
+        assert command[1:] == expected + ["--max-input-bytes", "100"]
         if mode == "changed_run":
             run.write_bytes(b"different bytes")
         report = dict(
-            format="directory_primary_checkpoint",
+            format=checkpoint_format,
             manifest_cipher="aes256-gcm",
             size_bytes=30,
             store_id="cd" * 16,
             wrapping_key_id="key",
-            sha256=("ff" if mode == "different_digest" else "ab") * 32,
+            sha256=("ff" if mode == "different_digest" and not scope else "ab") * 32,
             aes256_gcm_runs=0,
             chacha20_poly1305_runs=int(mode != "missing_run_evidence"),
+            **identity,
         )
+        if mode == "different_digest" and scope:
+            report["envelope_sha256"] = "ff" * 32
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
@@ -483,6 +501,8 @@ def test_directory_primary_checkpoint_audits_manifest_and_runs(
     if mode == "complete":
         assert result["manifest_cipher"] == "aes256-gcm"
         assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
+        for field, value in identity.items():
+            assert result[field] == value
         assert result["matched_archive_ciphers"] == (
             [retiring] if exit_code == 1 else []
         )

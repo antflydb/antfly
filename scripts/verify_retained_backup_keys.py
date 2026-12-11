@@ -84,6 +84,7 @@ def inventory(raw):
             "afe",
             "directory_key",
             "directory_primary_checkpoint",
+            "directory_index_checkpoint",
             "directory_wal_segment",
             "directory_manifest_artifact",
             "directory_index_artifact",
@@ -106,6 +107,13 @@ def inventory(raw):
         required = {
             "directory_key": ("owner",),
             "directory_primary_checkpoint": ("owner",),
+            "directory_index_checkpoint": (
+                "owner",
+                "envelope",
+                "envelope_sha256",
+                "lsm_scope",
+                "index_name",
+            ),
             "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
@@ -161,6 +169,10 @@ def inventory(raw):
                 raise ValueError(f"invalid index name at index {i}")
             if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
+        if fmt == "directory_index_checkpoint" and not re.fullmatch(
+            "[0-9a-f]{64}", copy["envelope_sha256"]
+        ):
+            raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
         if "lsm_scope" in copy:
             if (
                 fmt
@@ -168,6 +180,7 @@ def inventory(raw):
                     "directory_wal_segment",
                     "directory_manifest_artifact",
                     "directory_index_artifact",
+                    "directory_index_checkpoint",
                 )
                 or copy["lsm_scope"] not in INDEX_LSM_SCOPES
                 or not isinstance(copy.get("index_name"), str)
@@ -624,6 +637,12 @@ def managed_dependencies(copy, args, source, deadline, profile):
 def verify_directory_checkpoint(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
+    is_index = copy["format"] == "directory_index_checkpoint"
+    envelope = (
+        args.inventory.parent / copy["envelope"]
+        if is_index
+        else source / "directory.key"
+    )
     try:
         observed = [recovery_generation(Path(keyring))]
         if profile_generation is not None:
@@ -632,7 +651,7 @@ def verify_directory_checkpoint(
         if not stat.S_ISDIR(root.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
         observed.append((source, file_generation(root)))
-        paths = [source / "directory.key", source / "manifest.bin"]
+        paths = [envelope, source / "manifest.bin"]
         runs = source / "runs"
         try:
             run_directory = runs.lstat()
@@ -655,19 +674,28 @@ def verify_directory_checkpoint(
         command = [
             args.antfly,
             "storage",
-            "verify-directory-checkpoint",
+            "verify-directory-index-checkpoint"
+            if is_index
+            else "verify-directory-checkpoint",
             source,
-            copy["owner"],
-            keyring,
         ]
+        if is_index:
+            command.append(envelope)
+        command.extend((copy["owner"], keyring))
+        if is_index:
+            command.extend(
+                ("--lsm-scope", copy["lsm_scope"], "--index-name", copy["index_name"])
+            )
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
-        if report["format"] != "directory_primary_checkpoint":
+        if report["format"] != copy["format"]:
             return {"status": "unverified", "reason": "unexpected_format"}
-        if report["sha256"] != copy["sha256"]:
+        if report["sha256"] != copy["sha256"] or (
+            is_index and report["envelope_sha256"] != copy["envelope_sha256"]
+        ):
             return {"status": "unverified", "reason": "digest_mismatch"}
         object_id, key = report["store_id"], report["wrapping_key_id"]
         if (
@@ -675,6 +703,11 @@ def verify_directory_checkpoint(
             or not key
             or not isinstance(object_id, str)
             or not re.fullmatch("[0-9a-f]{32}", object_id)
+            or is_index
+            and (
+                report.get("lsm_scope") != copy["lsm_scope"]
+                or report.get("index_name") != copy["index_name"]
+            )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
         manifest_cipher = report["manifest_cipher"]
@@ -702,6 +735,14 @@ def verify_directory_checkpoint(
         "object_id": object_id,
         "manifest_cipher": manifest_cipher,
         "run_cipher_counts": counts,
+        **(
+            {
+                field: report[field]
+                for field in ("envelope_sha256", "lsm_scope", "index_name")
+            }
+            if is_index
+            else {}
+        ),
     }
 
 
@@ -865,6 +906,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "aflite": args.file_keyring,
             "directory_key": args.directory_keyring,
             "directory_primary_checkpoint": args.directory_keyring,
+            "directory_index_checkpoint": args.directory_keyring,
             "directory_wal_segment": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
@@ -874,7 +916,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
-    if fmt == "directory_primary_checkpoint":
+    if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
         return verify_directory_checkpoint(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )

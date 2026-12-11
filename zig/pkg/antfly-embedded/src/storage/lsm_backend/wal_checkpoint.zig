@@ -49,7 +49,7 @@ pub fn isManagedVersion(value: u32) bool {
     return value == managed_directory_version or value == managed_aes_version;
 }
 
-fn isAesVersion(value: u32) bool {
+pub fn isAesVersion(value: u32) bool {
     return value == managed_aes_version or value == directory_aes_version;
 }
 

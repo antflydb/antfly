@@ -56,6 +56,12 @@ pub const IndexLsmScope = enum {
         };
     }
 
+    pub fn deriveEnrolled(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) !Protection {
+        if (index_name.len == 0) return error.InvalidArgument;
+        if (!parent.index_format.includes(self.minimumIndexFormat())) return error.LsmDirectoryIndexProtectionRequired;
+        return self.derive(parent, index_name);
+    }
+
     pub fn hbcCompatibility(parent: *const Protection, name_hash: *const [32]u8) Protection {
         return parent.deriveIndex(name_hash, "antfly/directory/hbc-compatibility-lsm/v1");
     }

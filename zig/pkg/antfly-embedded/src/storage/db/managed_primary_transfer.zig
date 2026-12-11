@@ -49,7 +49,7 @@ fn loadManifest(a: Allocator, io: std.Io, source: Dir, protection: *const wal.Pr
 }
 
 fn decodeManifest(a: Allocator, protection: *const wal.Protection, encoded: []const u8) !manifest.BorrowedManifest {
-    if (!checkpoint.isManagedVersion(checkpoint.version(encoded))) return error.InvalidNativeCheckpoint;
+    if (protection.managed and !checkpoint.isManagedVersion(checkpoint.version(encoded))) return error.InvalidNativeCheckpoint;
     const raw = try checkpoint.open(a, protection, encoded);
     errdefer {
         std.crypto.secureZero(u8, raw);
@@ -138,6 +138,15 @@ const Verification = struct {
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
     chacha20_poly1305_runs: usize = 0,
+    envelope_sha256: ?[64]u8 = null,
+    lsm_scope: ?wal.IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
+};
+
+pub const IndexCheckpoint = struct {
+    envelope: []const u8,
+    lsm_scope: wal.IndexLsmScope,
+    index_name: []const u8,
 };
 
 fn statUnchanged(io: std.Io, directory: Dir, name: []const u8, before: FileStat) !void {
@@ -151,24 +160,42 @@ fn statUnchanged(io: std.Io, directory: Dir, name: []const u8, before: FileStat)
 /// Verify one immutable primary cut. The digest covers both encrypted
 /// controls and every physical run, in the authenticated manifest's order.
 pub fn verifyCheckpoint(a: Allocator, io: std.Io, path: []const u8, managed: keys.Managed, max_input_bytes: u64) ![]u8 {
+    return verifyCheckpointWithAnchor(a, io, path, managed, max_input_bytes, null);
+}
+
+pub fn verifyIndexCheckpoint(a: Allocator, io: std.Io, path: []const u8, managed: keys.Managed, max_input_bytes: u64, index: IndexCheckpoint) ![]u8 {
+    return verifyCheckpointWithAnchor(a, io, path, managed, max_input_bytes, index);
+}
+
+fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, managed: keys.Managed, max_input_bytes: u64, index: ?IndexCheckpoint) ![]u8 {
     const source = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer source.close(io);
     const root_stat = try source.stat(io);
     try checkSourceLayout(io, source);
-    const key_stat = try source.statFile(io, keys.basename, .{ .follow_symlinks = false });
+    const key_dir = if (index != null) Dir.cwd() else source;
+    const key_path = if (index) |identity| identity.envelope else keys.basename;
+    if (index != null) {
+        if (source.statFile(io, keys.basename, .{ .follow_symlinks = false })) |_| {
+            return error.InvalidNativeCheckpoint;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
+    const key_stat = try key_dir.statFile(io, key_path, .{ .follow_symlinks = false });
     const manifest_stat = try source.statFile(io, "manifest.bin", .{ .follow_symlinks = false });
     const cost = std.math.add(u64, key_stat.size, manifest_stat.size) catch return error.BackupInputLimitExceeded;
     if (cost > max_input_bytes) return error.BackupInputLimitExceeded;
-    const wrapped = try readControl(a, io, source, keys.basename, keys.max_envelope_bytes);
+    const wrapped = try readControl(a, io, key_dir, key_path, keys.max_envelope_bytes);
     defer a.free(wrapped);
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
     if (wrapped.len != key_stat.size or encoded.len != manifest_stat.size) return error.SourceFileChanged;
     var material = try keys.open(a, managed, wrapped);
     defer material.deinit();
-    var scope = wal.Protection.initForManaged(managed.io, &material);
-    defer scope.deinit();
-    var parsed = try decodeManifest(a, &scope, encoded);
+    var parent = wal.Protection.initForManaged(managed.io, &material);
+    defer parent.deinit();
+    var derived = if (index) |identity| try identity.lsm_scope.deriveEnrolled(&parent, identity.index_name) else null;
+    defer if (derived) |*child| child.deinit();
+    const scope = if (derived) |*child| child else &parent;
+    var parsed = try decodeManifest(a, scope, encoded);
     defer {
         std.crypto.secureZero(u8, parsed.raw);
         parsed.deinit(a);
@@ -179,15 +206,28 @@ pub fn verifyCheckpoint(a: Allocator, io: std.Io, path: []const u8, managed: key
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
         .wrapping_key_id = (try @import("../../common/secret_record.zig").decode(wrapped)).key_id,
         .size_bytes = cost,
-        .manifest_cipher = if (checkpoint.version(encoded) == checkpoint.managed_directory_version) "xchacha20-poly1305" else "aes256-gcm",
+        .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
     };
     var hash = Sha256.init(.{});
-    hash.update("antfly/directory-primary-checkpoint/digest/v1\x00");
-    for ([_][]const u8{ wrapped, encoded }) |control| {
-        var digest: [32]u8 = undefined;
-        Sha256.hash(control, &digest, .{});
-        hash.update(&digest);
+    if (index) |identity| {
+        result.format = "directory_index_checkpoint";
+        result.lsm_scope = identity.lsm_scope;
+        result.index_name = identity.index_name;
+        hash.update("antfly/directory-index-checkpoint/digest/v1\x00");
+        hash.update(@tagName(identity.lsm_scope));
+        hash.update("\x00");
+        var name_digest: [32]u8 = undefined;
+        Sha256.hash(identity.index_name, &name_digest, .{});
+        hash.update(&name_digest);
+    } else {
+        hash.update("antfly/directory-primary-checkpoint/digest/v1\x00");
     }
+    var control_digest: [32]u8 = undefined;
+    Sha256.hash(wrapped, &control_digest, .{});
+    if (index != null) result.envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower);
+    hash.update(&control_digest);
+    Sha256.hash(encoded, &control_digest, .{});
+    hash.update(&control_digest);
     if (try openRunDirectory(io, source, parsed.runs.len, .none)) |opened| {
         const runs = opened.dir;
         defer runs.close(io);
@@ -229,11 +269,11 @@ pub fn verifyCheckpoint(a: Allocator, io: std.Io, path: []const u8, managed: key
         }
         try statUnchanged(io, source, "runs", opened.stat);
     }
-    try statUnchanged(io, source, keys.basename, key_stat);
+    try statUnchanged(io, key_dir, key_path, key_stat);
     try statUnchanged(io, source, "manifest.bin", manifest_stat);
     try statUnchanged(io, .cwd(), path, root_stat);
     result.sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    return std.json.Stringify.valueAlloc(a, result, .{});
+    return std.json.Stringify.valueAlloc(a, result, .{ .emit_null_optional_fields = false });
 }
 
 /// Populate an empty private directory. Its enclosing generation owner must

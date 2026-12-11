@@ -259,6 +259,16 @@ ChaCha20 runs. The primary checkpoint format covers one sealed LSM
 primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
+For a sealed index LSM checkpoint, run
+`antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
+Use a `directory_index_checkpoint` inventory entry with `owner`,
+`envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
+`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse` and
+`hbc_compatibility`. The keyring must open the retained parent envelope.
+The verifier binds the scope and name to the evidence and authenticates
+the manifest and every run. A historically mixed cut can report an
+XChaCha20-Poly1305 manifest alongside AES-256-GCM runs.
+
 Capture a retained directory's WAL files from an immutable storage copy.
 For each physical segment, run
 `antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment>`.

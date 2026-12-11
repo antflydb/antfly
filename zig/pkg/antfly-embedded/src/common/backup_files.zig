@@ -93,10 +93,7 @@ pub const DirectoryWalSegment = struct {
 };
 
 fn retainedIndexLsm(parent: *const directory_wal.Protection, scope: IndexLsmScope, index_name: ?[]const u8) !directory_wal.Protection {
-    const name = index_name orelse return error.InvalidArgument;
-    if (name.len == 0) return error.InvalidArgument;
-    if (!parent.index_format.includes(scope.minimumIndexFormat())) return error.LsmDirectoryIndexProtectionRequired;
-    return scope.derive(parent, name);
+    return scope.deriveEnrolled(parent, index_name orelse return error.InvalidArgument);
 }
 
 const DirectoryArtifact = struct {
