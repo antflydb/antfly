@@ -444,6 +444,11 @@ archive's AES-256-GCM suite and restored the write committed while the
 leader's disk was detached. All three replacement data nodes read it.
 [Distributed recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The stripped macOS arm64 package with SHA-256 prefix `bc184f3f6b8d`
+passed the same four rotation cases and the offline-leader case in
+152.27 seconds with the AES-256-GCM writer policy. The distributed case
+took 77.25 seconds.
+
 ### Using an AWS KMS wrapping key
 
 The Lite file and portable archive keyring parameters accept a symmetric AWS
@@ -1561,6 +1566,15 @@ that returns HTTP 503. The previous local wrapping key remains available
 in the keyring. The test requires one KMS Encrypt request, no manifest
 signature request and no published backup ref. Run live KMS and IAM
 recovery checks separately with the deployed writer and recovery identities.
+
+The stripped macOS arm64 package with SHA-256 prefix `bc184f3f6b8d`
+passed the hosted cutover. It refused a conflicting process setting and
+captures from voters still using the previous suite. The first signed
+AES backup was published in 18.915 seconds. Its verified recovery took
+30.886 seconds from activation, including the induced signer and KMS
+outages. The same run recovered the historical signed backup and rejected
+damage to either required signature before creating a restore job.
+[Hosted backup qualification](e2e/antfly/test_hosted_backup_signers.py)
 
 The predecessor macOS arm64 package with SHA-256 prefix `20d6d198278e`
 opened its metadata API with a version 1 policy. When launched with the
@@ -3521,10 +3535,16 @@ primary wrappers and committed another protected write. The same drill
 observed the original Lite primary in a separate managed table directory
 after cutover. Its file envelope still named the predecessor wrapper.
 Inventory the ordinary primary and the ordinary Raft storage together
-before declaring the predecessor key eligible for retirement. Complete
-inventory coverage still requires ordinary replica roots and retained
-generations outside the supported layout. Repeat the rotation drill
-across platforms, larger fleets and rolling versions.
+before declaring the predecessor key eligible for retirement. The
+stripped macOS arm64 package with SHA-256 prefix `bc184f3f6b8d` passed the
+six-process rotation drill. It authenticated both wrapping keys in the
+original managed primary and matched an independent digest of the
+original Raft log, managed apply and snapshot subtrees. The original
+consensus WAL and both apply owners still required the predecessor key.
+That fixture had no ordinary snapshots. Verify populated snapshot
+inventories and retained generations outside the supported layout
+separately. Repeat the rotation drill across platforms, larger fleets
+and rolling versions.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
