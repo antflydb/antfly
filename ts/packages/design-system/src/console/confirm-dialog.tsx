@@ -16,6 +16,37 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { CodeValue } from "./copy-value";
 import { FormField } from "./form-parts";
+import { focusPageStart } from "./page-arrival";
+
+/** How long after the dialog closes the focus is watched for the control being taken away. */
+const OPENER_WATCH_MS = 10_000;
+
+/**
+ * Keeps the focus on the page when the control it was handed back to is
+ * taken away soon after, as a row is once the list is read again after its
+ * delete. The focus then goes to the page's heading. Watching stops when the
+ * focus moves elsewhere, or after a while.
+ */
+function followOpener(control: HTMLElement): void {
+  if (typeof MutationObserver === "undefined") return;
+  const stop = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+  };
+  const observer = new MutationObserver(() => {
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== control) {
+      stop();
+      return;
+    }
+    if (!control.isConnected) {
+      stop();
+      focusPageStart();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  const timer = setTimeout(stop, OPENER_WATCH_MS);
+}
 
 /**
  * How a person proved who they are. The password is an empty string when the
@@ -128,7 +159,9 @@ export function ConfirmDialog({
   const [shownProofError, setShownProofError] = useState<string | null>(null);
 
   // The control that opened the dialog has the focus when it opens. Closing
-  // the dialog hands the focus back to it, when it is still on the page.
+  // the dialog hands the focus back to it, when it is still on the page. When
+  // it is gone, as a deleted row's action is, the focus goes to the page's
+  // heading, so it is never left on nothing.
   const opener = useRef<Element | null>(null);
   const wasOpen = useRef(false);
   if (open && !wasOpen.current && typeof document !== "undefined") {
@@ -171,9 +204,12 @@ export function ConfirmDialog({
       <AlertDialogContent
         onCloseAutoFocus={(event) => {
           const control = opener.current;
-          if (control instanceof HTMLElement && control.isConnected) {
+          if (control instanceof HTMLElement && control !== document.body && control.isConnected) {
             event.preventDefault();
             control.focus();
+            followOpener(control);
+          } else if (focusPageStart()) {
+            event.preventDefault();
           }
         }}
       >

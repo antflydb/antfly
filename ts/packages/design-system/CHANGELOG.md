@@ -40,6 +40,10 @@
   editor of a field is named with `aria-label` in place of a hidden label.
 - `SkipToContent` and `ConsoleContent` are new: a "Skip to content" link, shown when it
   has the focus, and the region it leads to.
+- `ConfirmDialog` hands the focus back to the control that opened it. When that control
+  is gone, at once or soon after the dialog closes (a deleted row's action), the focus
+  moves to the page's heading, or to `ConsoleContent` when the page has none, and is not
+  left on the body.
 
 ### Alert
 

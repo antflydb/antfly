@@ -26,6 +26,20 @@ function pageHeading(): HTMLElement | null {
   return (region ?? document).querySelector<HTMLElement>("h1");
 }
 
+/**
+ * Moves the focus to the page's heading, or to the region that holds the page
+ * when it has none. It is where the focus goes when the control that had it
+ * is gone. False when the page has neither.
+ */
+export function focusPageStart(): boolean {
+  if (typeof document === "undefined") return false;
+  const target = pageHeading() ?? contentRegion();
+  if (!target) return false;
+  if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+  target.focus({ preventScroll: true });
+  return true;
+}
+
 function headingText(heading: HTMLElement | null): string {
   return heading?.textContent?.replace(/\s+/g, " ").trim() ?? "";
 }
