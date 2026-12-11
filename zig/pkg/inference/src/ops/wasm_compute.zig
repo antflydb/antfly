@@ -131,10 +131,15 @@ const WEBGPU_MATMUL_THRESHOLD: usize = 64 * 768; // ~50K elements
 // Minimum output elements for GPU attention dispatch.
 const WEBGPU_ATTN_THRESHOLD: usize = 64 * 768; // ~50K elements
 
-// Max seq_len the attention shader supports (shared memory limit).
+// Max seq_len of the hand-written DeBERTa attention shader (shared memory).
 const WEBGPU_ATTN_MAX_SEQ: usize = 512;
 
-// Max kv_len the cached attention shader supports (shared memory limit).
+// The generated flash attention (every f32 attention) has no length limit;
+// each thread keeps a strided slice of one output row of at most this size.
+const WEBGPU_ATTN_MAX_HEAD_DIM: usize = 256;
+
+// Max kv_len of the hand-written compressed-KV (Polar4/Turbo3) cached
+// attention shaders (shared memory limit).
 const WEBGPU_CACHED_ATTN_MAX_KV: usize = 2048;
 
 const WasmBuf = struct {
@@ -1704,7 +1709,7 @@ pub const WasmCompute = struct {
 
         // GPU path: fused attention shader (avoids intermediate transfers)
         if (build_options.enable_webgpu and self.use_gpu and
-            (self.resident_dense_gpu or out_len >= WEBGPU_ATTN_THRESHOLD) and seq_len <= 2048 and
+            (self.resident_dense_gpu or out_len >= WEBGPU_ATTN_THRESHOLD) and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM and
             attn_bias == null and out_len != 0 and Q.data.len == out_len and K.data.len == out_len and V.data.len == out_len)
         {
             var q_gpu = GpuInputTensor.fromBuf(Q);
@@ -1779,7 +1784,7 @@ pub const WasmCompute = struct {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const total = try std.math.mul(usize, batch, seq);
         if (mask.len != 0 and mask.len < total) return error.InvalidAttentionMask;
-        if (!build_options.enable_webgpu or !self.use_gpu or !self.resident_dense_gpu or seq > WEBGPU_ATTN_MAX_SEQ) return null;
+        if (!build_options.enable_webgpu or !self.use_gpu or !self.resident_dense_gpu or dim > WEBGPU_ATTN_MAX_HEAD_DIM) return null;
         const hidden = try std.math.mul(usize, heads, dim);
         const count = try std.math.mul(usize, total, hidden);
         if (hidden == 0 or toBuf(q).len != count or toBuf(k).len != count or toBuf(v).len != count) return error.InvalidAttentionShape;
@@ -2712,7 +2717,7 @@ pub const WasmCompute = struct {
 
         // GPU path: causal attention shader (no mask buffer needed)
         if (build_options.enable_webgpu and self.use_gpu and
-            (self.resident_dense_gpu or Q.gpu_tensor != null or batch * seq_len * H >= WEBGPU_ATTN_THRESHOLD) and seq_len <= WEBGPU_ATTN_MAX_SEQ and
+            (self.resident_dense_gpu or Q.gpu_tensor != null or batch * seq_len * H >= WEBGPU_ATTN_THRESHOLD) and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM and
             attn_bias == null)
         {
             const out = try self.allocator.alloc(f32, batch * seq_len * H);
@@ -2757,7 +2762,7 @@ pub const WasmCompute = struct {
 
         // GPU path: cross-attention shader
         if (build_options.enable_webgpu and self.use_gpu and
-            (self.resident_dense_gpu or Q.gpu_tensor != null or K.gpu_tensor != null or batch * dec_seq * H >= WEBGPU_ATTN_THRESHOLD) and enc_seq <= 2048)
+            (self.resident_dense_gpu or Q.gpu_tensor != null or K.gpu_tensor != null or batch * dec_seq * H >= WEBGPU_ATTN_THRESHOLD) and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM)
         {
             const data = try self.allocator.alloc(f32, batch * dec_seq * H);
             const out = WasmBuf.fromSlice(self.allocator, data, true);
@@ -3703,7 +3708,7 @@ pub const WasmCompute = struct {
 
         // GPU path: GQA causal attention shader
         if (build_options.enable_webgpu and self.use_gpu and sink_scores == null and
-            batch * seq_len * H_q >= WEBGPU_ATTN_THRESHOLD and seq_len <= WEBGPU_ATTN_MAX_SEQ and
+            batch * seq_len * H_q >= WEBGPU_ATTN_THRESHOLD and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM and
             attn_bias == null)
         {
             var q_gpu = GpuInputTensor.fromBuf(Q);
@@ -3841,8 +3846,11 @@ pub const WasmCompute = struct {
 
                 const total_kv_len = if (self.active_kv_cache) |c| c.totalLen() else gpu_cache.cached_len + q_len;
 
-                // Only use GPU cached attention when kv_len fits in shader shared memory
-                if (total_kv_len <= WEBGPU_CACHED_ATTN_MAX_KV and attn_bias_ct == null) {
+                // F32 caches use the generated flash attention, which has no
+                // length limit; compressed keys keep their shaders' limit.
+                const dense = gpu_cache.key_format == .f32 and gpu_cache.value_format == .f32;
+                const fits = if (dense) head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM else total_kv_len <= WEBGPU_CACHED_ATTN_MAX_KV;
+                if (fits and attn_bias_ct == null) {
                     const H_q = num_heads * head_dim;
                     const out = try self.allocator.alloc(f32, batch * q_len * H_q);
                     var q_gpu = GpuInputTensor.fromBuf(Q);
