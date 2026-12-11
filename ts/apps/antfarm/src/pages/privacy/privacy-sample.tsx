@@ -1,4 +1,5 @@
 import { Button } from "@antfly/design-system";
+import { Fragment } from "react";
 import { categoryLabel, type PrivacyPreview } from "@/lib/privacy";
 import { privacyHighlights } from "@/lib/privacy-highlights";
 
@@ -76,13 +77,21 @@ export function PrivacySample({
                       <p className={TEXT}>
                         {highlighted(field).map((part) =>
                           part.categories.length > 0 ? (
-                            <mark
-                              key={part.key}
-                              title={part.categories.map(categoryLabel).join(", ")}
-                              className="rounded-sm bg-accent px-0.5 text-accent-foreground"
-                            >
-                              {part.text}
-                            </mark>
+                            // The category is written after what was found, so it is
+                            // read and seen without the color of the mark.
+                            <Fragment key={part.key}>
+                              <mark className="rounded-sm bg-accent px-0.5 text-accent-foreground">
+                                {part.text}
+                              </mark>
+                              <span
+                                className="ms-1 align-super font-sans text-xs font-medium text-muted-foreground"
+                                data-slot="privacy-finding-category"
+                              >
+                                <span className="sr-only"> (</span>
+                                {part.categories.map(categoryLabel).join(", ")}
+                                <span className="sr-only">)</span>
+                              </span>
+                            </Fragment>
                           ) : (
                             part.text
                           )

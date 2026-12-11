@@ -493,8 +493,8 @@ them.
   (JSON), Producer (JSON). "Redact before storage" is shown and cannot be chosen, since
   the server does not offer it. The section carries one preview, "Scan sample", after its
   fields and before Save. It takes a few document keys, is run by its own button, and
-  shows each sampled field as stored, with what was found marked, and with the findings
-  replaced. "Raise {category} threshold" in the preview adds that category to the custom
+  shows each sampled field as stored, with what was found marked and its category written
+  after it, and with the findings replaced. "Raise {category} threshold" in the preview adds that category to the custom
   categories with a higher threshold.
 - A policy that redacts is saved only after a sample of it was scanned and a checkbox
   that states what redaction can do to search and AI is checked.

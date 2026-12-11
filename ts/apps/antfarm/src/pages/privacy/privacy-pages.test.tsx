@@ -350,7 +350,13 @@ describe("Privacy settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Scan sample" }));
 
     expect(await screen.findByText("ada@example.com")).toBeTruthy();
-    expect(screen.getByText("ada@example.com").tagName).toBe("MARK");
+    const found = screen.getByText("ada@example.com");
+    expect(found.tagName).toBe("MARK");
+    // The category is written beside what was found, not left to the mark's color.
+    const category = found.nextElementSibling as HTMLElement;
+    expect(category.getAttribute("data-slot")).toBe("privacy-finding-category");
+    expect(category.textContent).toBe(" (Email)");
+    expect(found.parentElement?.textContent).toContain("ada@example.com (Email)");
     expect(screen.getByText("Write to [EMAIL] today.")).toBeTruthy();
     expect(state.previews[0]).toMatchObject({
       policy: { fields: ["body"] },
