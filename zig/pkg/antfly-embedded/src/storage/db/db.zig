@@ -161565,6 +161565,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         queued_ns: u64 = 0,
         target: usize,
         frozen_query: ?FrozenQuery,
+        profiled: bool,
         phases: struct {
             db_access_wait_ns: u64 = 0,
             request_prepare_ns: u64 = 0,
@@ -161627,49 +161628,51 @@ test "filtered passage page projects top 100 with bounded source reads" {
             if (r.wave.admission) |*gate| gate.waitUncancelable(std.testing.io);
             const started = platform_time.monotonicNs();
             r.queued_ns = started - waiting;
-            var result = call: {
+            var result: SearchWithDenseProfileResult = call: {
                 defer if (r.wave.admission) |*gate| gate.post(std.testing.io);
-                break :call try r.db.searchWithDenseProfile(r.db.alloc, .{
+                const request: types.SearchRequest = .{
                     .index_name = "vec",
                     .primary_text_index_name = if (r.frozen_query != null) "full_text_index_v0" else "text",
                     .limit = 100,
                     .filter_query_json = if (r.frozen_query) |q| q.filter else "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
                     .fields = &.{"page"},
                     .include_all_fields = false,
-                    .profile = true,
+                    .profile = r.profiled,
                     .dense = .{ .vector = if (r.frozen_query) |*q| &q.vector else &vector, .k = 100 },
-                });
+                };
+                break :call if (r.profiled) try r.db.searchWithDenseProfile(r.db.alloc, request) else .{ .request = request, .result = try r.db.search(r.db.alloc, request) };
             };
             r.finished_ns = platform_time.monotonicNs();
             r.elapsed = r.finished_ns - started;
             defer result.result.deinit();
-            const profile = result.dense_profile orelse return error.MissingDenseProfile;
-            try std.testing.expect(profile.db_request_ns >= profile.total_ns);
-            if (profile.hbc_rerank_candidate_count > 0) {
-                try std.testing.expect(profile.hbc_index_search_ns > 0);
-                try std.testing.expect(profile.hbc_index_search_ns <= profile.hbc_search_ns);
-                try std.testing.expect(profile.hbc_setup_ns <= profile.hbc_index_search_ns);
-                try std.testing.expect(profile.hbc_rerank_ns <= profile.hbc_index_search_ns);
-            }
-            // All 128 even IDs belong to archive. Sixteen fail the numeric
-            // range. Post-filtering an unscoped ANN window can also return
-            // the expected nearest hits on this tiny corpus, so assert the
-            // eligible candidate count supplied to dense search directly.
-            if (r.frozen_query != null) {
-                inline for (@typeInfo(@TypeOf(r.phases)).@"struct".field_names) |name|
-                    @field(r.phases, name) = @field(profile, name);
-            }
-            r.eligible = profile.native_filter_candidate_count;
-            r.metadata = profile.hbc_rerank_metadata_lookup_ns;
-            r.artifact = profile.hbc_rerank_artifact_read_ns;
-            r.candidates = profile.hbc_rerank_candidate_count;
-            r.prepare = profile.request_prepare_ns;
-            r.inner = profile.total_ns;
-            r.projection = profile.load_projected_document_ns;
-            try std.testing.expectEqual(if (r.frozen_query) |q| q.eligible else @as(u64, 112), profile.native_filter_candidate_count);
+            if (result.dense_profile) |profile| {
+                try std.testing.expect(profile.db_request_ns >= profile.total_ns);
+                if (profile.hbc_rerank_candidate_count > 0) {
+                    try std.testing.expect(profile.hbc_index_search_ns > 0);
+                    try std.testing.expect(profile.hbc_index_search_ns <= profile.hbc_search_ns);
+                    try std.testing.expect(profile.hbc_setup_ns <= profile.hbc_index_search_ns);
+                    try std.testing.expect(profile.hbc_rerank_ns <= profile.hbc_index_search_ns);
+                }
+                // All 128 even IDs belong to archive. Sixteen fail the numeric
+                // range. Post-filtering an unscoped ANN window can also return
+                // the expected nearest hits on this tiny corpus, so assert the
+                // eligible candidate count supplied to dense search directly.
+                if (r.frozen_query != null) {
+                    inline for (@typeInfo(@TypeOf(r.phases)).@"struct".field_names) |name|
+                        @field(r.phases, name) = @field(profile, name);
+                }
+                r.eligible = profile.native_filter_candidate_count;
+                r.metadata = profile.hbc_rerank_metadata_lookup_ns;
+                r.artifact = profile.hbc_rerank_artifact_read_ns;
+                r.candidates = profile.hbc_rerank_candidate_count;
+                r.prepare = profile.request_prepare_ns;
+                r.inner = profile.total_ns;
+                r.projection = profile.load_projected_document_ns;
+                try std.testing.expectEqual(if (r.frozen_query) |q| q.eligible else @as(u64, 112), profile.native_filter_candidate_count);
+                if (r.frozen_query) |q| try std.testing.expectEqual(q.candidates, r.candidates);
+            } else if (r.profiled) return error.MissingDenseProfile;
             try std.testing.expectEqual(@as(usize, 100), result.result.hits.len);
             if (r.frozen_query) |q| {
-                try std.testing.expectEqual(q.candidates, r.candidates);
                 var arena = std.heap.ArenaAllocator.init(r.db.alloc);
                 defer arena.deinit();
                 const alloc = arena.allocator();
@@ -161699,11 +161702,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
                 try std.testing.expectEqualStrings(expected, parsed.value.object.get("page").?.string);
             }
-            try std.testing.expectEqual(@as(u64, 1), profile.projected_document_batches);
+            if (result.dense_profile) |profile| try std.testing.expectEqual(@as(u64, 1), profile.projected_document_batches);
         }
     };
     const limit = if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_INFLIGHT")) |v| try std.fmt.parseInt(usize, v, 10) else width;
     if (limit == 0 or limit > width) return error.InvalidPassageInflight;
+    const public_mix = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_PUBLIC_PROFILE_MIX");
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
     const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
@@ -161723,7 +161727,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 for (threads[0..spawned]) |t| t.join();
             }
             for (readers[0..width], threads[0..width], 0..) |*reader, *t, i| {
-                reader.* = .{ .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
+                reader.* = .{ .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
                 t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
                 spawned += 1;
             }
@@ -161755,6 +161759,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
         });
         for (readers[0..width]) |r| if (r.frozen_query) |q| {
             std.debug.print("passage_arrival ordinal={d} planned_ns={d} actual_ns={d} warm={}\n", .{ q.ordinal, q.arrival_offset_ns, r.dispatched_ns -| released_ns, repetition != 0 });
+            if (!r.profiled) {
+                std.debug.print("passage_unprofiled_query ordinal={d} db_ns={d} queue_ns={d} from_release_ns={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.queued_ns, r.finished_ns -| released_ns, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
+                continue;
+            }
             std.debug.print("passage_frozen_phases ordinal={d} warm={} profile={f}\n", .{ q.ordinal, repetition != 0, std.json.fmt(r.phases, .{}) });
             std.debug.print("passage_frozen_query ordinal={d} db_ns={d} queue_ns={d} from_release_ns={d} metadata_ns={d} artifact_ns={d} projected_ns={d} candidates={d} eligible={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.queued_ns, r.finished_ns -| released_ns, r.metadata, r.artifact, r.projection, r.candidates, r.eligible, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
         };
@@ -161765,6 +161773,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
         if (wave_error) |err| return err;
         std.debug.print("passage_wave_admission inflight={d} max_queue_ns={d} warm={}\n", .{ limit, max_queue_ns, repetition != 0 });
         try std.testing.expect(wave_ns >= slowest.elapsed);
+        if (!slowest.profiled) {
+            std.debug.print("PASSAGE_PAGE_UNPROFILED callers={d} hits=100 db_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, wave_ns, repetition != 0 });
+            continue;
+        }
         std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
     if (advice_mode != null) try Advice.verify();
