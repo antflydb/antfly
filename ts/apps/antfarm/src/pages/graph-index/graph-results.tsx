@@ -2,6 +2,7 @@ import { CodeValue, RecordsTable } from "@antfly/design-system/console";
 import { ForceGraph, type GraphData, type GraphNode } from "@antfly/graph";
 import type { GraphResult } from "@antfly/sdk";
 import { useCallback, useId, useMemo, useState } from "react";
+import { ResultJson } from "@/components/result-json";
 import {
   formatWeight,
   type GraphView,
@@ -138,7 +139,7 @@ export function GraphResultViews({
 
   if (result.kind === "bindings" || result.kind === "aggregates") {
     // A graph query can also answer with rows or aggregates, which have no nodes to draw.
-    return <CodeValue value={JSON.stringify(result, null, 2)} label="Result" copyName="JSON" />;
+    return <ResultJson value={JSON.stringify(result, null, 2)} label="Result" />;
   }
 
   if (view === "graph") {

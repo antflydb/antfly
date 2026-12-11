@@ -8,7 +8,6 @@ import {
   Textarea,
 } from "@antfly/design-system";
 import {
-  CodeValue,
   FormField,
   HighlightedText,
   RecordsTable,
@@ -21,6 +20,7 @@ import { X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ChoiceField, TextField } from "@/components/fields";
+import { ResultJson } from "@/components/result-json";
 import { useToolConnection, useToolForm, useToolModels, useToolRun } from "@/hooks/use-model-tools";
 import { readView } from "@/lib/explorers";
 import {
@@ -587,7 +587,7 @@ function EntitiesResult({
     );
   }
   if (view === "json") {
-    return <CodeValue value={entitiesJson(shown)} label="Entities as JSON" copyName="entities" />;
+    return <ResultJson value={entitiesJson(shown)} label="Entities as JSON" />;
   }
   if (view === "table") return <EntityTable entities={shown} />;
   const counts = labelCounts(shown);
@@ -666,7 +666,7 @@ function DataResult({
   view: string;
 }) {
   if (view === "json") {
-    return <CodeValue value={dataJson(run)} label="Data as JSON" copyName="data" />;
+    return <ResultJson value={dataJson(run)} label="Data as JSON" />;
   }
   if (view === "table") return <DataTable rows={rows} />;
   const placed = rows.filter((row) => row.start !== undefined && row.end !== undefined);

@@ -104,7 +104,11 @@ test("Extract marks the entities of a sample, filters them without a run, and ke
   // Table and JSON views, and Raw, are kept in the address.
   await content(page).getByRole("radio", { name: "JSON" }).click();
   await expect(page).toHaveURL(/view=json/);
-  await expect(content(page).getByRole("button", { name: "Copy entities" }).first()).toBeVisible();
+  // The entities as JSON carry one copy button, the result's own.
+  await expect(content(page).getByRole("group", { name: "Entities as JSON" })).toContainText(
+    '"label"'
+  );
+  await expect(content(page).getByRole("button", { name: "Copy entities" })).toHaveCount(1);
   await content(page).getByRole("radio", { name: "Raw" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
 

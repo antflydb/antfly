@@ -1,9 +1,11 @@
-import { AntflyClient } from "@antfly/sdk";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { AntflyClient, type GraphResult } from "@antfly/sdk";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resultGraph } from "@/lib/graph-index";
 import { renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { GraphIndexPage } from "./GraphIndexPage";
+import { GraphResultViews } from "./graph-results";
 
 vi.mock("@/hooks/use-auth", () => ({
   useAuth: () => ({ hasPermission: () => true, credentials: null }),
@@ -344,5 +346,18 @@ describe("Graph index", () => {
     fakeTablesServer({});
     renderConsole(ROUTES, "/tables/gone/graph-index");
     expect(await screen.findByRole("heading", { name: "Table not found" })).toBeTruthy();
+  });
+});
+
+describe("Graph index result views", () => {
+  it("draws rows as JSON with no copy button of their own, since the result's Copy result copies them", () => {
+    const result = {
+      kind: "bindings",
+      rows: [{ a: { key: "alice" } }],
+      stats: { returned_items: 1, truncated: false },
+    } as unknown as GraphResult;
+    render(<GraphResultViews result={result} graph={resultGraph(result, "alice")} view="graph" />);
+    expect(screen.getByRole("group", { name: "Result" }).textContent).toContain('"alice"');
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });
