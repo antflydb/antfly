@@ -1,0 +1,726 @@
+# Antfarm: pages
+
+This document lists every page Antfarm has and what is on each one. It applies the
+grammar in `@antfly/design-system`'s `DESIGN.md` and adds no rules of its own. Every page
+uses only what the Antfly API already does. Section 9 lists what the API cannot do yet.
+
+Route prefix: `T` = `/tables/{table}`. All routes are relative to the base path in the
+runtime configuration.
+
+## 1. Nouns
+
+| Noun | Scope | Parent | Create | Change | Remove |
+|---|---|---|---|---|---|
+| Table | instance | | yes | schema | drop |
+| Index | table | Table | yes | | drop |
+| Document | table | Table | upload, add | | |
+| Artifact | table | Document | | reprocess | |
+| Privacy finding | table | Privacy | Scan table | | |
+| Eval set | browser | | yes, import | | delete |
+| Eval item | browser | Eval set | yes | | remove |
+| Graph | instance | | yes | definition | drop |
+| Model | instance | | | | |
+| Model instance | instance | Model | Load model | | unload |
+| Connection | instance | | | | |
+| Node | instance | Cluster | | | |
+| User | instance | | yes | password | delete |
+| Permission | instance | User | yes | | remove |
+| Secret | instance | | yes | value | delete |
+
+A connection is an outside system this instance is authorized to reach. Antfarm shows the
+connections the server has and does not add or remove them.
+
+Things that exist once and have no list: Cluster (per instance), Privacy (per table),
+Runtime profile (per browser and connection), Preferences (per browser).
+
+A document has no list and no page of its own. Documents are found with Search, and a
+document's artifacts are looked up by key on the Artifacts page.
+
+Words that are not nouns here: schema (a table's settings), section (a page), playground
+and explorer (workbench pages), retrieval (a sidebar group), generator (a model used to
+generate, chosen in Preferences or on the page that uses it), reprocess job (an operation
+on the Reprocess table page).
+
+Two things are graphs. A **graph** is a named definition over tables, queried with Cypher.
+A **graph index** is an index of one table, explored by key. "Graph" always means the
+first, and the second is always written "graph index".
+
+## 2. Navigation
+
+The sidebar is the only navigation, and it is scoped to the instance or to one table.
+
+**Instance sidebar.** The header shows "Antfarm".
+
+- Data: Tables, Graphs, Graph query, SQL
+- Models: Models, Runtime profile, Connections, Inference gateway
+- Model tools: Chunk text, Extract, Rerank, Knowledge graph, Embed, Read image,
+  Transcribe
+- Instance: Cluster, Users, Secrets
+
+**Table sidebar.** Shown on every page under `T`. The header shows the table name and
+status, the table switcher, and "All tables". The switcher keeps the current page when it
+changes table, and ends with "Create table".
+
+- Table: Overview, Indexes, Artifacts, Privacy, Settings
+- Retrieval: Search, Search component, Ask, Answer pipeline, Time series, Graph index,
+  Eval sets
+- Explore: Embeddings, Reranking, Chunking
+
+**Account menu** (sidebar footer): Preferences, Sign out. "Sign out" is absent when
+sign-in is off or handled outside Antfarm.
+
+**Header.** The breadcrumb, the command palette button and the theme control.
+
+**Breadcrumbs** name the sidebar item, the table, the page and the object, by name.
+
+**Command palette** (⌘K). It lists the sidebar items of the instance, and inside a table
+the sidebar items of that table plus "Upload documents", "Add document" and "Create
+index". It also holds "Toggle theme" and matches a typed phrase to the closest pages.
+Every entry is a link to a page's own route.
+
+**Connection status.** When the server cannot be reached, the shell shows one alert under
+the header, with "Retry".
+
+Rules for the sidebar:
+
+- A sidebar item is never disabled or hidden by role. "Graph index" on a table with no
+  graph index opens the page, which says what is missing and offers "Create index". Users
+  and Secrets, for a person who is not an administrator, show one notice in place of
+  their content.
+- Build flags decide which groups exist. `VITE_PRODUCTS=antfly` builds Data, Connections,
+  Instance and the table sidebar. `VITE_PRODUCTS=inference` builds Models, Runtime
+  profile, Inference gateway and Model tools. The default build has both.
+- When sign-in is handled outside Antfarm (`authMode: "external"`), Users and Secrets
+  and their routes are absent.
+
+**Opened from Antfly Cloud.** The runtime configuration may carry two optional fields:
+the instance name, and the address of that instance in Antfly Cloud. When both are
+present, the instance sidebar header shows the instance name and "Back to Antfly Cloud",
+which links to that address. Without them the header shows "Antfarm" alone.
+
+## 3. Routes
+
+### Entry and account
+
+| Route | Type | Page |
+|---|---|---|
+| `/login` | Entry | Sign in |
+| `/preferences` | Settings | Preferences |
+
+### Tables
+
+| Route | Type | Page |
+|---|---|---|
+| `/` | List | Tables |
+| `/tables/new` | Create | Create table |
+| `T` | Detail | Overview |
+| `T/settings` | Settings | Table settings |
+| `T/documents/upload` | Create | Upload documents |
+| `T/documents/new` | Create | Add document |
+| `T/artifacts` | Workbench | Artifacts |
+| `T/documents/{key}/artifacts/{artifact}` | Detail | Artifact |
+| `T/reprocess/new` | Create | Reprocess table |
+| `T/indexes` | List | Indexes |
+| `T/indexes/new` | Create | Create index |
+| `T/indexes/{index}` | Detail | Index |
+| `T/privacy` | Detail | Privacy |
+| `T/privacy/findings` | List (records) | Privacy findings |
+| `T/privacy/settings` | Settings | Privacy settings |
+| `T/search` | Workbench | Search |
+| `T/search/component` | Workbench | Search component |
+| `T/ask` | Workbench (conversation) | Ask |
+| `T/ask/pipeline` | Workbench | Answer pipeline |
+| `T/time-series` | Workbench | Time series |
+| `T/graph-index` | Workbench | Graph index |
+| `T/evals` | List | Eval sets |
+| `T/evals/new` | Create | Create eval set |
+| `T/evals/import` | Create | Import eval set |
+| `T/evals/{set}` | Detail | Eval set |
+| `T/evals/{set}/items/new` | Create | Add eval item |
+| `T/evals/{set}/run` | Workbench | Evaluate |
+| `T/explore/embeddings` | Workbench | Embedding explorer |
+| `T/explore/reranking` | Workbench | Reranking explorer |
+| `T/explore/chunking` | Workbench | Chunking explorer |
+
+### Instance data
+
+| Route | Type | Page |
+|---|---|---|
+| `/sql` | Workbench | SQL |
+| `/graphs` | List | Graphs |
+| `/graphs/new` | Create | Create graph |
+| `/graphs/{graph}` | Detail | Graph |
+| `/graphs/{graph}/settings` | Settings | Graph settings |
+| `/graph-query` | Workbench | Graph query |
+
+### Models
+
+| Route | Type | Page |
+|---|---|---|
+| `/models` | List | Models |
+| `/models/{model}` | Detail | Model |
+| `/runtime-profile` | Detail | Runtime profile |
+| `/runtime-profile/settings` | Settings | Runtime profile settings |
+| `/gateway` | Workbench | Inference gateway |
+| `/tools/chunk` | Workbench | Chunk text |
+| `/tools/extract` | Workbench | Extract |
+| `/tools/rerank` | Workbench | Rerank |
+| `/tools/knowledge-graph` | Workbench | Knowledge graph |
+| `/tools/embed` | Workbench | Embed |
+| `/tools/read` | Workbench | Read image |
+| `/tools/transcribe` | Workbench | Transcribe |
+| `/connections` | List | Connections |
+| `/connections/{connection}` | Detail | Connection |
+
+### Instance
+
+| Route | Type | Page |
+|---|---|---|
+| `/cluster` | Detail | Cluster |
+| `/cluster/nodes` | List (records) | Nodes |
+| `/cluster/ranges` | List (records) | Ranges |
+| `/users` | List | Users |
+| `/users/new` | Create | Create user |
+| `/users/{user}` | Detail | User |
+| `/users/{user}/permissions/new` | Create | Add permission |
+| `/users/{user}/settings` | Settings | User settings |
+| `/secrets` | List | Secrets |
+| `/secrets/new` | Create | Add secret |
+| `/secrets/{key}` | Detail | Secret |
+| `/secrets/{key}/settings` | Settings | Secret settings |
+
+### Pages by type
+
+| Type | Pages |
+|---|---|
+| List | 11 |
+| Detail | 12 |
+| Create | 12 |
+| Settings | 7 |
+| Catalog | 0 |
+| Entry | 1 |
+| Workbench | 21 |
+
+### Redirects
+
+Each old address answers with a redirect to its new route, and keeps the rest of its
+query string (`index`, `model`, `connection`, `statement`).
+
+| Old address | New route |
+|---|---|
+| `/create` | `/tables/new` |
+| `/tables/{table}?section=overview` | `T` |
+| `/tables/{table}?section=indexes` | `T/indexes` |
+| `/tables/{table}?section=schema` | `T/settings` |
+| `/tables/{table}?section=semantic` | `T/search` |
+| `/tables/{table}?section=faceted` | `T/search/component` |
+| `/tables/{table}?section=graph` | `T/graph-index` |
+| `/tables/{table}?section=time-series` | `T/time-series` |
+| `/tables/{table}?section=bulk` | `T/documents/upload` |
+| `/tables/{table}?section=document-builder` | `T/documents/new` |
+| `/tables/{table}?section=artifacts` | `T/artifacts` |
+| `/tables/{table}?section=privacy` | `T/privacy` |
+| `/tables/{table}?section=reprocess` | `T/reprocess/new` |
+| `/data/playground/chat?table={table}` | `T/ask` |
+| `/data/playground/rag?table={table}` | `T/ask/pipeline` |
+| `/data/playground/evals?table={table}` | `T/evals` |
+| `/data/playground/embed?table={table}` | `T/explore/embeddings` |
+| `/data/playground/rerank?table={table}` | `T/explore/reranking` |
+| `/data/playground/chunk?table={table}` | `T/explore/chunking` |
+| `/inference/models` | `/models` |
+| `/inference/gateway` | `/gateway` |
+| `/inference/playground/chunk` | `/tools/chunk` |
+| `/inference/playground/extract` | `/tools/extract` |
+| `/inference/playground/rerank` | `/tools/rerank` |
+| `/inference/playground/kg` | `/tools/knowledge-graph` |
+| `/inference/playground/embed` | `/tools/embed` |
+| `/inference/playground/read` | `/tools/read` |
+| `/inference/playground/transcribe` | `/tools/transcribe` |
+
+A `/data/playground/*` address with no `table` in it redirects to Tables. An unknown
+`section` redirects to the table's Overview.
+
+### Removed
+
+| Route | Removed with it |
+|---|---|
+| `/inference/playground/rewrite` | The rewriter entry in the map from model type to tool, so a rewriter model has no "Try model" action |
+| `/retrieval`, `/retrieval/search`, `/retrieval/ask`, `/retrieval/evaluate`, `/retrieval/graph` | The palette entries "Search", "Ask Questions", "Evaluate Retrieval" and "Graph Retrieval" |
+| `/ingest`, `/ingest/upload`, `/ingest/manual`, `/ingest/artifacts`, `/ingest/reprocess` | The palette entries "Upload Data", "Manual Entry", "Artifacts" and "Reprocess" |
+
+These routes have no redirect. Like any unknown address, they land on Tables.
+
+## 4. Table pages
+
+### Tables (`/`, List)
+
+- **Columns:** Name, Status (Ready, Setup needed, Rebuilding, Empty), Documents, Indexes
+  ("2 vector, 1 full-text"), Size. Name, Status, Documents and Size sort.
+- **Create:** "Create table".
+- **Filter:** by name, shown when the list is long enough to need it.
+- **Empty:** "No tables yet. A table holds your documents and the indexes that search
+  them."
+- The list has no row actions. "Drop table" is on Table settings.
+
+### Create table (`/tables/new`, Create)
+
+Cancel returns to Tables. Success lands on the table's Overview.
+
+1. **Start from.** "An empty table" or "A time-series table".
+2. **Name.** Table name.
+3. **Time series** (time-series path only). Timestamp field, Dimension, Measurement, Raw
+   retention. The generated schema and indexes are shown as a code block.
+4. **Schema** (empty path). Document types and their fields, as a repeating group, or
+   "Detect from JSON" with a pasted or chosen file. Default document type.
+5. **Indexes** (empty path, optional). A repeating group with the same fields as Create
+   index.
+6. **Advanced.** Number of shards.
+
+Button: "Create table". The form carries "Edit as JSON".
+
+### Overview (`T`, Detail)
+
+- **Header:** table name; status; identity line: the table name, copyable. Primary
+  action: "Upload documents". Menu: "Add document", "Create index", "Reprocess table",
+  "Settings".
+- **Alert:** "Rebuilding from version {a} to {b}" while a migration runs.
+- **Facts:** Description, Documents, Size, Shards, Schema (document types and version),
+  Retrieval ("Ready", or what is missing: "Needs documents", "Needs an index").
+- **Related, Indexes:** Name, Status, Type, Indexed. "All indexes".
+
+### Table settings (`T/settings`, Settings)
+
+- **Schema.** Document types, their fields as a repeating group, the default document
+  type, and "Detect from data". Save replaces the schema. The section carries "Edit as
+  JSON".
+- **Danger.** "Drop table". The dialog names the table, states that its documents and
+  indexes are deleted, and requires typing the table's name.
+
+### Upload documents (`T/documents/upload`, Create)
+
+Cancel returns to Overview.
+
+1. **File.** A newline-delimited JSON file, with its size limit stated. A preview of the
+   first documents.
+2. **Document key.** The field or template each key is made from
+   (`{{category}}-{{slug}}`), with the fields found in the file offered.
+
+Button: "Upload documents". Progress and the result are the last section. Success stays
+on the page with the count inserted and a link to Search.
+
+### Add document (`T/documents/new`, Create)
+
+Cancel returns to Overview. Success stays on the page, cleared, with a toast.
+
+1. **Document type.** One of the table's document types.
+2. **Document.** Key, then one field per schema property.
+
+Button: "Add document". The form carries "Edit as JSON". A table with no schema shows the
+JSON editor alone.
+
+### Artifacts (`T/artifacts`, Workbench)
+
+- **Header:** "Artifacts". Other action: "Reprocess table".
+- **Request:** Document key. The key is kept in the address.
+- **Run:** "Look up artifacts".
+- **Result:** one row per artifact of that document: Name, Status. Each row opens the
+  artifact.
+- **Before the first run:** "Enter a document key to see the artifacts built from that
+  document."
+
+### Artifact (`T/documents/{key}/artifacts/{artifact}`, Detail)
+
+- **Header:** artifact name; status; identity line: the document key, copyable. Action:
+  "Reprocess artifact", with a confirmation that states the artifact is rebuilt.
+- **Facts:** Content type, Route, Ranges, Merge; the manifest as a code block.
+- The breadcrumb is Tables, the table, Artifacts, the document key, the artifact name.
+
+### Reprocess table (`T/reprocess/new`, Create)
+
+Cancel returns to Artifacts.
+
+1. **Artifact.** Artifact name.
+2. **Range.** From key, To key, Pass limit.
+3. **Run as.** "A job", which runs until it is done, or "One bounded pass", which stops
+   at the pass limit.
+
+Button: "Start reprocessing". A job's ID joins the address, so leaving and returning
+resumes it. Progress and the result are the last section: Scanned, Reprocessed, Skipped,
+Failed, Pending shards. While a job is open the section offers "Advance job" and "Cancel
+job"; cancelling confirms.
+
+### Indexes (`T/indexes`, List)
+
+- **Columns:** Name, Status, Type (Vector, Full-text, Graph), Model, Indexed, Size.
+- **Create:** "Create index".
+- **Empty:** "No indexes yet. An index makes this table searchable."
+
+### Create index (`T/indexes/new`, Create)
+
+Cancel returns to Indexes. Success lands on the index.
+
+1. **Type.** Vector, Full-text or Graph.
+2. **Source** (vector). Field, Template or Artifacts.
+3. **Model** (vector). Provider and model, from the instance's connections. Dimension.
+   Chunking: on or off, model, target and overlap.
+4. **Graph** (graph). Graph source, Edge type, Topology; for artifacts: JSON path, Node
+   model, Edge metadata.
+
+Button: "Create index". The form carries "Edit as JSON".
+
+### Index (`T/indexes/{index}`, Detail)
+
+- **Header:** index name; status; identity line: type.
+- **Facts:** Type, Provider, Model, Dimension, Indexed, Size, Version; the configuration
+  as a code block.
+- **Danger:** "Drop index". The dialog names the index, states that search using it
+  stops, and requires typing the index's name. The table's built-in full-text index
+  cannot be dropped, and its page has no danger section.
+
+### Privacy (`T/privacy`, Detail)
+
+- **Header:** "Privacy"; status (Off, On, Scanning). Primary action: "Scan table". Other
+  action: "Settings".
+- **Facts:** Mode, Sensitivity, Replacement, Fields covered, Last scan, Findings.
+- **Related, Findings:** Document, Field, Category, Confidence. "All findings".
+
+### Privacy findings (`T/privacy/findings`, List of records)
+
+- **Columns:** Document, Field, Category, Span, Confidence.
+- **Filters:** Document, Field, Category.
+
+### Privacy settings (`T/privacy/settings`, Settings)
+
+- **Policy.** Fields, Mode, Sensitivity, Replacement, Custom categories (JSON), Producer
+  (JSON). The section carries one preview, "Scan sample", after its fields and before
+  Save. It takes a few document keys and shows what the policy would find in them.
+
+### Search (`T/search`, Workbench)
+
+- **Request:** Indexes (vector, full-text), Query, Fields to return, Filters (nested
+  must, should and must-not groups, as repeating groups), Limit, Offset, Order,
+  Aggregations. "Describe a search" writes the request with a model. The request carries
+  "Edit as JSON".
+- **Run:** "Run search".
+- **Result:** Aggregations, then the results. Views: List, Table, JSON, Trace. The result
+  section holds visible fields, sort and "Export results".
+
+### Search component (`T/search/component`, Workbench)
+
+- **Request:** search mode, fields, indexes, limit, autosuggest, result display, facets.
+- **Run:** "Build component".
+- **Result:** Views: Preview (the working component), Code (the React code, with copy).
+
+### Ask (`T/ask`, Workbench, conversation)
+
+- **Request:** the question. Options: generator, result limit, pipeline steps
+  (classification, follow-up questions, confidence, agentic mode and its tools), system
+  prompt, agent knowledge.
+- **Run:** "Ask question".
+- **Result:** each turn is appended: the question, then the answer with citations and
+  follow-up questions. "Clear conversation" empties it.
+
+### Answer pipeline (`T/ask/pipeline`, Workbench)
+
+- **Request:** one question, with the same options as Ask.
+- **Run:** "Run pipeline".
+- **Result:** the trace of every step that answered the question. Views: Steps (a table),
+  Diagram.
+
+### Time series (`T/time-series`, Workbench)
+
+- **Request:** Timestamp field, Measurement, Group by, Interval, Start, End, Dimension
+  filters (a repeating group). Options: fill and refresh.
+- **Run:** "Run query".
+- **Result:** one chart per series with its unit, each with its values as a table (UTC
+  bucket, Count, Average, Min, Max); the SQL and JSON requests and the query profile as
+  code blocks.
+
+### Graph index (`T/graph-index`, Workbench)
+
+- **Request:** Graph index, Mode (Neighbors, Traverse, Path), Start key, Target key,
+  Depth, Limit, Minimum weight, Edge types.
+- **Run:** "Run query".
+- **Result:** Views: Table (nodes and edges), Graph.
+- A table with no graph index shows one sentence and "Create index" in place of the
+  request.
+
+### Eval sets (`T/evals`, List)
+
+Eval sets are kept in this browser and belong to no table, so the same sets are listed
+under every table. The page says so in its description. An evaluation runs against the
+table the page is under.
+
+- **Columns:** Name, Items, Created.
+- **Create:** "Create eval set". Other action: "Import eval set".
+- **Empty:** "No eval sets yet. An eval set is a list of questions with the answers you
+  expect."
+
+### Eval set (`T/evals/{set}`, Detail; Create, Import, Add item)
+
+- **Header:** name. Primary action: "Run evaluation", which opens Evaluate. Other action:
+  "Export eval set".
+- **Facts:** Items, Created.
+- **Related, Items:** Question, Expected answer. Row action: "Remove item". "Add item"
+  opens Add eval item. When empty the section says so in one sentence.
+- **Danger:** "Delete eval set", with a confirmation.
+- **Create eval set:** Name.
+- **Import eval set:** File; a preview of the items found.
+- **Add eval item:** Question; Expected answer.
+
+### Evaluate (`T/evals/{set}/run`, Workbench)
+
+- **Request:** Index, Answer model, Judge model. The eval set is in the address.
+- **Run:** "Run evaluation". While it runs it becomes "Cancel request".
+- **Result:** the summary (Total, Passed, Failed, Errors, Average score, Duration), then
+  one row per item as it finishes: Question, Score, Result, Duration. Views: Table, JSON.
+  The JSON view holds each answer and the judge's reasoning.
+- A result is kept only while the page is open.
+
+### Embedding explorer (`T/explore/embeddings`, Workbench)
+
+- **Request:** Index, Query, Limit.
+- **Run:** "Run search".
+- **Result:** the documents nearest the query, with Rank, Document and Score.
+
+### Reranking explorer (`T/explore/reranking`, Workbench)
+
+- **Request:** Index, Query, Reranking model, Field to rerank on, Limit.
+- **Run:** "Rerank results".
+- **Result:** one row per document: Reranked position, Search position, Score, Document.
+
+### Chunking explorer (`T/explore/chunking`, Workbench)
+
+- **Request:** Query (to pick documents from the table), Chunking model, target and
+  overlap tokens.
+- **Run:** "Chunk documents".
+- **Result:** the chunks of each document. Views: Table, Text, Configuration (the chunker
+  configuration as a code block, with copy).
+
+## 5. Instance pages
+
+### SQL (`/sql`, Workbench)
+
+- **Header:** "SQL". Menu: "Begin transaction", "Commit session".
+- **Request:** Database, Namespace, Statement, Positional parameters. The statement is
+  kept in the address (`?statement=`).
+- **Run:** "Run statement".
+- **Result:** Views: Table, Graph, JSON.
+- An open session is an alert above the request that says to commit before leaving.
+
+### Graphs (`/graphs`, List; Create, Detail, Settings)
+
+- **List columns:** Name, Node labels, Relationship types, Revision. Create: "Create
+  graph". Empty: "No graphs yet. A graph names how documents in your tables relate, so
+  you can query them with Cypher."
+- **Create graph:** 1. Name. 2. Node labels, a repeating group: label, document table,
+  and optionally database, namespace and a filter. 3. Relationship types, a repeating
+  group: type, source graph index, stored edge type, source label, target label. The form
+  carries "Edit as JSON".
+- **Graph (Detail):** header: name; identity line: revision. Primary action: "Query
+  graph", which opens Graph query with this graph. Other action: "Settings". Facts:
+  Revision, Cypher pattern. Related: Node labels (Label, Table), Relationship types (Type,
+  From, To, Graph index). The definition as a code block.
+- **Graph settings:** Definition (node labels and relationship types, as repeating
+  groups, with "Edit as JSON"). Danger: "Drop graph", with a confirmation that names the
+  graph and states that queries against it stop. Dropping a graph deletes no documents.
+
+### Graph query (`/graph-query`, Workbench)
+
+- **Header:** "Graph query". Menu: "Explain", "Profile", "Inspect transaction".
+- **Request:** Graph, Language (Cypher or JSON), Statement, Parameters. The graph is kept
+  in the address. SQL statements belong on the SQL page.
+- **Run:** "Run query".
+- **Result:** Views: Table, Graph, JSON, Plan.
+- With no graphs, the page shows one sentence and "Create graph" in place of the request.
+
+### Models (`/models`, List)
+
+- **Columns:** Name (source beneath), Status (Ready, Configured, Not downloaded), Type,
+  Connection, Size.
+- **Filters:** search, Type, Connection.
+- **Empty:** "No models yet. Models come from this instance's connections and from
+  `antfly inference pull`."
+- The header has no create button: a model is added from the command line.
+
+### Model (`/models/{model}`, Detail)
+
+- **Header:** name; status; identity line: source, copyable. Primary action: "Load
+  model". Menu: "Try model" (opens the tool for its type, or the gateway), "View on
+  Hugging Face". Load and unload are absent for a provider's model.
+- **Facts:** Type, Connection, Size, Capabilities, Hardware targets.
+- **Related, Instances:** ID, Status, Task. Row action: "Unload instance", with a
+  confirmation, disabled with its reason when the instance is in use or started with the
+  server.
+- **Related, Variants:** Variant, Quantization, Size, Recommended. Under it, the command
+  that downloads a variant, as a code block with copy.
+
+### Runtime profile (`/runtime-profile`, Detail; Settings)
+
+The runtime profile is kept in this browser, per connection.
+
+- **Header:** "Runtime profile". Action: "Settings".
+- **Facts:** Connection, Device, Chip, Memory.
+- **Charts:** one chart comparing the measured models, with its values as a table.
+- **Settings:** Device (name, chip, cores, memory, bandwidth); Measurements, a repeating
+  group per model (quantization, score, speeds, peak memory, context). Danger: "Clear
+  measurements".
+
+### Inference gateway (`/gateway`, Workbench)
+
+- **Request:** Model, Operation, the JSON request.
+- **Run:** "Run request".
+- **Result:** request ID, then the response as a code block, or audio.
+- When public inference is off, the page shows one sentence in place of the request.
+
+### Model tools (`/tools/{tool}`, Workbench)
+
+Seven pages, each its own sidebar item. The model and connection are kept in the address.
+
+| Tool | Request | Run | Result |
+|---|---|---|---|
+| Chunk text | Model, target and overlap tokens, separator, threshold, max chunks, text | "Chunk text" | Chunks. Views: Table, Text |
+| Extract | Mode (entities or structured data), model, thresholds, labels or schema, text | "Extract entities" or "Extract data" | Views: Table (Entity, Label, Confidence, Position), Text, JSON |
+| Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Score, Document |
+| Knowledge graph | Model, threshold, entity and relation labels, text | "Build graph" | Views: Table (nodes and edges), Graph |
+| Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
+| Read image | Reader, prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions, JSON |
+| Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |
+
+### Connections (`/connections`, List; `/connections/{connection}`, Detail)
+
+- **List columns:** Name, Status, Kind (Inference provider, Web search, External IO, CDC
+  source, ChatGPT account), Provider, Endpoint. Filter: Kind. Other action: "Refresh
+  connections".
+- **No create button.** The description says connections come from the server's
+  configuration and secrets, and that a ChatGPT account is connected with
+  `antfly connections login chatgpt`.
+- **Connection (Detail):** header: the provider's logo, name; status; identity line:
+  provider and endpoint or region. Facts by kind: Inference provider: URL, Region.
+  External IO: Endpoint, Hosts, Buckets, Prefix, Capabilities. CDC source: Table,
+  External table, Phase, Lag, Slot, Publication. ChatGPT account: Email, Plan usage.
+  Related, Models: Name, Type, Status. Each opens the model.
+
+### Cluster (`/cluster`, Detail; Nodes and Ranges, Lists of records)
+
+- **Header:** "Cluster"; status (Healthy, Degraded, Unhealthy, Unknown). Action: "Refresh
+  cluster". The page also refreshes itself every 10 seconds.
+- **Facts:** Data nodes, Tables, Ranges, Disk, Metadata leader, Metadata voters, and the
+  server's message.
+- **Related, Nodes:** ID, Status, Address, Last seen, Shards. "All nodes".
+- **Related, Ranges:** Table, Shard, Node, Role, State, Size. "All ranges".
+- **Nodes** (`/cluster/nodes`): the same columns, whole.
+- **Ranges** (`/cluster/ranges`): Table, Shard, Node, Role (Leader, Follower, Learner),
+  State, Range, Size. Filters: Table, Node.
+
+### Users (`/users`, List; Create, Detail, Settings)
+
+Present when Antfarm handles sign-in.
+
+- **List columns:** Username ("You" beneath your own), Permissions. Create: "Create
+  user".
+- **Create user:** Username; Password.
+- **User (Detail):** header: username. Action: "Settings". Related, Permissions:
+  Resource, Resource type, Permission. Row action: "Remove permission", with a
+  confirmation because it cuts off access. "Add permission" opens Add permission.
+- **Add permission:** Resource; Resource type (Table, Graph, User, All); Permission
+  (Read, Write, Curator, Admin, Replicate).
+- **User settings:** Password. Danger: "Delete user", absent on your own page.
+
+### Secrets (`/secrets`, List; Create, Detail, Settings)
+
+Present when Antfarm handles sign-in.
+
+- **List columns:** Key, Source (File, Environment, Both), Environment variable, Updated.
+  Create: "Add secret". When the server has no writable secret store the button is
+  disabled with that reason.
+- **Add secret:** 1. Provider: OpenAI, Anthropic, Gemini, Cohere, OpenRouter, or a custom
+  key. 2. Value. A warning when the page is not served over HTTPS or from this machine.
+- **Secret (Detail):** header: key, copyable. Facts: Source, Environment variable,
+  Updated. Action: "Settings", for a secret this server stores.
+- **Secret settings:** Value (replace). Danger: "Delete secret". The dialog states that a
+  value from the environment or an outside source may become active again.
+
+## 6. Entry and account pages
+
+### Sign in (`/login`, Entry)
+
+Shown when the server has sign-in on and Antfarm handles it. It stands outside the
+sidebar.
+
+- **Title:** "Sign in to Antfly".
+- **Form:** Username, Password.
+- **Button:** "Sign in".
+- **Hint,** under the button, exactly: "Default credentials: admin / admin".
+- A failed sign-in is an alert above the form.
+
+### Preferences (`/preferences`, Settings)
+
+All of it is kept in this browser.
+
+- **Appearance.** Theme, Density.
+- **Default generator.** The model that Search, Ask, Answer pipeline and Evaluate use
+  unless the page chooses its own.
+- **API.** Data API URL and Inference API URL. When the runtime configuration fixes
+  them, the section shows the values and says why they cannot change.
+
+## 7. Build notes
+
+- **Router.** Antfarm uses `react-router-dom`. The shell fills `ConsoleProvider` from
+  `@antfly/design-system/console` with a `Link` built on the router's link, `navigate`
+  from `useNavigate`, and `pathname` from `useLocation`. Every page is one of the
+  templates from that package.
+- **Data.** Antfarm adopts TanStack Query for data in this rebuild. Each page reads
+  through query hooks over `@antfly/sdk` and passes `loading` and `error` to its
+  template; mutations invalidate the queries they change.
+- **Address state.** Sort order, filters, the page of a list, the chosen result view and
+  the identifying parts of a workbench request are kept in the address. The "selected
+  table" context is replaced by the `{table}` route parameter.
+- **Browser state.** Eval sets, the runtime profile and Preferences stay in
+  `localStorage`, behind the same query hooks.
+- **Runtime configuration.** `window.__ANTFARM_CONFIG__` gains two optional fields, the
+  instance name and the address of the instance in Antfly Cloud (section 2).
+- **Committed build.** `make generate` rebuilds the bundle in `zig/pkg/antfly/antfarm/`.
+  Each slice in section 8 regenerates it on the pinned toolchain before it lands.
+- **Tests.** Each slice keeps the Playwright suite passing against the built bundle and
+  moves the unit tests of the screens it replaces.
+
+## 8. Build order
+
+Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
+mounted at its new route inside the new shell.
+
+| # | Slice | What lands |
+|---|---|---|
+| 1 | Shell | `ConsoleProvider` wired to `react-router-dom`; TanStack Query client; the instance sidebar and the table sidebar; breadcrumbs; the header; the palette pointed at real routes; every route in section 3 mounted; the redirects; the removed routes and palette entries gone. |
+| 2 | Secrets | The first noun end to end: Secrets, Add secret, Secret, Secret settings. It has a list, a create page, a detail page, a settings page and a confirmation, and nothing else depends on it. |
+| 3 | Users | Users, Create user, User, Add permission, User settings. |
+| 4 | Sign in and Preferences | The Entry page with its form, and the Settings page that replaces the API settings dialog and the header's density and generator controls. Sign in needs the grammar and `EntryPage` to accept a form on a self-run instance's sign-in page; that change lands in the design system first. |
+| 5 | Tables | Tables, Create table, Overview, Table settings. The table sidebar becomes real here. |
+| 6 | Indexes | Indexes, Create index, Index, with the typed confirmation for "Drop index". |
+| 7 | Documents and artifacts | Upload documents, Add document, Artifacts, Artifact, Reprocess table. |
+| 8 | Privacy | Privacy, Privacy findings, Privacy settings with its preview. |
+| 9 | Search | Search, the first workbench, with its result views; then Search component. |
+| 10 | Ask | Ask as a conversation workbench; Answer pipeline. |
+| 11 | Time series and Graph index | Both table workbenches with a drawn result. |
+| 12 | Explorers | Embedding explorer, Reranking explorer, Chunking explorer. |
+| 13 | Eval sets | Eval sets, Eval set, Create, Import, Add eval item, Evaluate. |
+| 14 | SQL | The SQL workbench. |
+| 15 | Graphs | Graphs, Create graph, Graph, Graph settings with "Drop graph", Graph query. |
+| 16 | Models | Models, Model, Runtime profile and its settings. |
+| 17 | Connections | Connections, Connection. |
+| 18 | Model tools and gateway | The seven tools and Inference gateway. |
+| 19 | Cluster | Cluster, Nodes, Ranges. |
+| 20 | Cleanup | The "selected table" provider, the section switch in `TableDetailsPage`, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
+
+## 9. What the API needs
+
+Until each exists, the page works as described in the right-hand column.
+
+| Need | Until then |
+|---|---|
+| Document counts in the table list (`GET /db/v1/tables` returns none) | Tables runs one count query per table to fill the Documents column |
+| List the reprocess jobs of a table (a job can be started, read by ID, advanced and cancelled, and cannot be listed) | A reprocess job is reachable only through the address that holds its ID |
+| Read one connection by ID (`GET /db/v1/connections` is the only read) | Connection loads the list and picks one |
+| Read one model by name (`GET /ai/v1/models` is the only read) | Model loads the list and picks one |
+| Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |

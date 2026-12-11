@@ -9,6 +9,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 - Read `../../packages/design-system/DESIGN.md` before building or changing a page. It
   is the grammar for Antfly's consoles: the seven page types and the rules for actions,
   confirmations, permissions, errors, empty and loading states, tables and wording.
+- `PAGES.md` is the page plan: every route, its page type, what is on it, and the build
+  order.
 - A page that needs something the grammar does not allow is a reason to change
   `DESIGN.md` first. Raise it with the person who asked. Do not make an exception on the
   page.
