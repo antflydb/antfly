@@ -51,13 +51,35 @@ pub fn readRetention(a: A, io: std.Io, bucket: []const u8) !?u64 {
 /// hold the namespace publication lock, which the collector also takes before
 /// retiring a bucket.
 pub fn extendRetention(a: A, io: std.Io, bucket: []const u8, until_ms: u64) !void {
-    if (try readRetention(a, io, bucket)) |current| if (current >= until_ms) return;
+    const pending = try std.fs.path.join(a, &.{ bucket, ".retain.pending" });
+    defer a.free(pending);
+    if (try readRetention(a, io, bucket)) |current| {
+        if (current >= until_ms) {
+            std.Io.Dir.cwd().access(io, pending, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            // A failed directory sync can leave a visible but uncommitted
+            // horizon. Finish its publication before issuing another alias.
+            try fs.syncDirPortable(io, bucket);
+            try std.Io.Dir.cwd().deleteFile(io, pending);
+            return;
+        }
+    }
+    // Keep a durable witness across the rename until the new directory entry
+    // is synced. The common path above does not sync an already durable horizon.
+    {
+        const witness = try std.Io.Dir.cwd().createFile(io, pending, .{ .truncate = false });
+        witness.close(io);
+        try fs.syncDirPortable(io, bucket);
+    }
     const horizon = (std.math.divCeil(u64, until_ms, retention_step_ms) catch unreachable) *| retention_step_ms;
     const bytes = try std.json.Stringify.valueAlloc(a, Retention{ .retain_until_ms = horizon }, .{});
     defer a.free(bytes);
     const path = try std.fs.path.join(a, &.{ bucket, retention_file });
     defer a.free(path);
     try replaceFileDurable(a, io, path, bytes);
+    try std.Io.Dir.cwd().deleteFile(io, pending);
 }
 
 /// Atomically replace a small file: readers see the old or the new bytes.

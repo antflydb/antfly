@@ -527,12 +527,19 @@ pub const Repository = struct {
             return linkedProof(a, io, target, request, namespace, cancellation);
         }
         // Retention first: a crash before the alias only over-retains.
-        try linked_gc.extendRetention(a, io, std.fs.path.dirname(source.root).?, request.expires_ms);
+        if (request.expires_ms > source.request.expires_ms) {
+            try linked_gc.extendRetention(a, io, std.fs.path.dirname(source.root).?, request.expires_ms);
+        }
         const alias_path = try std.fmt.allocPrint(a, "{s}.alias", .{target});
         try durable.ensure(a, io, std.fs.path.dirname(alias_path).?);
         const checksum = std.fmt.bytesToHex(held.manifest_checksum, .lower);
         const bytes = try std.json.Stringify.valueAlloc(a, LinkedAlias{ .namespace = namespace, .id = request.id, .table_id = request.table_id, .expires_ms = request.expires_ms, .indexes = request.indexes, .physical_id = source.request.id, .physical_expires_ms = source.request.expires_ms, .manifest_checksum = &checksum }, .{});
-        try linked_gc.replaceFileDurable(a, io, alias_path, bytes);
+        linked_gc.replaceFileDurable(a, io, alias_path, bytes) catch |err| {
+            // No alias existed under the publication lock. Remove a rename
+            // whose directory sync failed before admitting another reader.
+            std.Io.Dir.cwd().deleteFile(io, alias_path) catch {};
+            return err;
+        };
         try cancellation.check();
         return held;
     }
@@ -1921,6 +1928,45 @@ test "external lake native linked reuse aliases one physical generation without 
     tampered.manifest_checksum = &zero_checksum;
     try linked_gc.replaceFileDurable(scratch, io, alias_path, try std.json.Stringify.valueAlloc(scratch, tampered, .{}));
     try std.testing.expectError(error.CatalogGenerationChanged, restarted.capability().reference(io, third, namespace, undefined, .none));
+}
+
+test "external lake native linked retention retries the directory sync before reuse" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fault = struct {
+        var retention_path: []const u8 = undefined;
+        var remaining_failures: usize = 0;
+        var syncs: usize = 0;
+        fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            syncs += 1;
+            if (remaining_failures > 0) {
+                if (std.Io.Dir.cwd().access(std.testing.io, retention_path, .{})) |_| {
+                    remaining_failures -= 1;
+                    return error.InputOutput;
+                } else |_| {}
+            }
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    Fault.syncs = 0;
+    Fault.remaining_failures = 2;
+    var vtable = io.vtable.*;
+    vtable.fileSync = Fault.sync;
+    const fault_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var directory = try local.common_test_directory.TestDirectory.init("native-linked-retention-sync");
+    defer directory.cleanup();
+    try fs.createDirPathPortable(io, directory.path());
+    const retention_path = try std.fs.path.join(a, &.{ directory.path(), linked_gc.retention_file });
+    defer a.free(retention_path);
+    Fault.retention_path = retention_path;
+    const until = cut.nowMs() + 120_000;
+    try std.testing.expectError(error.InputOutput, linked_gc.extendRetention(a, fault_io, directory.path(), until));
+    try std.testing.expect((try linked_gc.readRetention(a, io, directory.path())).? >= until);
+    try std.testing.expectError(error.InputOutput, linked_gc.extendRetention(a, fault_io, directory.path(), until));
+    try linked_gc.extendRetention(a, fault_io, directory.path(), until);
+    const durable_syncs = Fault.syncs;
+    try linked_gc.extendRetention(a, fault_io, directory.path(), until);
+    try std.testing.expectEqual(durable_syncs, Fault.syncs);
 }
 
 test "external lake native linked collection keeps a physical generation until its aliases expire" {
