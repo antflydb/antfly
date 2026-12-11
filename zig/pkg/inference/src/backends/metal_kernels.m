@@ -11592,17 +11592,18 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_quant_linear_mm_sg<antfly_block_q4_0, 18u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_mm_sg.0 family
-           "template<uint Mode, bool Routed = false, bool PackedF16 = false> inline void antfly_q4_0_matrix_aligned_impl(device const float *input, device const uchar *weight, device float *output, constant antfly_metal_linear_params &p, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, device const uint *route_rows = nullptr, device const half *packed_input = nullptr) {\n"
+           "template<uint Mode, bool Routed = false, bool PackedF16 = false, typename Activation = half> inline void antfly_q4_0_matrix_aligned_impl(device const float *input, device const uchar *weight, device float *output, constant antfly_metal_linear_params &p, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, device const uint *route_rows = nullptr, device const half *packed_input = nullptr) {\n"
            "    constexpr bool Narrow = Mode == 5u; const bool Wide = Mode == 3u || Mode == 4u; const bool Unrolled = Mode == 2u; const bool Tail = Mode == 1u || Unrolled || Mode == 4u || Narrow;\n"
+           "    static_assert(sizeof(Activation) == sizeof(half) || (Mode == 1u && !Routed && !PackedF16), \"FP32 input tile requires the dense 64x32 tail schedule\");\n"
            "    weight += p.weight_offset;\n"
-           "    threadgroup half *sa = (threadgroup half *)(shmem); threadgroup half *sb = (threadgroup half *)(shmem + 4096u);\n"
+           "    threadgroup half *sa = (threadgroup half *)(shmem); threadgroup Activation *sb = (threadgroup Activation *)(shmem + 4096u);\n"
            "    const short NR0 = 64; const short NR1 = Narrow ? 16 : (Wide ? 64 : 32); const short NK = 32; const short NL0 = 2; const short NL1 = 4;\n"
            "    const int r0 = int(tg.x) * NR0; const int r1 = int(tg.y) * NR1; if (Unrolled ? (r0 >= int(p.out_dim) || r1 >= int(p.rows)) : (Tail && r1 >= int(p.rows))) return;\n"
            "    const short nr0 = Unrolled ? short(min(uint(NR0), p.out_dim - uint(r0))) : NR0; const short nr1 = Tail ? short(min(uint(NR1), p.rows - uint(r1))) : NR1;\n"
            "    const short lr0 = Unrolled ? short(min(int(tiitg) / int(NL0), int(nr0) - 1)) : short(tiitg % 128u) / NL0; const short lr1 = Tail ? short(min(int(tiitg) / int(NL1), int(nr1) - 1)) : short(tiitg) / NL1; const short il0 = short(tiitg) % NL0; short il = il0;\n"
            "    device const antfly_block_q4_0 *x = (device const antfly_block_q4_0 *)(weight + (uint(r0 + lr0) * p.row_blocks * 18u)); const short iy = 8 * (short(tiitg) % NL1);\n"
            "    const uint input_row = Routed ? route_rows[uint(r1 + lr1)] / 8u : uint(r1 + lr1); device const float *y = nullptr; device const half *y16 = nullptr; if constexpr (PackedF16) y16 = packed_input + input_row * p.in_dim + uint(iy); else y = input + input_row * p.in_dim + uint(iy);\n"
-           "    simdgroup_half8x8 ma[4]; simdgroup_half8x8 mb[2]; simdgroup_float8x8 mc[8];\n"
+           "    simdgroup_half8x8 ma[4]; simdgroup_matrix<Activation, 8, 8> mb[2]; simdgroup_float8x8 mc[8];\n"
            "    for (short i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    for (uint loop_k = 0u; loop_k < p.in_dim; loop_k += uint(NK)) {\n"
            "        half4x4 temp_a, temp_second; if (!Wide || tiitg < 128u) antfly_dequantize_q4_0_4x4_half(x, il, temp_a); if constexpr (Narrow) antfly_dequantize_q4_0_4x4_half(x + 32u * p.row_blocks, il, temp_second); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -11611,10 +11612,10 @@ static NSString *antfly_metal_shader_source(void) {
            "        ANTFLY_FOR_UNROLL" ANTFLY_MSL_QUANT_SCALAR_INPUT8() "\n"
            "        } else {\n"
            "        const short sx = short(tiitg) % NL1; const short sy = (short(tiitg) / NL1) / 8; const short ly = (short(tiitg) / NL1) % 8; const short ib = (Wide ? 8 : (Narrow ? 2 : 4)) * sx + sy;\n"
-           "        if constexpr (PackedF16) *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = *((device const half2x4 *)y16); else *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = (half2x4)(*((device const float2x4 *)y));\n"
+           "        if constexpr (sizeof(Activation) == sizeof(float)) *(threadgroup float2x4 *)(sb + 64 * ib + 8 * ly) = *((device const float2x4 *)y); else if constexpr (PackedF16) *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = *((device const half2x4 *)y16); else *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = (half2x4)(*((device const float2x4 *)y));\n"
            "        }\n"
            "        x = x + 1; if constexpr (PackedF16) y16 += uint(NK); else if (!Unrolled) y += uint(NK); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        threadgroup const half *lsma = sa + 4 * 64 * (uint(sgitg) % 2u); threadgroup const half *lsmb = sb + 2 * 64 * (uint(sgitg) / 2u);\n"
+           "        threadgroup const half *lsma = sa + 4 * 64 * (uint(sgitg) % 2u); threadgroup const Activation *lsmb = sb + 2 * 64 * (uint(sgitg) / 2u);\n"
            "        " ANTFLY_MSL_MATRIX_4X2_MMA("ANTFLY_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "(Wide ? 8 : (Narrow ? 2 : 4))") "\n"
            "    }\n"
            "    if ((!Unrolled || r0 + NR0 <= int(p.out_dim)) && (!Tail || r1 + NR1 <= int(p.rows))) { device float *C = output + uint(r1) * p.out_dim + uint(r0) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * p.out_dim; " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "C", "p.out_dim") " }\n"
@@ -11628,6 +11629,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_q4_0_matrix_aligned_impl<0u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
            "}\n"
            ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg_aligned_tail) "\n"
+           "#ifdef ANTFLY_Q4_PREFILL_F32_KV\n"
+           "    if (p.rows == 870u && p.in_dim == 2816u && p.out_dim == 2048u) {\n"
+           "        antfly_q4_0_matrix_aligned_impl<1u, false, false, float>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+           "        return;\n"
+           "    }\n"
+           "#endif\n"
            "    antfly_q4_0_matrix_aligned_impl<1u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
            "}\n"
            ANTFLY_MSL_ABI_QUANT_MATRIX(q4_0_f32_dense_projection_64x64) "\n"
@@ -27917,6 +27924,9 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
         const bool local = antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_HD256_FRAGMENT_LOAD", false);
         const bool global = antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_HD512_FRAGMENT_LOAD", false);
         if (local || global) macros[@"ANTFLY_FLASH_FRAGMENT_LOAD_MASK"] = @((local ? 1 : 0) | (global ? 2 : 0));
+    }
+    if (antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV", false)) {
+        macros[@"ANTFLY_Q4_PREFILL_F32_KV"] = @1;
     }
     if (precise_math && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FLASH_PAGE_BASES"))) {
         macros[@"ANTFLY_FLASH_PAGE_BASES"] = @1;

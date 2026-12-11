@@ -7296,7 +7296,8 @@ fn decoderBlockImpl(
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
         const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
             total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
-            getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV");
+            (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV") or
+                (total == 870 and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV")));
         const k: CT, const v_omitted_local: bool, const v_local: CT = if (shares_kv)
             .{ try createZeroCT(cb, allocator, total, kv_dim), false, try createZeroCT(cb, allocator, total, kv_dim) }
         else if (attn_k_slot != null and attn_v_slot != null and (config.family == .qwen3 or config.family == .qwen3_vl)) blk_kv: {
