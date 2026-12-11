@@ -393,6 +393,13 @@ test "query joins cold owner recovery and reads its acknowledged document before
         try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
         try std.testing.expect(!f.expired.load(.acquire));
     }
+    // Keep the original API keys and primary reader across a policy revision.
+    try probe.setEastVisible(false);
+    try probe.checkPolicy("", false, false);
+    try probe.checkPolicy("?consistency=stale", false, false);
+    try probe.setEastVisible(true);
+    try probe.check("", false);
+    try probe.check("?consistency=stale", false);
     f.proof_available = false;
     const previous_calls = f.proof_calls;
     try probe.check("", true);
