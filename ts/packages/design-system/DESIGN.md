@@ -30,7 +30,8 @@ breaks a rule it can check. The rules a template cannot check are still rules.
 
 ## Nouns
 
-Every screen is about exactly one noun. A noun has one name, used in every console, the
+Every screen is about exactly one noun. The exceptions are an entry page and a workbench,
+which are about one thing a person does. A noun has one name, used in every console, the
 CLI and the docs. The same word never means two things: if both consoles need a word,
 they mean the same object by it.
 
@@ -51,9 +52,9 @@ does not compose its own layout.
 One noun, as a table.
 
 - Header: the plural noun as the title, or its collective name (Team), and at most one
-  button, which creates that noun.
-  Other list-level actions (export, import) go in a menu after it, behind a three-dot
-  button. When there is only one such action it is a plain button with its own name.
+  button, which creates that noun. Other list-level actions (export, import) go in a menu
+  after it, behind a three-dot button. When there is only one such action it is a plain
+  button with its own name.
 - One row per object. The whole row opens the object's detail page. The first column is
   its name; status comes second.
 - Rows that have nothing more to show (requests, events, log lines) are records. They
@@ -76,10 +77,10 @@ One noun, as a table.
 One object. Every detail page has the same anatomy, in this order:
 
 1. **Header.** Name, status, one line of identity (ID or slug, copyable), and actions on
-   the right: at most one primary, the rest in a menu behind a three-dot button, last. A single
-   leftover action is a plain button and not a menu. An object that belongs to an
-   outside product (a connection) shows that product's logo before its name. When the name
-   is the identifier (a secret's key), the copy control sits beside the name and the
+   the right: at most one primary, the rest in a menu behind a three-dot button, last. A
+   single leftover action is a plain button and not a menu. An object that belongs to an
+   outside product (a connection) shows that product's logo before its name. When the
+   name is the identifier (a secret's key), the copy control sits beside the name and the
    identity line does not repeat it.
 2. **Facts.** Label and value rows. Read-only.
 3. **Related.** Lists of the things this object owns or uses, each a short table of ten
@@ -104,7 +105,7 @@ page titled with the concept, with no list page above it.
 
 ### Create
 
-Making a new object is always a full page with its own URL.
+Making a new object that has something to fill in is a full page with its own URL.
 
 - One column. Steps are numbered sections on that one page, in the order they are filled
   in. Later steps are visible but inactive until earlier ones are done.
@@ -215,48 +216,96 @@ answering an invitation, or when they are asked to sign in another way.
 
 Asking something and reading the answer: a person fills in a request, runs it, and
 inspects the result (a search, a question, a statement, a model tried on an input). A
-workbench creates nothing and is run many times.
+workbench is run many times and creates nothing. A workbench used for experimenting,
+which some products call a playground, is this page type with different choices.
+
+Every workbench has the same frame, so a person who has used one knows where everything
+is on the next. Each workbench then declares a few choices, each from a fixed list. What
+its result looks like and which controls its request uses are its own.
+
+**The frame** is the same on every workbench.
 
 - Header: the name of what the page does as the title ("Search", "SQL"). It holds no
-  solid button. Other actions follow the rule for a detail header: plain buttons, or a
-  menu behind a three-dot button when there are several.
-- One column, in this order: the request, the run button, the result.
-- The request is one form. Options that are rarely changed sit in a closed "Options"
-  group inside it. It may carry the "Edit as JSON" switch, as a create page may.
+  solid button. A page that offers samples has "Load sample" here, and a page that can be
+  put back to its start has "Reset request" here, named for what it resets. Both are plain
+  buttons, they keep these names, and they stand nowhere else. With several samples, "Load
+  sample" opens a menu of them, each with its name and one line saying what it holds.
+  Other actions are plain buttons, or sit in a menu behind a three-dot button, last, when
+  there are several.
+- Two regions: the request, which is what the person tries, and the result, which is what
+  comes back. At desktop width they sit side by side, the request first, so both are in
+  view together, unless the workbench declares another layout.
+- The request is one form. It may carry the "Edit as JSON" switch, as a create page may.
 - The request may hold one secondary action, a plain button with its own pending state,
   that proposes a change to the request ("Write filters"). The proposal is shown in the
   request, and the person accepts it with a plain button ("Use filters").
 - The run button is the page's one solid button, and it names the action and the noun
-  ("Run search", "Run statement"). It sits after the request, because it acts on what was
-  just filled in. While the request runs it becomes "Cancel request".
-- Cmd+Enter, or Ctrl+Enter, anywhere inside the request runs it, when the run button
-  could be pressed.
-- The result replaces the previous result. A result that is drawn follows the rule for
-  charts: it states its unit and can show its values as a table. A result may frame a
-  working component from another package with a border.
-- A result section may carry one view control that changes only how the same result is
-  drawn (Table, Graph, JSON). The first view is a table or text. The chosen view is kept
-  in the address. This is the one exception to the rule against tabs.
-- A workbench whose result is an exchange (a conversation with a model) appends each turn
-  to the result, and offers "Clear conversation", which empties it.
-- Before the first run, the result section says in one sentence what running shows.
-- While the request runs, the result section shows a skeleton in the shape of the result.
-  A result that arrives in parts is shown as it arrives.
+  ("Run search", "Run statement"), never one word. It sits at the end of the request,
+  because it acts on what was just filled in. While the request runs it becomes "Cancel
+  request".
+- Cmd+Enter, or Ctrl+Enter, runs the request from anywhere on the page, when the run
+  button could be pressed.
+- The result bar is the top of the result, and it has one order. First the facts of what
+  ran, each a short label and a value: how many came back, which model, the time taken.
+  Then the view control. Then the actions on the result: "Copy {noun}" first, and the
+  page's own (an export) after it. A fact that is a status is drawn as every status is,
+  with its dot and one word. No other fact is colored.
+- The last view of every view control is "Raw": the request as it is sent and, after a
+  run, the response as it arrived. It can be chosen before the first run whenever the
+  form holds a request, so a request can be read before it is sent.
+- Before the first run, the result says in one sentence what running shows. It may offer
+  the samples there too.
+- While the request runs, the previous result stays on screen, marked as the result of
+  the previous run. A skeleton in the shape of the result is shown only when there is no
+  previous result. A result that arrives in parts is shown as it arrives.
 - A request that returns nothing says so in one sentence, in place of the result.
-- A failed request shows an alert with a retry in place of the result. The request stays
-  as it was filled in after a failure or a cancellation. When a request written as JSON
-  or as a statement (SQL, Cypher) is refused, the workbench may show the server's message
-  as data under the alert.
+- A failed request shows an alert with a retry. The previous result stays under the
+  alert, marked the same way. A refused or failed request always shows the server's own
+  message as data under the alert's sentence. The request stays as it was filled in after
+  a failure or a cancellation.
 - When it is not known whether a failed request was applied (a statement whose answer
   did not arrive), the alert has no retry. The workbench holds new requests, with the
   reason at the run button, until the person has checked the outcome and says so with a
   plain button in the header.
-- When something the workbench needs is missing or turned off (a table with no index of
-  the kind being queried), the page shows one sentence and the action that fixes it, in
-  place of the request and the result.
-- The parts of the request that identify what is being asked (the table, the index, the
-  model, the statement) are kept in the address, so a workbench can be linked to.
-- A workbench saves nothing. Anything a person keeps is a noun with its own pages.
+- When something the workbench needs is missing or turned off (no model, no index of the
+  kind being queried), the page says so in one notice, with the action that fixes it.
+  When the request can still be filled in and partly used, the notice stands above a
+  working request. Only when nothing on the page can work does the notice take the place
+  of the request and the result.
+- The address holds the experiment: the request that was run and the chosen view, so a
+  link restores it. A workbench may also keep input that was not sent in the browser
+  between visits. That is a draft. It has no name, no list and no address.
+- A workbench creates no nouns. Anything a person keeps is a noun with its own pages. A
+  workbench may link to the thing it runs against, and may show it beside the request
+  (the items of an eval set) with the action that edits it, which opens that noun's own
+  page.
+
+**The choices.** A workbench declares one option for each, from this list and no other.
+
+| Choice | Options |
+|--------|---------|
+| How it runs | On the button. When a field changes. As the person types, after a short pause. A workbench that runs without the button has no run button: a status line in its place says how the page runs, and says what is still needed. |
+| Steps | One run. Two named steps, where the second needs the first's result ("Search documents", then "Rerank results"). One run with at most two plain buttons beside the run button that run the same request another way ("Explain statement", "Profile statement"). In each, the button that accepts a proposal may also run ("Use filters and run"). |
+| Layout | Request beside result. Stacked, for a request that needs the full width (a statement editor): the request, then the result. Conversation, for an exchange with a model: the turns first, each appended to the result, and the request under them. Enter sends, Shift+Enter starts a new line, the page follows new turns, and "Clear conversation" empties the result. |
+| First view | A table or text. A drawing made for the purpose, when the drawing is what the tool is for. A table or text view is among the views either way. |
+| Views | Views draw the same result differently (Table, Graph). One view may hold a drawing together with its list or its inspector. A selector for which part of a result in several parts is shown ("Image 1", "Image 2") is a second control, under the result bar. |
+| Comparing | None. Before and after inside one result. "Keep for comparison", which holds one earlier run beside the next, each under one line that sums up its request, until "Stop comparing". |
+| Controls | Anything a person changes while experimenting is always visible. The closed "Options" group holds only what is set once. A control that needs no request may filter the result that is shown, without a run. It sits under the result bar. |
+| Actions on a result | An action that adds to the result in place ("Expand neighbors") shows its own pending state. It never blanks the result or resets its pan and zoom. |
+
+**The canvas**, inside the frame, is the workbench's own: what a drawn result looks like
+(highlighted spans, score bars, boxes over an image, sparklines, a drawn graph) and which
+controls the request uses (sliders, chips, a microphone button, a drop zone). The rules
+of this document still apply there:
+
+- A result that is drawn follows the rule for charts: it states its unit and can show its
+  values as a table. A result may frame a working component from another package with a
+  border.
+- A control that acts is a button with its name ("Record audio"). Icon-only buttons are
+  used only where the shared vocabulary allows them.
+- The view control and the selector for the part shown are the one exception to the rule
+  against tabs. The chosen view and the chosen part are kept in the address.
+- There is no grid of tiles. Several results are rows, a table or a drawing.
 
 ## Verbs
 
@@ -272,15 +321,15 @@ Each verb has one surface.
 | Ask something and read the answer (search, query, try a model) | Workbench |
 | A single action on an object (run, rotate, restore, pause) | A button in the detail header |
 | Confirm | Dialog |
-| Report the result | Toast, and the page updates |
+| Report the result of an action | Toast, and the page updates |
 
 Dialogs are only for confirmation, and only when the action destroys data, cannot be
 undone, cuts off access, interrupts service, or costs money. Revoke, rotate, delete,
 disconnect, disable, restore and restart always confirm. The dialog states the consequence
 and names the object. Deleting an object that holds data (a table, a backup) requires
-typing its name; removing a credential or a connection does not. A confirmation
-may also ask for proof of identity (a password, or a recent multi-factor sign-in) when the
-action changes who controls the account. The one other use of a dialog is showing a secret
+typing its name; removing a credential or a connection does not. A confirmation may also
+ask for proof of identity (a password, or a recent multi-factor sign-in) when the action
+changes who controls the account. The one other use of a dialog is showing a secret
 exactly once, after it is created or rotated; that dialog closes only with "Done".
 
 Each verb is defined by what happens, and a noun takes the verb that matches what its
@@ -300,9 +349,14 @@ inline editing on detail pages.
 
 ## Layout
 
-- One content column with a fixed maximum width. Nothing sits beside it.
+- One content column with a fixed maximum width. Nothing sits beside it. The one
+  exception is a workbench: it may use the full width of the content area, and where that
+  area is at least 960 pixels wide its request and its result sit side by side. Below
+  that width they stack, the request first. A statement or a code block in a workbench
+  may be taller than elsewhere.
 - Flat. A border earns its place only around a form field, a code block, a chart, the
-  danger section, or a working component framed in a workbench result. No card inside a card, and no grids of tiles outside a catalog.
+  danger section, or a drawing or a working component in a workbench result. No card
+  inside a card, and no grids of tiles outside a catalog.
 - At most one primary (solid) button per page. Everything else is outline or text. Where
   it sits depends on the page type:
   - List: top right in the header, the create button. On an empty list it moves into the
@@ -310,10 +364,12 @@ inline editing on detail pages.
   - Detail: top right in the header.
   - Create: after the last step, the button that creates.
   - Entry: in the body, after the sentence and anything listed.
-  - Workbench: the run button, after the request.
+  - Workbench: the run button, at the end of the request. A workbench that runs without
+    the button has none.
   - Settings and Catalog have none: Save is an outline button, and each tile creates.
 - There are no tabs. A page shows one thing, and moving to another thing is navigation.
-  The one exception is the view control of a workbench result.
+  The one exception is a workbench result: its view control, and its selector for the
+  part shown.
 
 ## Navigation
 
@@ -329,17 +385,20 @@ breadcrumb shows the current page alone.
 - **Status** is a colored dot and one word, from one list per noun. The same state has
   the same word and color everywhere.
 - **Dates** are "Jan 9, 2024" or "Jan 9, 2024, 4:00 PM". Relative time is used only for
-  "last used" and "last run". A record of something a
-  program did (a request, a log line) shows seconds: "Jan 9, 2024, 4:00:07 PM".
+  "last used" and "last run". A record of something a program did (a request, a log line)
+  shows seconds: "Jan 9, 2024, 4:00:07 PM".
 - **Values are humanized.** No raw enum values, Kubernetes units, wildcards, or cron
   strings. IDs, URLs, table names and versions are data and use the mono face with a copy
   control.
 - **Sentence case** for every heading, label and button.
 - **Buttons name the action and the noun** ("Create key", "Delete table"). Icon-only
   buttons are not used for actions, with two exceptions: the three-dot button that opens a
-  menu, and the copy control beside a value.
+  menu, and the copy control beside a value. The buttons this document names in one word
+  ("Save", "Cancel", "Retry", "Done", "Settings") keep that word.
 - **Loading** is a skeleton in the shape of the content. **Errors** are an alert with a
-  retry, in place of the content that failed.
+  retry, in place of the content that failed. A workbench keeps its previous result on
+  screen through both, and leaves the retry out when asking again could apply a request
+  twice.
 - **When the noun a page shows is turned off on the instance**, the page shows one notice
   in place of its content, saying what is off.
 - **Limits are stated at the control**, before the person hits them.
