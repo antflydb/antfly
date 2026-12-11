@@ -30,6 +30,7 @@ import {
   indexModel,
   indexName,
   indexProvider,
+  indexReadinessState,
   indexSize,
   indexStatus,
   indexType,
@@ -123,6 +124,7 @@ function IndexDetail({
           <Fact label="Indexed" value={indexed === null ? null : formatCount(indexed)} />
           <Fact label="Size" value={size === null ? null : formatBytes(size)} />
           <Fact label="Version" value={version === null ? null : String(version)} />
+          <Fact label="Readiness state" value={indexReadinessState(index)} copy />
         </Facts>
         <Log
           title="Error log"

@@ -219,6 +219,20 @@ export function indexConfigurationJson(index: Pick<Index, "config">): string {
   return JSON.stringify(index.config ?? {}, null, 2);
 }
 
+/** The readiness state the server reports, as it reports it ("queryable_partial"), or null. */
+export function indexReadinessState(index: Pick<Index, "status">): string | null {
+  return text(statsOf(index).readiness_state);
+}
+
+/** The types of the indexes listed, in words, each once, in order. */
+export function indexTypesOf(indexes: Pick<Index, "config">[]): string[] {
+  return [...new Set(indexes.map(indexType))].sort((a, b) => a.localeCompare(b));
+}
+
+/** What Create index says about a relational index written as JSON. */
+export const RELATIONAL_INDEX_HELP =
+  'A relational index names its "keys", from 1 to 32 columns in order, and may add "include_columns" and a "where" comparison. Its columns must exist in a relational table. Write a 64-bit integer as a string to keep it exact. A query of a partial index repeats every comparison of its "where".';
+
 // Creating an index.
 
 /** The rule an index name follows, stated under the field. */

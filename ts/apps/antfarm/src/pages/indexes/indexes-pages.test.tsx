@@ -110,12 +110,28 @@ describe("Indexes", () => {
     const row = link.closest("tr") as HTMLElement;
     expect(within(row).getByText("Ready")).toBeTruthy();
     expect(within(row).getByText("Vector")).toBeTruthy();
+    expect(within(row).getByText("Ollama")).toBeTruthy();
     expect(within(row).getByText("all-minilm")).toBeTruthy();
     expect(within(row).getByText("2")).toBeTruthy();
     expect(within(row).getByText("4.0 KiB")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Create index" }).getAttribute("href")).toBe(
       "/tables/orders/indexes/new"
     );
+  });
+
+  it("narrows by type, kept in the address, once the table has more than one type", async () => {
+    fakeTablesServer({ orders: ORDERS });
+    renderConsole(ROUTES, "/tables/orders/indexes?type=Vector");
+    expect(await screen.findByRole("link", { name: "by_meaning" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "full_text_index_v1" })).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Type" })).toBeTruthy();
+    cleanup();
+    fakeTablesServer({
+      orders: { ...ORDERS, indexes: { full_text_index_v1: { type: "full_text" } } },
+    });
+    renderConsole(ROUTES, "/tables/orders/indexes");
+    await screen.findByRole("link", { name: "full_text_index_v1" });
+    expect(screen.queryByRole("combobox", { name: "Type" })).toBeNull();
   });
 
   it("says what an index is for when the table has none", async () => {
@@ -157,6 +173,7 @@ describe("Index", () => {
     expect(fact("Indexed")).toBe("2");
     expect(fact("Size")).toBe("4.0 KiB");
     expect(fact("Version")).toBeNull();
+    expect(fact("Readiness state")).toBeNull();
     expect(screen.getByText("Configuration")).toBeTruthy();
     // A page with no error has no error log.
     expect(screen.queryByText("Error log")).toBeNull();
@@ -270,6 +287,15 @@ describe("Index", () => {
     expect(screen.getByText("model all-minilm not found")).toBeTruthy();
   });
 
+  it("shows the readiness state as the server reports it", async () => {
+    fakeTablesServer({
+      orders: { ...ORDERS, indexStatus: { by_meaning: { readiness_state: "queryable_partial" } } },
+    });
+    renderConsole(ROUTES, "/tables/orders/indexes/by_meaning");
+    expect(await screen.findByText("Partial")).toBeTruthy();
+    expect(fact("Readiness state")).toContain("queryable_partial");
+  });
+
   it("says the index is not found, with the way back", async () => {
     fakeTablesServer({ orders: ORDERS });
     renderConsole(ROUTES, "/tables/orders/indexes/gone");
@@ -326,6 +352,9 @@ describe("Create index", () => {
       where: [{ column: "status", op: "eq", value: "open" }],
     };
     await editAsJson(config);
+    expect(
+      screen.getByText(/A relational index names its "keys", from 1 to 32 columns/)
+    ).toBeTruthy();
     const create = screen.getByRole("button", { name: "Create index" });
     await waitFor(() => expect(create).toHaveProperty("disabled", false));
     fireEvent.click(create);

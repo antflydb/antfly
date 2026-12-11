@@ -17,6 +17,7 @@ import {
   indexesPath,
   indexNameError,
   indexPath,
+  RELATIONAL_INDEX_HELP,
 } from "@/lib/indexes";
 import { schemaFieldNames } from "@/lib/table-schema";
 import type { Table } from "@/lib/tables";
@@ -185,7 +186,7 @@ function CreateIndex({
           title={editing ? "Configuration" : "Type"}
           description={
             editing
-              ? 'The index as the API takes it, with its name. The type is "embeddings", "full_text", "graph" or "relational".'
+              ? `The index as the API takes it, with its name. The type is "embeddings", "full_text", "graph" or "relational". ${RELATIONAL_INDEX_HELP}`
               : "What kind of search the index answers."
           }
         >

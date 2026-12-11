@@ -1,5 +1,12 @@
 import { type Column, formatBytes, formatCount } from "@antfly/design-system/console";
-import { type Index, indexedCount, indexModel, indexSize, indexType } from "@/lib/indexes";
+import {
+  type Index,
+  indexedCount,
+  indexModel,
+  indexProvider,
+  indexSize,
+  indexType,
+} from "@/lib/indexes";
 
 /** How many documents an index holds, as a cell. */
 function indexedCell(index: Index) {
@@ -10,6 +17,11 @@ function indexedCell(index: Index) {
 /** The columns an index has wherever indexes are listed, after its name and status. */
 export const INDEX_COLUMNS = {
   type: { header: "Type", sortKey: "type", cell: indexType },
+  provider: {
+    header: "Provider",
+    sortKey: "provider",
+    cell: (index: Index) => indexProvider(index),
+  },
   model: { header: "Model", cell: (index: Index) => indexModel(index) },
   indexed: { header: "Indexed", sortKey: "indexed", align: "end", cell: indexedCell },
   size: {

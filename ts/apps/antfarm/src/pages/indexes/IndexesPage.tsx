@@ -10,6 +10,7 @@ import {
   wholeListPage,
 } from "@antfly/design-system/console";
 import { useSearchParams } from "react-router-dom";
+import { SelectFilter } from "@/components/select-filter";
 import { useIndexes } from "@/hooks/use-indexes";
 import {
   createIndexPath,
@@ -19,10 +20,12 @@ import {
   indexesPath,
   indexName,
   indexPath,
+  indexProvider,
   indexSize,
   indexStatus,
   indexStatusRank,
   indexType,
+  indexTypesOf,
 } from "@/lib/indexes";
 import type { Table } from "@/lib/tables";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
@@ -35,12 +38,14 @@ const sorters: Sorters<Index> = {
   name: indexName,
   status: (index) => indexStatusRank(indexStatus(index)),
   type: indexType,
+  provider: indexProvider,
   indexed: indexedCount,
   size: indexSize,
 };
 
 const columns: Column<Index>[] = [
   INDEX_COLUMNS.type,
+  INDEX_COLUMNS.provider,
   INDEX_COLUMNS.model,
   INDEX_COLUMNS.indexed,
   INDEX_COLUMNS.size,
@@ -58,8 +63,21 @@ function IndexesList({
   const path = indexesPath(table.name);
 
   // The text typed into the filter is kept in the address, beside the order and the page.
-  const filter = readTextFilter(searchParams);
-  const matching = indexes.indexes.filter((index) => filter.matches(indexName(index)));
+  const type = searchParams.get("type") ?? "";
+  const others = new URLSearchParams();
+  if (type) others.set("type", type);
+  const filter = readTextFilter(searchParams, "q", others);
+  const matching = indexes.indexes.filter(
+    (index) => (type === "" || indexType(index) === type) && filter.matches(indexName(index))
+  );
+  const types = indexTypesOf(indexes.indexes);
+  // A change of type keeps the text and the order.
+  const narrow = (next: string) => {
+    const params = new URLSearchParams(filter.params);
+    if (next) params.set("type", next);
+    else params.delete("type");
+    return sorted.hrefForFilters(params);
+  };
   const sorted = sortList(matching, sorters, searchParams, path, filter.params);
   const { page, pageCount, outOfRange } = wholeListPage(searchParams, matching.length, PAGE_SIZE);
   const rows = sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -89,15 +107,28 @@ function IndexesList({
             : null
         }
         filters={
-          indexes.indexes.length > PAGE_SIZE || filter.active ? (
-            <ListFilter
-              label="Name"
-              value={filter.text}
-              hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
-            />
+          indexes.indexes.length > PAGE_SIZE || filter.active || types.length > 1 || type ? (
+            <>
+              {indexes.indexes.length > PAGE_SIZE || filter.active ? (
+                <ListFilter
+                  label="Name"
+                  value={filter.text}
+                  hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
+                />
+              ) : null}
+              {types.length > 1 || type ? (
+                <SelectFilter
+                  label="Type"
+                  every="Every type"
+                  value={type}
+                  options={types.map((value) => ({ value, label: value }))}
+                  hrefFor={narrow}
+                />
+              ) : null}
+            </>
           ) : undefined
         }
-        filtered={filter.active}
+        filtered={filter.active || type !== ""}
         pagination={
           pageCount > 1 ? { page, pageCount, hrefForPage: sorted.hrefForPage } : undefined
         }

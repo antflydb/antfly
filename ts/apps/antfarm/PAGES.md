@@ -421,10 +421,11 @@ from. The way back reads "Back to artifacts", since the page also cancels a job.
 ### Indexes (`T/indexes`, List)
 
 - **Columns:** Name, Status (Ready, Building, Partial, Failed), Type (Vector, Full-text,
-  Graph, Algebraic, Relational), Model, Indexed, Size. Name, Status, Type, Indexed and
-  Size sort.
+  Graph, Algebraic, Relational), Provider, Model, Indexed, Size. Name, Status, Type,
+  Provider, Indexed and Size sort.
 - **Create:** "Create index".
-- **Filter:** by name, shown when the list is long enough to need it.
+- **Filters:** by name, shown when the list is long enough to need it; by type, shown
+  when the table has more than one type of index. Both are kept in the address.
 - **Empty:** "No indexes yet. An index makes this table searchable."
 
 ### Create index (`T/indexes/new`, Create)
@@ -442,14 +443,16 @@ Cancel returns to Indexes. Success lands on the index.
 
 Button: "Create index". The form carries "Edit as JSON", on its first step. The JSON holds
 the index as the API takes it, so it can make an index the form has no fields for, such
-as a relational index. Switching back to the form is refused once the JSON was changed.
+as a relational index; the JSON step says what a relational index holds. Switching back
+to the form is refused once the JSON was changed.
 Artifacts are offered as a source unless the server says it does not build indexes from
 them.
 
 ### Index (`T/indexes/{index}`, Detail)
 
 - **Header:** index name, with the copy control beside it; status; identity line: type.
-- **Facts:** Type, Provider, Model, Dimension, Indexed, Size, Version.
+- **Facts:** Type, Provider, Model, Dimension, Indexed, Size, Version, and the readiness
+  state as the server reports it, when it reports one.
 - **Logs:** "Error log", what the server reported when the index failed, and
   "Configuration", the index as the API holds it.
 - An index has nothing to change, so it has no Settings page.
