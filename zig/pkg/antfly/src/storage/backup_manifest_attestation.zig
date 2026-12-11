@@ -224,19 +224,27 @@ pub fn verify(
     encoded: []const u8,
     slhdsa: SlhDsaSha2_256sVerifier,
 ) !void {
+    return verifyStatement(policy, &(try policy.statement(canonical_manifest)), encoded, slhdsa);
+}
+
+pub fn verifyStatement(
+    policy: *const Policy,
+    statement: *const [statement_bytes]u8,
+    encoded: []const u8,
+    slhdsa: SlhDsaSha2_256sVerifier,
+) !void {
     if (encoded.len != signature_set_bytes or !std.mem.startsWith(u8, encoded, format))
         return error.InvalidBackupAttestation;
-    const statement = try policy.statement(canonical_manifest);
     const mldsa_public_key = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch
         return error.InvalidBackupAttestationPolicy;
     const mldsa = MLDSA87.Signature.fromBytes(encoded[format.len..][0..mldsa_signature_bytes].*) catch
         return error.InvalidBackupAttestation;
-    mldsa.verifyWithContext(&statement, mldsa_public_key, signature_context) catch
+    mldsa.verifyWithContext(statement, mldsa_public_key, signature_context) catch
         return error.InvalidBackupAttestation;
     try slhdsa.verify(
         slhdsa.context,
         &policy.slhdsa_public_key,
-        &statement,
+        statement,
         encoded[format.len + mldsa_signature_bytes ..][0..slhdsa_signature_bytes],
     );
 }

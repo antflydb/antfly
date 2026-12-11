@@ -1279,6 +1279,8 @@ pub fn runFromIterator(
         var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
         try keyring.validate();
     }
+    var native_backup_signers = try @import("../storage/native_backup_signers.zig").Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_backup_signers) |*signers| signers.deinit();
     var server = try Server.init(alloc, .{
         .online_merge_enabled = cli.online_merge_enabled,
         .local_node_id = local_node_id,
@@ -1297,6 +1299,7 @@ pub fn runFromIterator(
             .sql_deployment = sql_config,
             .backup_staging_root = resolved.snapshot_root_dir,
             .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
+            .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
                 if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig

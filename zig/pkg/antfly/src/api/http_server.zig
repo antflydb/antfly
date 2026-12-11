@@ -1941,6 +1941,9 @@ pub const ApiHttpServerConfig = struct {
     /// configured local storage root (or Lite file directory) is used.
     backup_staging_root: ?[]const u8 = null,
     native_backup_catalog_keyring_file: ?[]const u8 = null,
+    /// Trusted signer connections owned by this server's configuration.
+    native_backup_manifest_signing: ?@import("native_backup_repository.zig").ManifestSigning = null,
+    native_backup_manifest_signer_endpoints: ?*@import("native_backup_repository.zig").HostedSignerConfiguration = null,
     session_ttl_ns: ?u64 = null,
     session_cleanup_interval_ns: ?u64 = null,
     session_owner_lease_ttl_ns: ?u64 = null,
@@ -5979,16 +5982,26 @@ pub const ApiHttpServer = struct {
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
-        const publisher: @import("native_backup_repository.zig").Coordinator = .{
+        const native_repository = @import("native_backup_repository.zig");
+        var endpoint_signers: native_repository.HostedSigners = undefined;
+        const signing = if (self.cfg.native_backup_manifest_signer_endpoints) |configured| endpoints: {
+            if (self.cfg.native_backup_manifest_signing != null) return error.InvalidBackupSignerConfiguration;
+            endpoint_signers = .init(configured, self.alloc, self.sharedApiNetworkIo() orelse return error.HttpExecutorUnavailable);
+            break :endpoints endpoint_signers.signing(configured);
+        } else self.cfg.native_backup_manifest_signing;
+        var backend = adapter.backend();
+        if (signing) |configured| backend.attestation = configured.authentication;
+        const publisher: native_repository.Coordinator = .{
             .source = self.source,
             .transfer_client = .{
                 .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
                 .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
                 .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
             },
-            .backend = adapter.backend(),
+            .backend = backend,
             .io = io,
             .staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable,
+            .signers = if (signing) |configured| configured.signers else null,
             .catalog_keyring_path = keyring_path,
         };
         return publisher.publish(self.alloc, table, backup_id, try self.boundedBackupRequest(request));
@@ -20016,7 +20029,7 @@ pub const ApiHttpServer = struct {
             error.Canceled, error.Cancelled => error.Canceled,
             error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
             error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
-            error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
+            error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.BackupAttestationSignerUnavailable, error.InvalidBackupSignerCredential, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
             else => if (metadata_authority.isRetryableError(err)) error.NotLeader else blk: {
                 std.log.warn("encrypted table backup failed class={s}", .{@errorName(err)});
                 break :blk error.InternalFailure;
@@ -72052,7 +72065,63 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqual(@as(u16, 400), try Fixture.publicBackup(&server, public_url, physical_body));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expect(!try backend.contains(backend.context, "refs/physical"));
+
+    const Attestation = repository.manifest_attestation;
+    const Dsa = std.crypto.sign.mldsa.MLDSA87;
+    const Signers = struct {
+        pair: Dsa.KeyPair,
+        mldsa_calls: usize = 0,
+        slhdsa_calls: usize = 0,
+        available: bool = false,
+
+        fn mldsa(ptr: *anyopaque, statement: *const [Attestation.statement_bytes]u8, out: *[Attestation.mldsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            self.mldsa_calls += 1;
+            out.* = (try self.pair.signWithContext(statement, null, Attestation.signature_context)).toBytes();
+        }
+
+        fn slhdsa(ptr: *anyopaque, _: *const [Attestation.statement_bytes]u8, out: *[Attestation.slhdsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            self.slhdsa_calls += 1;
+            if (!self.available) return error.BackupAttestationSignerUnavailable;
+            out.* = @splat(3);
+        }
+
+        fn verifySlh(_: *anyopaque, key: *const [64]u8, _: *const [Attestation.statement_bytes]u8, signature: *const [Attestation.slhdsa_signature_bytes]u8) !void {
+            if (key[0] != 7 or signature[0] != 3) return error.InvalidBackupAttestation;
+        }
+    };
+    var signers: Signers = .{ .pair = try Dsa.KeyPair.generateDeterministic(@splat(8)) };
+    const policy: Attestation.Policy = .{
+        .repository_id = @splat(6),
+        .generation = 2,
+        .mldsa_public_key = signers.pair.public_key.toBytes(),
+        .slhdsa_public_key = @splat(7),
+    };
+    const authentication: repository.ManifestAuthentication = .{
+        .policy = &policy,
+        .verifier = .{ .context = &signers, .verify = Signers.verifySlh },
+    };
+    server.cfg.native_backup_manifest_signing = .{
+        .authentication = authentication,
+        .signers = .{
+            .mldsa = .{ .ptr = &signers, .sign = Signers.mldsa },
+            .slhdsa = .{ .ptr = &signers, .sign = Signers.slhdsa },
+        },
+    };
+    try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
+    try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
+    signers.available = true;
     try std.testing.expectEqual(@as(u16, 201), try Fixture.publicBackup(&server, public_url, public_body));
+    try std.testing.expectEqual(@as(usize, 2), signers.mldsa_calls);
+    try std.testing.expectEqual(@as(usize, 2), signers.slhdsa_calls);
+    var strict_backend = backend;
+    strict_backend.attestation = authentication;
+    var signed = try repository.resolveSnapshot(a, strict_backend, "public");
+    defer signed.deinit();
+    try std.testing.expectEqual(policy.pin(), signed.manifest_pin.policy.?);
     try std.testing.expectEqual(@as(u16, 409), try Fixture.publicBackup(&server, public_url, public_body));
     {
         var prepared = try server.prepareNativeBackupRecovery(&location, "public", assigned_keys, .{});

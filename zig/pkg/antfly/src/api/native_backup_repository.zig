@@ -35,6 +35,117 @@ pub const Catalog = struct {
     receipts: []const birth.BackupReceipt,
 };
 
+pub const ManifestSigners = struct {
+    mldsa: Signer(repository.manifest_attestation.mldsa_signature_bytes),
+    slhdsa: Signer(repository.manifest_attestation.slhdsa_signature_bytes),
+
+    pub fn Signer(comptime size: usize) type {
+        return struct {
+            ptr: *anyopaque,
+            sign: *const fn (
+                *anyopaque,
+                *const [repository.manifest_attestation.statement_bytes]u8,
+                *[size]u8,
+                Context,
+            ) anyerror!void,
+        };
+    }
+
+    const Invocation = struct {
+        signers: ManifestSigners,
+        context: Context,
+
+        fn sign(
+            ptr: *anyopaque,
+            statement: *const [repository.manifest_attestation.statement_bytes]u8,
+            mldsa: *[repository.manifest_attestation.mldsa_signature_bytes]u8,
+            slhdsa: *[repository.manifest_attestation.slhdsa_signature_bytes]u8,
+        ) !void {
+            const self: *Invocation = @ptrCast(@alignCast(ptr));
+            try self.context.ensureActive();
+            try self.signers.mldsa.sign(self.signers.mldsa.ptr, statement, mldsa, self.context);
+            try self.context.ensureActive();
+            try self.signers.slhdsa.sign(self.signers.slhdsa.ptr, statement, slhdsa, self.context);
+            try self.context.ensureActive();
+        }
+    };
+};
+
+pub const ManifestSigning = struct {
+    authentication: repository.ManifestAuthentication,
+    signers: ManifestSigners,
+};
+
+pub const HostedSignerConfiguration = @import("../storage/native_backup_signers.zig").Configuration;
+
+pub const HostedSigners = struct {
+    const Endpoint = @import("../storage/native_backup_signers.zig").Endpoint;
+
+    const EndpointClient = struct {
+        endpoint: Endpoint,
+        alloc: Allocator,
+        io: std.Io,
+
+        fn cancel(ptr: *const anyopaque) bool {
+            const context: *const Context = @ptrCast(@alignCast(ptr));
+            return context.isCancellationRequested();
+        }
+
+        fn sign(
+            comptime size: usize,
+            ptr: *anyopaque,
+            statement: *const [repository.manifest_attestation.statement_bytes]u8,
+            out: *[size]u8,
+            context: Context,
+        ) !void {
+            const self: *EndpointClient = @ptrCast(@alignCast(ptr));
+            const timeout_ms = (try context.remainingTimeoutMs()) orelse transfer.max_timeout_ms;
+            return self.endpoint.fetch(self.alloc, self.io, statement, out, timeout_ms, .{
+                .ptr = &context,
+                .is_cancelled_fn = cancel,
+            });
+        }
+
+        fn mldsa(
+            ptr: *anyopaque,
+            statement: *const [repository.manifest_attestation.statement_bytes]u8,
+            out: *[repository.manifest_attestation.mldsa_signature_bytes]u8,
+            context: Context,
+        ) !void {
+            return sign(repository.manifest_attestation.mldsa_signature_bytes, ptr, statement, out, context);
+        }
+
+        fn slhdsa(
+            ptr: *anyopaque,
+            statement: *const [repository.manifest_attestation.statement_bytes]u8,
+            out: *[repository.manifest_attestation.slhdsa_signature_bytes]u8,
+            context: Context,
+        ) !void {
+            return sign(repository.manifest_attestation.slhdsa_signature_bytes, ptr, statement, out, context);
+        }
+    };
+
+    mldsa: EndpointClient,
+    slhdsa: EndpointClient,
+
+    pub fn init(configured: *const HostedSignerConfiguration, alloc: Allocator, io: std.Io) HostedSigners {
+        return .{
+            .mldsa = .{ .endpoint = configured.mldsa(), .alloc = alloc, .io = io },
+            .slhdsa = .{ .endpoint = configured.slhdsa(), .alloc = alloc, .io = io },
+        };
+    }
+
+    pub fn signing(self: *HostedSigners, configured: *HostedSignerConfiguration) ManifestSigning {
+        return .{
+            .authentication = .{ .policy = &configured.policy, .verifier = configured.provider.verifier() },
+            .signers = .{
+                .mldsa = .{ .ptr = &self.mldsa, .sign = EndpointClient.mldsa },
+                .slhdsa = .{ .ptr = &self.slhdsa, .sign = EndpointClient.slhdsa },
+            },
+        };
+    }
+};
+
 pub const Coordinator = struct {
     source: Source,
     transfer_client: transfer.Client,
@@ -42,6 +153,7 @@ pub const Coordinator = struct {
     io: std.Io,
     staging_root: []const u8,
     catalog_keyring_path: []const u8,
+    signers: ?ManifestSigners = null,
 
     /// Returns the immutable manifest digest after the create-only ref commits.
     pub fn publish(self: Coordinator, alloc: Allocator, table: []const u8, backup_id: []const u8, input: Context) ![64]u8 {
@@ -124,6 +236,16 @@ pub const Coordinator = struct {
             _ = repository.abortPublication(a, self.backend, session) catch {};
         };
         const uploaded = try repository.uploadSnapshotBlobsFromDirectoryWithCancellation(a, self.io, self.backend, snapshot, session, directory, context.cancellation);
+        if (self.signers) |signers| {
+            var invocation: ManifestSigners.Invocation = .{ .signers = signers, .context = context };
+            try repository.attestPublication(
+                a,
+                self.backend,
+                session,
+                std.Io.Timestamp.now(self.io, .real).toNanoseconds(),
+                .{ .context = &invocation, .sign = ManifestSigners.Invocation.sign },
+            );
+        }
         const current = try self.readPlan(a, table, context);
         if (!std.mem.eql(u8, original, current)) return error.CatalogGenerationChanged;
         try context.ensureActive();

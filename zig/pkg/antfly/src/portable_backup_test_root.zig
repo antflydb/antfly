@@ -25,6 +25,7 @@ test {
     std.testing.refAllDecls(backup_bundle);
     std.testing.refAllDecls(backup_bundle_io);
     std.testing.refAllDecls(backup_repository);
+    _ = @import("storage/native_backup_signers.zig");
 }
 
 /// Server fixtures retain this compilation root's source and type identity.

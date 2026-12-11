@@ -617,9 +617,48 @@ policy generation and both verifier-key fingerprints. Reopening that
 pin requires the same independently configured policy even if the ref
 or the worker that admitted it is gone. Retain the enrolled policy
 until jobs that depend on it have finished.
-Remote non-collecting adapters retain their records. Hosted policy
-enrollment, automated signer operation and packaged recovery
-qualification are pending.
+Remote non-collecting adapters retain their records.
+
+Hosted native backup publishers can load independent signing endpoints
+from the absolute path in `ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG`.
+This host configuration is supplied independently of the repository.
+It selects the verifier policy and a separate endpoint and bearer
+credential file for each signer.
+
+```json
+{
+  "version": 1,
+  "policy_file": "/etc/antfly/backup-manifest-policy.json",
+  "openssl_library": "/usr/lib/libcrypto.so.3",
+  "mldsa": {
+    "uri": "https://ml-signing.example/manifest/v1",
+    "credential_file": "/run/secrets/mldsa-backup-token",
+    "ca_file": "/etc/antfly/ml-signer-ca.pem"
+  },
+  "slhdsa": {
+    "uri": "https://hash-signing.example/manifest/v1",
+    "credential_file": "/run/secrets/slhdsa-backup-token",
+    "ca_file": "/etc/antfly/hash-signer-ca.pem"
+  }
+}
+```
+
+Each endpoint receives a POST with the exact binary statement and the
+`X-Antfly-Signature-Context` header. It authorizes the bearer credential
+under its own policy, signs the statement with the enrolled key, and
+returns its raw signature as `application/octet-stream`. Each connection
+requires ML-KEM-1024 key establishment and ML-DSA-87 peer authentication.
+An endpoint failure leaves the candidate unpublished. Signer keys stay
+with their respective signing services. Repository publication reuses the
+statement derived while writing the candidate manifest, so signing
+requires no second manifest read from the repository.
+
+A packaged six-process cluster test published a signed backup through
+each of the data and metadata coordinators. Both OpenSSL signers
+received the same statement over the required TLS profile, and the
+packaged CLI verified each published signature set against the
+independently provisioned policy. Packaged recovery with the policy
+still requires qualification.
 
 For offline qualification, provision a policy JSON file through a
 trusted channel independent of the repository. Set `version` to 1,

@@ -45237,6 +45237,8 @@ pub fn runFromIterator(
     }
 
     antfly.common.listener_security.warnIfUnauthenticated("data", cli.bind_host orelse "127.0.0.1", cli.bind_port orelse 0, effective_auth_enabled);
+    var native_backup_signers = try @import("../storage/native_backup_signers.zig").Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_backup_signers) |*signers| signers.deinit();
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
         .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .native_backup_keyring_file = cli.native_backup_keyring_file,
@@ -45261,6 +45263,7 @@ pub fn runFromIterator(
             .failure_domain = cli.failure_domain orelse "",
         } else null,
         .api_server_cfg = .{
+            .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,

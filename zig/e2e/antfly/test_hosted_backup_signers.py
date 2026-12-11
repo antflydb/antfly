@@ -1,0 +1,317 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Qualify native backup publication through independent post-quantum signers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import select
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+
+import pytest
+import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from helpers import wait_until
+from port_reservations import LoopbackPortReservations
+from test_backup_restore import BACKUP_CONNECTION
+from test_managed_enrollment import ManagedEnrollmentCluster, _write_keyring
+from test_post_quantum_ingress import _tls_certificate
+
+
+def _openssl(executable, *args):
+    return subprocess.run(
+        [executable, *map(str, args)], check=True, capture_output=True, timeout=15
+    ).stdout
+
+
+class ManifestSigner:
+    def __init__(self, openssl, root, algorithm, key_bytes, port):
+        self.openssl = openssl
+        self.root = root
+        self.port = port
+        self.token = secrets.token_urlsafe(24)
+        self.uri = f"https://localhost:{port}/sign"
+        self.root.mkdir(mode=0o700)
+        self.ca, self.certificate, _ = _tls_certificate(root, openssl, "ML-DSA-87")
+        self.credential = root / "credential"
+        self.credential.touch(mode=0o600)
+        self.credential.write_text(self.token + "\n")
+        self.private_key = root / "signer.pem"
+        _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", self.private_key)
+        der = _openssl(
+            openssl, "pkey", "-in", self.private_key, "-pubout", "-outform", "DER"
+        )
+        self.public_key = der[-key_bytes:].hex()
+
+    def endpoint(self):
+        return {
+            "uri": self.uri,
+            "credential_file": str(self.credential),
+            "ca_file": str(self.ca),
+        }
+
+    def start(self, ports):
+        self.process = ports.handoff_to(
+            (self.port,),
+            lambda: subprocess.Popen(
+                [
+                    self.openssl,
+                    "s_server",
+                    "-quiet",
+                    "-naccept",
+                    "1",
+                    "-accept",
+                    f"127.0.0.1:{self.port}",
+                    "-cert",
+                    str(self.certificate),
+                    "-key",
+                    str(self.root / "private.pem"),
+                    "-tls1_3",
+                    "-groups",
+                    "SecP384r1MLKEM1024",
+                    "-sigalgs",
+                    "mldsa87",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ),
+        )
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate(timeout=5)
+
+    def serve(self):
+        payload = self._read_statement()
+        statement = self.root / "statement"
+        statement.write_bytes(payload)
+        signature = _openssl(
+            self.openssl,
+            "pkeyutl",
+            "-sign",
+            "-rawin",
+            "-inkey",
+            self.private_key,
+            "-in",
+            statement,
+            "-pkeyopt",
+            "context-string:antfly-backup-manifest-v1",
+        )
+        self.process.stdin.write(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(signature)}\r\n".encode()
+            + b"Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+            + signature
+        )
+        self.process.stdin.flush()
+        return payload
+
+    def _read_statement(self):
+        data = b""
+        fd = self.process.stdout.fileno()
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            readable, _, _ = select.select([fd], [], [], remaining)
+            if not readable:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data += chunk
+            assert len(data) <= 8192
+            if b"\r\n\r\n" not in data:
+                continue
+            head, body = data.split(b"\r\n\r\n", 1)
+            lines = head.split(b"\r\n")
+            assert lines[0] == b"POST /sign HTTP/1.1"
+            headers = {
+                name.strip().lower(): value.strip()
+                for name, _, value in (line.partition(b":") for line in lines[1:])
+            }
+            assert headers[b"content-type"] == b"application/octet-stream"
+            assert (
+                headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
+            )
+            authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
+            assert authorized, "signer received an invalid credential"
+            assert int(headers[b"content-length"]) == 173
+            if len(body) == 173:
+                return body
+        pytest.fail("signer did not receive its statement before the deadline")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("coordinator", ["data", "metadata"])
+def test_hosted_native_backup_publishes_two_signatures(
+    tmp_path, monkeypatch, coordinator
+):
+    library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
+    if not library:
+        pytest.skip("set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    with ExitStack() as resources:
+        ports = LoopbackPortReservations("127.0.0.1")
+        resources.callback(ports.close)
+        mldsa_port, slhdsa_port = ports.reserve_many(2)
+        mldsa = ManifestSigner(
+            openssl, tmp_path / "mldsa", "ML-DSA-87", 2592, mldsa_port
+        )
+        slhdsa = ManifestSigner(
+            openssl, tmp_path / "slhdsa", "SLH-DSA-SHA2-256s", 64, slhdsa_port
+        )
+        policy = tmp_path / "policy.json"
+        policy.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "repository_id": secrets.token_hex(32),
+                    "generation": 1,
+                    "mldsa_public_key": mldsa.public_key,
+                    "slhdsa_public_key": slhdsa.public_key,
+                }
+            )
+        )
+        config = tmp_path / "signers.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "policy_file": str(policy),
+                    "openssl_library": library,
+                    "mldsa": mldsa.endpoint(),
+                    "slhdsa": slhdsa.endpoint(),
+                }
+            )
+        )
+        monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
+        cluster = ManagedEnrollmentCluster(
+            binary, root_parent=tmp_path, native_backup=True
+        )
+        failed = True
+        try:
+            mldsa.start(ports)
+            resources.callback(mldsa.close)
+            slhdsa.start(ports)
+            resources.callback(slhdsa.close)
+            cluster._enroll_store_roots(prepare_pq=True)
+            primary_key = secrets.token_hex(16)
+            _write_keyring(cluster.primary_keyrings / f"{primary_key}.json")
+            table = (
+                cluster.data_api_urls[0]
+                + "/databases/default/namespaces/public/tables/signed"
+            )
+            auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+            def create():
+                reply = requests.post(
+                    table,
+                    auth=auth,
+                    json={
+                        "storage": {"primary_key_policy_id": primary_key},
+                        "num_shards": 1,
+                    },
+                    timeout=22,
+                )
+                if reply.status_code == 503:
+                    return None
+                assert reply.status_code == 201, (reply.text, cluster.debug_logs())
+                return reply.json()
+
+            assert wait_until(create, timeout_s=90) is not None, cluster.debug_logs()
+            row = requests.post(
+                table + "/batch",
+                auth=auth,
+                json={"inserts": {"row": {"value": 7}}},
+                timeout=15,
+            )
+            assert row.status_code == 201, (row.text, cluster.debug_logs())
+
+            def read():
+                reply = requests.get(table + "/documents/row", auth=auth, timeout=5)
+                if reply.status_code in (404, 503):
+                    return None
+                assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+                return reply.json()
+
+            assert wait_until(read, timeout_s=30) == {"value": 7}, cluster.debug_logs()
+            repository = cluster.root / "signed-backups"
+            repository.mkdir()
+            endpoint = table
+            if coordinator == "metadata":
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + (
+                    "/databases/default/namespaces/public/tables/signed"
+                )
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                request = callers.submit(
+                    requests.post,
+                    endpoint + "/backup",
+                    auth=auth,
+                    json={
+                        "backup_id": "signed",
+                        "location": repository.as_uri(),
+                        "connection": BACKUP_CONNECTION,
+                    },
+                    timeout=50,
+                )
+                first = mldsa.serve()
+                second = slhdsa.serve()
+                result = request.result(timeout=50)
+            assert first == second
+            assert result.status_code == 201, (result.text, cluster.debug_logs())
+            ref = json.loads((repository / "refs" / "signed").read_bytes())
+            digest = ref["manifest_sha256"]
+            manifest = repository / "manifests" / digest
+            assert hashlib.sha256(manifest.read_bytes()).hexdigest() == digest
+            assert hashlib.sha512(manifest.read_bytes()).digest() == first[-64:]
+            signatures = repository / "attestations" / "v1" / "1" / digest
+            reply = subprocess.run(
+                [
+                    binary,
+                    "backup",
+                    "verify-manifest",
+                    "--manifest",
+                    str(manifest),
+                    "--policy",
+                    str(policy),
+                    "--manifest-sha256",
+                    digest,
+                    "--openssl-library",
+                    library,
+                    "--signature-set",
+                    str(signatures),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            assert json.loads(reply.stdout)["backup_id"] == "signed"
+            failed = False
+        finally:
+            cluster.stop(test_failed=failed)

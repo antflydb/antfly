@@ -199,11 +199,18 @@ pub const SnapshotPlan = struct {
 };
 
 pub const PublicationSession = struct {
+    const Attestation = struct {
+        manifest_sha256: [64]u8,
+        policy: manifest_attestation.PolicyPin,
+        statement: [manifest_attestation.statement_bytes]u8,
+    };
+
     lease_id: []u8,
     manifest_sha256: []u8,
     fencing_token: u64,
     activated_epoch: u64,
     expires_at_unix_ns: i128,
+    attestation: ?Attestation = null,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.lease_id);
@@ -364,17 +371,27 @@ pub fn installManifestAttestation(
 ) !void {
     const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
     try validateManifestEncodedSize(canonical.len);
-    try manifest_attestation.verify(authentication.policy, canonical, signature_set, authentication.verifier);
     const parsed = try parseManifestCanonical(alloc, canonical);
     defer parsed.deinit();
-    const digest = try manifestDigestHexAlloc(alloc, canonical);
-    defer alloc.free(digest);
+    const statement = try authentication.policy.statement(canonical);
+    try verifyAndStoreManifestAttestation(alloc, backend, &statement, &manifestDigestHex(canonical), signature_set, authentication);
+}
+
+fn verifyAndStoreManifestAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    statement: *const [manifest_attestation.statement_bytes]u8,
+    digest: []const u8,
+    signature_set: []const u8,
+    authentication: ManifestAuthentication,
+) !void {
+    try manifest_attestation.verifyStatement(authentication.policy, statement, signature_set, authentication.verifier);
     const path = try manifestAttestationPathAlloc(alloc, digest, authentication.policy.generation);
     defer alloc.free(path);
     backend.put_immutable(backend.context, path, signature_set) catch |err| {
         // An independent signer may produce fresh valid signatures on a retry.
         // Keep the first immutable set if it still verifies under this policy.
-        requireManifestAttestation(alloc, backend, canonical, digest) catch return err;
+        requireManifestStatementAttestation(alloc, backend, statement, digest, authentication) catch return err;
     };
 }
 
@@ -385,6 +402,17 @@ fn requireManifestAttestation(
     digest: []const u8,
 ) !void {
     const authentication = backend.attestation orelse return;
+    const statement = try authentication.policy.statement(canonical);
+    return requireManifestStatementAttestation(alloc, backend, &statement, digest, authentication);
+}
+
+fn requireManifestStatementAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    statement: *const [manifest_attestation.statement_bytes]u8,
+    digest: []const u8,
+    authentication: ManifestAuthentication,
+) !void {
     const path = try manifestAttestationPathAlloc(alloc, digest, authentication.policy.generation);
     defer alloc.free(path);
     const signature_set = backend.read_alloc(backend.context, alloc, path, manifest_attestation.signature_set_bytes + 1) catch |err| switch (err) {
@@ -393,7 +421,7 @@ fn requireManifestAttestation(
         else => return err,
     };
     defer alloc.free(signature_set);
-    try manifest_attestation.verify(authentication.policy, canonical, signature_set, authentication.verifier);
+    try manifest_attestation.verifyStatement(authentication.policy, statement, signature_set, authentication.verifier);
 }
 
 pub fn encodeManifestCanonicalAlloc(alloc: std.mem.Allocator, manifest: Manifest) ![]u8 {
@@ -630,6 +658,11 @@ pub fn beginPublication(
     defer alloc.free(encoded_manifest);
     const digest = try manifestDigestHexAlloc(alloc, encoded_manifest);
     errdefer alloc.free(digest);
+    const attestation: ?PublicationSession.Attestation = if (backend.attestation) |authentication| .{
+        .manifest_sha256 = digest[0..64].*,
+        .policy = authentication.policy.pin(),
+        .statement = try authentication.policy.statement(encoded_manifest),
+    } else null;
     const lease: Lease = .{
         .lease_id = lease_id,
         .manifest_sha256 = digest,
@@ -658,7 +691,60 @@ pub fn beginPublication(
         .fencing_token = fencing_token,
         .activated_epoch = activated_epoch,
         .expires_at_unix_ns = expires_at_unix_ns,
+        .attestation = attestation,
     };
+}
+
+pub const PublicationSigner = struct {
+    context: *anyopaque,
+    sign: *const fn (
+        *anyopaque,
+        *const [manifest_attestation.statement_bytes]u8,
+        *[manifest_attestation.mldsa_signature_bytes]u8,
+        *[manifest_attestation.slhdsa_signature_bytes]u8,
+    ) anyerror!void,
+};
+
+/// Signs an already encoded, immutable candidate without serializing it a
+/// second time. The lease must still authorize this candidate when signing
+/// starts. The separately fenced publication still checks every blob receipt.
+pub fn attestPublication(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    session: PublicationSession,
+    now_unix_ns: i128,
+    signer: PublicationSigner,
+) !void {
+    const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
+    const lease_path = try leasePathAlloc(alloc, session.lease_id);
+    defer alloc.free(lease_path);
+    const encoded_lease = backend.read_alloc(backend.context, alloc, lease_path, 64 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return error.BackupPublicationFenced,
+        else => return err,
+    };
+    defer alloc.free(encoded_lease);
+    const lease = try parseLeaseCanonical(alloc, encoded_lease, now_unix_ns);
+    defer lease.deinit();
+    if (lease.value.fencing_token != session.fencing_token or
+        !std.mem.eql(u8, lease.value.lease_id, session.lease_id) or
+        !std.mem.eql(u8, lease.value.manifest_sha256, session.manifest_sha256)) return error.BackupPublicationFenced;
+
+    const prepared = session.attestation orelse return error.BackupAttestationRequired;
+    if (!std.mem.eql(u8, &prepared.manifest_sha256, session.manifest_sha256)) return error.BackupPublicationFenced;
+    if (!std.meta.eql(prepared.policy, authentication.policy.pin())) return error.BackupAttestationPolicyChanged;
+    const access = backend.manifestAccess();
+    if (requireManifestStatementAttestation(alloc, access, &prepared.statement, session.manifest_sha256, authentication)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.BackupAttestationRequired => {},
+        else => return err,
+    }
+
+    var mldsa: [manifest_attestation.mldsa_signature_bytes]u8 = undefined;
+    var slhdsa: [manifest_attestation.slhdsa_signature_bytes]u8 = undefined;
+    try signer.sign(signer.context, &prepared.statement, &mldsa, &slhdsa);
+    const signatures = manifest_attestation.encodeSignatureSet(&mldsa, &slhdsa);
+    try verifyAndStoreManifestAttestation(alloc, access, &prepared.statement, session.manifest_sha256, &signatures, authentication);
 }
 
 /// Renews a publication lease using the same manifest-bound owner fence. The
@@ -722,6 +808,10 @@ pub fn finishPublication(
             return error.BackupArtifactIntegrityMismatch;
     }
 
+    if (session.attestation) |prepared| {
+        const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
+        if (!std.meta.eql(prepared.policy, authentication.policy.pin())) return error.BackupAttestationPolicyChanged;
+    }
     try requireManifestAttestation(alloc, backend.manifestAccess(), encoded_manifest, digest);
 
     const seal: CompletionSeal = .{
@@ -1621,6 +1711,7 @@ const TestFilesystemBackend = struct {
     put_blob_calls: usize = 0,
     materialize_blob_calls: usize = 0,
     contains_calls: usize = 0,
+    manifest_reads: usize = 0,
     epoch: u64 = 0,
     active_lease_fence: u64 = 0,
     require_active_lease_for_manifest: bool = false,
@@ -1676,6 +1767,7 @@ const TestFilesystemBackend = struct {
 
     fn readAlloc(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(context));
+        if (std.mem.startsWith(u8, path, "manifests/")) self.manifest_reads += 1;
         const absolute = try self.pathAlloc(path);
         defer self.alloc.free(absolute);
         return try std.Io.Dir.cwd().readFileAlloc(self.io, absolute, alloc, .limited(limit));
@@ -2213,7 +2305,29 @@ test "repository publishes resolves and materializes one complete deduplicated s
     );
     try std.testing.expect(filesystem.epoch % 2 == 0);
     try std.testing.expectEqual(@as(u64, 0), filesystem.active_lease_fence);
-    var session = try beginPublication(alloc, backend, plan, "daily-publication", 21, 0, 100);
+    const IndependentVerifier = struct {
+        fn verify(
+            _: *anyopaque,
+            _: *const [64]u8,
+            _: *const [manifest_attestation.statement_bytes]u8,
+            signature: *const [manifest_attestation.slhdsa_signature_bytes]u8,
+        ) !void {
+            if (signature[0] != 7) return error.InvalidBackupAttestation;
+        }
+    };
+    const pair = try std.crypto.sign.mldsa.MLDSA87.KeyPair.generateDeterministic(@splat(6));
+    var attestation_policy: manifest_attestation.Policy = .{
+        .repository_id = @splat(1),
+        .generation = 2,
+        .mldsa_public_key = pair.public_key.toBytes(),
+        .slhdsa_public_key = @splat(3),
+    };
+    var strict_backend = backend;
+    strict_backend.attestation = .{
+        .policy = &attestation_policy,
+        .verifier = .{ .context = &filesystem, .verify = IndependentVerifier.verify },
+    };
+    var session = try beginPublication(alloc, strict_backend, plan, "daily-publication", 21, 0, 100);
     defer session.deinit(alloc);
     const receipts = try uploadSnapshotBlobsFromDirectory(
         alloc,
@@ -2298,28 +2412,6 @@ test "repository publishes resolves and materializes one complete deduplicated s
         } }, 2),
     );
 
-    const IndependentVerifier = struct {
-        fn verify(
-            _: *anyopaque,
-            _: *const [64]u8,
-            _: *const [manifest_attestation.statement_bytes]u8,
-            signature: *const [manifest_attestation.slhdsa_signature_bytes]u8,
-        ) !void {
-            if (signature[0] != 7) return error.InvalidBackupAttestation;
-        }
-    };
-    const pair = try std.crypto.sign.mldsa.MLDSA87.KeyPair.generateDeterministic(@splat(6));
-    var attestation_policy: manifest_attestation.Policy = .{
-        .repository_id = @splat(1),
-        .generation = 2,
-        .mldsa_public_key = pair.public_key.toBytes(),
-        .slhdsa_public_key = @splat(3),
-    };
-    var strict_backend = backend;
-    strict_backend.attestation = .{
-        .policy = &attestation_policy,
-        .verifier = .{ .context = &filesystem, .verify = IndependentVerifier.verify },
-    };
     const publication: RefPublication = .{ .next = .{
         .backup_id = "daily",
         .manifest_sha256 = session.manifest_sha256,
@@ -2337,19 +2429,62 @@ test "repository publishes resolves and materializes one complete deduplicated s
     const statement = try attestation_policy.statement(canonical);
     const mldsa_signature = try pair.signWithContext(&statement, null, manifest_attestation.signature_context);
     var slhdsa_signature: [manifest_attestation.slhdsa_signature_bytes]u8 = @splat(0);
-    var signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
+    const signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
     try std.testing.expectError(
         error.InvalidBackupAttestation,
         installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &signature_set),
     );
+    const Signer = struct {
+        statement: [manifest_attestation.statement_bytes]u8,
+        mldsa: [manifest_attestation.mldsa_signature_bytes]u8,
+        slhdsa: [manifest_attestation.slhdsa_signature_bytes]u8,
+        calls: usize = 0,
+
+        fn sign(
+            ctx: *anyopaque,
+            expected_statement: *const [manifest_attestation.statement_bytes]u8,
+            mldsa: *[manifest_attestation.mldsa_signature_bytes]u8,
+            slhdsa: *[manifest_attestation.slhdsa_signature_bytes]u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try std.testing.expectEqualSlices(u8, &self.statement, expected_statement);
+            mldsa.* = self.mldsa;
+            slhdsa.* = self.slhdsa;
+        }
+    };
+    var signer: Signer = .{ .statement = statement, .mldsa = mldsa_signature.toBytes(), .slhdsa = slhdsa_signature };
+    const provider: PublicationSigner = .{ .context = &signer, .sign = Signer.sign };
+    var stale = session;
+    stale.fencing_token += 1;
+    try std.testing.expectError(error.BackupPublicationFenced, attestPublication(alloc, strict_backend, stale, 2, provider));
+    try std.testing.expectEqual(@as(usize, 0), signer.calls);
+    const manifest_reads = filesystem.manifest_reads;
+    var unrelated = session;
+    unrelated.attestation.?.manifest_sha256[0] ^= 1;
+    try std.testing.expectError(error.BackupPublicationFenced, attestPublication(alloc, strict_backend, unrelated, 2, provider));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, attestPublication(alloc, strict_backend, session, 2, provider));
+    attestation_policy.generation -= 1;
+    try std.testing.expectEqual(@as(usize, 0), signer.calls);
+    try std.testing.expectError(error.InvalidBackupAttestation, attestPublication(alloc, strict_backend, session, 2, provider));
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
+    signer.slhdsa[0] = 7;
+    try attestPublication(alloc, strict_backend, session, 2, provider);
+    try attestPublication(alloc, strict_backend, session, 2, provider);
+    try std.testing.expectEqual(@as(usize, 2), signer.calls);
+    try std.testing.expectEqual(manifest_reads, filesystem.manifest_reads);
     slhdsa_signature[0] = 7;
-    signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
-    try installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &signature_set);
     const retry_signature = try pair.signWithContext(&statement, @splat(8), manifest_attestation.signature_context);
     try std.testing.expect(!std.mem.eql(u8, &retry_signature.toBytes(), &mldsa_signature.toBytes()));
     const retry_set = manifest_attestation.encodeSignatureSet(&retry_signature.toBytes(), &slhdsa_signature);
     try installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &retry_set);
 
+    try std.testing.expectError(error.BackupAttestationPolicyRequired, finishPublication(alloc, backend, plan, session, receipts, publication, 2));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2));
+    attestation_policy.generation -= 1;
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
     const contains_before_finalize = filesystem.contains_calls;
     const publication_epoch = try finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2);
     try std.testing.expect(publication_epoch > session.activated_epoch);
