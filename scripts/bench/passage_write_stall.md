@@ -1298,3 +1298,28 @@ the known-positive reader. It records completed queries, maximum service
 time, and the terminal error. The fixture checks the reader outcome before
 applying the write and replacement latency gates so a slow replacement cannot
 hide a concurrent reader failure.
+
+#### Retained autonomous replacement with scalar and batched metadata lookup
+
+The matched VM ran both settings of the same standalone binary (SHA-256
+`64df4df792d43c67dfad47125a35fad16494584793bcd2b365ac915aa5f43d59`)
+on independent cold scratch copies on the VM root device. Each started at
+1,124,355 active vectors, accepted the same 1,024 supplied rows in 32 batches,
+and advanced to sequence 9110. Each reached broad rank one and then failed
+the two-second targeted freshness gate.
+
+| Observation | Scalar lookup | Batched lookup |
+|---|---:|---:|
+| Foreground batch p95 / maximum | 3.922 / 13.353 s | 0.040 / 0.046 s |
+| First dispatch to final acknowledgement | 19.883 s | 0.872 s |
+| Final acknowledgement to targeted / sequence / broad rank one | 20.029 / 22.253 / 35.470 s | 50.782 / 50.666 / 53.595 s |
+| First dispatch to broad rank one | 55.353 s | 54.467 s |
+| Worker group sizes | 32, 448, 544 | 1,024 |
+| Device reads / bytes | 15,263 / 224,370,688 | 14,906 / 226,791,424 |
+
+The autonomous worker overlapped much more replay with foreground writes in
+the scalar run. The pair establishes that the retained freshness delay recurs.
+One run per setting with different group sizes cannot isolate a latency
+benefit from the lookup change. In the batched run, presence checks accounted
+for 7.09 s and HBC insertion for 38.85 s. Compare fixed worker group sizes
+when attributing performance to lookup or insertion.
