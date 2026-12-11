@@ -1,0 +1,114 @@
+/**
+ * The requests the data modules send, and how a refusal reads. A data module
+ * (`lib/{noun}.ts`) calls `apiRequest` with the connection its hook gives it.
+ * A refusal is thrown as an `ApiRequestError` that carries the HTTP status,
+ * which the noun's sentences are chosen by.
+ */
+
+/** Where requests go and who they are from. `useApiConnection` supplies it. */
+export interface ApiConnection {
+  /** The base address of the data API, such as `/db/v1`. */
+  apiUrl: string;
+  /** The `Authorization` header of the signed-in person, when sign-in is on. */
+  authorization?: string;
+}
+
+export class ApiRequestError extends Error {
+  /** The HTTP status, or null when no answer arrived. */
+  readonly status: number | null;
+  /** The body of the answer, when it had one. Never shown to a person. */
+  readonly body: unknown;
+
+  constructor(message: string, status: number | null, body?: unknown) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+/**
+ * Sends one request and returns the answer's JSON, or undefined for an answer
+ * with no body. `path` follows the base address: `/secrets`.
+ */
+export async function apiRequest<T>(
+  connection: ApiConnection,
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal
+): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (connection.authorization) headers.Authorization = connection.authorization;
+
+  let response: Response;
+  try {
+    response = await fetch(`${connection.apiUrl}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    throw new ApiRequestError("The server could not be reached.", null);
+  }
+
+  const text = response.status === 204 ? "" : await response.text();
+  let parsed: unknown;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (!response.ok) {
+    throw new ApiRequestError(`HTTP ${response.status}`, response.status, parsed);
+  }
+  return parsed as T;
+}
+
+/** The HTTP status an error carries, from this module or from `@antfly/sdk`, or null. */
+export function statusOfError(error: unknown): number | null {
+  if (typeof error !== "object" || error === null) return null;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : null;
+}
+
+/** True when the server refused the request because of who is asking. */
+export function isDenied(error: unknown): boolean {
+  return statusOfError(error) === 403;
+}
+
+/**
+ * Whether a query that names no rule of its own is asked again. An answer the
+ * API gave with a 4xx status is final: asking again gets the same answer, and
+ * the person waits for it behind a skeleton. A request that failed on the way,
+ * or that the API failed at (5xx), is asked again, three times at most.
+ */
+export function retryByDefault(failureCount: number, error: unknown): boolean {
+  const status = statusOfError(error);
+  if (status !== null && status >= 400 && status < 500) return false;
+  return failureCount < 3;
+}
+
+/**
+ * The sentence for a failure that reads the same on every page: no answer, a
+ * session that ended, a refusal, too many requests. Null for anything else,
+ * which the noun's own sentences cover. Text from the server is never shown.
+ */
+export function sharedRequestError(error: unknown): string | null {
+  if (error instanceof ApiRequestError && error.status === null) {
+    return "The server could not be reached. Check that Antfly is running, then retry.";
+  }
+  switch (statusOfError(error)) {
+    case 401:
+      return "Your session has ended. Sign in again, then retry.";
+    case 403:
+      return "Your account is not allowed to do this. Ask an administrator to review your permissions.";
+    case 429:
+      return "Too many requests. Wait a moment, then retry.";
+    default:
+      return null;
+  }
+}
