@@ -92,6 +92,21 @@ function sidebarLinks(): string[] {
 }
 
 describe("the sidebar", () => {
+  it("closes its sheet at phone width when a link in it is followed", () => {
+    const width = window.innerWidth;
+    window.innerWidth = 390;
+    try {
+      shell("/");
+      fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+      const sheet = screen.getByRole("dialog");
+      fireEvent.click(within(sheet).getByRole("link", { name: "Secrets" }));
+      expect(screen.getByTestId("address").textContent).toBe("/secrets");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      window.innerWidth = width;
+    }
+  });
+
   it("lists the instance's pages outside a table, and highlights the current one", () => {
     shell("/secrets/new");
     expect(sidebarLinks()).toEqual(
