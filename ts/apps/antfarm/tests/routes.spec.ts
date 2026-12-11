@@ -152,6 +152,25 @@ test.describe("the shell", () => {
     await expect.poll(() => address(page)).toBe("/tables/archive/indexes");
   });
 
+  test("at phone width the sidebar closes when a link in it is followed", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+    const sheet = page.getByRole("dialog");
+    await expect(sheet.getByRole("link", { name: "SQL" })).toBeVisible();
+    await sheet.getByRole("link", { name: "SQL" }).click();
+    await expect.poll(() => address(page)).toBe("/sql");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    // The table switcher changes the page from code, and closes the sheet too.
+    await page.goto("/tables/docs/indexes");
+    await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+    await page.getByRole("dialog").getByRole("combobox").click();
+    await page.getByRole("option", { name: "archive" }).click();
+    await expect.poll(() => address(page)).toBe("/tables/archive/indexes");
+    await expect(page.locator('[data-sidebar="sidebar"][data-mobile="true"]')).toHaveCount(0);
+  });
+
   test("the command palette opens a page by its own route", async ({ page }) => {
     await page.goto("/tables/docs");
     await page.getByRole("button", { name: "Open the command palette" }).click();
