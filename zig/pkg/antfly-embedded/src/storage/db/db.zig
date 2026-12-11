@@ -147214,6 +147214,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         defer dir.close(std.testing.io);
         var walker = try dir.walk(a);
         defer walker.deinit();
+        var evicted_pages: usize = 0;
         while (try walker.next(std.testing.io)) |entry| {
             if (entry.kind != .file) continue;
             if (frozen != null and !std.mem.endsWith(u8, entry.path, ".afps") and
@@ -147221,14 +147222,29 @@ test "filtered passage page projects top 100 with bounded source reads" {
             const file = try dir.openFile(std.testing.io, entry.path, .{});
             defer file.close(std.testing.io);
             try file.sync(std.testing.io);
-            try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+            const size = std.math.cast(usize, try file.length(std.testing.io)) orelse return error.FileTooBig;
+            if (size == 0) continue;
+            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+            defer std.posix.munmap(map);
+            evicted_pages += try @import("../benchmark_device_io.zig").evictMappedFile(a, file, map);
         }
+        if (evicted_pages == 0) return error.EmptyColdFixture;
+        std.debug.print("passage_page_eviction pages={d}\n", .{evicted_pages});
     }
     if (frozen != null and builtin.os.tag != .linux) return error.RequiresLinux;
+    const Device = @import("../benchmark_device_io.zig").Device;
+    const before_open = try Device.baseline();
+    const open_start = platform_time.monotonicNs();
     var db = try DB.open(a, path, opts);
     defer db.close();
+    const open_ns = platform_time.monotonicNs() - open_start;
+    if (before_open) |first| {
+        const last = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads, last.bytes - first.bytes });
+    }
     const Wave = struct {
         width: usize,
+        admission: ?std.Io.Semaphore,
         arrived: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         start: std.Io.Event = .unset,
@@ -147237,6 +147253,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         db: *DB,
         wave: *Wave,
         finished_ns: u64 = 0,
+        queued_ns: u64 = 0,
         target: usize,
         frozen_query: ?FrozenQuery,
         metadata: u64 = 0,
@@ -147257,20 +147274,26 @@ test "filtered passage page projects top 100 with bounded source reads" {
             };
         }
         fn check(r: *@This()) !void {
-            const started = platform_time.monotonicNs();
             var vector: [768]f32 = @splat(0);
             vector[0] = @floatFromInt(r.target);
             vector[1] = 1;
-            var result = try r.db.searchWithDenseProfile(r.db.alloc, .{
-                .index_name = "vec",
-                .primary_text_index_name = if (r.frozen_query != null) "full_text_index_v0" else "text",
-                .limit = 100,
-                .filter_query_json = if (r.frozen_query) |q| q.filter else "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
-                .fields = &.{"page"},
-                .include_all_fields = false,
-                .profile = true,
-                .dense = .{ .vector = if (r.frozen_query) |*q| &q.vector else &vector, .k = 100 },
-            });
+            const waiting = platform_time.monotonicNs();
+            if (r.wave.admission) |*gate| gate.waitUncancelable(std.testing.io);
+            const started = platform_time.monotonicNs();
+            r.queued_ns = started - waiting;
+            var result = call: {
+                defer if (r.wave.admission) |*gate| gate.post(std.testing.io);
+                break :call try r.db.searchWithDenseProfile(r.db.alloc, .{
+                    .index_name = "vec",
+                    .primary_text_index_name = if (r.frozen_query != null) "full_text_index_v0" else "text",
+                    .limit = 100,
+                    .filter_query_json = if (r.frozen_query) |q| q.filter else "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
+                    .fields = &.{"page"},
+                    .include_all_fields = false,
+                    .profile = true,
+                    .dense = .{ .vector = if (r.frozen_query) |*q| &q.vector else &vector, .k = 100 },
+                });
+            };
             r.finished_ns = platform_time.monotonicNs();
             r.elapsed = r.finished_ns - started;
             defer result.result.deinit();
@@ -147326,14 +147349,17 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const configured_width = platform.env.getenv("ANTFLY_BENCH_PASSAGE_CALLERS");
     const width = if (configured_width) |value| try std.fmt.parseInt(usize, value, 10) else 8;
     if (width != 1 and width != 8) return error.InvalidPassageCallerCount;
+    const limit = if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_INFLIGHT")) |v| try std.fmt.parseInt(usize, v, 10) else width;
+    if (limit == 0 or limit > width) return error.InvalidPassageInflight;
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
     for (0..waves) |repetition| {
-        var wave: Wave = .{ .width = width };
+        var wave: Wave = .{ .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
         var threads: [8]std.Thread = undefined;
         var spawned: usize = 0;
         var released_ns: u64 = 0;
-        const Device = @import("../benchmark_device_io.zig").Device;
+        const resources = db.owned_resource_manager orelse return error.MissingResourceManager;
+        const tasks_before = resources.denseReadTaskStats();
         const device_before = try Device.baseline();
         {
             defer {
@@ -147351,21 +147377,35 @@ test "filtered passage page projects top 100 with bounded source reads" {
         }
         var slowest = readers[0];
         var last_ns: u64 = 0;
+        var max_queue_ns: u64 = 0;
         var wave_error: ?anyerror = null;
         for (readers[0..width]) |r| {
             if (r.err) |err| wave_error = wave_error orelse err;
             if (r.elapsed > slowest.elapsed) slowest = r;
             last_ns = @max(last_ns, r.finished_ns);
+            max_queue_ns = @max(max_queue_ns, r.queued_ns);
         }
         const wave_ns = last_ns -| released_ns;
         if (device_before) |first| {
             const last = try Device.sample() orelse return error.MissingBenchmarkDevice;
             std.debug.print("passage_page_io reads={d} bytes={d} warm={}\n", .{ last.reads - first.reads, last.bytes - first.bytes, repetition != 0 });
         }
+        const tasks_after = resources.denseReadTaskStats();
+        std.debug.print("passage_physical_order enabled={} batches={d} requests={d} warm={}\n", .{
+            resources.dense_physical_rerank_order,
+            tasks_after.physically_ordered_batches - tasks_before.physically_ordered_batches,
+            tasks_after.physically_ordered_requests - tasks_before.physically_ordered_requests,
+            repetition != 0,
+        });
         for (readers[0..width]) |r| if (r.frozen_query) |q| {
-            std.debug.print("passage_frozen_query ordinal={d} db_ns={d} metadata_ns={d} artifact_ns={d} projected_ns={d} candidates={d} eligible={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.metadata, r.artifact, r.projection, r.candidates, r.eligible, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
+            std.debug.print("passage_frozen_query ordinal={d} db_ns={d} queue_ns={d} from_release_ns={d} metadata_ns={d} artifact_ns={d} projected_ns={d} candidates={d} eligible={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.queued_ns, r.finished_ns -| released_ns, r.metadata, r.artifact, r.projection, r.candidates, r.eligible, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
         };
+        if (builtin.os.tag == .linux) {
+            const usage = std.posix.getrusage(std.posix.rusage.SELF);
+            std.debug.print("passage_wave_memory process_peak_rss_kib={d} warm={}\n", .{ usage.maxrss, repetition != 0 });
+        }
         if (wave_error) |err| return err;
+        std.debug.print("passage_wave_admission inflight={d} max_queue_ns={d} warm={}\n", .{ limit, max_queue_ns, repetition != 0 });
         try std.testing.expect(wave_ns >= slowest.elapsed);
         std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
