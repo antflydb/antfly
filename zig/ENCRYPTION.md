@@ -624,6 +624,12 @@ signers offline using its retained verifier policy and independently
 provisioned data keys. This keeps recovery possible when a signing
 service is unavailable.
 
+The packaged signer test runs these outage checks through both the data
+and metadata backup coordinators. It verifies that each failed backup
+leaves no ref, the successful ref stays unchanged, and the restored row
+matches the original after both signer processes have stopped.
+[Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
+
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact
 manifest and artifact digests against evidence independent of the

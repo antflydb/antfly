@@ -270,18 +270,21 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 endpoint = cluster.metadata_public_urls[leader - 1] + (
                     "/databases/default/namespaces/public/tables/signed"
                 )
-            with ThreadPoolExecutor(max_workers=1) as callers:
-                request = callers.submit(
-                    requests.post,
+
+            def publish(backup_id):
+                return requests.post(
                     endpoint + "/backup",
                     auth=auth,
                     json={
-                        "backup_id": "signed",
+                        "backup_id": backup_id,
                         "location": repository.as_uri(),
                         "connection": BACKUP_CONNECTION,
                     },
                     timeout=50,
                 )
+
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                request = callers.submit(publish, "signed")
                 first = mldsa.serve()
                 second = slhdsa.serve()
                 result = request.result(timeout=50)
@@ -314,6 +317,29 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 timeout=20,
             )
             assert json.loads(reply.stdout)["backup_id"] == "signed"
+
+            # Neither signer can publish a new ref alone. The retained backup
+            # must then restore with both signer processes stopped.
+            mldsa.close()
+            slhdsa.close()
+            slhdsa.start(ports)
+            missing_mldsa = publish("missing-mldsa")
+            slhdsa.close()
+            mldsa.start(ports)
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                request = callers.submit(publish, "missing-slhdsa")
+                mldsa.serve()
+                missing_slhdsa = request.result(timeout=50)
+            mldsa.close()
+            for rejected in (missing_mldsa, missing_slhdsa):
+                assert rejected.status_code == 503, (
+                    rejected.text,
+                    cluster.debug_logs(),
+                )
+                assert "encrypted backup unavailable" in rejected.text
+            assert not (repository / "refs" / "missing-mldsa").exists()
+            assert not (repository / "refs" / "missing-slhdsa").exists()
+            assert json.loads((repository / "refs" / "signed").read_bytes()) == ref
 
             destination_name = "/databases/default/namespaces/public/tables/restored"
             destination_key = secrets.token_hex(16)
