@@ -28,12 +28,32 @@ pub const slhdsa_signature_bytes = 29_792;
 pub const signature_set_bytes = format.len + mldsa_signature_bytes + slhdsa_signature_bytes;
 pub const statement_bytes = format.len + 32 + 8 + 32 + 32 + Sha512.digest_length;
 
+/// Durable identity of the independently configured verification policy.
+pub const PolicyPin = struct {
+    repository_id: [32]u8,
+    generation: u64,
+    mldsa_key_sha256: [Sha256.digest_length]u8,
+    slhdsa_key_sha256: [Sha256.digest_length]u8,
+};
+
 pub const Policy = struct {
     /// Stable identity provisioned independently of the repository contents.
     repository_id: [32]u8,
     generation: u64,
     mldsa_public_key: [MLDSA87.PublicKey.encoded_length]u8,
     slhdsa_public_key: [64]u8,
+
+    pub fn pin(policy: *const Policy) PolicyPin {
+        var fingerprint: PolicyPin = .{
+            .repository_id = policy.repository_id,
+            .generation = policy.generation,
+            .mldsa_key_sha256 = undefined,
+            .slhdsa_key_sha256 = undefined,
+        };
+        Sha256.hash(&policy.mldsa_public_key, &fingerprint.mldsa_key_sha256, .{});
+        Sha256.hash(&policy.slhdsa_public_key, &fingerprint.slhdsa_key_sha256, .{});
+        return fingerprint;
+    }
 
     /// Both signers receive these exact bytes and the fixed signature context.
     /// The digest commits to the entire canonical manifest, including its
@@ -45,10 +65,11 @@ pub const Policy = struct {
         var result: [statement_bytes]u8 = undefined;
         result[0..format.len].* = format.*;
         const body = result[format.len..];
-        body[0..32].* = policy.repository_id;
-        std.mem.writeInt(u64, body[32..40], policy.generation, .big);
-        Sha256.hash(&policy.mldsa_public_key, body[40..72], .{});
-        Sha256.hash(&policy.slhdsa_public_key, body[72..104], .{});
+        const identity = policy.pin();
+        body[0..32].* = identity.repository_id;
+        std.mem.writeInt(u64, body[32..40], identity.generation, .big);
+        body[40..72].* = identity.mldsa_key_sha256;
+        body[72..104].* = identity.slhdsa_key_sha256;
         Sha512.hash(canonical_manifest, body[104..168], .{});
         return result;
     }

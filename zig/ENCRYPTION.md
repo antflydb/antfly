@@ -612,6 +612,11 @@ path in the recovery host's trusted configuration. Local repository
 garbage collection retains all signature generations while the exact
 manifest is covered by a published ref or an active lease. Eligible
 unreferenced signatures are swept under the repository epoch fence.
+A signed repository pin records the manifest digest, repository ID,
+policy generation and both verifier-key fingerprints. Reopening that
+pin requires the same independently configured policy even if the ref
+or the worker that admitted it is gone. Retain the enrolled policy
+until jobs that depend on it have finished.
 Remote non-collecting adapters retain their records. Hosted policy
 enrollment, automated signer operation and packaged recovery
 qualification are pending.

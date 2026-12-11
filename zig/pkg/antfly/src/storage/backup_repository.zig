@@ -488,9 +488,17 @@ pub fn parseCompletionSealCanonical(
     return parsed;
 }
 
+pub const ManifestPin = struct {
+    sha256: [64]u8,
+    /// A signed admission cannot be resumed with a different policy or
+    /// without a verifier, even on a worker with different configuration.
+    policy: ?manifest_attestation.PolicyPin = null,
+};
+
 pub const ResolvedSnapshot = struct {
     ref: ParsedRef,
     manifest: ParsedManifest,
+    manifest_pin: ManifestPin,
 
     pub fn deinit(self: *@This()) void {
         self.manifest.deinit();
@@ -522,9 +530,14 @@ pub fn resolveSnapshotWithManifestAccess(
     var parsed_ref = try parseRefCanonical(alloc, encoded_ref);
     errdefer parsed_ref.deinit();
     if (!std.mem.eql(u8, parsed_ref.value.backup_id, backup_id)) return error.InvalidBackupRef;
+    const digest = parsed_ref.value.manifest_sha256[0..64].*;
     return .{
         .ref = parsed_ref,
-        .manifest = try resolvePinnedManifestWithAccess(alloc, backend, backup_id, parsed_ref.value.manifest_sha256),
+        .manifest = try resolvePinnedManifestWithAccess(alloc, backend, backup_id, &digest),
+        .manifest_pin = .{
+            .sha256 = digest,
+            .policy = if (backend.attestation) |authentication| authentication.policy.pin() else null,
+        },
     };
 }
 
@@ -534,9 +547,14 @@ pub fn resolvePinnedManifest(
     alloc: std.mem.Allocator,
     backend: Backend,
     backup_id: []const u8,
-    manifest_sha256: []const u8,
+    manifest_pin: ManifestPin,
 ) !ParsedManifest {
-    return resolvePinnedManifestWithAccess(alloc, backend.manifestAccess(), backup_id, manifest_sha256);
+    if (manifest_pin.policy) |required| {
+        const authentication = backend.attestation orelse return error.BackupAttestationRequired;
+        if (!std.meta.eql(required, authentication.policy.pin()))
+            return error.BackupAttestationPolicyChanged;
+    }
+    return resolvePinnedManifestWithAccess(alloc, backend.manifestAccess(), backup_id, &manifest_pin.sha256);
 }
 
 fn resolvePinnedManifestWithAccess(
@@ -2349,13 +2367,23 @@ test "repository publishes resolves and materializes one complete deduplicated s
     defer alloc.free(absolute_ref_path);
     try std.Io.Dir.cwd().deleteFile(io, absolute_ref_path);
     try std.testing.expectError(error.FileNotFound, resolveSnapshot(alloc, strict_backend, "daily"));
-    const pinned = try resolvePinnedManifest(alloc, strict_backend, "daily", session.manifest_sha256);
+    const pin_json = try std.json.Stringify.valueAlloc(alloc, resolved.manifest_pin, .{});
+    defer alloc.free(pin_json);
+    const restored_pin = try std.json.parseFromSlice(ManifestPin, alloc, pin_json, .{});
+    defer restored_pin.deinit();
+
+    try std.testing.expectError(error.BackupAttestationRequired, resolvePinnedManifest(alloc, backend, "daily", restored_pin.value));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value));
+    attestation_policy.generation -= 1;
+    attestation_policy.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value));
+    attestation_policy.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, strict_backend, "different", restored_pin.value));
+
+    const pinned = try resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value);
     defer pinned.deinit();
     try std.testing.expectEqualStrings("daily", pinned.value.backup_id);
-    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, strict_backend, "different", session.manifest_sha256));
-    attestation_policy.generation += 1;
-    try std.testing.expectError(error.BackupAttestationRequired, resolvePinnedManifest(alloc, strict_backend, "daily", session.manifest_sha256));
-    attestation_policy.generation -= 1;
 
     const restore_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/restore", .{tmp.sub_path});
     defer alloc.free(restore_root);
