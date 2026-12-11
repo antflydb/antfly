@@ -471,7 +471,8 @@ them.
 
 ### Search (`T/search`, Workbench)
 
-- **Request:** "Describe a search" with the model that writes filters, Vector indexes,
+- **Request:** "Describe a search" with the model that writes filters (one line naming the
+  model, with "Change model", which opens the choice of a model in place), Vector indexes,
   Full-text index, Query, Fields to return, Filters, Limit, Offset, Order, Aggregations,
   and "Include a trace of how the search was run". The request carries "Edit as JSON",
   and the header "Reset request", which empties the form and the address.

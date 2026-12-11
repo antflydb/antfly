@@ -22,6 +22,8 @@ vi.mock("@/components/playground/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4.1" },
   QUERY_BUILDER_PROVIDERS: [],
   getInheritedGeneratorLabels: () => ({ label: "Server default", description: "" }),
+  formatGeneratorSummary: (config: { provider: string; model: string }) =>
+    `${config.provider}/${config.model}`,
   GeneratorSelector: () => <p>Generator</p>,
 }));
 // The working component searches on its own. Here each part stands as its name and what it was given.

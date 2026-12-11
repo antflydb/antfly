@@ -1,4 +1,11 @@
-import { Button, Spinner, Textarea } from "@antfly/design-system";
+import {
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Spinner,
+  Textarea,
+} from "@antfly/design-system";
 import { FormField, PageError } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
 import { type ReactNode, useId, useState } from "react";
@@ -136,5 +143,37 @@ export function DescribeSearch({
         </section>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The model that writes filters, as one line with "Change model", which opens
+ * the choice of a model in place under it.
+ */
+export function FilterModel({ chosen, children }: { chosen: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="flex min-w-0 flex-col gap-3"
+      data-slot="filter-model"
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        <span className="text-muted-foreground">Model that writes filters</span>
+        <span className="min-w-0 font-medium break-all">{chosen}</span>
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="outline" size="sm">
+            {open ? "Hide models" : "Change model"}
+          </Button>
+        </CollapsibleTrigger>
+      </div>
+      <CollapsibleContent>
+        <fieldset className="flex min-w-0 flex-col gap-3">
+          <legend className="sr-only">Model that writes filters</legend>
+          {children}
+        </fieldset>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

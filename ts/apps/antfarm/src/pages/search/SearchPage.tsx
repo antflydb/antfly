@@ -9,6 +9,7 @@ import type { GeneratorConfig } from "@antfly/sdk";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  formatGeneratorSummary,
   GENERATOR_DEFAULT_CONFIG,
   GeneratorSelector,
   getInheritedGeneratorLabels,
@@ -61,7 +62,7 @@ import { groupFromQuery, queryFromGroup } from "@/lib/search-filters";
 import type { Table } from "@/lib/tables";
 import { getAntfarmRuntimeConfig } from "@/runtime-config";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
-import { DescribeSearch } from "./describe-search";
+import { DescribeSearch, FilterModel } from "./describe-search";
 import { SearchFormFields } from "./search-form";
 import { ResultRefine, SearchResultBody, saveFile } from "./search-results";
 
@@ -248,10 +249,15 @@ function Search({ context }: { context: SearchContext }) {
                   run(next);
                 }}
                 modelPicker={
-                  <fieldset className="flex min-w-0 flex-col gap-3">
-                    <legend className="text-sm font-medium text-foreground">
-                      Model that writes filters
-                    </legend>
+                  <FilterModel
+                    chosen={
+                      generator
+                        ? formatGeneratorSummary(generator)
+                        : inherited
+                          ? `${formatGeneratorSummary(inherited)}, set in Preferences`
+                          : "The server's default"
+                    }
+                  >
                     <GeneratorSelector
                       value={generator}
                       onChange={setGenerator}
@@ -263,7 +269,7 @@ function Search({ context }: { context: SearchContext }) {
                       providers={QUERY_BUILDER_PROVIDERS}
                       showTemperature={false}
                     />
-                  </fieldset>
+                  </FilterModel>
                 }
               />
               <SearchFormFields
