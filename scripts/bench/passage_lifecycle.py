@@ -452,8 +452,20 @@ def qualify(
             if kind == "replacement_sequence" and "applied" in event:
                 sequence_samples += 1
             if kind in ("replacement_broad", "replacement_targeted"):
+                # A missing marker is expected until replay catches up. Once
+                # returned, it must be unique and have the acknowledged contents.
+                # An ID-filtered query may never return a different row.
+                invalid_hit = (
+                    event["hits"]
+                    and kind == "replacement_targeted"
+                    and not event["match"]
+                ) or (
+                    event["rank"] is not None
+                    and (not event["id_match"] or not event["projection_match"])
+                )
                 if (
-                    "error_type" in event
+                    invalid_hit
+                    or "error_type" in event
                     or event["http_status"] != 200
                     or event["query_status"] != 200
                 ):
@@ -489,7 +501,8 @@ def qualify(
                 [e for e in scheduled_events if e["scheduled_s"] > ack_s]
             ),
             scheduled_replacement_window=serving_window(scheduled_events),
-            freshness_passed=not any(replacement_errors.values())
+            freshness_passed=freshness["scope_violations"] == 0
+            and not any(replacement_errors.values())
             and all(t is not None and t <= limit for t, limit in milestones),
             first_caught_up_s=freshness["first_caught_up_s"],
             active_skipped=skipped,

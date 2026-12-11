@@ -382,6 +382,48 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(result["scope_violations"], 1)
             self.assertIsNotNone(result["first_broad_rank_one_s"])
 
+    def test_wrong_replacement_hits_survive_a_later_correct_result(self):
+        for targeted, broad, errors in [
+            (response(dict(row, id="wrong")), response(), (1, 0)),
+            (response(), response(dict(row, page="wrong")), (0, 1)),
+            (response(), response(row, row), (0, 1)),
+            (response(), response(dict(row, id="other")), (0, 0)),
+        ]:
+            with self.subTest(errors=errors), TemporaryDirectory() as td:
+                initial = {
+                    "dense_replay_applied_sequence": 1,
+                    "dense_replay_target_sequence": 1,
+                }
+                complete = {
+                    "dense_replay_applied_sequence": 2,
+                    "dense_replay_target_sequence": 2,
+                }
+                first = [initial]
+                result = qualify(
+                    LifecycleProbes(
+                        Path(td) / "events", interval=0.001, scheduled=True
+                    ),
+                    active_query=lambda: response(row),
+                    active_row=row,
+                    replacement_row=row,
+                    replacement_targeted=Mock(
+                        side_effect=[response(), targeted, response(row)]
+                    ),
+                    replacement_broad=Mock(side_effect=[broad, response(row)]),
+                    index_status=lambda: first.pop() if first else complete,
+                    write=lambda: None,
+                    timeout=1,
+                )
+                self.assertEqual(
+                    (
+                        result["replacement_errors"]["targeted"],
+                        result["replacement_errors"]["broad"],
+                    ),
+                    errors,
+                )
+                self.assertIsNotNone(result["first_broad_rank_one_s"])
+                self.assertEqual(result["freshness_passed"], not any(errors))
+
     def test_status_retry_closes_the_http_error_response(self):
         from io import BytesIO
         from urllib.error import HTTPError
