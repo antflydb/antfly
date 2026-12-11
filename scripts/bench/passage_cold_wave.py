@@ -216,7 +216,17 @@ def compare(
     control_tail_s=None,
 ):
     if db_plan is not None and oracle is not None:
-        raise ValueError("select one receipt format")
+        expected = {str(q["ordinal"]): q["expected_digest"] for q in db_plan}
+        if (
+            len(expected) != len(db_plan)
+            or not expected
+            or expected != oracle
+            or any(
+                not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                for v in expected.values()
+            )
+        ):
+            raise ValueError("frozen Zig plan differs from the scoped source oracle")
 
     def sample(path, warm=False):
         if db_plan is not None:
@@ -274,6 +284,7 @@ def compare(
     ):
         raise ValueError("control tail threshold must be finite and positive")
     return dict(
+        source_oracle_supplied=oracle is not None,
         control_tail_s=control_tail_s,
         control_tail_reproduced=(
             all(
