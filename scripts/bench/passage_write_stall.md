@@ -913,3 +913,20 @@ python3 "$REPO/scripts/bench/passage_posting_waves.py" --cold-control --device 2
 Use the actual device in the scorer. The negative control requires all eight broad exact lists, unchanged ordered scores, a slowest caller exceeding five seconds, at least 5,000 physical reads, and a warm repeat within 300 ms with no physical reads. This verifies that a candidate is being tested against a reproducibly slow storage control. It does not assign server qualification latency to storage alone.
 
 With the default seed on a local four-vCPU Docker container, two cold random-advice waves took 6.21 and 6.17 s, issuing 9,310 and 9,309 reads for the same 38,719,488 bytes. Immediate warm repeats took 5.2 and 2.0 ms with zero reads. With normal advice the two cold waves took 3.48 and 3.58 s and correctly failed the slow-control signature. Across a separate broad/sparse, one/eight, packed/native, exact/bounded matrix, all 32 cold and warm waves matched exhaustive scoring. The synthetic directory has 5,307 unique vectors in postings of up to 128 members, with the measured qualification candidate counts and overlap. It exercises the rerank I/O mechanism without gated data or a server build.
+
+### Attribute read-ahead in the database wave
+
+Use `ANTFLY_BENCH_PASSAGE_MAPPING_ADVICE=control|posting|vector|both` on the frozen Linux DB fixture. The test-only switch enables normal kernel read-ahead for immutable posting segments (.afps), vector block files (.afvb), or both, from mapping creation onward. The control preserves the point-read advice. Each enabled family must record an actual mapping call, and control families must record zero. Each wave measures DB open separately. To isolate the corresponding families in the posting-only executable, pass `posting_normal` or `vector_normal` in its advice argument.
+
+On the 4-vCPU/8-GiB guest capped at 1,500 read IOPS, two trials per arm at each width ran in forward and reverse order. Each evicted 261,591 pages before DB open. Every scoped ranking in the 16 cold waves and their immediate warm repeats matched. Warm repeats issued zero device reads.
+
+| Families using normal read-ahead | One caller cold (s) | Eight callers cold (s) | Eight-caller reads | Eight-caller device MB |
+|---|---:|---:|---:|---:|
+| Control | 4.126–4.128 | 7.393–7.439 | 10,619–10,643 | 113.2 |
+| Posting | 2.351–2.364 | 5.615–5.761 | 7,925–8,015 | 110.8 |
+| Vector | 4.124–4.125 | 7.368–7.494 | 10,560–10,588 | 171.0–172.6 |
+| Both | 2.259–2.370 | 5.611–5.683 | 7,873–8,005 | 167.3–168.5 |
+
+Posting-only saved roughly 2,600 device reads at both widths and transferred slightly fewer bytes during the wave. DB open read 293.7 MB on posting-only versus 291.3 MB on control. The first observed eight-caller opens took 1.49 and 1.53 s respectively. Opening accounted for almost all of the small change in query bytes, but only about 0.04 s of the time difference. The vector-only change increased traffic without a repeatable latency gain. Each posting-enabled process applied normal advice to eight posting mappings; each vector-enabled process applied it to 640 vector mappings. The best DB arms still missed the absolute cold gates.
+
+On the same native candidate lists, the isolated exact-payload benchmark selected a different winner. Its first broad vector-only trial took 3.34 s and read 470.4 MB. Posting-only took 6.95 s and read 61.6 MB. In its first sparse eight-caller trial, vector-only read 1.21 MB versus 0.21 MB for posting-only. All four advice modes returned the same ordered results in all paired sparse/broad, cold/warm, one/eight trials. The retained directory was derived from the same SHA-256-verified 86,637,219-byte base segment present in the direct DB fixture. The fixture also contains seven smaller immutable posting segments. Use the isolated executable to identify component costs and the direct DB wave to decide whether an optimization helps the query.

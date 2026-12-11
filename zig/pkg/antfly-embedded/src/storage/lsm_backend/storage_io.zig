@@ -3672,7 +3672,15 @@ const NativeMappedArtifact = struct {
             error.MemoryMappingNotSupported => return error.MappedArtifactUnavailable,
             else => return err,
         };
-        std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+        errdefer std.posix.munmap(bytes);
+        const Advice = @import("../dense_perf_experiments.zig").FrozenMappingAdvice;
+        if (Advice.normal(.posting) and std.mem.endsWith(u8, path, ".afps")) {
+            try Advice.apply(bytes, .posting);
+        } else if (Advice.normal(.vector) and std.mem.endsWith(u8, path, ".afvb")) {
+            try Advice.apply(bytes, .vector);
+        } else {
+            std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+        }
         self.* = .{ .allocator = allocator, .state = state, .path = owned_path, .identity = identity };
         return .{ .bytes = bytes, .context = self, .release = release, .try_read_into = tryReadInto };
     }

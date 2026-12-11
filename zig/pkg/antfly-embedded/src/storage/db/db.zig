@@ -147233,6 +147233,13 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     if (frozen != null and builtin.os.tag != .linux) return error.RequiresLinux;
     const Device = @import("../benchmark_device_io.zig").Device;
+    const Advice = @import("../dense_perf_experiments.zig").FrozenMappingAdvice;
+    const advice_mode = platform.env.getenv("ANTFLY_BENCH_PASSAGE_MAPPING_ADVICE");
+    if (advice_mode) |value| {
+        if (frozen == null or builtin.os.tag != .linux) return error.RequiresFrozenLinuxFixture;
+        try Advice.configure(value);
+    }
+    defer Advice.configure("control") catch unreachable;
     const before_open = try Device.baseline();
     const open_start = platform_time.monotonicNs();
     var db = try DB.open(a, path, opts);
@@ -147409,6 +147416,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         try std.testing.expect(wave_ns >= slowest.elapsed);
         std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
     }
+    if (advice_mode != null) try Advice.verify();
 }
 
 test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {
