@@ -63,11 +63,11 @@ describe("CreatePage", () => {
     render(
       page({
         accessInactive: false,
-        note: "Creating this key ends the trial of the one before it.",
+        note: "Creating this key revokes the one before it.",
       })
     );
 
-    const note = screen.getByText("Creating this key ends the trial of the one before it.");
+    const note = screen.getByText("Creating this key revokes the one before it.");
     const button = screen.getByRole("button", { name: "Create key" });
     expect(note.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });

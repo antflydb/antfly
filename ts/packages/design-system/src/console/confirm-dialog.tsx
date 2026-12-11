@@ -60,19 +60,19 @@ type ConfirmDialogInput =
     }
   | {
       /**
-       * Set for an action that changes who controls the account, such as
-       * transferring ownership. The dialog then asks for the person's
-       * password and hands it to `onConfirm`.
+       * Set for an action that changes who controls the account. The dialog
+       * then asks for the person's password and hands it to `onConfirm`.
        */
       proof: "password";
       /**
        * One or two sentences under the field saying what is asked for and
-       * what else is accepted in its place.
+       * what else is accepted in its place. Required with `proofOptional`.
        */
       proofHelp?: string;
       /**
        * True when the app accepts something else in place of the password, so
-       * the field may be left empty. `proofHelp` then says what that is.
+       * the field may be left empty. `proofHelp` then says what that is, and
+       * the dialog throws without it.
        */
       proofOptional?: boolean;
       /**
@@ -102,13 +102,18 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   confirmName,
   proof,
-  proofHelp = "Enter your password to confirm that it is you.",
+  proofHelp,
   proofOptional = false,
   proofError,
   onConfirm,
   pending = false,
   destructive = true,
 }: ConfirmDialogProps): React.JSX.Element {
+  if (proofOptional && !proofHelp) {
+    throw new Error(
+      "A proof that may be left empty needs proofHelp, which says what is accepted in its place. See DESIGN.md."
+    );
+  }
   const inputId = useId();
   const affectedId = useId();
   const proofId = useId();
@@ -215,7 +220,7 @@ export function ConfirmDialog({
               </p>
             ) : null}
             <p id={proofHelpId} className="text-sm text-muted-foreground">
-              {proofHelp}
+              {proofHelp ?? "Enter your password to confirm that it is you."}
             </p>
           </div>
         ) : null}

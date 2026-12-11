@@ -19,9 +19,9 @@ describe("ConfirmDialog with proof of identity", () => {
       <ConfirmDialog
         open={open}
         onOpenChange={vi.fn()}
-        title="Transfer ownership to Alex Rivera?"
-        consequence="Alex Rivera becomes the owner."
-        confirmLabel="Transfer ownership"
+        title="Revoke key root?"
+        consequence="Every client that signs in with this key is cut off."
+        confirmLabel="Revoke key"
         proof="password"
         onConfirm={onConfirm}
       />
@@ -44,13 +44,13 @@ describe("ConfirmDialog with proof of identity", () => {
   it("hands the password to the action", () => {
     const { onConfirm } = renderDialog();
     fireEvent.change(screen.getByLabelText("Your password"), { target: { value: "hunter2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Transfer ownership" }));
+    fireEvent.click(screen.getByRole("button", { name: "Revoke key" }));
     expect(onConfirm).toHaveBeenCalledWith({ password: "hunter2" });
   });
 
   it("does not confirm while the password is empty", () => {
     const { onConfirm } = renderDialog();
-    const confirm = screen.getByRole("button", { name: "Transfer ownership" });
+    const confirm = screen.getByRole("button", { name: "Revoke key" });
     expect(confirm).toBeDisabled();
     fireEvent.keyDown(screen.getByLabelText("Your password"), { key: "Enter" });
     expect(onConfirm).not.toHaveBeenCalled();
@@ -62,9 +62,9 @@ describe("ConfirmDialog with proof of identity", () => {
       <ConfirmDialog
         open
         onOpenChange={vi.fn()}
-        title="Transfer ownership?"
-        consequence="The owner changes."
-        confirmLabel="Transfer ownership"
+        title="Revoke key root?"
+        consequence="Every client that signs in with this key is cut off."
+        confirmLabel="Revoke key"
         proof="password"
         proofOptional
         proofHelp="Enter your password, or leave this empty if you confirmed with your device."
@@ -74,8 +74,27 @@ describe("ConfirmDialog with proof of identity", () => {
     expect(screen.getByLabelText("Your password")).toHaveAccessibleDescription(
       "Enter your password, or leave this empty if you confirmed with your device."
     );
-    fireEvent.click(screen.getByRole("button", { name: "Transfer ownership" }));
+    fireEvent.click(screen.getByRole("button", { name: "Revoke key" }));
     expect(onConfirm).toHaveBeenCalledWith({ password: "" });
+  });
+
+  it("refuses a proof that may be left empty without saying what is accepted in its place", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(() =>
+      render(
+        <ConfirmDialog
+          open
+          onOpenChange={vi.fn()}
+          title="Revoke key root?"
+          consequence="Every client that signs in with this key is cut off."
+          confirmLabel="Revoke key"
+          proof="password"
+          proofOptional
+          onConfirm={vi.fn()}
+        />
+      )
+    ).toThrow(/proofHelp.*See DESIGN\.md\.$/);
+    error.mockRestore();
   });
 
   it("confirms when Enter is pressed in the field", () => {
@@ -91,9 +110,9 @@ describe("ConfirmDialog with proof of identity", () => {
     const props = {
       open: true,
       onOpenChange: vi.fn(),
-      title: "Transfer ownership?",
-      consequence: "They become the owner.",
-      confirmLabel: "Transfer ownership",
+      title: "Revoke key root?",
+      consequence: "Every client that signs in with this key is cut off.",
+      confirmLabel: "Revoke key",
       proof: "password" as const,
       onConfirm: vi.fn(),
     };
@@ -119,9 +138,9 @@ describe("ConfirmDialog with proof of identity", () => {
   it("forgets the password when the dialog closes", () => {
     const props = {
       onOpenChange: vi.fn(),
-      title: "Transfer ownership?",
-      consequence: "The owner changes.",
-      confirmLabel: "Transfer ownership",
+      title: "Revoke key root?",
+      consequence: "Every client that signs in with this key is cut off.",
+      confirmLabel: "Revoke key",
       proof: "password" as const,
       onConfirm: vi.fn(),
     };
@@ -152,9 +171,9 @@ describe("ConfirmDialog with proof of identity", () => {
 });
 
 const OPTIONS = [
-  { value: "u1", label: "Alex Rivera", detail: "alex@example.com" },
-  { value: "u2", label: "Priya Natarajan", detail: "priya@example.com" },
-  { value: "u3", label: "Sam Okafor", detail: "sam@example.com" },
+  { value: "t1", label: "orders", detail: "ord_2f9a" },
+  { value: "t2", label: "products", detail: "prd_7c1e" },
+  { value: "t3", label: "reviews", detail: "rev_b04d" },
 ];
 
 function Checklist({ options = OPTIONS }: { options?: typeof OPTIONS }) {
@@ -162,12 +181,12 @@ function Checklist({ options = OPTIONS }: { options?: typeof OPTIONS }) {
   return (
     <>
       <StepChecklist
-        label="Members to add"
-        noun={{ one: "member", many: "members" }}
+        label="Tables to add"
+        noun={{ one: "table", many: "tables" }}
         options={options}
         selected={selected}
         onChange={setSelected}
-        empty="Everyone is already in this group."
+        empty="Every table is already in this backup."
       />
       <div data-testid="selected">{selected.join(",")}</div>
     </>
@@ -177,45 +196,45 @@ function Checklist({ options = OPTIONS }: { options?: typeof OPTIONS }) {
 describe("StepChecklist", () => {
   it("lists labelled options with a count, and checks several", () => {
     render(<Checklist />);
-    const group = screen.getByRole("group", { name: "Members to add" });
+    const group = screen.getByRole("group", { name: "Tables to add" });
     expect(within(group).getAllByRole("checkbox")).toHaveLength(3);
-    const alex = screen.getByRole("checkbox", { name: "Alex Rivera" });
-    expect(alex).toHaveAccessibleDescription("alex@example.com");
-    expect(screen.getByRole("status")).toHaveTextContent("0 of 3 members selected");
+    const orders = screen.getByRole("checkbox", { name: "orders" });
+    expect(orders).toHaveAccessibleDescription("ord_2f9a");
+    expect(screen.getByRole("status")).toHaveTextContent("0 of 3 tables selected");
 
-    fireEvent.click(screen.getByRole("checkbox", { name: "Sam Okafor" }));
-    fireEvent.click(alex);
+    fireEvent.click(screen.getByRole("checkbox", { name: "reviews" }));
+    fireEvent.click(orders);
     // The order of the options is kept, whatever order they were checked in.
-    expect(screen.getByTestId("selected")).toHaveTextContent("u1,u3");
-    expect(screen.getByRole("status")).toHaveTextContent("2 of 3 members selected");
-    fireEvent.click(alex);
-    expect(screen.getByTestId("selected")).toHaveTextContent("u3");
+    expect(screen.getByTestId("selected")).toHaveTextContent("t1,t3");
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3 tables selected");
+    fireEvent.click(orders);
+    expect(screen.getByTestId("selected")).toHaveTextContent("t3");
   });
 
   it("narrows the options with the search field and keeps what was checked", () => {
     render(<Checklist />);
-    fireEvent.click(screen.getByRole("checkbox", { name: "Alex Rivera" }));
-    const search = screen.getByRole("searchbox", { name: "Search members" });
-    fireEvent.change(search, { target: { value: "PRIYA@" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "orders" }));
+    const search = screen.getByRole("searchbox", { name: "Search tables" });
+    fireEvent.change(search, { target: { value: "PRD_" } });
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
-    expect(screen.getByRole("checkbox", { name: "Priya Natarajan" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "products" })).toBeVisible();
     // The same status says how many the search left, then how many are checked.
     expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("status")).toHaveTextContent(
-      "1 of 3 members shown. 1 of 3 members selected"
+      "1 of 3 tables shown. 1 of 3 tables selected"
     );
 
     fireEvent.change(search, { target: { value: "nobody" } });
-    expect(screen.getByText("No members match this search.")).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent("0 of 3 members shown.");
+    expect(screen.getByText("No tables match this search.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("0 of 3 tables shown.");
     fireEvent.change(search, { target: { value: "" } });
     expect(screen.getByRole("status")).not.toHaveTextContent("shown");
-    expect(screen.getByRole("checkbox", { name: "Alex Rivera" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "orders" })).toBeChecked();
   });
 
   it("says so in one sentence when there is nothing to choose from", () => {
     render(<Checklist options={[]} />);
-    expect(screen.getByText("Everyone is already in this group.")).toBeVisible();
+    expect(screen.getByText("Every table is already in this backup.")).toBeVisible();
     expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
   });
 });
@@ -231,55 +250,55 @@ describe("CreatePage under a parent object", () => {
       <>
         <Crumbs />
         <CreatePage
-          title="Add members"
-          parents={[{ label: "Engineering", href: "/groups/g1" }]}
-          cancelHref="/groups/g1"
-          submit={{ label: "Add members" }}
+          title="Add tables"
+          parents={[{ label: "Nightly", href: "/backups/b1" }]}
+          cancelHref="/backups/b1"
+          submit={{ label: "Add tables" }}
           onSubmit={vi.fn()}
         >
-          <Step title="Members">
+          <Step title="Tables">
             <p>Fields</p>
           </Step>
         </CreatePage>
       </>
     );
-    expect(screen.getByTestId("trail")).toHaveTextContent("Engineering / Add members");
+    expect(screen.getByTestId("trail")).toHaveTextContent("Nightly / Add tables");
   });
 });
 
 describe("Related with nothing to list", () => {
   const table = (rows: Array<{ id: string }>) => (
     <LinkTable
-      label="Members"
+      label="Tables"
       rows={rows}
       rowKey={(row) => row.id}
-      href={(row) => `/m/${row.id}`}
+      href={(row) => `/tables/${row.id}`}
       name={(row) => row.id}
     />
   );
 
   it("shows its one sentence when it has one, and is omitted when it has not", () => {
     const { rerender } = render(
-      <DetailPage title="Engineering">
+      <DetailPage title="Nightly">
         <Related
-          title="Members"
-          empty="No members yet. Add members to give them this group's access."
+          title="Tables"
+          empty="No tables yet. Add tables to keep copies of them in this backup."
         >
           {table([])}
         </Related>
       </DetailPage>
     );
-    expect(screen.getByRole("heading", { level: 2, name: "Members" })).toBeVisible();
+    expect(screen.getByRole("heading", { level: 2, name: "Tables" })).toBeVisible();
     expect(
-      screen.getByText("No members yet. Add members to give them this group's access.")
+      screen.getByText("No tables yet. Add tables to keep copies of them in this backup.")
     ).toBeVisible();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
 
     rerender(
-      <DetailPage title="Engineering">
-        <Related title="Members">{table([])}</Related>
+      <DetailPage title="Nightly">
+        <Related title="Tables">{table([])}</Related>
       </DetailPage>
     );
-    expect(screen.queryByRole("heading", { level: 2, name: "Members" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 2, name: "Tables" })).not.toBeInTheDocument();
   });
 });
