@@ -200,6 +200,32 @@ describe("Artifacts", () => {
     expect(server.sent("GET", "/db/v1/tables/docs/documents/doc%3Anone/artifacts")).toHaveLength(1);
   });
 
+  it("aborts the request on the network when the look-up is canceled", async () => {
+    artifactsServer();
+    // The look-up is held until its request is aborted.
+    const answered = globalThis.fetch;
+    let aborted: AbortSignal | undefined;
+    vi.stubGlobal("fetch", (input: Request | string | URL, init?: RequestInit) => {
+      const request = typeof input === "object" && "signal" in input ? input : null;
+      if (!request || !new URL(request.url).pathname.endsWith("/documents/doc%3Aa/artifacts")) {
+        return answered(input, init);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        request.signal.addEventListener("abort", () => {
+          aborted = request.signal;
+          reject(request.signal.reason);
+        });
+      });
+    });
+    renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel request" }));
+    await waitFor(() => expect(aborted?.aborted).toBe(true));
+    // The request stays as it was filled in, and can be run again.
+    expect(await screen.findByRole("button", { name: "Look up artifacts" })).toBeTruthy();
+    expect((screen.getByLabelText("Document key") as HTMLInputElement).value).toBe("doc:a");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows a failed look-up with a retry", async () => {
     const { state } = artifactsServer();
     state.listStatus = 500;

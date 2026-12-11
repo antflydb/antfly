@@ -291,11 +291,44 @@ describe("Search", () => {
         "The server did not accept this search. Check the query, the filters, the order and the aggregations."
       )
     ).toBeTruthy();
+    // A request filled in with the form shows the page's sentence alone.
     expect(screen.queryByText(/secret detail/)).toBeNull();
+    expect(screen.queryByRole("group", { name: "Server message" })).toBeNull();
     expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("river");
     refuse = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("list", { name: "Results" })).toBeTruthy();
+  });
+
+  it("shows what the server said about a refused request that was written as JSON", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/tables/docs/query")
+        ? { status: 400, body: { error: 'unknown field "limt"' } }
+        : undefined
+    );
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search?request=${encodeURIComponent('{"limt":1}')}&view=json`
+    );
+    expect(await screen.findByText("Unable to run this search")).toBeTruthy();
+    // The sentence is the page's own, and the server's answer is data under it.
+    expect(screen.getByRole("alert").textContent).not.toContain("limt");
+    const data = screen.getByRole("group", { name: "Server message" });
+    expect(JSON.parse(data.textContent ?? "")).toEqual({ error: 'unknown field "limt"' });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("does not show the server's answer when a session has ended", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/tables/docs/query")
+        ? { status: 401, body: { error: "unauthorized" } }
+        : undefined
+    );
+    renderConsole(ROUTES, `/tables/docs/search?request=${encodeURIComponent('{"limit":1}')}`);
+    expect(await screen.findByText("Unable to run this search")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Server message" })).toBeNull();
   });
 
   it("keeps the request when the view changes, and names the view in the address", async () => {

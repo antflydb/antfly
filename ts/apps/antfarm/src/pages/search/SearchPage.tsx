@@ -42,6 +42,7 @@ import {
   searchHits,
   searchParamsOfDraft,
   searchPath,
+  searchRefusalData,
   searchRequestKey,
   searchSummary,
   vectorIndexes,
@@ -151,6 +152,7 @@ function Search({ context }: { context: SearchContext }) {
   const result = search.result;
   const hits = searchHits(result);
   const failed = search.isError && !search.isFetching;
+  const refusalData = failed && ran?.mode === "json" ? searchRefusalData(search.error) : null;
   // A source that is checked while results are shown says so above them, also when there are none.
   const checksSources = getAntfarmRuntimeConfig().sourceDiagnostics === true;
   const nothing =
@@ -254,6 +256,8 @@ function Search({ context }: { context: SearchContext }) {
             ? {
                 title: "Unable to run this search",
                 message: searchErrorMessage("search", search.error),
+                // A person who wrote the request as JSON reads what the server said about it.
+                data: refusalData ? { label: "Server message", value: refusalData } : undefined,
               }
             : null
         }

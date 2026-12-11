@@ -54,8 +54,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   `search-component.ts`, `src/hooks/use-search.ts`, `src/pages/search/`.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
-  refusal without its HTTP status (users, running a query). A refusal carries its HTTP
-  status.
+  refusal without its HTTP status (users). A refusal carries its HTTP status. A request a
+  person can cancel takes the query's abort signal and passes it on.
   `useApiConnection` supplies the API address and the signed-in person's credentials, and
   a query key starts with the API address.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
@@ -81,8 +81,10 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   provider.
 - Preferences are kept in this browser by the providers that apply them: `use-theme`,
   `use-density`, `use-generator-preference` and `use-api-config`.
-- Text from the server is never shown to a person. Each noun's `*ErrorMessage` function
-  chooses a sentence by status, and asks `sharedRequestError` first.
+- A sentence never holds text from the server. Each noun's `*ErrorMessage` function
+  chooses a sentence by status, and asks `sharedRequestError` first. The one place the
+  server's answer is shown is a workbench request written as JSON that was refused: it is
+  data under the alert (`searchRefusalData` in `src/lib/search.ts`).
 - Query defaults are in `src/lib/query-client.ts`. An answer with a 4xx status is not
   asked again, and a mutation is never sent twice. A mutation invalidates every query
   that shows what it changed.

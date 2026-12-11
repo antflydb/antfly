@@ -56,7 +56,8 @@ export function useArtifacts(
   const queryKey = artifactsQueryKey(api.connection.apiUrl, table, key);
   const query = useQuery({
     queryKey,
-    queryFn: () => listArtifacts(api, table, key),
+    // "Cancel request" cancels the query, which aborts the request on the network.
+    queryFn: ({ signal }) => listArtifacts(api, table, key, signal),
     enabled: table !== "" && key !== "",
     // A look-up answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
@@ -79,7 +80,7 @@ export function useArtifact(
   const api = useTablesApi();
   const query = useQuery({
     queryKey: [...artifactQueryKey(api.connection.apiUrl, table, key, name), raw],
-    queryFn: () => getArtifact(api, table, key, name, raw),
+    queryFn: ({ signal }) => getArtifact(api, table, key, name, raw, signal),
     enabled: table !== "" && key !== "" && name !== "",
   });
   return { artifact: query.data ?? null, ...loaded(query) };
@@ -135,7 +136,7 @@ export function useReprocessJob(
   const api = useTablesApi();
   const query = useQuery({
     queryKey: reprocessJobQueryKey(api.connection.apiUrl, table, artifact, id),
-    queryFn: () => getReprocessJob(api, table, artifact, id),
+    queryFn: ({ signal }) => getReprocessJob(api, table, artifact, id, signal),
     enabled: table !== "" && artifact !== "" && id !== "",
     refetchInterval: (state) => (state.state.data && !isJobDone(state.state.data) ? 5000 : false),
   });

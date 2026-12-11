@@ -59,9 +59,10 @@ export function reprocessJobQueryKey(apiUrl: string, table: string, artifact: st
 export async function listArtifacts(
   api: TablesApi,
   table: string,
-  key: string
+  key: string,
+  signal?: AbortSignal
 ): Promise<Artifact[]> {
-  const list = await api.client.tables.artifacts.list(table, key, "summary");
+  const list = await api.client.tables.artifacts.list(table, key, "summary", { signal });
   return [...(list?.artifacts ?? [])].sort((a, b) =>
     a.artifact_name.localeCompare(b.artifact_name)
   );
@@ -77,11 +78,14 @@ export async function getArtifact(
   table: string,
   key: string,
   artifact: string,
-  raw: boolean
+  raw: boolean,
+  signal?: AbortSignal
 ): Promise<Artifact | null> {
   try {
     return (
-      (await api.client.tables.artifacts.get(table, key, artifact, raw ? "raw" : "summary")) ?? null
+      (await api.client.tables.artifacts.get(table, key, artifact, raw ? "raw" : "summary", {
+        signal,
+      })) ?? null
     );
   } catch (cause) {
     if (statusOfError(cause) === 404) return null;
@@ -155,10 +159,13 @@ export async function getReprocessJob(
   api: TablesApi,
   table: string,
   artifact: string,
-  id: string
+  id: string,
+  signal?: AbortSignal
 ): Promise<ReprocessJob | null> {
   try {
-    return (await api.client.tables.artifacts.getReprocessJob(table, artifact, id)) ?? null;
+    return (
+      (await api.client.tables.artifacts.getReprocessJob(table, artifact, id, { signal })) ?? null
+    );
   } catch (cause) {
     if (statusOfError(cause) === 404) return null;
     throw cause;

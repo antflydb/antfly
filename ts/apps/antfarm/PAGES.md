@@ -480,8 +480,9 @@ them.
   (Terms, Number ranges, Date ranges, Histogram, Date histogram, or a measure) and a
   field, and a range aggregation holds its ranges as a repeating group.
 - **"Describe a search"** has a model write the filters from a description, with "Write
-  filters". What the model wrote is shown with its explanation, its confidence and its
-  warnings, and "Use filters" puts it in the form.
+  filters". What the model wrote is shown beside the filters the search has now (side by
+  side, and one above the other at phone width), with its explanation, its confidence and
+  its warnings, and "Use filters" puts it in the form.
 - **"Edit as JSON"** shows the request as the API takes it. Switching back is refused
   when the form would not send the same request.
 - **Run:** "Run search". With no query and no filters it returns the table's documents.
@@ -495,8 +496,8 @@ them.
   when the search was run without a trace.
 - A table that keeps large source fields for its artifacts returns named fields alone:
   the form says which, and a request written as JSON must name its fields.
-- A refused search shows one sentence chosen by its status. The server's own message is
-  not shown.
+- A refused search shows one sentence chosen by its status. When the request was written
+  as JSON, the server's own message is shown as data under the alert.
 
 ### Search component (`T/search/component`, Workbench)
 
@@ -814,11 +815,12 @@ All of it is kept in this browser. It is reached from the account menu.
   template; mutations invalidate the queries they change. Each noun has a data module,
   `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
   file, `src/hooks/use-{noun}.ts`. A page chooses its sentence by the HTTP status of a
-  refusal. Requests about tables, indexes, documents, artifacts, reprocess jobs and
-  privacy go through the SDK, whose refusals carry that status. Where the SDK has no
-  method for an endpoint (secrets), or its method does not keep the status (users,
-  running a query, writing a query with a model), the data module sends the request
-  itself with `apiRequest`.
+  refusal. Requests about tables, indexes, documents, artifacts, reprocess jobs,
+  privacy and search go through the SDK, whose refusals carry that status. Where the SDK
+  has no method for an endpoint (secrets), or its method does not keep the status
+  (users), the data module sends the request itself with `apiRequest`. A look-up a
+  person can cancel passes the query's abort signal to the SDK, so "Cancel request"
+  aborts the request on the network.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   the pages built so far name the table and themselves, and the navigation names "Tables"
   before them. For a screen that is not rebuilt yet, the navigation names the table and
@@ -891,4 +893,3 @@ Until each exists, the page works as described in the right-hand column.
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
 | Tell a key the table does not hold from a document with no artifacts (`GET .../documents/{key}/artifacts` answers both with an empty list) | Artifacts names both in one sentence |
 | A count of a table's privacy findings (`POST .../privacy/findings` pages by cursor) | Privacy findings offers the next and the previous page, and no page numbers |
-| The HTTP status of a refusal in the SDK's methods that run a query and that write one with a model | Search sends those two requests with `apiRequest` |

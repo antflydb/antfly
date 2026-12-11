@@ -3,10 +3,8 @@
  * filled in with, the request it sends, how its result is drawn and exported,
  * and what to say when a request fails. Search and Search component both
  * describe a table's fields and indexes with what is here.
- *
- * The methods of `@antfly/sdk` that run a query and that write one with a
- * model throw a refusal without its HTTP status, so these two requests are
- * sent with `apiRequest`.
+ * Its two requests go through `@antfly/sdk`, whose refusals carry their HTTP
+ * status and the server's answer.
  */
 
 import {
@@ -19,7 +17,7 @@ import {
   type TableQueryRequest,
   type TableStatus,
 } from "@antfly/sdk";
-import { ApiRequestError, apiRequest, sharedRequestError, statusOfError } from "@/lib/api-request";
+import { ApiRequestError, sharedRequestError, statusOfError } from "@/lib/api-request";
 import { tablePagePath } from "@/lib/routes";
 import {
   emptyFilterGroup,
@@ -736,14 +734,8 @@ export async function runSearch(
   request: SearchRequest,
   signal?: AbortSignal
 ): Promise<SearchResult | null> {
-  const answer = await apiRequest<{ responses?: SearchResult[] | null } | null>(
-    api.connection,
-    "POST",
-    `/tables/${encodeURIComponent(table)}/query`,
-    request,
-    signal
-  );
-  const result = answer?.responses?.[0] ?? null;
+  const answer = await api.client.tables.query(table, request, { signal });
+  const result = (answer?.responses?.[0] as SearchResult | undefined) ?? null;
   const status = (result as { status?: unknown } | null)?.status;
   // An answer can carry the refusal of its one request inside it.
   if (typeof status === "number" && status >= 400) {
@@ -781,18 +773,15 @@ export async function describeSearch(
   },
   signal?: AbortSignal
 ): Promise<SearchProposal> {
-  const result = await apiRequest<QueryBuilderResult | null>(
-    api.connection,
-    "POST",
-    "/agents/query-builder",
+  const result = (await api.client.queryBuilderAgent(
     {
       intent: input.description.trim(),
       table: input.table,
       ...(input.fields.length > 0 ? { schema_fields: input.fields } : {}),
       ...(input.generator ? { generator: input.generator } : {}),
     },
-    signal
-  );
+    { signal }
+  )) as QueryBuilderResult | null;
   if (!result || !isObject(result.query)) {
     throw new ApiRequestError("The model wrote no request.", 502);
   }
@@ -966,7 +955,22 @@ const FALLBACK: Record<SearchAction, string> = {
   load: "The table's indexes could not be loaded. Retry in a moment.",
 };
 
-/** What to say when a request of Search fails. Text from the server is never shown. */
+/**
+ * What the server answered a refused search with, as text to show as data,
+ * or null when it answered with nothing or the request was not refused. It
+ * is shown only for a request the person wrote as JSON.
+ */
+export function searchRefusalData(error: unknown): string | null {
+  const status = statusOfError(error);
+  if (status === null || status < 400 || status >= 500 || status === 401 || status === 403) {
+    return null;
+  }
+  const body = (error as { body?: unknown }).body;
+  if (body === undefined || body === null || body === "") return null;
+  return typeof body === "string" ? body : JSON.stringify(body, null, 2);
+}
+
+/** What to say when a request of Search fails. The sentence never holds text from the server. */
 export function searchErrorMessage(action: SearchAction, error: unknown): string {
   const shared = sharedRequestError(error);
   if (shared) return shared;
