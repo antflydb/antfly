@@ -8458,6 +8458,9 @@ test "retained split matrix native lookup benchmark" {
         const filter = source.shared_catalog.?.membership orelse return error.ExpectedSegmentFilter;
         std.debug.print("split_membership admission_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, filter.bytes() });
     } else if (membership_mode.len != 0 and !cold_build) return error.InvalidMembershipMode;
+    const require_control = std.c.getenv("ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL") != null;
+    if (require_control and (hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
+    var waves: [2]bench.SplitWave = undefined;
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
         for (opened.blocks, opened.store.manifest_segments) |block, segment| {
@@ -8534,9 +8537,11 @@ test "retained split matrix native lookup benchmark" {
         std.debug.print("retained_split source_directory={} random_payload={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
+            waves[wave] = .{ .ns = elapsed, .io = .{ .reads = last.reads - first.reads, .bytes = last.bytes - first.bytes } };
             std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
-        }
+        } else if (require_control) return error.MissingBenchmarkDevice;
     }
+    if (require_control) try bench.SplitWave.verifyControl(waves[0], waves[1], rows.len * @sizeOf([768]f32));
 }
 
 test "retained split matrix native lookup benchmark checks filtered catalog succession" {
