@@ -5,6 +5,7 @@ import {
   apiRequest,
   isDenied,
   retryByDefault,
+  sessionFetch,
   sharedRequestError,
   statusOfError,
 } from "./api-request";
@@ -126,5 +127,17 @@ describe("a request the client of the SDK could not send", () => {
     );
     // A TypeError of another kind is the noun's own to word.
     expect(sharedRequestError(new TypeError("edge_types[0].field is required"))).toBeNull();
+  });
+});
+
+describe("the fetch of the shared SDK client", () => {
+  it("sends none of the browser's own credentials, whatever the request asked for", async () => {
+    const fetch = vi.fn().mockResolvedValue(answer(200, {}));
+    vi.stubGlobal("fetch", fetch);
+    await sessionFetch("/db/v1/tables", { method: "GET", credentials: "same-origin" });
+    expect(fetch).toHaveBeenCalledWith(
+      "/db/v1/tables",
+      expect.objectContaining({ method: "GET", credentials: "omit" })
+    );
   });
 });

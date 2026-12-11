@@ -2,6 +2,7 @@ import { AntflyClient } from "@antfly/sdk";
 import type { ReactNode } from "react";
 import { useCallback, useMemo, useState } from "react";
 import { ApiConfigContext } from "@/contexts/api-config-context";
+import { sessionFetch } from "@/lib/api-request";
 import { getAntfarmRuntimeConfig } from "@/runtime-config";
 
 const getDefaultApiUrl = () => {
@@ -50,6 +51,7 @@ export function ApiConfigProvider({ children }: { children: ReactNode }) {
     () =>
       new AntflyClient({
         baseUrl: apiUrl,
+        fetch: sessionFetch,
         ...(username && password ? { auth: { username, password } } : {}),
       }),
     [apiUrl, username, password]

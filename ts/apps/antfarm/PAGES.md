@@ -876,9 +876,10 @@ All of it is kept in this browser. It is reached from the account menu.
   signed-in person's `Authorization` header and none of the browser's own credentials. A
   server with sign-in on answers a refusal with a Basic challenge, and without this the
   browser would ask for a password in a prompt of its own. The client the screens share
-  carries the session too, and the streamed requests of Ask and Answer pipeline are sent
-  by it. A screen that sends a request of its own without the session can still raise
-  that prompt until its slice rebuilds it.
+  carries the session and sends every request the same way, the streamed requests of Ask
+  and Answer pipeline included, through the `fetch` option of `@antfly/sdk`. A screen
+  that sends a request of its own with `fetch` can still raise that prompt until its
+  slice rebuilds it.
 - **Runtime configuration.** `window.__ANTFARM_CONFIG__` gains two optional fields, the
   instance name and the address of the instance in Antfly Cloud (section 2).
 - **Committed build.** `make generate` rebuilds the bundle in `zig/pkg/antfly/antfarm/`.

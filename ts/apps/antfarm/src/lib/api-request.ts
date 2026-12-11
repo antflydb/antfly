@@ -52,6 +52,15 @@ function ambientCredentials(): RequestCredentials {
 }
 
 /**
+ * The `fetch` the shared client of `@antfly/sdk` sends with. It gives every
+ * request of the client, streamed requests included, the same treatment as
+ * `apiRequest`: none of the browser's own credentials where Antfarm handles
+ * sign-in.
+ */
+export const sessionFetch: typeof globalThis.fetch = (input, init) =>
+  fetch(input, { ...init, credentials: ambientCredentials() });
+
+/**
  * Sends one request and returns the answer's JSON, or undefined for an answer
  * with no body. `path` follows the base address: `/secrets`.
  */

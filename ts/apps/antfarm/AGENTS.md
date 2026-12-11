@@ -66,7 +66,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   a query key starts with the API address.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
-  in a prompt of its own. A request sent any other way must do the same.
+  in a prompt of its own. The shared client of `@antfly/sdk` is made with `sessionFetch`
+  as its `fetch`, so its requests do the same. A request sent any other way must too.
 - Signing in is in `src/lib/sign-in.ts` and `src/components/auth-provider.tsx`. The
   session is kept in memory and is gone when the page is loaded again. The client the
   screens share (`useApi`) carries it.
