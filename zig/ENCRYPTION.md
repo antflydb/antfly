@@ -1463,6 +1463,9 @@ would write XChaCha20 ciphertext fail before publication. Verification and
 restore still accept the authenticated historical format. Use explicit
 `rekey --cipher aes256-gcm` to migrate a historical archive. Install the policy
 on all coordinators, shard owners, backup tools and embedded writer processes.
+Coordinators check the suite declaration in each digest-verified shard
+transfer before publication. When a producer uses the previous suite,
+the coordinator can try another eligible replica from the same route.
 Older writers need their repository write permissions withdrawn before cutover.
 The policy covers AFE payloads. Lite pages, directory primaries and external
 key wrapping have their own cipher controls.

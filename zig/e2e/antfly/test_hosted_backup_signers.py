@@ -174,6 +174,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         pytest.skip("set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     with ExitStack() as resources:
         ports = LoopbackPortReservations("127.0.0.1")
@@ -319,6 +320,26 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 timeout=20,
             )
             assert json.loads(reply.stdout)["backup_id"] == "signed"
+
+            if coordinator == "metadata":
+                monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                stale_shards = publish("withdrawn-shard-cipher")
+                assert stale_shards.status_code == 503, (
+                    stale_shards.text,
+                    cluster.debug_logs(),
+                )
+                assert (
+                    "no eligible shard backup matched the required archive cipher"
+                    in stale_shards.text
+                )
+                assert not (repository / "refs" / "withdrawn-shard-cipher").exists()
+                monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER")
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
 
             # Neither signer can publish a new ref alone. The retained backup
             # must then restore with both signer processes stopped.

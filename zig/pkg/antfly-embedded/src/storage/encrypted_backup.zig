@@ -26,7 +26,8 @@ const tag_length = ChaCha.tag_length;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "ANTFLYE\n";
-const prefix_length = magic.len + 2 + 16;
+pub const cipher_prefix_bytes = magic.len + 2;
+const prefix_length = cipher_prefix_bytes + 16;
 pub const Cipher = enum(u16) {
     xchacha20_poly1305 = 1,
     aes256_gcm = 2,
@@ -55,6 +56,18 @@ fn writeCipher(requested: ?Cipher) !Cipher {
     return selectWriteCipher(requested, @import("antfly_platform").env.getenvSlice("ANTFLY_BACKUP_WRITE_CIPHER"));
 }
 
+pub fn requiredWriteCipher() !?Cipher {
+    const setting = @import("antfly_platform").env.getenvSlice("ANTFLY_BACKUP_WRITE_CIPHER") orelse return null;
+    return try selectWriteCipher(null, setting);
+}
+
+/// Read only the declared suite. Callers must bind these bytes to their
+/// authenticated archive or to a previously verified ciphertext digest.
+pub fn declaredCipher(prefix: []const u8) !Cipher {
+    if (prefix.len < cipher_prefix_bytes or !std.mem.eql(u8, prefix[0..magic.len], magic)) return error.InvalidEncryptedBackup;
+    return std.enums.fromInt(Cipher, std.mem.readInt(u16, prefix[magic.len..][0..2], .little)) orelse error.UnsupportedBackupEncryption;
+}
+
 test "encrypted backup stream write policy selects the enrolled cipher and rejects stale writers" {
     try std.testing.expectEqual(Cipher.xchacha20_poly1305, try selectWriteCipher(null, null));
     try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(.aes256_gcm, null));
@@ -64,6 +77,18 @@ test "encrypted backup stream write policy selects the enrolled cipher and rejec
     try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, selectWriteCipher(.aes256_gcm, "xchacha20-poly1305"));
     try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(null, ""));
     try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(.aes256_gcm, "AES"));
+}
+
+test "encrypted backup stream cipher prefix identifies the declared archive suite" {
+    var prefix: [cipher_prefix_bytes]u8 = undefined;
+    @memcpy(prefix[0..magic.len], magic);
+    for (std.enums.values(Cipher)) |cipher| {
+        std.mem.writeInt(u16, prefix[magic.len..][0..2], @backingInt(cipher), .little);
+        try std.testing.expectEqual(cipher, try declaredCipher(&prefix));
+    }
+    try std.testing.expectError(error.InvalidEncryptedBackup, declaredCipher(prefix[0 .. prefix.len - 1]));
+    std.mem.writeInt(u16, prefix[magic.len..][0..2], 0xffff, .little);
+    try std.testing.expectError(error.UnsupportedBackupEncryption, declaredCipher(&prefix));
 }
 
 fn keyIdentity(id: []const u8) record.Identity {
@@ -148,9 +173,7 @@ const Header = struct {
     fn readScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8, expected: ?record.Identity) !Header {
         var prefix: Prefix = undefined;
         try input.readSliceAll(&prefix);
-        if (!std.mem.eql(u8, prefix[0..magic.len], magic)) return error.InvalidEncryptedBackup;
-        const cipher = std.enums.fromInt(Cipher, std.mem.readInt(u16, prefix[magic.len..][0..2], .little)) orelse
-            return error.UnsupportedBackupEncryption;
+        const cipher = try declaredCipher(&prefix);
         const size = try input.takeInt(u32, .little);
         if (size < record.header_bytes or size > max_key_envelope) return error.InvalidEncryptedBackup;
         const envelope = try alloc.alloc(u8, size);

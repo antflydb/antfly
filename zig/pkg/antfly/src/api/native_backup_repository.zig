@@ -163,6 +163,7 @@ pub const Coordinator = struct {
         const time = @import("antfly_platform").time;
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
         try context.ensureActive();
+        const required_cipher = try local.storage_encrypted_backup.requiredWriteCipher();
         const ref_path = try repository.refPathAlloc(alloc, backup_id);
         defer alloc.free(ref_path);
         if (try self.backend.contains(self.backend.context, ref_path)) return error.BackupAlreadyExists;
@@ -189,7 +190,7 @@ pub const Coordinator = struct {
             try context.ensureActive();
             const name = try std.fmt.allocPrint(a, "shard-{d}.afe", .{range.group_id});
             const destination = try std.fs.path.join(a, &.{ directory, name });
-            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, context);
+            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, required_cipher, context);
             shard.* = .{
                 .group_id = range.group_id,
                 .start_key_base64 = try base64(a, range.start_key),
@@ -272,7 +273,7 @@ pub const Coordinator = struct {
         return bytes;
     }
 
-    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, context: Context) !birth.BackupReceipt {
+    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, required_cipher: ?local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
         const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
         defer a.free(bytes);
         if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
@@ -280,6 +281,7 @@ pub const Coordinator = struct {
         defer parsed.deinit();
         const route = parsed.value orelse return error.CatalogGenerationChanged;
         if (!std.meta.eql(request.expected, route.binding())) return error.CatalogGenerationChanged;
+        var mismatched_cipher = false;
         for ([_]bool{ true, false }) |try_hint| {
             for (route.endpoints) |endpoint| {
                 if ((endpoint.target.node_id == route.mounted.leader_id) != try_hint) continue;
@@ -289,24 +291,37 @@ pub const Coordinator = struct {
                     .backup_id = attempt_id,
                     .minimum_index = route.mounted.index,
                     .timeout_ms = (try context.remainingTimeoutMs()).?,
-                }, destination, context) catch |err| switch (err) {
+                }, destination, required_cipher, context) catch |err| switch (err) {
                     error.ReadUnavailable, error.UnsupportedOperation => continue,
+                    error.BackupWriteCipherPolicyMismatch => {
+                        mismatched_cipher = true;
+                        continue;
+                    },
                     else => return err,
                 };
                 return receipt;
             }
         }
+        if (mismatched_cipher) return error.BackupWriteCipherPolicyMismatch;
         return error.ReadUnavailable;
     }
 
-    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, context: Context) !birth.BackupReceipt {
-        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
+    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: ?local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .read = required_cipher != null, .exclusive = true });
         errdefer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
         defer file.close(self.io);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(self.io, &buffer);
         const receipt = try self.transfer_client.fetch(a, endpoint, request, max_shard_bytes, &writer.interface, context);
         try writer.end();
+        if (required_cipher) |required| {
+            // The transfer validates the ciphertext receipt. Repository upload
+            // independently checks that same digest before publication.
+            const codec = local.storage_encrypted_backup;
+            var prefix: [codec.cipher_prefix_bytes]u8 = undefined;
+            if (try file.readPositionalAll(self.io, &prefix, 0) != prefix.len) return error.BackupIntegrityFailure;
+            if (try codec.declaredCipher(&prefix) != required) return error.BackupWriteCipherPolicyMismatch;
+        }
         return receipt;
     }
 
