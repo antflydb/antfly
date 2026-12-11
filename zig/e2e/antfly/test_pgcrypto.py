@@ -91,6 +91,12 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
+            for weaker in ("s2k-mode=0", "s2k-mode=1", "disable-mdc=1"):
+                with pytest.raises(psycopg.Error) as rejected:
+                    antfly.execute(
+                        "SELECT pgp_sym_encrypt(%s, %s, %s)", (text, password, weaker)
+                    )
+                assert rejected.value.sqlstate == "39000"
             for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
                 is_text = isinstance(data, str)
                 suffix = "" if is_text else "_bytea"
@@ -120,6 +126,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text, %s::text)"
                     )
                     for option, cipher_id, hash_id in (
+                        ("s2k-mode=3,disable-mdc=0", 7, 2),
                         ("cipher-algo=aes", 7, 2),
                         ("CIPHER-ALGO = AES256 ", 9, 2),
                         ("cipher-algo=aes128,s2k-digest-algo=sha256", 7, 8),

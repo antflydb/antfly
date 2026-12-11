@@ -121,6 +121,14 @@ pub fn parseOptions(options: []const u8) !Options {
             result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
             result.s2k_count_code = try parseS2kCount(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-mode")) {
+            // New messages always use iterated, salted S2K. The explicit
+            // PostgreSQL default is accepted for callers supplying a profile.
+            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 3)
+                return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "disable-mdc")) {
+            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 0)
+                return error.PgpInvalidOption;
         } else if (std.ascii.eqlIgnoreCase(name, "unicode-mode")) {
             result.unicode_mode = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
@@ -960,6 +968,9 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
+    try std.testing.expectEqual(Options{}, try parseOptions("s2k-mode=3,DISABLE-MDC = 0"));
+    for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=4", "s2k-mode=3x", "disable-mdc=1", "disable-mdc=unknown" }) |option|
+        try std.testing.expectError(error.PgpInvalidOption, parseOptions(option));
     for ([_][]const u8{ "unicode-mode=1", "unicode-mode=+2", "unicode-mode=-1", "unicode-mode=09", "unicode-mode=1x" }) |option|
         try std.testing.expect((try parseOptions(option)).unicode_mode);
     for ([_][]const u8{ "", "unicode-mode=0", "unicode-mode=garbage", "unicode-mode=1,unicode-mode=0" }) |option|
