@@ -37,6 +37,17 @@ pub const Membership = struct {
     };
 
     pub fn buildReusing(alloc: std.mem.Allocator, readers: anytype, budget: usize, previous: anytype) !?Membership {
+        const m = try initEmpty(alloc, readers, budget) orelse return null;
+        for (readers, 0..) |reader, i| {
+            const slice = m.words[m.offsets[i]..m.offsets[i + 1]];
+            if (previous.copy(i, slice)) continue;
+            for (0..reader.count) |row| m.add(i, reader.indexHashAt(row));
+        }
+        return m;
+    }
+
+    /// Allocate before streaming authenticated segment keys in file order.
+    pub fn initEmpty(alloc: std.mem.Allocator, readers: anytype, budget: usize) !?Membership {
         const offsets_bytes = std.math.mul(usize, readers.len + 1, @sizeOf(usize)) catch return null;
         if (offsets_bytes > budget) return null;
         const limit = (budget - offsets_bytes) / @sizeOf(u64);
@@ -54,12 +65,6 @@ pub const Membership = struct {
         offsets[0] = 0;
         for (readers, 0..) |reader, i| {
             offsets[i + 1] = offsets[i] + wordCount(reader.count);
-            const slice = words[offsets[i]..offsets[i + 1]];
-            if (previous.copy(i, slice)) continue;
-            for (0..reader.count) |row| {
-                const hash = reader.indexHashAt(row);
-                slice[wordIndex(hash, slice.len)] |= mask(hash);
-            }
         }
         return .{ .offsets = offsets, .words = words };
     }
@@ -83,6 +88,17 @@ pub const Membership = struct {
         var bits: u64 = 0;
         inline for (.{ 10, 16, 22, 28 }) |shift| bits |= @as(u64, 1) << @as(u6, @truncate(hash >> shift));
         return bits;
+    }
+
+    pub fn add(self: Membership, segment: usize, hash: u64) void {
+        const slice = self.words[self.offsets[segment]..self.offsets[segment + 1]];
+        slice[wordIndex(hash, slice.len)] |= mask(hash);
+    }
+
+    pub fn hashMemberId(id: u64) u64 {
+        var key: [8]u8 = undefined;
+        std.mem.writeInt(u64, &key, id, .little);
+        return std.hash.Wyhash.hash(0, &key);
     }
 
     pub fn mayContain(self: Membership, segment: usize, hash: u64) bool {
