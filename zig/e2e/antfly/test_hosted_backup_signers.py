@@ -22,10 +22,12 @@ import json
 import os
 import secrets
 import select
+import ssl
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
@@ -41,6 +43,44 @@ def _openssl(executable, *args):
     return subprocess.run(
         [executable, *map(str, args)], check=True, capture_output=True, timeout=15
     ).stdout
+
+
+@contextmanager
+def unavailable_kms(openssl, root):
+    root.mkdir(mode=0o700)
+    ca, _, pem = _tls_certificate(root, openssl, "rsa:2048")
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            size = int(self.headers["Content-Length"])
+            assert 0 < size <= 8192
+            request = json.loads(self.rfile.read(size))
+            calls.append((self.headers["X-Amz-Target"], request["KeyId"]))
+            body = b'{"message":"test KMS is unavailable"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/x-amz-json-1.1")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(pem)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            worker = executor.submit(server.serve_forever)
+            try:
+                yield f"https://localhost:{server.server_port}/", ca, calls
+            finally:
+                server.shutdown()
+                worker.result(timeout=5)
 
 
 class ManifestSigner:
@@ -177,6 +217,11 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    if coordinator == "metadata":
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     with ExitStack() as resources:
         ports = LoopbackPortReservations("127.0.0.1")
         resources.callback(ports.close)
@@ -400,6 +445,40 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     verified = json.loads(report.stdout)
                     assert verified["sha256"] == entry["content_sha256"]
                     assert verified["cipher"] == "aes256-gcm"
+
+                # Keep the predecessor's local wrapping key in the keyring.
+                # The selected KMS wrapper must fail closed when it is down.
+                catalog = cluster.backup_catalog_keyring
+                local_keyring = catalog.read_bytes()
+                arn = "arn:aws:kms:us-east-1:123456789012:key/test-cipher-cutover"
+                mldsa.close()
+                slhdsa.close()
+                mldsa.start(ports)
+                slhdsa.start(ports)
+                with unavailable_kms(openssl, tmp_path / "kms-outage") as (
+                    uri,
+                    ca,
+                    calls,
+                ):
+                    ring = json.loads(local_keyring)
+                    ring["active"] = arn
+                    ring["keys"].append(
+                        {"id": arn, "aws_kms": {"endpoint": uri, "ca_file": str(ca)}}
+                    )
+                    try:
+                        catalog.write_text(json.dumps(ring))
+                        refused = publish("kms-outage")
+                        assert refused.status_code >= 400, refused.text
+                        assert calls == [("TrentService.Encrypt", arn)]
+                        assert not (repository / "refs" / "kms-outage").exists()
+                        ready, _, _ = select.select(
+                            [mldsa.process.stdout, slhdsa.process.stdout], [], [], 0
+                        )
+                        assert not ready, (
+                            "publication requested signing after wrap failure"
+                        )
+                    finally:
+                        catalog.write_bytes(local_keyring)
 
             # Neither signer can publish a new ref alone. The retained backup
             # must then restore with both signer processes stopped.

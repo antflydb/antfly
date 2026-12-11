@@ -1556,6 +1556,11 @@ when the new repository ref is published and when an isolated restore
 under the new suite serves the recovered data with both signers offline.
 The packaged drill restores to a new destination with its own key and
 retains the original generation for a separate historical recovery.
+It also directs the selected catalog wrapper to a loopback KMS endpoint
+that returns HTTP 503. The previous local wrapping key remains available
+in the keyring. The test requires one KMS Encrypt request, no manifest
+signature request and no published backup ref. Run live KMS and IAM
+recovery checks separately with the deployed writer and recovery identities.
 
 The predecessor macOS arm64 package with SHA-256 prefix `20d6d198278e`
 opened its metadata API with a version 1 policy. When launched with the
