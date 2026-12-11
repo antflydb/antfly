@@ -4478,7 +4478,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!source.mutex.tryLock()) return "owner_registry";
             defer source.mutex.unlock();
             const e = pin.entry;
-            if (e.active_users != 1) return "other_owner_leases";
+            if (!@import("owner_apply_pins.zig").solePreparationPin(&e.active_users, &e.pending_apply_releases)) return "other_owner_leases";
             if (e.exclusive_active or e.exclusive_pending) return "exclusive_owner";
             if (e.catalog_drain_pending) return "catalog_drain";
             if (e.retired or e.closing or e.transient_retirement_pending) return "retiring_owner";
@@ -4928,9 +4928,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn reconcileApplyReleasesLocked(self: *ProvisionedKernelOwnerSource) void {
         for (self.entries.items) |entry| {
-            const released = entry.pending_apply_releases.swap(0, .acq_rel);
-            std.debug.assert(released <= entry.active_users);
-            entry.active_users -= released;
+            @import("owner_apply_pins.zig").account(&entry.active_users, &entry.pending_apply_releases);
             if (entry.active_users == 0 and (entry.catalog_drain_pending or
                 (entry.transient_retirement_pending and !entry.resident)))
                 entry.retired = true;
@@ -15422,6 +15420,52 @@ test "owner descriptor changes do not retire a live owner for an older schema ve
     try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptor(1, "docs", "/unused", stale));
     try std.testing.expect(!entry.retired);
     try std.testing.expectEqual(@as(usize, 0), entry.active_users);
+}
+
+test "startup promotion accounts for deferred apply releases but fences active readers" {
+    const Source = ProvisionedKernelOwnerSource;
+    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.entries.deinit(std.testing.allocator);
+    var entry: Source.Entry = .{
+        .group_id = 1,
+        .table_name = @constCast("docs"),
+        .generation = 7,
+        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .schema_json = @constCast("schema"),
+        .indexes_json = @constCast("indexes"),
+        .restore_bootstrap_json = @constCast(""),
+        .initial_child_bootstrap_json = @constCast(""),
+        .owner = undefined,
+        .active_users = 1,
+        .resident = true,
+    };
+
+    var descriptor: Source.LoadedDescriptor = .{
+        .path = @constCast("/unused"),
+        .generation = entry.generation,
+        .identity = entry.identity,
+        .schema_json = entry.schema_json,
+        .indexes_json = entry.indexes_json,
+    };
+    var publication: Source.StartupOwnerPublication = .{
+        .source = &source,
+        .group = 1,
+        .table = "docs",
+        .descriptor = &descriptor,
+        .options = .{},
+        .trace_id = null,
+    };
+    var pin: Source.Lease = .{ .source = &source, .entry = &entry };
+    defer pin.deinit();
+    // One preparation pin, one live reader and an apply pin released before
+    // the control worker runs. Only the reader may hold up publication.
+    entry.active_users = 3;
+    source.release(&entry, false, true);
+    try std.testing.expectEqualStrings("other_owner_leases", publication.tryPromote(&pin).?);
+    source.release(&entry, false, false);
+    try std.testing.expect(publication.tryPromote(&pin) == null);
+    try std.testing.expect(pin.exclusive);
+    try std.testing.expectEqual(@as(usize, 1), entry.active_users);
 }
 
 test "scheduled repair admission yields to readers and reuses exact configured generation" {
