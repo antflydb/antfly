@@ -57,7 +57,11 @@ The stripped macOS arm64 library `8c820598f777` passed all 17 Python
 conformance cases. The restore retry case rejected a malformed
 archive, verified that the destination and its staging coordination
 files were absent, then restored and reopened the database at the
-same path. [Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py)
+same path. Eleven additional cases covered reader-epoch page reuse,
+durable graph aliases, and SQL constraints after restore. The Go C ABI
+smoke test also replaced a Lite database between operations on an open
+connection and verified that new writes survived a reopen.
+[Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py) · [Go C ABI smoke test](../go/pkg/embedded/lite_cgo_test.go)
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
