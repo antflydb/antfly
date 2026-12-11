@@ -677,10 +677,17 @@ repository. Each entry must use a distinct earlier generation. New
 admissions use the active policy. A resumed job selects a retained
 policy only by its exact stored repository, generation and key
 fingerprints. Packaged tests restored signed backups published through
-both the data and metadata coordinators. A repository probe verified
-two signing generations and reopened an admitted archive after the
-mutable ref was removed. Packaged recovery across a verifier rotation
-and cancellation after mount still require qualification.
+both the data and metadata coordinators. The packaged cold-recovery
+case rejected a corrupt SLH-DSA signature before creating a lease.
+It kept an admitted destination unpublished after losing the mutable
+ref and the exact admitted verifier. It restored the expected row
+and version after that verifier was enrolled as a retained policy
+under a newer active generation. The same packaged case held replay
+after the encrypted destination mounted, cancelled with a data voter
+offline, and verified that cleanup resumed after metadata and data
+restarts. The cancelled destination stayed unpublished. Its replica
+directories drained, and a fresh restore reused the name with a new
+table identity. [Packaged recovery case](e2e/antfly/test_managed_enrollment.py)
 
 For offline qualification, provision a policy JSON file through a
 trusted channel independent of the repository. Set `version` to 1,

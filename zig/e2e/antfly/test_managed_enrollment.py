@@ -29,6 +29,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +47,7 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
+from test_managed_raft_upgrade import record_traffic
 from test_pgcrypto import assert_no_cleartext
 from test_post_quantum_ingress import (
     _raft_tls_proxy,
@@ -56,6 +58,40 @@ from test_post_quantum_ingress import (
 
 def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
+
+
+def _enrollment_cluster_with_restore_gate(resources):
+    class RestoreGateCluster(ManagedEnrollmentCluster):
+        def __init__(self, *args, **kwargs):
+            self.hold_restore_replay = threading.Event()
+            self.restore_replay_arrived = threading.Event()
+            self.release_restore_replay = threading.Event()
+            self.restore_gate_urls = {}
+            super().__init__(*args, **kwargs)
+
+        def _data_command(self, index):
+            if index not in self.restore_gate_urls:
+                url, _ = record_traffic(
+                    resources, self.data_ports[index], None, deny=self._hold_replay
+                )
+                self.restore_gate_urls[index] = url
+            return [
+                *super()._data_command(index),
+                "--api-advertise-url",
+                self.restore_gate_urls[index],
+            ]
+
+        def _hold_replay(self, path, _body):
+            if not self.hold_restore_replay.is_set() or path not in (
+                "/internal/v1/native-primary/restore-progress-v1",
+                "/internal/v1/native-primary/restore-replay-v1",
+            ):
+                return False
+            self.restore_replay_arrived.set()
+            self.release_restore_replay.wait(6)
+            return True
+
+    return RestoreGateCluster
 
 
 def _setting_admin_headers(body: bytes) -> dict[str, str]:
@@ -1196,10 +1232,15 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         assert previous.is_file() and not previous.samefile(binary)
         previous_package = str(previous)
     strict_pq = callspec is not None and callspec.params.get("strict_pq", False)
+    signed_manifest = callspec is not None and callspec.params.get(
+        "signed_manifest", False
+    )
     with ExitStack() as resources:
         cluster_type = (
             _strict_tls_enrollment_cluster(tmp_path, resources)
             if strict_pq
+            else _enrollment_cluster_with_restore_gate(resources)
+            if signed_manifest
             else ManagedEnrollmentCluster
         )
         cluster = cluster_type(
@@ -2096,20 +2137,11 @@ def test_native_encrypted_document_lifecycle(
         assert old_reservation["table"]["name"] == cancelled_name
         assert old_reservation.get("admitted_plan") is None
         original_destination_id = int(old_reservation["table"]["table_id"])
-        active_recovery_environment = {}
         admitted_cancel_route = None
         if signed_manifest:
-            # Hold the public worker at verification while the privileged
-            # catalog API mounts the exact same job's admitted reservation.
-            for setting in (
-                "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY",
-                "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY",
-                "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES",
-            ):
-                if setting in os.environ:
-                    active_recovery_environment[setting] = os.environ[setting]
-                    monkeypatch.delenv(setting)
-            cluster.cold_restart_metadata_voters()
+            # Let the authorized job mount its own destination, then hold its
+            # first replay request until the cancellation has fenced the job.
+            cluster.hold_restore_replay.set()
             _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
             admitted_source = {
                 "table_id": int(original["table_id"]),
@@ -2117,30 +2149,9 @@ def test_native_encrypted_document_lifecycle(
                 "job_id": int(pending_id),
             }
 
-            def mount_cancelled_destination():
-                reservation = cluster.catalog_read(
-                    {
-                        "prepare_native_primary_create": {
-                            "name": cancelled_name,
-                            "definition": {
-                                "storage": {"primary_key_policy_id": cancelled_policy},
-                                "num_shards": 1,
-                            },
-                            "protect_public_name": True,
-                            "restore_source": admitted_source,
-                        }
-                    }
-                )
-                if (
-                    reservation is None
-                    or reservation["pending_groups"]
-                    or reservation["plan"] is None
-                ):
+            def mounted_cancelled_destination():
+                if not cluster.restore_replay_arrived.is_set():
                     return None
-                assert int(reservation["table_id"]) == original_destination_id
-                cluster.catalog_read(
-                    {"prepare_native_primary_mounts": original_destination_id}
-                )
                 return cluster.catalog_read(
                     {
                         "native_primary_restore_route": {
@@ -2152,7 +2163,7 @@ def test_native_encrypted_document_lifecycle(
                 )
 
             admitted_cancel_route = wait_until(
-                mount_cancelled_destination, timeout_s=60
+                mounted_cancelled_destination, timeout_s=60
             )
             assert admitted_cancel_route is not None, cluster.debug_logs()
             assert int(admitted_cancel_route["range"]["group_id"]) == cancelled_group
@@ -2246,9 +2257,8 @@ def test_native_encrypted_document_lifecycle(
                 ),
                 timeout_s=45,
             ), cluster.debug_logs()
-            for setting, value in active_recovery_environment.items():
-                monkeypatch.setenv(setting, value)
-            cluster.cold_restart_metadata_voters()
+            cluster.hold_restore_replay.clear()
+            cluster.release_restore_replay.set()
         replacement_job = wait_until(
             lambda: admit_public_restore(
                 cancelled_name, cancelled_request, "retry-cancelled-document-restore"
