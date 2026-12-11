@@ -62,6 +62,9 @@ import { IndexPage } from "./pages/indexes/IndexPage";
 import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
 import ModelsPage from "./pages/ModelsPage";
 import { PreferencesPage } from "./pages/PreferencesPage";
+import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
+import { PrivacyPage } from "./pages/privacy/PrivacyPage";
+import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
 import RagPlaygroundPage from "./pages/RagPlaygroundPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
@@ -100,7 +103,6 @@ function SQLWorkbenchRoute() {
  * them keeps what was typed.
  */
 const TABLE_SECTIONS: Record<string, string> = {
-  [TABLE_PAGES.privacy]: "privacy",
   [TABLE_PAGES.search]: "semantic",
   [TABLE_PAGES.searchComponent]: "faceted",
   [TABLE_PAGES.timeSeries]: "time-series",
@@ -225,6 +227,18 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.reprocess}`}
                         element={<ReprocessTablePage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.privacy}`}
+                        element={<PrivacyPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.privacyFindings}`}
+                        element={<PrivacyFindingsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.privacySettings}`}
+                        element={<PrivacySettingsPage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

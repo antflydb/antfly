@@ -293,6 +293,7 @@ const SELF_NAMED_TABLE_PAGES: TablePage[] = [
   "addDocument",
   "artifacts",
   "reprocess",
+  "privacy",
 ];
 
 /** True for a page of a table that is built from a template and names itself in the breadcrumb. */

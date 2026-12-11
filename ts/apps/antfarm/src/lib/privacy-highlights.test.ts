@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { privacyHighlights } from "./privacy-preview";
+import { privacyHighlights } from "./privacy-highlights";
 
 describe("privacy source highlighting", () => {
   it("preserves Unicode and repeated occurrences using UTF-8 byte offsets", () => {

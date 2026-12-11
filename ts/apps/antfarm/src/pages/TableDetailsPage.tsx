@@ -50,7 +50,6 @@ import FieldSelector from "../components/querybuilder/FieldSelector";
 import QueryBuilder from "../components/querybuilder/QueryBuilder";
 import { QueryResultsList } from "../components/results";
 import SearchBoxBuilder from "../components/SearchBoxBuilder";
-import { TablePrivacyPanel } from "../components/table/TablePrivacyPanel";
 import { TimeSeriesPanel } from "../components/table/TimeSeriesPanel";
 import { useApi } from "../hooks/use-api-config";
 import {
@@ -545,7 +544,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     graph: "Graph",
     faceted: "Component Builder",
     "time-series": "Time series",
-    privacy: "Privacy",
   };
 
   return (
@@ -996,10 +994,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
             tableSchema={tableSchema || undefined}
             indexes={indexes}
           />
-        )}
-
-        {currentSection === "privacy" && (
-          <TablePrivacyPanel key={tableName} tableName={tableName || ""} />
         )}
 
         {/* Schema Section */}

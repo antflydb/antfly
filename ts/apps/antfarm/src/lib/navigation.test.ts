@@ -182,6 +182,9 @@ describe("the crumbs the sidebar knows", () => {
     expect(navCrumbs("/tables/docs/artifacts")).toEqual(tables);
     expect(navCrumbs("/tables/docs/reprocess/new")).toEqual(tables);
     expect(navCrumbs("/tables/docs/documents/doc%3Aa/artifacts/units")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/privacy")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/privacy/findings")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/privacy/settings")).toEqual(tables);
   });
 
   it("is empty for an address no item owns", () => {
