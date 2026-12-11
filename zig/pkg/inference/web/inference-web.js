@@ -3754,6 +3754,7 @@ function _gpuStubs() {
     gpu_matmul_transb_f16: () => {},
     gpu_modern_op: () => {},
     gpu_conv1d_im2col: () => {},
+    gpu_relative_attention: () => {},
     gpu_deberta_disentangled_attention: () => {},
     gpu_causal_attention: () => {},
     gpu_gqa_causal_attention: () => {},

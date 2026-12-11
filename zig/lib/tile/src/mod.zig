@@ -26,6 +26,7 @@ pub const norm = @import("norm.zig");
 pub const layout = @import("layout.zig");
 pub const attention = @import("attention.zig");
 pub const gpu_model = @import("gpu_model.zig");
+pub const wgsl = @import("wgsl.zig");
 pub const scoring = @import("scoring.zig");
 pub const rows = @import("rows.zig");
 pub const conformance = @import("conformance.zig");

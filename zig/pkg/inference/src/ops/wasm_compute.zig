@@ -1349,6 +1349,32 @@ pub const WasmCompute = struct {
         return fromBuf(try setBufShape2D(WasmBuf.fromSlice(self.allocator, out, true), rows, out_dim));
     }
 
+    /// FastConformer relative-position attention on WebGPU (the generated
+    /// `tile_relative_attention_*` kernels). Null without WebGPU or for a
+    /// head width no kernel was generated for; callers then compose it.
+    fn relativeShiftAttentionOp(ctx: *anyopaque, q_content: CT, q_position: CT, k: CT, v: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (comptime !build_options.enable_webgpu) return null;
+        if (!self.use_gpu or seq_len == 0 or (head_dim != 64 and head_dim != 128)) return null;
+        const width = try std.math.mul(usize, num_heads, head_dim);
+        const count = try std.math.mul(usize, seq_len, width);
+        const inputs = [_]*WasmBuf{ toBuf(q_content), toBuf(q_position), toBuf(k), toBuf(v), toBuf(positions) };
+        for (inputs[0..4]) |buf| if (buf.len != count) return error.InvalidInputShape;
+        if (inputs[4].len != (2 * seq_len - 1) * width) return error.InvalidInputShape;
+        var uploaded: [5]GpuInputTensor = undefined;
+        var ready: usize = 0;
+        defer for (uploaded[0..ready]) |*tensor| tensor.deinit();
+        for (inputs, 0..) |buf, i| {
+            uploaded[i] = GpuInputTensor.fromBuf(buf);
+            ready += 1;
+        }
+        const out = try self.allocator.alloc(f32, count);
+        errdefer self.allocator.free(out);
+        var out_gpu = GpuTensor.create(count * @sizeOf(f32));
+        wasm_extern.gpu_relative_attention(uploaded[0].id, uploaded[1].id, uploaded[2].id, uploaded[3].id, uploaded[4].id, out_gpu.id, @intCast(seq_len), @intCast(num_heads), @intCast(head_dim), scale);
+        return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), seq_len, width));
+    }
+
     fn linearNoBiasOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
@@ -5620,6 +5646,7 @@ pub const WasmCompute = struct {
         .multiply = multiplyOp,
         .multiplyScalar = multiplyScalarOp,
         .scaledDotProductAttention = scaledDotProductAttentionOp,
+        .relativeShiftAttention = relativeShiftAttentionOp,
         .slidingWindowAttention = slidingWindowAttentionOp,
         .causalSelfAttention = causalSelfAttentionOp,
         .crossAttention = crossAttentionOp,

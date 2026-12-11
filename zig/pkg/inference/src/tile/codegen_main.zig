@@ -24,6 +24,7 @@ const std = @import("std");
 const gpu = @import("antfly_tile").gpu;
 const whisper = @import("whisper_logits.zig");
 const gpu_model = @import("antfly_tile").gpu_model;
+const wgsl = @import("antfly_tile").wgsl;
 const whisper_model = @import("whisper_model.zig");
 
 const File = struct { path: []const u8, data: []const u8 };
@@ -39,6 +40,9 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/generated/tile_whisper_logits.cu", .data = gpu.renderCuda(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_model.metal", .data = gpu_model.renderModule(whisper_model.kernels, .metal, "src/tile/whisper_model.zig") },
     .{ .path = "src/ops/cuda/generated/tile_whisper_model.cu", .data = gpu_model.renderModule(whisper_model.kernels, .cuda, "src/tile/whisper_model.zig") },
+    .{ .path = "web/shaders/generated/tile_gemm_q8_0.wgsl", .data = wgsl.renderQuantGemm(.{ .name = "tile_gemm_q8_0" }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
 };
 
 /// Generated regions inside hand-maintained files, by family.

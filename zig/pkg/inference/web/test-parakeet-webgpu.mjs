@@ -75,7 +75,7 @@ try {
     try { await readFile(join(PARAKEET_MODEL, optional)); names.push(optional); } catch {}
   }
   await page.locator('input').setInputFiles(names.map((n) => join(PARAKEET_MODEL, n)));
-  const run = (backend) => page.evaluate(async ({ backend }) => {
+  const run = (backend) => page.evaluate(async ({ backend, profile }) => {
     const { InferenceWeb } = await import('/inference-web.js');
     const files = new Map([...document.querySelector('input').files].map((f) => [f.name, f]));
     let gpu = null;
@@ -83,6 +83,7 @@ try {
       const { WebGPUOps } = await import('/webgpu-ops.js');
       gpu = new WebGPUOps();
       if (!await gpu.init()) throw new Error(`WebGPU unavailable: ${gpu.lastInitError}`);
+      if (profile) gpu.profile = {};
     }
     const runtime = new InferenceWeb();
     await runtime.init(backend === 'webgpu' ? '/gpu.wasm' : '/cpu.wasm', { worker: true, workerUrl: '/inference-worker.js', wasmMemoryModel: 'wasm32', gpu });
@@ -92,13 +93,17 @@ try {
     const { text, stats } = await runtime.transcribeParakeet({ audio });
     const elapsed = performance.now() - started;
     await runtime.unloadParakeetBundle();
-    return { model, text, rtf: elapsed / 1000 / stats.audioSeconds };
-  }, { backend });
+    return { model, text, rtf: elapsed / 1000 / stats.audioSeconds, profile: gpu?.profile ?? null };
+  }, { backend, profile: !!process.env.GPU_PROFILE });
   const words = (text) => new Set(text.toLowerCase().match(/\p{L}+/gu));
   for (const backend of (process.env.BACKENDS ?? (CPU_WASM ? 'webgpu,wasm' : 'webgpu')).split(',')) {
     const result = await run(backend);
     console.log(`${backend}: ${result.model.format}, ${(result.model.weightBytes / 1e6).toFixed(0)} MB, rtf ${result.rtf.toFixed(3)}: ${result.text}`);
     for (const word of ['quick', 'brown', 'fox', 'lazy', 'dog']) assert.ok(words(result.text).has(word), `missing ${word}`);
+    if (result.profile) {
+      const rows = Object.entries(result.profile).sort((a, b) => b[1].ms - a[1].ms).slice(0, 15);
+      for (const [cmd, { count, ms }] of rows) console.log(`  ${cmd.padEnd(28)} ${String(count).padStart(6)} calls ${ms.toFixed(1).padStart(9)} ms`);
+    }
   }
   console.log('ok');
 } finally {
