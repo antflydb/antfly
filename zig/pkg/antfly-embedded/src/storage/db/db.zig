@@ -135553,16 +135553,54 @@ test "passage replacement times final acknowledgement through autonomous dense c
         try std.testing.expect(overlapping != 0);
         const target = replacement.core.nextDerivedSequence();
         try std.testing.expect(target > before);
-        var targeted: ?u64 = null;
-        var caught_up: ?u64 = null;
-        var broad: ?u64 = null;
-        while (monotonicTimeNs() - ack < 90 * std.time.ns_per_s) {
-            if (targeted == null and try Fixture.lookup(&replacement, "row-1024", true)) targeted = monotonicTimeNs() - ack;
-            if (caught_up == null and (replacement.executor.appliedSequence("vec") orelse 0) >= target) caught_up = monotonicTimeNs() - ack;
-            if (broad == null and try Fixture.lookup(&replacement, "row-1024", false)) broad = monotonicTimeNs() - ack;
-            if (targeted != null and caught_up != null and broad != null) break;
-            sleepNs(10 * std.time.ns_per_ms);
+        const Probe = struct {
+            db: *DB,
+            ack_ns: u64,
+            target_sequence: u64,
+            kind: enum { targeted_read, applied_sequence, broad_read },
+            first_ns: ?u64 = null,
+            err: ?anyerror = null,
+
+            fn observe(self: *@This()) !bool {
+                return switch (self.kind) {
+                    .targeted_read => try Fixture.lookup(self.db, "row-1024", true),
+                    .applied_sequence => (self.db.executor.appliedSequence("vec") orelse 0) >= self.target_sequence,
+                    .broad_read => try Fixture.lookup(self.db, "row-1024", false),
+                };
+            }
+
+            fn run(self: *@This()) void {
+                while (monotonicTimeNs() - self.ack_ns < 90 * std.time.ns_per_s) {
+                    const matched = self.observe() catch |err| {
+                        self.err = err;
+                        return;
+                    };
+                    if (matched) {
+                        self.first_ns = monotonicTimeNs() - self.ack_ns;
+                        return;
+                    }
+                    sleepNs(10 * std.time.ns_per_ms);
+                }
+            }
+        };
+        var probes = [_]Probe{
+            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .targeted_read },
+            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .applied_sequence },
+            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .broad_read },
+        };
+        var threads: [probes.len]std.Thread = undefined;
+        var spawned: usize = 0;
+        {
+            defer for (threads[0..spawned]) |worker| worker.join();
+            for (&probes, &threads) |*probe, *worker| {
+                worker.* = try std.Thread.spawn(.{}, Probe.run, .{probe});
+                spawned += 1;
+            }
         }
+        for (probes) |probe| if (probe.err) |err| return err;
+        const targeted = probes[0].first_ns;
+        const caught_up = probes[1].first_ns;
+        const broad = probes[2].first_ns;
         std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
