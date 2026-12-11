@@ -32850,29 +32850,35 @@ pub const IndexManager = struct {
                 const payload_start = if (timed) platform_time.monotonicNs() else 0;
                 if (timed) load_session.?.matrix_location_ns += payload_start -| location_start;
                 generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
-                for (wave[0..wave_count]) |read| {
-                    const artifact_read = read.artifact;
-                    const value = generation.opened.viewExact(read.located) catch {
-                        artifact_reads[remaining_count] = artifact_read;
-                        remaining_count += 1;
-                        continue;
-                    };
-                    if (value.dims != dims) {
-                        artifact_reads[remaining_count] = artifact_read;
-                        remaining_count += 1;
-                        continue;
+                var payload_window: vector_block_store_mod.MappedPayloadWindow = .{};
+                var start_read: usize = 0;
+                while (start_read < wave_count) {
+                    const end_read = payload_window.end(&generation.opened, wave[0..wave_count], start_read);
+                    for (wave[start_read..end_read]) |read| {
+                        const artifact_read = read.artifact;
+                        const value = generation.opened.viewExact(read.located) catch {
+                            artifact_reads[remaining_count] = artifact_read;
+                            remaining_count += 1;
+                            continue;
+                        };
+                        if (value.dims != dims) {
+                            artifact_reads[remaining_count] = artifact_read;
+                            remaining_count += 1;
+                            continue;
+                        }
+                        const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                            artifact_reads[remaining_count] = artifact_read;
+                            remaining_count += 1;
+                            continue;
+                        };
+                        const slot = artifact_read.position;
+                        const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                        _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                        // Only successful reads leave the fallback prefix. This loop
+                        // has no error exits while the ownership wave_count is being rebuilt.
+                        manager.alloc.free(artifact_read.key);
                     }
-                    const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
-                        artifact_reads[remaining_count] = artifact_read;
-                        remaining_count += 1;
-                        continue;
-                    };
-                    const slot = artifact_read.position;
-                    const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
-                    _ = transform(index, vector, matrix[matrix_start..][0..dims]);
-                    // Only successful reads leave the fallback prefix. This loop
-                    // has no error exits while the ownership wave_count is being rebuilt.
-                    manager.alloc.free(artifact_read.key);
+                    start_read = end_read;
                 }
                 if (timed) load_session.?.matrix_payload_ns += platform_time.monotonicNs() -| payload_start;
                 offset = end;
