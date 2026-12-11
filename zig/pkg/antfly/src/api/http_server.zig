@@ -5050,6 +5050,10 @@ pub const ApiHttpServer = struct {
         if (self.cfg.deployment_mode != .distributed) return;
         var snapshot = (try self.source.linearizableSnapshot(request)) orelse return error.IndexAliasProtocolUpgradeRequired;
         defer self.source.freeAdminSnapshot(&snapshot);
+        try requireIndexAliasStoreSupport(&snapshot);
+    }
+
+    fn requireIndexAliasStoreSupport(snapshot: *const metadata_api.AdminSnapshot) !void {
         for (snapshot.stores) |store| {
             if (!store.live or !metadata_table_manager.storeServesTableData(store.role)) continue;
             if (!metadata_table_manager.indexAliasLifecycleProtocolSupported(store.reporter_incarnation, store.artifact_sources_protocol_version)) return error.IndexAliasProtocolUpgradeRequired;
@@ -19770,13 +19774,21 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn indexAliasTargetResource(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, index: []const u8, request: api_operation.RequestContext) ![]u8 {
-        if (table.storage.engine == .object) {
-            if (self.nativeObjectIndexResource(alloc, table, .{ .get = index }, request) catch |err| switch (err) {
-                error.NotFound, error.Unavailable => return error.IndexAliasTargetNotReady,
-                else => return err,
-            }) |resource| return resource;
-        }
-        return getIndexResourceWithExpected(self, alloc, table.name, index, request, table);
+        try ensureTableOperationActive(request);
+        var snapshot = if (self.cfg.deployment_mode == .distributed) blk: {
+            var cut = (try self.source.linearizableSnapshot(request)) orelse return error.IndexAliasProtocolUpgradeRequired;
+            errdefer self.source.freeAdminSnapshot(&cut);
+            try requireIndexAliasStoreSupport(&cut);
+            break :blk cut;
+        } else (try self.source.adminSnapshot()) orelse return error.NotFound;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const current = tables_api.findTableByName(&snapshot, table.name) orelse return error.NotFound;
+        if (!metadata_table_manager.tableDefinitionsEqual(table, current.*)) return error.TableGenerationChanged;
+        return self.renderPublicTableGetIndex(alloc, table.name, index, request, &snapshot, current, true) catch |err| switch (err) {
+            error.Unavailable => error.IndexAliasTargetNotReady,
+            error.NotFound => if (table.storage.engine == .object) error.IndexAliasTargetNotReady else err,
+            else => err,
+        };
     }
 
     fn executePublicTableGetIndex(
@@ -19786,29 +19798,17 @@ pub const ApiHttpServer = struct {
         index_name: []const u8,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
-        return getIndexResourceWithExpected(ptr, alloc, table_name, index_name, request, null);
-    }
-
-    fn getIndexResourceWithExpected(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        index_name: []const u8,
-        request: api_operation.RequestContext,
-        expected: ?metadata_table_manager.TableRecord,
-    ) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         var snapshot = (self.statusAdminSnapshot() catch return error.InternalFailure) orelse return error.NotFound;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.NotFound;
-        if (expected) |record| if (!metadata_table_manager.tableDefinitionsEqual(record, table.*)) return error.Conflict;
-        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table);
+        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table, false);
         errdefer alloc.free(body);
         return self.withIndexAnnotations(alloc, table.*, index_name, request, body);
     }
 
-    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
+    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord, alias_admission: bool) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         if (table.storage.engine == .object) {
             if (try self.nativeObjectIndexResource(alloc, table.*, .{ .get = index_name }, request)) |resource| return resource;
         }
@@ -19843,8 +19843,15 @@ pub const ApiHttpServer = struct {
             .name = index_name,
             .identity = indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config) catch return error.InternalFailure,
         };
-        var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
-        defer if (local_statuses) |*status| status.deinit(self.alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var local_statuses = if (alias_admission)
+            self.readAliasIndexStatuses(scratch.allocator(), table.*, index_name, snapshot, request) catch |err| return mapDagStatusError(err)
+        else
+            self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
+        defer if (!alias_admission) {
+            if (local_statuses) |*status| status.deinit(self.alloc);
+        };
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
@@ -19868,6 +19875,39 @@ pub const ApiHttpServer = struct {
         const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
         alloc.free(body);
         return updated;
+    }
+
+    fn readAliasIndexStatuses(self: *ApiHttpServer, arena: std.mem.Allocator, table: metadata_table_manager.TableRecord, index: []const u8, snapshot: *const metadata_api.AdminSnapshot, request: api_operation.RequestContext) !runtime_status.LocalTableRuntimeStatuses {
+        const reads = self.table_reads orelse return error.Unavailable;
+        var items: std.ArrayList(runtime_status.LocalTableRuntimeStatus) = .empty;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            try request.ensureActive();
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const control = try std.json.Stringify.valueAlloc(temp, .{
+                .mode = "alias_index_status",
+                .alias_target = .{ .name = index, .namespace = .{
+                    .table_id = table.table_id,
+                    .shard_id = metadata_table_manager.rangeDocIdentityShardId(range),
+                    .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
+                } },
+            }, .{});
+            var result = (try reads.lookup(temp, table.name, range.start_key, .{
+                .relational_topology_json = control,
+                .execution_deadline_ns = request.deadline_ns,
+                .execution_io = request.deadline_io,
+                .cancellation = request.cancellation,
+            }, .read_index)) orelse return error.Unavailable;
+            defer result.deinit(temp);
+            const observation = try std.json.parseFromSliceLeaky(db_mod.types.DBStats.AliasObservation, arena, result.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const stats = observation.asStats();
+            if (stats.indexes.len != 1 or !std.mem.eql(u8, stats.indexes[0].name, index)) return error.Unavailable;
+            try items.append(arena, .{ .group_id = range.group_id, .metadata = .{ .source = .live_writer_publish, .freshness = .fresh }, .stats = stats });
+        }
+        if (items.items.len == 0) return error.Unavailable;
+        return .{ .items = items.items };
     }
 
     const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;
@@ -69660,6 +69700,77 @@ test "trusted principal replication grants are explicit scoped and round trip th
         const encoded = try std.json.Stringify.valueAlloc(a, public[0].type, .{});
         defer a.free(encoded);
         try std.testing.expectEqualStrings("\"replicate\"", encoded);
+    }
+}
+
+test "index alias admission requires a current response from every routed owner" {
+    const Fake = struct {
+        calls: usize = 0,
+        second: enum { missing, incomplete, behind, caught_up } = .missing,
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .indexes_json = "{\"text\":{\"type\":\"full_text\"}}" }},
+        ranges: [2]metadata_table_manager.RangeRecord = .{
+            .{ .group_id = 11, .table_id = 1, .start_key = "", .end_key = "m" },
+            .{ .group_id = 12, .table_id = 1, .start_key = "m", .end_key = null },
+        },
+        fn snapshot(ptr: *anyopaque, _: api_operation.RequestContext) !?metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 0 }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const range = self.ranges[self.calls];
+            self.calls += 1;
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expectEqualStrings(range.start_key, key);
+            var control = try std.json.parseFromSlice(std.json.Value, alloc, opts.relational_topology_json, .{});
+            defer control.deinit();
+            const target = control.value.object.get("alias_target").?.object;
+            try std.testing.expectEqualStrings("text", target.get("name").?.string);
+            try std.testing.expectEqual(@as(i64, @intCast(range.group_id)), target.get("namespace").?.object.get("shard_id").?.integer);
+            if (self.calls == 2 and self.second == .missing) return null;
+            const behind = self.calls == 2 and self.second == .behind;
+            var config = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"full_text\"}", .{});
+            defer config.deinit();
+            const identity = (try indexes_api.indexRuntimeIdentity(alloc, "text", config.value)).?;
+            const item: db_mod.types.DBIndexStats = .{
+                .name = "text",
+                .kind = .full_text,
+                .doc_count = 1,
+                .coverage_identity_ready = true,
+                .coverage_generation = identity.incarnation,
+                .coverage_config_hash = identity.config_hash,
+                .replay_applied_sequence = if (behind) 1 else 2,
+                .replay_target_sequence = 2,
+                .replay_catch_up_required = behind,
+                .backfill_active = behind,
+            };
+            var indexes = [_]db_mod.types.DBIndexStats{item};
+            if (self.calls == 2 and self.second == .incomplete)
+                return .{ .json = try std.json.Stringify.valueAlloc(alloc, .{ .indexes = &indexes }, .{}), .version = 0 };
+            const observation = db_mod.types.DBStats.AliasObservation.fromStats(&.{ .source_doc_count = 1, .indexes = &indexes });
+            return .{ .json = try std.json.Stringify.valueAlloc(alloc, observation, .{}), .version = 0 };
+        }
+    };
+    var fake: Fake = .{};
+    var server = ApiHttpServer.init(std.testing.allocator, .{ .deployment_mode = .distributed }, .{
+        .ptr = &fake,
+        .vtable = &.{ .status = undefined, .linearizable_snapshot = Fake.snapshot },
+    }, .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = undefined, .query = undefined } }, null);
+    defer server.deinit();
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    fake.calls = 0;
+    fake.second = .incomplete;
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
+    for ([_]@TypeOf(fake.second){ .behind, .caught_up }) |state| {
+        fake.calls = 0;
+        fake.second = state;
+        const resource = try server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{});
+        defer std.testing.allocator.free(resource);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resource, .{});
+        defer parsed.deinit();
+        const milestones = parsed.value.object.get("status").?.object.get("milestones").?;
+        try std.testing.expectEqual(state == .caught_up, milestones.object.get("complete").?.object.get("reached").?.bool);
     }
 }
 

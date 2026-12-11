@@ -4877,6 +4877,33 @@ pub const ColumnarMaintenanceStats = struct {
 };
 
 pub const DBStats = struct {
+    /// Required owner facts for evaluating an alias milestone. Missing fields
+    /// must not acquire the idle/empty defaults of a diagnostic DBStats.
+    pub const AliasObservation = struct {
+        indexes: []DBIndexStats,
+        source_doc_count: u64,
+        async_indexing: AsyncIndexingStats,
+        enrichment: EnrichmentStats,
+        graph_metric_runtime: GraphMetricRuntimeStats,
+        resolution: ReplayStageStats,
+        promotion: ReplayStageStats,
+        resolver_replay: ResolverReplayDiagnostics,
+
+        pub fn fromStats(stats: *const DBStats) AliasObservation {
+            var observation: AliasObservation = undefined;
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(observation, name) = @field(stats.*, name);
+            return observation;
+        }
+
+        pub fn asStats(self: *const AliasObservation) DBStats {
+            var stats: DBStats = .{};
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(stats, name) = @field(self.*, name);
+            return stats;
+        }
+    };
+
     columnar_maintenance: ColumnarMaintenanceStats = .{},
     /// Process-local identity of the resident DB owner that sampled this
     /// status. Cache merge logic uses it only with an exact table root and
