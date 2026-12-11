@@ -1597,9 +1597,10 @@ test "imported runtime I/O views override raw runtime including unavailable view
     try std.testing.expect(ApiHttpServer.configuredDurableIo(cfg) == null);
 }
 
-test "session maintenance activation follows current range leadership without follower RPCs" {
+test "cold serving session maintenance activation follows current range leadership without follower RPCs" {
     const Fake = struct {
         leader: u64 = 0,
+        document: bool = false,
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
         gc_batches: usize = 0,
@@ -1613,9 +1614,12 @@ test "session maintenance activation follows current range leadership without fo
         fn snapshot(ptr: *anyopaque) !?metadata_api.AdminSnapshot {
             return .{
                 .status = try status(ptr),
-                .tables = @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "rows", .schema_json =
-                    \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}}}}}}
-                }}),
+                .tables = if (@as(*@This(), @ptrCast(@alignCast(ptr))).document)
+                    @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = tables_api.default_schema_json }})
+                else
+                    @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "rows", .schema_json =
+                        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}}}}}}
+                    }}),
                 .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{
                     .{ .table_id = 1, .group_id = 10, .range_id = 10, .start_key = "", .end_key = "m" },
                     .{ .table_id = 1, .group_id = 20, .range_id = 20, .start_key = "m", .end_key = null },
@@ -1676,6 +1680,11 @@ test "session maintenance activation follows current range leadership without fo
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
+
+    fake.document = true;
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
+    try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
 }
 
 pub const ApiHttpServerConfig = struct {
@@ -7123,6 +7132,13 @@ pub const ApiHttpServer = struct {
             }
             return;
         }
+        // Storage mode is fixed for the lifetime of a table. Relational
+        // generation retirement can outlive its last constraint, but it
+        // cannot exist on a document table. Do not open that physical owner.
+        if (table.schema_json.len == 0) return;
+        const mode = try std.json.parseFromSlice(struct { storage_mode: ?@FieldType(schema_mod.ParsedTableSchema, "storage_mode") = null }, self.alloc, table.schema_json, .{ .ignore_unknown_fields = true });
+        defer mode.deinit();
+        if ((mode.value.storage_mode orelse .document) != .relational) return;
         _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
         // This read only proposes a GC page. Owner apply rechecks namespace,
         // progress and scanned values before deleting anything. A stale empty

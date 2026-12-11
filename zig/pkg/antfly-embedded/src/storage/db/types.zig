@@ -329,6 +329,41 @@ pub const SeedReportSink = struct {
 };
 
 pub const BatchRequest = struct {
+    // The default struct parser reserves temporaries for every control in
+    // one stack frame. Decode a single field per call so a small replay
+    // packet also fits on a normal storage-worker stack in checked builds.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !BatchRequest {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var result: BatchRequest = .{};
+        const Field = std.meta.FieldEnum(BatchRequest);
+        var seen: std.EnumSet(Field) = .{};
+        while (true) {
+            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const name = switch (token) {
+                .object_end => return result,
+                inline .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            const field = std.meta.stringToEnum(Field, name);
+            if (token == .allocated_string) alloc.free(token.allocated_string);
+            if (field) |key| {
+                const duplicate = seen.contains(key);
+                if (duplicate and options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                switch (key) {
+                    inline else => |tag| try parseField(@tagName(tag), &result, alloc, source, options, !duplicate or options.duplicate_field_behavior == .use_last),
+                }
+                seen.insert(key);
+            } else if (options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else return error.UnknownField;
+        }
+    }
+
+    noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
+        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        if (keep) @field(result, name) = value;
+    }
+
     /// See `SeedReportSink`; set only on a single-group public write.
     seed_report: ?SeedReportSink = null,
     graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
@@ -5209,6 +5244,18 @@ pub const RepairCapacityCheck = struct {
 };
 
 pub const ArtifactRepairRunOptions = struct {
+    /// Local control-plane fence. Providers supporting staged startup must
+    /// enter it before opening or mutating an owner. Never sent over the wire.
+    startup_publication: ?struct {
+        ptr: *anyopaque,
+        try_begin: *const fn (*anyopaque) bool,
+        /// Release any acquired publication admission before retiring an unpublished owner.
+        abandon: ?*const fn (*anyopaque) void = null,
+        cold_open: ?struct {
+            try_begin: *const fn (*anyopaque) bool,
+            end: *const fn (*anyopaque) void,
+        } = null,
+    } = null,
     /// Coordinator-only filter for already-dispatched index repair work.
     observe_index_groups: ?[]const u64 = null,
     expected_repair_groups: ?u64 = null,
@@ -6658,6 +6705,25 @@ test "graph relationship protocol gates document effects before extraction" {
         "{}",
     }) |document| try std.testing.expect(requiresGraphRelationshipProtocol(.{ .writes = &.{.{ .key = "a", .value = document }} }));
     try std.testing.expect(!requiresGraphRelationshipProtocol(.{}));
+}
+
+test "batch request decoding preserves duplicate and unknown field policies" {
+    const alloc = std.testing.allocator;
+    const duplicates = "{\"timestamp_ns\":1,\"timestamp_ns\":2}";
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{}));
+    var first = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqual(@as(u64, 1), first.value.timestamp_ns);
+    var last = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(u64, 2), last.value.timestamp_ns);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(BatchRequest, alloc, "{\"timestamp_ns\":1,\"timestamp_ns\":[]}", .{ .duplicate_field_behavior = .use_first }));
+    const unknown = "{\"future_control\":[{\"x\":1}],\"timestamp_ns\":3}";
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(BatchRequest, alloc, unknown, .{}));
+    var compatible = try std.json.parseFromSlice(BatchRequest, alloc, unknown, .{ .ignore_unknown_fields = true });
+    defer compatible.deinit();
+    try std.testing.expectEqual(@as(u64, 3), compatible.value.timestamp_ns);
+    try std.testing.expectEqual(SyncLevel.write, compatible.value.sync_level);
 }
 
 test "time series intent document scheme survives canonical prepare and atomic conversions" {

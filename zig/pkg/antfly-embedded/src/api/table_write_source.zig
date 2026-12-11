@@ -104,8 +104,12 @@ pub const TableWriteSource = struct {
     /// Group-local reads and batches acquire the same identity-checked
     /// owner registry. Callers may admit both while excluding transitions.
     shares_group_owner_with_reads: bool = false,
+    stages_startup_reconciliation: bool = false,
 
     pub const VTable = struct {
+        /// The owner serializes primary commits and has no external ordered
+        /// replication effects. Applies only to ordinary local document batches.
+        concurrent_document_batches: ?*const fn (*anyopaque) bool = null,
         activate_range_tracking: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("operation.zig").RequestContext) anyerror!void = null,
         txn_status_group_local_with_request: ?*const fn (
             ptr: *anyopaque,
