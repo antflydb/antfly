@@ -523,9 +523,22 @@ pub const Rotation = struct {
 };
 
 pub const RotationCommand = struct { plan: Plan, rotation: Rotation };
+const signing = local.storage_db_root_signing_identity;
+const HybridCutoverProof = @import("owner_root_attestation.zig").Proof("antfly/managed-table/rotation-cutover/v2");
+
 pub const RotationCutover = struct {
     reporter: u64,
-    signature: [64]u8,
+    signature: ?[64]u8 = null,
+    hybrid: ?HybridCutoverProof = null,
+
+    pub fn nativeJsonSkipField(self: RotationCutover, comptime field: []const u8) bool {
+        return (std.mem.eql(u8, field, "signature") and self.signature == null) or
+            (std.mem.eql(u8, field, "hybrid") and self.hybrid == null);
+    }
+
+    pub fn jsonStringify(self: RotationCutover, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
 
     fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
@@ -544,9 +557,40 @@ pub const RotationCutover = struct {
         return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
     }
 
-    fn verify(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64) !void {
+    pub fn signHybrid(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, root: signing.State, pq: *const signing.PqIdentity) !RotationCutover {
+        try intent.plan.validate();
+        try intent.rotation.validate(intent.plan);
+        const logical = try digest(a, intent, reporter);
+        const unsigned: HybridCutoverProof = .{
+            .identity = intent.plan.identity.legacy(),
+            .reporter_incarnation = reporter,
+            .replica_id = intent.plan.replica_id,
+            .root_generation = generation,
+            .signature = undefined,
+        };
+        var proof = try unsigned.sign(root, logical);
+        try proof.countersign(pq, logical);
+        return .{ .reporter = reporter, .hybrid = proof };
+    }
+
+    fn verify(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {
         if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
-        local.storage_db_root_signing_identity.verify(intent.plan.identity.public_key, &try digest(a, intent, reporter), self.signature) catch return error.Forbidden;
+        const logical = try digest(a, intent, reporter);
+        if (self.hybrid) |proof| {
+            if (self.signature != null or proof.mldsa87 == null or
+                !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or proof.reporter_incarnation != reporter or
+                proof.replica_id != intent.plan.replica_id or proof.root_generation != generation) return error.Forbidden;
+            if (public) |verifier| {
+                proof.verifyPq(verifier, logical) catch return error.Forbidden;
+            } else proof.verify(logical) catch return error.Forbidden;
+        } else {
+            if (public != null) return error.Forbidden;
+            signing.verify(intent.plan.identity.public_key, &logical, self.signature orelse return error.Forbidden) catch return error.Forbidden;
+        }
+    }
+
+    pub fn verifyHybrid(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: *const signing.PqPublicKey) !void {
+        try self.verify(a, intent, reporter, generation, public);
     }
 };
 
@@ -572,7 +616,10 @@ pub const Command = union(enum) {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
             .authorize_rotation, .cancel_rotation => protocol.managed_file_rotation_version,
-            .commit_rotation => protocol.managed_file_rotation_cutover_version,
+            .commit_rotation => |commit| if (commit.proof.hybrid != null)
+                protocol.managed_file_rotation_cutover_pq_version
+            else
+                protocol.managed_file_rotation_cutover_version,
             else => null,
         };
     }
@@ -635,7 +682,7 @@ pub const Entry = struct {
         if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
         if (rotation.cutover) |proof| {
             if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, installed.root.reporter_incarnation);
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, installed.root.reporter_incarnation, installed.root.root_generation, null);
         }
     }
 
@@ -649,6 +696,19 @@ pub const Entry = struct {
     pub fn hasRotationCutover(self: Entry) bool {
         const state = self.rotation orelse return false;
         return state.cutover != null;
+    }
+
+    pub fn hasHybridRotationCutover(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        const proof = state.cutover orelse return false;
+        return proof.hybrid != null;
+    }
+
+    pub fn verifyHybridRotationCutover(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
+        const state = self.rotation orelse return error.Forbidden;
+        const proof = state.cutover orelse return error.Forbidden;
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, installed.root.reporter_incarnation, installed.root.root_generation, public);
     }
 
     /// Only a pending reservation can be cancelled or committed to cutover.

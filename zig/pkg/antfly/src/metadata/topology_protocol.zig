@@ -486,7 +486,9 @@ pub const managed_initial_wrapping_keys_version: u16 = 306;
 pub const managed_file_rotation_version: u16 = 307;
 /// Managed-file rotations can durably commit to a signed cutover.
 pub const managed_file_rotation_cutover_version: u16 = 308;
-pub const current_version: u16 = managed_file_rotation_cutover_version;
+/// Cutover decisions can carry an enrolled ML-DSA-87 countersignature.
+pub const managed_file_rotation_cutover_pq_version: u16 = 309;
+pub const current_version: u16 = managed_file_rotation_cutover_pq_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

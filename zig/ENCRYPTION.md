@@ -3236,10 +3236,15 @@ binds the live reporter, installed replica,
 reservation sequence, cut, sealed manifest, and successor wrapping digest.
 The metadata transaction checks the live installation and accepts either
 cancellation or cutover for that reservation. It accepts an exact retry
-of the committed decision. Live rotation still needs the owner fence,
-recovery of an interrupted cutover, and custody of the selected wrappers
-when receiving later checkpoints. Add ML-DSA verification of the cutover
-proof as part of the store-root proof migration.
+of the committed decision. Decoder 309 requires an ML-DSA-87
+countersignature when the replica's root has an enrolled verifier. Reads
+of hybrid decisions verify the signature against that enrollment, and
+metadata recovery checks the decision against the verifier in the
+snapshot. A recipient that has applied a hybrid cutover retains the exact
+decision across later snapshot installs. Historical decisions signed
+before ML-DSA enrollment remain readable. Live rotation still needs the
+owner fence, recovery of an interrupted cutover, and custody of the
+selected wrappers when receiving later checkpoints.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
 IDs and committed receipt. It rejected a cut behind the captured commit
@@ -3274,6 +3279,13 @@ digest, and a stale reporter. It applied cutover and cancellation in both
 orders and verified that the first decision survived the later command.
 It also observed an exact retry and restored the committed decision and
 signed lookup from a metadata snapshot.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `41d887a83247`
+enrolled an ML-DSA-87 verifier for the same replica. It rejected a
+classical-only decision, a missing or altered countersignature, and a
+hybrid decision below decoder 309. It restored the valid hybrid decision
+and rejected both a corrupted snapshot proof and replacement of the
+retained hybrid decision with a classical one.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

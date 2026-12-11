@@ -24404,6 +24404,10 @@ pub const RaftApplyStore = struct {
             return null;
         };
         _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
+        return try storeRootPqVerifier(id, raw);
+    }
+
+    fn storeRootPqVerifier(id: [32]u8, raw: ?[]const u8) !*const StoreRootSigning.PqPublicKey {
         const key_bytes = raw orelse return error.StoreRootEnrollmentChanged;
         const key_len = @sizeOf(StoreRootSigning.PqPublicKey);
         if (key_bytes.len != key_len or !std.crypto.timing_safe.eql([32]u8, id, StoreRootSigning.pqKeyId(key_bytes[0..key_len])))
@@ -28661,6 +28665,14 @@ pub const RaftApplyStore = struct {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         }
+        if (command == .commit_rotation) {
+            const commit = command.commit_rotation;
+            const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
+            const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
+            if (commit.proof.hybrid != null) {
+                try commit.proof.verifyHybrid(a, commit.intent, current.reporter_incarnation, current.root_generation, verifier orelse return error.Forbidden);
+            } else if (!observe and verifier != null) return error.Forbidden;
+        }
         if (observe and command == .acknowledge) {
             const installed = try managed_file.requireInstalled(a, txn, plan, current, registration);
             if (!std.meta.eql(installed, command.acknowledge.installed)) return error.MetadataMutationOutcomeUnknown;
@@ -28825,7 +28837,9 @@ pub const RaftApplyStore = struct {
         const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group, authority, entry.plan, store, true);
         var ticket_entry: managed_file.Entry = .{ .plan = entry.plan, .installed = entry.installed };
         if (request.rotation_sequence) |sequence| {
-            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, if (entry.hasRotationCutover())
+            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, if (entry.hasHybridRotationCutover())
+                topology_protocol.managed_file_rotation_cutover_pq_version
+            else if (entry.hasRotationCutover())
                 topology_protocol.managed_file_rotation_cutover_version
             else
                 topology_protocol.managed_file_rotation_version);
@@ -28840,6 +28854,10 @@ pub const RaftApplyStore = struct {
             };
             const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
             _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+            if (entry.hasHybridRotationCutover()) {
+                const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
+                try entry.verifyHybridRotationCutover(a, (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged);
+            }
             ticket_entry.rotation = entry.rotation;
         }
         return .{
@@ -29089,10 +29107,19 @@ pub const RaftApplyStore = struct {
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
         const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
         try identity.requireEnrolled(a, enrollment);
+        if (entry.hasHybridRotationCutover()) {
+            const enrolled = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrollment, .{});
+            defer enrolled.deinit();
+            const id = enrolled.value.pq_key_id orelse return error.InvalidCatalogRecord;
+            const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, identity.store_id, identity.root_incarnation));
+            try entry.verifyHybridRotationCutover(a, try storeRootPqVerifier(id, raw));
+        }
         if (plan.cohort_digest != null) {
             const selected = (try requireManagedCohortFilePlan(a, reader, plan)).replica;
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
-            return .{ .entry = entry, .version = if (entry.hasRotationCutover())
+            return .{ .entry = entry, .version = if (entry.hasHybridRotationCutover())
+                topology_protocol.managed_file_rotation_cutover_pq_version
+            else if (entry.hasRotationCutover())
                 topology_protocol.managed_file_rotation_cutover_version
             else if (entry.rotation != null)
                 topology_protocol.managed_file_rotation_version
@@ -66487,10 +66514,13 @@ const metadata_snapshot_group_policy_floors = [_]struct { key: RaftApplyStore.Me
 
 /// An already enrolled recipient cannot install a later Raft snapshot that
 /// rewinds its PQ policy to a legacy state, even if that snapshot is internally
-/// consistent. Existing roots and verifier bytes are immutable for their scope.
+/// consistent. Existing root verifiers and committed hybrid cutover evidence
+/// are immutable for their scope.
 fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: []const docstore.OwnedKVPair) !void {
     var buf: [256]u8 = undefined;
     const prefix = try store_root_enrollment.prefix(&buf, group);
+    var file_buf: [96]u8 = undefined;
+    const file_prefix = try managed_file.prefix(&file_buf, group);
     var pins = std.StringHashMapUnmanaged([]const u8).empty;
     defer pins.deinit(alloc);
     var policy_key_buffers: [metadata_snapshot_group_policy_floors.len][96]u8 = undefined;
@@ -66499,6 +66529,12 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
         key.* = try policy.key(key_buf, group);
     }
     for (existing) |row| {
+        if (std.mem.startsWith(u8, row.key, file_prefix)) {
+            const parsed = try std.json.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
+            defer parsed.deinit();
+            if (parsed.value.hasHybridRotationCutover()) try pins.put(alloc, row.key, row.value);
+            continue;
+        }
         if (for (required_keys) |key| {
             if (std.mem.eql(u8, row.key, key)) break true;
         } else false) {
@@ -98151,7 +98187,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }, .{});
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = cutover_activation });
     var bad_commit = commit_cutover;
-    bad_commit.commit_rotation.proof.signature[0] ^= 1;
+    bad_commit.commit_rotation.proof.signature.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
     bad_commit = commit_cutover;
     bad_commit.commit_rotation.intent.rotation.wrapping_sha256[0] ^= 1;
@@ -98180,6 +98216,92 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const cutover_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, cutover_ticket_bytes, .{});
     try std.testing.expect(cutover_ticket.entry.hasRotationCutover());
     try std.testing.expectEqual(rotation.rotation, try cutover_ticket.entry.pendingRotation(a, rotation.rotation.sequence));
+
+    try testManagedHybridRotationCutover(a, scratch, .{
+        .root = root,
+        .serving_snapshot = serving_snapshot,
+        .cutover_activation = cutover_activation,
+        .legacy_cutover = &commit_cutover,
+        .ticket = &rotation_ticket.file,
+        .rotation_request = rotation_request,
+        .signing_root = &cutover_root,
+    });
+}
+
+fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {
+    root: []const u8,
+    serving_snapshot: []const u8,
+    cutover_activation: []const u8,
+    legacy_cutover: *const managed_file.Command,
+    ticket: *const managed_file.Ticket,
+    rotation_request: managed_file.TicketRequest,
+    signing_root: *const StoreRootSigning.State,
+}) !void {
+    const rotation = fixture.legacy_cutover.commit_rotation.intent;
+    const group = rotation.plan.group.metadata_group_id;
+    const cutover_root = fixture.signing_root.*;
+    const hybrid_root = try std.fmt.allocPrint(scratch, "{s}-hybrid-cutover", .{fixture.root});
+    var hybrid_store = try RaftApplyStore.init(a, .{ .root_dir = hybrid_root });
+    defer hybrid_store.deinit();
+    try std.testing.expect(try hybrid_store.snapshotBuilder().installSnapshot(a, group, 31, fixture.serving_snapshot));
+    try hybrid_store.applyStandaloneCommand(group, .{ .activate_topology_protocol = fixture.cutover_activation });
+    var pq_seed: [32]u8 = @splat(211);
+    defer std.crypto.secureZero(u8, &pq_seed);
+    const pq_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    var pq_signer: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = cutover_root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&pq_public) };
+    defer std.crypto.secureZero(u8, &pq_signer.seed);
+    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
+    const pq_enrollment_wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, rotation.plan.identity, cutover_root, pq_signer);
+    const pq_enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, pq_enrollment_wire, .{});
+    try hybrid_store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try pq_enrollment.toDomain(), .{}) });
+    const root_generation = fixture.ticket.entry.installed.?.root.root_generation;
+    const hybrid_proof = try managed_file.RotationCutover.signHybrid(a, rotation, fixture.ticket.reporter, root_generation, cutover_root, &pq_signer);
+    const hybrid_commit: managed_file.Command = .{ .commit_rotation = .{ .intent = rotation, .proof = hybrid_proof } };
+    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = fixture.legacy_cutover.* }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = hybrid_commit }));
+    const hybrid_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_rotation_cutover_pq_version,
+        .incarnation = rotation.plan.group.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try hybrid_store.applyStandaloneCommand(group, .{ .activate_topology_protocol = hybrid_activation });
+    var tampered_hybrid = hybrid_commit;
+    tampered_hybrid.commit_rotation.proof.hybrid.?.mldsa87 = null;
+    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = tampered_hybrid }));
+    tampered_hybrid = hybrid_commit;
+    tampered_hybrid.commit_rotation.proof.hybrid.?.mldsa87.?[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = tampered_hybrid }));
+    _ = try hybrid_store.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid_commit });
+    try hybrid_store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid_commit, .{}) });
+    const committed_status = try hybrid_store.managedTableFileControlJson(scratch, group, .{ .observe = hybrid_commit });
+    try std.testing.expectEqual(.rotation_committed, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
+    const hybrid_snapshot = try hybrid_store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(hybrid_snapshot);
+    const hybrid_snapshot_root = try std.fmt.allocPrint(scratch, "{s}-restored-hybrid-cutover", .{fixture.root});
+    var recovered_hybrid = try RaftApplyStore.init(a, .{ .root_dir = hybrid_snapshot_root });
+    defer recovered_hybrid.deinit();
+    try std.testing.expect(try recovered_hybrid.snapshotBuilder().installSnapshot(a, group, 32, hybrid_snapshot));
+    try std.testing.expectEqualStrings(committed_status, try recovered_hybrid.managedTableFileControlJson(scratch, group, .{ .observe = hybrid_commit }));
+    const hybrid_ticket_bytes = try recovered_hybrid.managedFileProvisionTicketJson(scratch, group, fixture.rotation_request);
+    const hybrid_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, hybrid_ticket_bytes, .{});
+    try std.testing.expect(hybrid_ticket.entry.hasHybridRotationCutover());
+
+    const hybrid_rows = try decodeMetadataSnapshotAlloc(a, hybrid_snapshot);
+    defer freeMetadataSnapshotRows(a, hybrid_rows);
+    const modified_rows = try scratch.dupe(docstore.OwnedKVPair, hybrid_rows);
+    var address_buf: [192]u8 = undefined;
+    const cutover_address = try rotation.plan.key(&address_buf);
+    const modified_row = for (modified_rows) |*row| {
+        if (std.mem.eql(u8, row.key, cutover_address)) break row;
+    } else return error.TestUnexpectedResult;
+    var modified_entry = hybrid_ticket.entry;
+    modified_entry.rotation.?.cutover.?.hybrid.?.mldsa87.?[0] ^= 1;
+    modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));
+    modified_entry.rotation.?.cutover = fixture.legacy_cutover.commit_rotation.proof;
+    modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsPqEnrollments(a, group, hybrid_rows, modified_rows));
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
