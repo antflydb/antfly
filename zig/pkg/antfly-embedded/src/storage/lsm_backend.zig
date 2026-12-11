@@ -12032,6 +12032,10 @@ fn implementationTests() type {
             defer native.deinit();
             const storage = native.storage();
             const payload: [9001]u8 = @splat(0x31);
+            const vectorindex = @import("antfly_vectorindex");
+            const vector_block = vectorindex.vector_block;
+            const vector_key = "retained-vector";
+            const vector_shard = try vector_block.shardForKey(vector_key, 8);
             const cases = [_]struct {
                 kind: backups.DirectoryIndexArtifact.Kind,
                 name: []const u8,
@@ -12046,6 +12050,9 @@ fn implementationTests() type {
             for (cases) |case| {
                 const path = try std.fs.path.join(a, &.{ root, case.name });
                 defer a.free(path);
+                var logical_bytes: ?usize = null;
+                var admission_checksum: ?u32 = null;
+                var segment_checksum: ?u32 = null;
                 switch (case.kind) {
                     .text_segment => {
                         var main = text.directoryMainScope(&owner, "profiles");
@@ -12070,15 +12077,30 @@ fn implementationTests() type {
                     .exact_vector_block, .source_vector_block => {
                         var source = if (case.kind == .source_vector_block) owner.deriveSourceVectors() else null;
                         defer if (source) |*key| key.deinit();
-                        var sink = try vectors.Sink.init(a, storage, path, if (source) |*key| key else &owner, case.id, 5, .normal);
+                        var writer = try vector_block.Writer.init(a, case.id, vector_shard, 8, 1);
+                        defer writer.deinit();
+                        try writer.appendVector(vector_key, 1, 1, &@as([2048]f32, @splat(1)));
+                        const block = try writer.build();
+                        defer a.free(block);
+                        logical_bytes = block.len;
+                        admission_checksum = (try vector_block.Reader.init(block)).admissionChecksum();
+                        var sink = try vectors.Sink.init(a, storage, path, if (source) |*key| key else &owner, case.id, vector_shard, .normal);
                         defer sink.deinit();
-                        try sink.appendSlice(&payload);
+                        try sink.appendSlice(block);
                         try sink.finish();
                     },
                     .hbc_posting_segment => {
                         var key = postings.Scope.init(&owner, "profiles").derive();
                         defer key.deinit();
-                        try postings.publish(a, storage, path, &key, case.id, &payload, payload.len);
+                        var writer = vectorindex.posting_segment.Writer.init(a);
+                        defer writer.deinit();
+                        try writer.appendBase(1, &payload);
+                        const segment = try writer.build();
+                        defer a.free(segment);
+                        logical_bytes = segment.len;
+                        admission_checksum = try vectorindex.posting_segment.admissionChecksum(segment);
+                        segment_checksum = @import("antfly_hash").Crc32.hash(segment);
+                        try postings.publish(a, storage, path, &key, case.id, segment, segment.len);
                     },
                     .lsm_run => unreachable,
                 }
@@ -12090,20 +12112,22 @@ fn implementationTests() type {
                     .kind = case.kind,
                     .artifact_id = case.id,
                     .index_name = if (case.kind.usesShard()) null else "profiles",
-                    .shard = if (case.kind.usesShard()) 5 else null,
+                    .shard = if (case.kind.usesShard()) vector_shard else null,
                 };
                 const report = try backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024);
                 defer a.free(report);
                 const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("index_cipher").?.string);
-                if (case.kind.usesShard()) try std.testing.expectEqual(@as(i64, payload.len), parsed.value.object.get("logical_bytes").?.integer);
+                if (logical_bytes) |length| try std.testing.expectEqual(@as(i64, @intCast(length)), parsed.value.object.get("logical_bytes").?.integer);
+                if (admission_checksum) |checksum| try std.testing.expectEqual(@as(i64, checksum), parsed.value.object.get("admission_checksum").?.integer);
+                if (segment_checksum) |checksum| try std.testing.expectEqual(@as(i64, checksum), parsed.value.object.get("segment_checksum").?.integer);
                 if (case.kind == .source_vector_block) {
                     var wrong = request;
                     wrong.kind = .exact_vector_block;
                     try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, wrong, 64 * 1024));
                 }
-                if (request.shard != null) request.shard = 6 else request.index_name = "another-index";
+                if (request.shard != null) request.shard = (vector_shard + 1) % 8 else request.index_name = "another-index";
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
             }
         }
@@ -12391,9 +12415,11 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(i64, 1), segments[0].object.get("generation").?.integer);
                 if (is_posting) {
                     try std.testing.expect(segments[0].object.get("shard") == null);
+                    try std.testing.expectEqual(@as(i64, 0), segments[0].object.get("segment_checksum").?.integer);
                 } else {
                     try std.testing.expectEqual(@as(i64, 0), segments[0].object.get("shard").?.integer);
                     try std.testing.expectEqual(@as(i64, 25), segments[0].object.get("logical_bytes").?.integer);
+                    try std.testing.expectEqual(@as(i64, 0), segments[0].object.get("admission_checksum").?.integer);
                 }
                 try std.testing.expectEqualStrings(if (is_posting) "aes256-gcm" else "xchacha20-poly1305", metadata.value.object.get("control_cipher").?.string);
                 if (kind == .source_vector) {

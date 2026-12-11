@@ -1289,11 +1289,32 @@ pub const Reader = struct {
     /// their own lazy checksums; this binds the validated header, footer, and
     /// index checksum without rereading the potentially multi-GiB vector data.
     pub fn admissionChecksum(self: Reader) u32 {
+        return admissionChecksumParts(self.data[0..header_size], self.data[self.data.len - footer_size ..]);
+    }
+
+    fn admissionChecksumParts(header: []const u8, footer: []const u8) u32 {
         var identity: [12]u8 = undefined;
-        writeU32(identity[0..4], readU32(self.data[36..40]));
-        writeU32(identity[4..8], readU32(self.data[self.data.len - footer_size + 32 ..][0..4]));
-        writeU32(identity[8..12], readU32(self.data[self.data.len - footer_size + 48 ..][0..4]));
+        @memcpy(identity[0..4], header[36..40]);
+        @memcpy(identity[4..8], footer[32..36]);
+        @memcpy(identity[8..12], footer[48..52]);
         return Crc32.hash(&identity);
+    }
+
+    /// Read the descriptor fingerprint from authenticated range storage.
+    /// The caller validates the ciphertext pages independently.
+    pub fn readAdmissionChecksum(source: anytype, generation: u64, shard: u32) !u32 {
+        if (source.length < header_size + footer_size) return error.CorruptedVectorBlock;
+        var header: [header_size]u8 = undefined;
+        var footer: [footer_size]u8 = undefined;
+        try source.readInto(0, &header);
+        try source.readInto(source.length - footer_size, &footer);
+        if (!std.mem.eql(u8, header[0..8], &magic) or !std.mem.eql(u8, footer[52..60], &magic)) return error.CorruptedVectorBlock;
+        if (readU16(header[8..10]) != version or readU16(footer[36..38]) != version) return error.UnsupportedVectorBlockVersion;
+        if (readU32(header[36..40]) != Crc32.hash(header[0..36])) return error.VectorBlockHeaderChecksumMismatch;
+        if (readU32(footer[48..52]) != Crc32.hash(footer[0..48])) return error.VectorBlockFooterChecksumMismatch;
+        if (readU64(header[12..20]) != generation or readU64(footer[24..32]) != generation or
+            readU32(header[20..24]) != shard or readU32(footer[40..44]) != shard) return error.CorruptedVectorBlock;
+        return admissionChecksumParts(&header, &footer);
     }
 
     pub fn borrowPayload(self: Reader, offset: usize, length: usize) ![]const u8 {

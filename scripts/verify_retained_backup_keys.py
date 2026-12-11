@@ -831,12 +831,22 @@ def valid_control_segment(segment, sharded):
             and 0 <= segment["shard"] < 2**32
             and type(segment.get("logical_bytes")) is int
             and 0 < segment["logical_bytes"] < 2**64
+            and valid_checksum(segment.get("admission_checksum"))
+            and "segment_checksum" not in segment
         )
     return (
         0 <= segment["generation"] < 2**64
         and "shard" not in segment
         and "logical_bytes" not in segment
+        and ("admission_checksum" in segment) != ("segment_checksum" in segment)
+        and valid_checksum(
+            segment.get("admission_checksum", segment.get("segment_checksum"))
+        )
     )
+
+
+def valid_checksum(value):
+    return type(value) is int and 0 <= value < 2**32
 
 
 def verify_directory_artifact(
@@ -998,6 +1008,11 @@ def verify_directory_artifact(
                 if type(length) is not int or not 0 <= length < 2**64:
                     return {"status": "unverified", "reason": "invalid_identity"}
                 details["logical_bytes"] = length
+            for field in ("admission_checksum", "segment_checksum"):
+                if field in report:
+                    if not valid_checksum(report[field]):
+                        return {"status": "unverified", "reason": "invalid_identity"}
+                    details[field] = report[field]
         else:
             names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
             counts = {suite: report[name] for name, suite in names.items()}
@@ -1247,9 +1262,7 @@ def reconcile_index_control_members(copies, results):
                 if e["committed_bytes"]
             }
             expected_segments = {
-                (segment["generation"], segment.get("shard")): segment.get(
-                    "logical_bytes"
-                )
+                (segment["generation"], segment.get("shard")): segment
                 for segment in control["segments"]
             }
             wals = [
@@ -1281,18 +1294,25 @@ def reconcile_index_control_members(copies, results):
             }
             segment_kind = CONTROL_SEGMENT_KINDS[control["kind"]]
             actual_segments = {
-                (segment["artifact_id"], segment.get("shard")): segment.get(
-                    "logical_bytes"
-                )
-                if segment_kind != "hbc_posting_segment"
-                else None
+                (segment["artifact_id"], segment.get("shard")): segment
                 for entry, segment in segments
                 if matches(entry, segment, segment_kind)
             }
             if expected_wals != actual_wals or len(actual_wals) != len(wals):
                 mark_unverified(control, "index_control_extent_mismatch")
-            elif expected_segments != actual_segments or len(actual_segments) != len(
-                segments
+            elif (
+                expected_segments.keys() != actual_segments.keys()
+                or len(actual_segments) != len(segments)
+                or any(
+                    actual_segments[identity].get(field) != descriptor[field]
+                    for identity, descriptor in expected_segments.items()
+                    for field in (
+                        "logical_bytes",
+                        "admission_checksum",
+                        "segment_checksum",
+                    )
+                    if field in descriptor
+                )
             ):
                 mark_unverified(control, "index_control_segment_mismatch")
             else:

@@ -274,17 +274,31 @@ pub const Reader = struct {
         return self;
     }
 
-    pub const VerifiedCiphertext = struct { suite: Suite, sha256: [32]u8, logical_bytes: u64 };
+    const Crc32 = @import("antfly_hash").Crc32;
+    pub const PlaintextChecksums = struct { entire: u32, tail: u32 };
+    pub const VerifiedCiphertext = struct { suite: Suite, sha256: [32]u8, logical_bytes: u64, checksums: ?PlaintextChecksums = null };
 
     /// Authenticate every page and hash the exact ciphertext in one pass.
     /// The footer is fetched first for key derivation and hashed last.
     pub fn verifyCiphertext(source: Source, protection: *const Protection, id: u64, buffer: []u8) !VerifiedCiphertext {
+        return verifyCiphertextAndChecksums(source, protection, id, buffer, null);
+    }
+
+    pub fn verifyCiphertextAndChecksums(source: Source, protection: *const Protection, id: u64, buffer: []u8, tail_start: ?u64) !VerifiedCiphertext {
         const batch_size = buffer.len - buffer.len % stride;
         if (batch_size == 0) return error.InvalidArgument;
         var footer: [footer_len]u8 = undefined;
         var reader = try openWithFooter(source, protection, id, &footer);
         defer reader.deinit();
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var entire = Crc32.init();
+        var tail = Crc32.init();
+        if (tail_start) |start| {
+            if (start > reader.length) return error.InvalidArgument;
+            const prefix = reader.prefix[0..@min(prefix_len, reader.length)];
+            entire.update(prefix);
+            if (start < prefix.len) tail.update(prefix[@intCast(start)..]);
+        }
         var plain: [block_len]u8 = undefined;
         defer std.crypto.secureZero(u8, &plain);
         const body_bytes = source.len() - footer_len;
@@ -302,12 +316,17 @@ pub const Reader = struct {
                 const size = wire_size - tag_len;
                 const slot = (offset + page_offset) / stride;
                 try reader.suite.decrypt(plain[0..size], wire[0..size], wire[size..][0..tag_len].*, "", nonce(slot), reader.key);
+                if (tail_start) |start| {
+                    entire.update(plain[0..size]);
+                    const skip = start -| (prefix_len + slot * block_len);
+                    if (skip < size) tail.update(plain[@intCast(skip)..size]);
+                }
                 page_offset += wire_size;
             }
             offset += n;
         }
         digest.update(&footer);
-        return .{ .suite = reader.suite, .sha256 = digest.finalResult(), .logical_bytes = reader.length };
+        return .{ .suite = reader.suite, .sha256 = digest.finalResult(), .logical_bytes = reader.length, .checksums = if (tail_start != null) .{ .entire = entire.final(), .tail = tail.final() } else null };
     }
 
     pub fn deinit(self: *Reader) void {

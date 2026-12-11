@@ -588,6 +588,7 @@ def test_directory_source_control_requires_original_name(
     ("mode", "failure"),
     [
         ("complete", None),
+        ("legacy_posting_checksum", None),
         ("empty_active", None),
         ("missing_active", "index_control_extent_mismatch"),
         ("wrong_length", "index_control_extent_mismatch"),
@@ -598,6 +599,7 @@ def test_directory_source_control_requires_original_name(
         ("missing_segment", "index_control_segment_mismatch"),
         ("wrong_segment_identity", "index_control_segment_mismatch"),
         ("wrong_segment_descriptor", "index_control_segment_mismatch"),
+        ("wrong_segment_checksum", "index_control_segment_mismatch"),
         ("duplicate_segment", "index_control_segment_mismatch"),
         ("extra_segment", "index_control_segment_mismatch"),
         ("invalid_metadata", "invalid_identity"),
@@ -659,6 +661,10 @@ def test_index_control_requires_authenticated_member_inventory(
         "generation": 9,
         **({"shard": 2, "logical_bytes": 19} if sharded else {}),
     }
+    if not sharded and mode == "legacy_posting_checksum":
+        segment_descriptor["segment_checksum"] = 31
+    else:
+        segment_descriptor["admission_checksum"] = 73
     segment_copies = {}
     segment_ids = [] if mode == "missing_segment" else [9]
     if mode == "duplicate_segment":
@@ -725,9 +731,12 @@ def test_index_control_requires_authenticated_member_inventory(
                 artifact_id=copy["artifact_id"],
                 index_cipher="chacha20-poly1305",
                 logical_bytes=20 if mode == "wrong_segment_descriptor" else 19,
+                admission_checksum=74 if mode == "wrong_segment_checksum" else 73,
             )
             if sharded:
                 report["shard"] = copy["shard"]
+            else:
+                report["segment_checksum"] = 31
         else:
             copy = wal_copies[source]
             expected = [

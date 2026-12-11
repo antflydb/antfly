@@ -268,7 +268,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
     const Extent = struct { generation: u64, committed_bytes: u64 };
-    const Segment = struct { generation: u64, shard: ?u32 = null, logical_bytes: ?u64 = null };
+    const Segment = struct { generation: u64, shard: ?u32 = null, logical_bytes: ?u64 = null, admission_checksum: ?u32 = null, segment_checksum: ?u32 = null };
     var active: Extent = undefined;
     var sealed: [@max(posting.max_sealed_wals, vectorindex.vector_block_manifest.wal_extents.max_extents)]Extent = undefined;
     var sealed_count: usize = 0;
@@ -289,7 +289,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
             }
             segments = try alloc.alloc(Segment, manifest.segments.len);
             for (manifest.segments, segments) |descriptor, *segment| {
-                segment.* = .{ .generation = descriptor.generation, .shard = descriptor.shard_id, .logical_bytes = descriptor.bytes };
+                segment.* = .{ .generation = descriptor.generation, .shard = descriptor.shard_id, .logical_bytes = descriptor.bytes, .admission_checksum = descriptor.admission_checksum };
             }
             break :block verified.suite;
         },
@@ -309,7 +309,15 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
                 sealed_count += 1;
             }
             segments = try alloc.alloc(Segment, control.segmentCount());
-            for (segments, 0..) |*segment, index| segment.* = .{ .generation = control.segment(index).generation };
+            for (segments, 0..) |*segment, index| {
+                const descriptor = control.segment(index);
+                segment.* = .{ .generation = descriptor.generation };
+                if (descriptor.admission_checksum != 0) {
+                    segment.admission_checksum = descriptor.admission_checksum;
+                } else {
+                    segment.segment_checksum = descriptor.checksum;
+                }
+            }
             break :block verified.suite;
         },
     };
@@ -500,9 +508,22 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
     var input = artifact.file.reader(io, &buffer);
     const size = artifact.file_stat.size;
     const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, size);
+    const vectorindex = @import("antfly_vectorindex");
+    var admission_checksum: ?u32 = null;
+    const checksum_start: ?u64 = switch (request.kind) {
+        .exact_vector_block, .source_vector_block, .hbc_posting_segment => block: {
+            var reader = try sorted_run.Reader.open(source, &protection, request.artifact_id);
+            defer reader.deinit();
+            if (request.kind == .hbc_posting_segment) break :block try vectorindex.posting_segment.Reader.readAdmissionOffset(&reader);
+            admission_checksum = try vectorindex.vector_block.Reader.readAdmissionChecksum(&reader, request.artifact_id, request.shard.?);
+            break :block null;
+        },
+        else => null,
+    };
     const scan = try alloc.alloc(u8, sorted_run.batch_bytes);
     defer alloc.free(scan);
-    const verified = try sorted_run.Reader.verifyCiphertext(source, &protection, request.artifact_id, scan);
+    const verified = try sorted_run.Reader.verifyCiphertextAndChecksums(source, &protection, request.artifact_id, scan, checksum_start);
+    if (verified.checksums) |checksums| admission_checksum = checksums.tail;
     try artifact.recheck(io, request);
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "directory_index_artifact",
@@ -513,6 +534,8 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .lsm_scope = request.lsm_scope,
         .size_bytes = size,
         .logical_bytes = verified.logical_bytes,
+        .admission_checksum = admission_checksum,
+        .segment_checksum = if (verified.checksums) |checksums| checksums.entire else null,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),

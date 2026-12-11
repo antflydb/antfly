@@ -1691,7 +1691,10 @@ evidence, including the control cipher and the authenticated lengths and
 generations used to verify each extent. Retirement checks reconcile this
 inventory against the verified WAL and immutable segment files linked to
 the control. Each committed extent and listed segment needs one match.
-Vector blocks must also match the authenticated shard and plaintext length.
+Each segment must match the checksum recorded in `CURRENT`. Vector
+blocks must also match the authenticated shard and plaintext length.
+The verifier computes HBC checksums while authenticating and hashing the
+retained pages, including the whole-segment checksum used by older descriptors.
 Source-vector `CURRENT` files, WAL extents and immutable shard blocks
 use the source payload store's derived key. Retirement checks bind
 their evidence to that store even when the parent envelope and shard

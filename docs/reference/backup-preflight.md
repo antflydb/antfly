@@ -291,8 +291,9 @@ Supply `--index-name N` for HBC. Record the control itself as a
 `envelope`, both reported digests and, for HBC, `index_name`. The
 verifier reports the control cipher and the authenticated generation and
 committed byte count for each sealed extent and the active extent. It
-also reports every immutable segment generation. Vector descriptors
-include the shard and authenticated plaintext length.
+also reports every immutable segment generation and its descriptor
+checksum. Vector descriptors include the shard and authenticated
+plaintext length.
 
 For a nonempty exact-vector, source-vector or native HBC posting WAL extent, run
 `antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes>`.
@@ -345,8 +346,10 @@ authenticates every page. Store its two digests in a
 the catalog for named indexes and the numeric shard for vector blocks.
 Set `control_ref` to the `CURRENT` entry's `ref` for each immutable
 segment it lists. The audit requires one verified file for every listed
-generation and shard, and checks the vector block's plaintext byte
-count against `CURRENT`. Historical segments outside the checkpoint
+generation and shard, and checks the descriptor checksum and vector
+block plaintext byte count against `CURRENT`. Historical HBC descriptors
+can carry a whole-segment checksum in place of the index and footer
+checksum. Historical segments outside the checkpoint
 remain separate inventory entries. Audit index catalogs and other artifact formats
 according to their own storage paths.
 

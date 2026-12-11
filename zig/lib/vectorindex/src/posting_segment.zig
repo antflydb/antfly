@@ -595,6 +595,21 @@ pub const Reader = struct {
         return crc.final();
     }
 
+    /// The admission checksum covers the contiguous index and footer. Locate
+    /// that range before a bounded pass over authenticated plaintext pages.
+    pub fn readAdmissionOffset(source: anytype) !usize {
+        const length = std.math.cast(usize, source.length) orelse return error.CorruptedPostingSegment;
+        if (length < footer_size) return error.CorruptedPostingSegment;
+        var footer: [footer_size]u8 = undefined;
+        try source.readInto(length - footer_size, &footer);
+        if (!std.mem.eql(u8, footer[footer_size - magic.len ..], &magic)) return error.BadPostingSegmentMagic;
+        if (readU16(footer[20..22]) != version) return error.UnsupportedPostingSegmentVersion;
+        if (readU16(footer[22..24]) != 0) return error.UnsupportedPostingSegmentFlags;
+        if (readU32(footer[24..28]) != Crc32.hash(footer[0..24])) return error.PostingSegmentChecksumMismatch;
+        const region = checked_region.exactTail(length, footer_size, 0, readU64(footer[0..8]), readU64(footer[8..16]), index_entry_size) catch return error.CorruptedPostingSegment;
+        return region.offset;
+    }
+
     pub fn deltas(self: Reader, posting_id: PostingId) DeltaIterator {
         return .{
             .reader = self,
