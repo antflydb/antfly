@@ -804,7 +804,7 @@ This mode resolves all immutable locations before evicting the mapped files. On 
 
 For the stale-owner close race, run `zig build antfly-storage-owner-source-test "-Dstorage-owner-source-test-filter=query joins cold owner recovery after stale descriptor close"` from `zig/`. The test pauses physical close, starts an unrelated root open, then permits the close to finish while keeping that open paused. With the original lifecycle-wide lock restored, the isolated control failed at the five-second `finished_close` wait. With state-only reacquisition after teardown, both branches passed all eight owner-recovery cases. The timeout detects an ordering dependency; it does not measure normal teardown latency. The earlier retained trace did not identify this as the cause of its 2.27-second admission interval.
 
-The Zig test runtime normally caps the HBC split workspace at eight transformed vectors so small unit tests exercise eviction. For server-equivalent cache capacity in the replacement benchmark, set `ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET=1`. The workspace then uses the server's dimension- and resource-dependent entry limit. Earlier small-tree receipts used the eight-entry cap. Keep the distinction when comparing payload reuse and device reads.
+The standalone replacement benchmark uses the same dimension- and resource-dependent split workspace limit as the server. The ring-eviction unit test overrides its own live workspace capacity. Older standalone binaries used an eight-entry test limit unless launched with `ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET=1`. This includes the stable-plan small controls on fd08ec95cd. Account for that difference when comparing payload reuse and device reads.
 
 With backlog mode and the cgroup device configured, `passage_replay_io` counts physical reads and bytes from just before worker release through completion of the three probes. To validate a known-bad control, set `ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS` to a floor established on the same device and workload. The benchmark fails if the control stays too warm to exercise that signature. Leave the floor unset on candidate runs, where fewer reads can be a genuine improvement. These counters include concurrent probes and other I/O charged to the cgroup.
 
@@ -824,7 +824,7 @@ A bounded diagnostic on the same executable used a new fixed seed and coordinate
 
 In the standalone matched-VM fixture both workspace budgets issued **36 reads for 851,968 bytes** from worker release through the probes. The eight-entry and server-budget runs reached broad rank one at 447 and 402 ms respectively. Even with a cold reopen and 8,192 seeds this fixture did not reproduce the retained replay I/O. With metrics enabled, `antfly_bench_dense_session` now reports monotonic boundaries for session registration, replay admission, index apply guard acquisition, sidecar capture and streaming-session startup. These clocks precede the previously reported worker apply and exclude the executor's time before invoking the session callback.
 
-To exercise the replacement shard's existing tree in the standalone binary, mount a stopped OfficeQA `table-db` read-only and set `ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD` to that directory. Run the binary from a scratch filesystem with room for the shard and its writes. It copies the regular files into its test directory, opens that copy with the persisted identity, and uses the existing `vec` and `full_text_index_v0` indexes. The active reader uses its small known-positive database. Omit synthetic seed rows and the compact-tree override. Use `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`, `ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN=1`, `ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET=1`, and the scratch device for I/O accounting. Compare the final HBC transaction's `active_before`, split counts and phase times with the retained HTTP run. The DB-level binary excludes routing, API policy and owner publication.
+To exercise the replacement shard's existing tree in the standalone binary, mount a stopped OfficeQA `table-db` read-only and set `ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD` to that directory. Run the binary from a scratch filesystem with room for the shard and its writes. It copies the regular files into its test directory, opens that copy with the persisted identity, and uses the existing `vec` and `full_text_index_v0` indexes. The active reader uses its small known-positive database. Omit synthetic seed rows and the compact-tree override. Use `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`, `ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN=1`, and the scratch device for I/O accounting. Compare the final HBC transaction's `active_before`, split counts and phase times with the retained HTTP run. The DB-level binary excludes routing, API policy and owner publication.
 
 On the matched VM with the frozen shard copied to the guest root disk, the standalone ReleaseFast binary evicted 1,404,513 file pages and reopened the copy in 1.55 s. The final 1,024-row transaction started with 1,123,331 active vectors, split five leaves, and took 332 ms in HBC. All writes acknowledged and 359 active reads completed during dispatch. From the final acknowledgement, targeted visibility took 937 ms, sequence equality 799 ms and broad rank one 4.49 s. The interval starting at worker release issued 18,872 device reads for 257,265,664 bytes, including concurrent probes. Every returned page and tenant in the successful broad result was checked against the primary document for its exact ID after sampling. A wrong-page negative control also runs in the local test. Existing passage IDs are opaque to the projection oracle.
 
@@ -1218,3 +1218,40 @@ fell from 5.16–5.18 s to 3.37–3.38 s. Rerank vector loading still took
 14.70–14.79 s with the change. The controlled improvement exceeds the
 observed trial ranges, but neither width met the 2 s cold p95 gate.
 This component comparison ran without concurrent recovery.
+
+To exercise the scheduled maintenance that queued for exclusive DB access
+in the public freshness trace, repeat the standalone replacement trial with
+`ANTFLY_BENCH_REPLACEMENT_MAINTENANCE=1`. Both arms retain autonomous vector
+replay. The added arm registers the independent maintenance owner on the
+replacement DB after its final open, runs its production callbacks, and
+requires a completed repair turn by the end of the probes. Its turn count
+and maximum duration cover the whole repair callback. Enable
+`ANTFLY_BENCH_WRITE_STALL_TRACE=1` to attribute a wait specifically to GC.
+
+On the cold retained replacement shard, the 1,024 stable supplied vectors
+were applied together with 1,124,355 existing vectors. A standalone control
+on fd08ec95cd took 49.55 s to return the targeted hit, 49.44 s to observe
+sequence convergence and 52.26 s for broad rank one. Its worker spent
+10.12 s checking 2,048 possible metadata IDs, then 34.36 s inserting into
+611 leaf groups with eight splits. This used the older eight-entry split
+workspace, disposable VM root storage, and no independent maintenance owner.
+The public stable-marker run applied eight smaller groups and observed
+targeted visibility at 8.17 s. Both missed the two-second target.
+
+Native mutation metadata reads now resolve staged replacements and deletes
+before batching unresolved IDs against the same pinned base used by point
+lookups. Set `ANTFLY_BENCH_SCALAR_MUTATION_METADATA=1` in the standalone
+executable for the historical writer lookup on an otherwise identical
+binary. Compare the presence timer, device counters and freshness probes
+with the same split-workspace budget. Read-only queries retain their own
+generation, including during an uncommitted write.
+
+For a single-writer storage control, run `source-vector-checkpoint-bench`
+with suite filter `cold posting directory traversal benchmark` on Linux.
+Set `ANTFLY_BENCH_POSTING_READS=1`, `ANTFLY_BENCH_POSTING_CALLERS=1`,
+`ANTFLY_BENCH_POSTING_DELTAS=4`, and `ANTFLY_BENCH_POSTING_PRESENCE`
+to `scalar` or `batched`. Each cold and warm pass checks 2,048 interior
+misses, half sequential and half dispersed, with identical IDs and
+synthetic directory contents. Cold passes verify zero resident pages
+across the base and deltas. The retained DB trial additionally exercises
+the writer overlay, reads primary mappings and inserts the vectors.

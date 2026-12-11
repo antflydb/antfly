@@ -25,7 +25,9 @@ const OpeningPlan = [8][opening_leaves]u16;
 
 const Plane = enum { original, posting, centroid, together };
 
-fn buildSegment(include_centroids: bool, singleton_count: usize) ![]u8 {
+const Presence = enum { scalar, batched };
+
+fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: bool) ![]u8 {
     var c = try vi.centroid_directory.Writer.init(a, dims, 1, 64);
     defer c.deinit();
     var q = try vi.quantized_directory.Writer.init(a, dims, 2);
@@ -47,7 +49,7 @@ fn buildSegment(include_centroids: bool, singleton_count: usize) ![]u8 {
             const member = (id - 1) * rows + r + 1;
             var metadata: [52]u8 = @splat('x');
             std.mem.writeInt(u64, metadata[0..8], member, .little);
-            try v.appendRow(member, "leaf-001", &metadata);
+            try v.appendRow(if (absent_probes) 2 * member - 1 else member, "leaf-001", &metadata);
         }
     }
     var segment = vi.posting_segment.Writer.init(a);
@@ -86,9 +88,43 @@ const Caller = struct {
     opening_plan: ?*const OpeningPlan = null,
     singletons: []vi.quantized_directory.VerifiedReader = &.{},
     metadata_only: bool,
+    presence: ?Presence = null,
+
     plane: Plane,
     segment: *vi.posting_segment.VerifiedReader,
     deltas: []vi.posting_segment.VerifiedReader,
+
+    fn checkAbsent(self: *Caller, v: *vi.hbc_vector_directory.Reader, policy: Presence) !void {
+        // Interleave gaps throughout the directory. Half the probes represent
+        // sequential legacy ordinals and half represent dispersed hashed IDs.
+        var ids: [2048]u64 = undefined;
+        for (0..1024) |i| {
+            ids[i] = 2 * (i + 1);
+            ids[1024 + i] = 2 * (1025 + ((i * 65537) % (rows * leaves - 1025)));
+        }
+        std.mem.sort(u64, &ids, {}, std.sort.asc(u64));
+        for (0..8) |i| {
+            const window = ids[i * 256 ..][0..256];
+            if (policy == .scalar) {
+                for (window) |id| {
+                    var k = self.deltas.len;
+                    while (k != 0) {
+                        k -= 1;
+                        if (try self.deltas[k].getValue(id, .vector_metadata) != null or
+                            try self.deltas[k].getValue(id, .vector_metadata_tombstone) != null) return error.UnexpectedPresence;
+                    }
+                    if (try v.get(.metadata, id) != null) return error.UnexpectedPresence;
+                }
+            } else {
+                var values: [256]?[]const u8 = @splat(null);
+                var resolved: [256]bool = @splat(false);
+                try vi.posting_segment.resolveMetadataDeltas(self.deltas, window, &values, &resolved);
+                if (std.mem.indexOfScalar(bool, &resolved, true) != null) return error.UnexpectedPresence;
+                try v.getManySorted(.metadata, window, &values);
+                for (values) |value| if (value != null) return error.UnexpectedPresence;
+            }
+        }
+    }
 
     fn read(self: *Caller, q: *vi.quantized_directory.VerifiedReader, v: *vi.hbc_vector_directory.Reader) !void {
         var rand = std.Random.DefaultPrng.init(4001 + self.id);
@@ -113,6 +149,7 @@ const Caller = struct {
             if (best != leaves) return error.WrongRanking;
             if (self.plane == .centroid) return;
         }
+        if (self.presence) |policy| return self.checkAbsent(v, policy);
         if (self.metadata_only) {
             var remaining: usize = 521;
             while (remaining != 0) {
@@ -265,15 +302,20 @@ test "cold posting directory traversal benchmark" {
     if (verification == .adjacent and !opening_effort) return error.InvalidVerificationWorkload;
     if (opening_effort and verification == null) return error.InvalidVerificationWorkload;
     const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
-    const metadata_only = std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
+    const presence = if (std.c.getenv("ANTFLY_BENCH_POSTING_PRESENCE")) |raw|
+        std.meta.stringToEnum(Presence, std.mem.span(raw)) orelse return error.InvalidPresenceMode
+    else
+        null;
+    if (presence != null and (width != 1 or plane != .original)) return error.InvalidPresenceWorkload;
+    const metadata_only = presence != null or std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
     if (metadata_only and (mixed or sparse)) return error.ConflictingBenchShapes;
-    if (width != 8 and (width != 1 or verification == null)) return error.InvalidCallerCount;
+    if (width != 8 and (width != 1 or (verification == null and presence == null))) return error.InvalidCallerCount;
     if (verification != null and (plane != .posting or metadata_only or mixed)) return error.InvalidVerificationWorkload;
     if (mixed and sparse) return error.ConflictingBenchShapes;
     const depth = if (std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS")) |raw| try std.fmt.parseInt(usize, std.mem.span(raw), 10) else 0;
     if (depth > 4 or (depth != 0 and !metadata_only)) return error.InvalidDeltaDepth;
     const size = blk: {
-        const segment = try buildSegment(plane != .original, singleton_count);
+        const segment = try buildSegment(plane != .original, singleton_count, presence != null);
         defer a.free(segment);
         try file.writeStreamingAll(io, segment);
         try file.sync(io);
@@ -289,7 +331,7 @@ test "cold posting directory traversal benchmark" {
         const value = [1]u8{@intCast(i + 1)};
         for (1..rows * leaves / 8 + 1) |k| {
             const deleted = (k + i + 1) % 2 == 0;
-            try writer.appendValueBorrowedAt(8 * k, if (deleted) .vector_metadata_tombstone else .vector_metadata, i + 1, &value);
+            try writer.appendValueBorrowedAt(if (presence != null) 16 * k - 1 else 8 * k, if (deleted) .vector_metadata_tombstone else .vector_metadata, i + 1, &value);
         }
         const bytes = try writer.build();
         defer a.free(bytes);
@@ -301,7 +343,7 @@ test "cold posting directory traversal benchmark" {
         try files[i].sync(io);
     }
     for ([_]Mode{ .random, .checksum, .directory, .normal, .normal, .directory, .checksum, .random }) |mode| {
-        if (std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS") != null and mode != .checksum) continue;
+        if ((presence != null or std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS") != null) and mode != .checksum) continue;
         if (plane != .original and mode != .checksum) continue;
         if (mode == .directory and !metadata_only) continue;
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
@@ -375,6 +417,12 @@ test "cold posting directory traversal benchmark" {
             const end = (try Device.sample()).?;
             std.debug.print("POSTING_OPEN mode={s} ns={d} reads={d} bytes={d}\n", .{ @tagName(mode), clock.monotonicNs() - open_start, end.reads - begin.reads, end.bytes - begin.bytes });
         }
+        if (presence != null) {
+            const evict = @import("benchmark_device_io.zig").evictMappedFile;
+            var pages = try evict(a, file, map);
+            for (files[0..depth], mappings[0..depth]) |delta_file, mapping| pages += try evict(a, delta_file, mapping);
+            std.debug.print("POSTING_PRESENCE_EVICTION pages={d}\n", .{pages});
+        }
         for ([_]bool{ false, true }) |warm| {
             var gate: std.Io.Event = .unset;
             var ready = std.atomic.Value(usize).init(0);
@@ -391,7 +439,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -410,7 +458,9 @@ test "cold posting directory traversal benchmark" {
                 if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
             }
             std.debug.print("POSTING_WAVE plane={s} advice={s} warm={} elapsed_ns={d} slowest_ns={d}\n", .{ @tagName(plane), @tagName(mode), warm, wave_ns, slowest });
-            if (metadata_only) std.debug.print("POSTING_METADATA advice={s} warm={} callers=8 ids_per_caller=521 deltas={d} slowest_ns={d}\n", .{ @tagName(mode), warm, depth, slowest });
+            if (presence) |policy| {
+                std.debug.print("POSTING_PRESENCE policy={s} warm={} callers=1 absent=2048 deltas={d} elapsed_ns={d}\n", .{ @tagName(policy), warm, depth, slowest });
+            } else if (metadata_only) std.debug.print("POSTING_METADATA advice={s} warm={} callers=8 ids_per_caller=521 deltas={d} slowest_ns={d}\n", .{ @tagName(mode), warm, depth, slowest });
             if (mixed) std.debug.print("POSTING_MIXED advice={s} warm={} broad_clients=4 sparse_clients=4 broad_max_ns={d} sparse_max_ns={d}\n", .{ @tagName(mode), warm, slowest_broad, slowest_sparse });
             if (device_start) |begin| {
                 const end = (try Device.sample()).?;
