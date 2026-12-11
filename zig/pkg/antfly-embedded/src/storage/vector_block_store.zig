@@ -8447,7 +8447,7 @@ test "retained split matrix native lookup benchmark" {
         std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
     }
     const membership_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP")) |raw| std.mem.span(raw) else "";
-    if (membership_mode.len != 0 and !std.mem.eql(u8, membership_mode, "1") and !std.mem.eql(u8, membership_mode, "cold-build"))
+    if (membership_mode.len != 0 and !std.mem.eql(u8, membership_mode, "1") and !std.mem.eql(u8, membership_mode, "cold-build") and !std.mem.eql(u8, membership_mode, "admission"))
         return error.InvalidMembershipMode;
     if (std.mem.eql(u8, membership_mode, "1")) {
         const started = readWindowClock({});
