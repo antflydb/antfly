@@ -562,8 +562,10 @@ each repository separately from its TLS policy.
 | Offline backup or checkpoint manifest signatures | Evaluate stateless hash-based SLH-DSA under FIPS 205, starting with manifests signed once per archive or checkpoint. Benchmark signature creation, verification and the full recovery reader on supported platforms. Enable an independently enrolled SLH-DSA verifier only once the recovery format and reader can enforce it. On OpenSSL 3.5.9 the SHA2-256s and SHA2-256f signatures were 29,792 and 49,856 bytes, respectively. Both verified the original test manifest and rejected an altered one. [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) |
 | Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
 
-Antfly currently implements the ML-KEM and ML-DSA profiles described here.
-SLH-DSA, FrodoKEM and HQC are candidates. For any new format, authenticate
+Antfly implements the ML-KEM and ML-DSA profiles described here and
+supports offline SLH-DSA verification of recovery software. SLH-DSA
+archive signatures and FrodoKEM or HQC recipient wraps remain candidates.
+For any new archive format, authenticate
 the suite and key generation along with the canonical manifest. Bound
 signature and encapsulation sizes before allocation, and reject an
 unsupported or missing required component. An archive that stores two
@@ -584,6 +586,17 @@ manifest cannot lower the requirement for newly produced backups. A
 valid historical signature remains usable only for archives explicitly
 covered by the historical policy. Use a stateless signer so restoring or
 cloning the signer does not require recovering a monotonic signing counter.
+Keep signer enrollment and the recovery minimum under independent
+authorization. A signer credential must never authorize replacing both
+trust roots or lowering the required signature policy.
+
+Qualify routine rotation and signer compromise separately. Before
+re-signing a retained archive after compromise, verify its exact
+manifest and artifact digests against evidence independent of the
+compromised signer, such as a surviving required signature or a pinned
+pre-compromise inventory. Keep archives with no surviving evidence
+outside the automatic recovery path. Test that a forged historical
+manifest cannot become trusted by being signed under a successor key.
 
 Run a recovery drill from a fresh destination using the packaged recovery
 reader and independently provisioned trust roots. Restore a valid backup,
