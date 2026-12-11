@@ -32107,7 +32107,7 @@ pub const IndexManager = struct {
             },
         );
         logDenseBenchmark(
-            "antfly_bench_hbc_write_timing phase={s} index={s} transform_ms={d} find_leaf_ms={d} store_vector_ms={d} mutate_leaf_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_leaf_vector_load_ms={d} quantized_internal_child_load_ms={d} matrix_metadata_lookup_ms={d} matrix_external_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} split_internal_ms={d} commit_ms={d} flush_metadata_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
+            "antfly_bench_hbc_write_timing phase={s} index={s} transform_ms={d} find_leaf_ms={d} store_vector_ms={d} mutate_leaf_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_leaf_vector_load_ms={d} quantized_internal_child_load_ms={d} matrix_metadata_lookup_ms={d} matrix_external_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_leaf_vector_load_ms={d} split_leaf_partition_ms={d} split_leaf_finalize_ms={d} bulk_leaf_metadata_lookup_ms={d} bulk_leaf_subtree_build_ms={d} split_internal_ms={d} commit_ms={d} flush_metadata_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
             .{
                 phase,
                 entry.config.name,
@@ -32132,6 +32132,8 @@ pub const IndexManager = struct {
                 nsToMs(deltaU64(after_profile.split_leaf_vector_load_ns, before_profile.split_leaf_vector_load_ns)),
                 nsToMs(deltaU64(after_profile.split_leaf_partition_ns, before_profile.split_leaf_partition_ns)),
                 nsToMs(deltaU64(after_profile.split_leaf_finalize_ns, before_profile.split_leaf_finalize_ns)),
+                nsToMs(deltaU64(after_profile.bulk_leaf_metadata_lookup_ns, before_profile.bulk_leaf_metadata_lookup_ns)),
+                nsToMs(deltaU64(after_profile.bulk_leaf_subtree_build_ns, before_profile.bulk_leaf_subtree_build_ns)),
                 nsToMs(deltaU64(after_profile.split_internal_ns, before_profile.split_internal_ns)),
                 nsToMs(deltaU64(after_profile.insert_commit_ns, before_profile.insert_commit_ns)),
                 nsToMs(deltaU64(after_profile.insert_flush_metadata_ns, before_profile.insert_flush_metadata_ns)),
