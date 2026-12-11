@@ -2597,7 +2597,7 @@ const OwnedRead = struct {
         try request.read_requirements.validate(.sql);
         self.native_adapter = .{ .sequence_state = request.sequence_state, .server = server, .identity = &self.identity, .context = try self.authority.context(), .database = self.authority.request.database.?, .namespace = self.authority.request.namespace.?, .session_id = self.session_id, .read_requirements = request.read_requirements, .shared_receipt_wait_budget = request.read_receipt_budget, .lake_visibility = if (request.read_requirements.visibility) |visibility| if (visibility == .accepted) .accepted else .committed else @fromBackingInt(@intCast(@backingInt(request.lake_visibility))), .setting_overlay = self.authority.request.setting_overlay, .setting_overlay_source = .connection, .expected_setting_epoch = self.authority.request.setting_epoch };
         if (request.session_id == null and request.capture_cursor_authority == .none and request.retained_result_allocator == null)
-            self.native_adapter.managed_plaintext_projections = @import("../execution/managed_relation.zig").plaintextProjections(plan.compiled().statement);
+            @import("../execution/managed_relation.zig").configurePlaintextRead(&self.native_adapter, plan.compiled().statement);
         self.native_adapter.prepared_bindings = try viewBindings(arena, self.authority.request.binding_guard);
         var captured_authorities: std.ArrayListUnmanaged(*const @import("../execution/read_authority.zig").Context) = .empty;
         self.native_adapter.setting_baseline = self.authority.request.setting_baseline;
@@ -4072,7 +4072,7 @@ const Job = struct {
         };
         if (self.request.session_id == null and self.request.capture_cursor_authority == .none) {
             if (self.request.retained_result_allocator == null)
-                native_adapter.managed_plaintext_projections = managed_relation.plaintextProjections(compiled.statement);
+                managed_relation.configurePlaintextRead(&native_adapter, compiled.statement);
             // Execute uses the portal allocator even for a mutation that
             // produces only a completion tag. No protected rows are retained.
             native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);

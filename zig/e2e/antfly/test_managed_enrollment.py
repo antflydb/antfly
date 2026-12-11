@@ -3741,6 +3741,12 @@ def test_clustered_relational_column_replacement(
                 (row_key, notes_marker),
                 prepare=True,
             )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT notes FROM column_records WHERE _id = %s AND notes IS NOT NULL",
+                (row_key,),
+                prepare=True,
+            )
         secondary = reads.execute(
             "SELECT attachment FROM column_records WHERE _id = %s",
             (row_key,),

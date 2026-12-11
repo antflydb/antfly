@@ -27,7 +27,13 @@ const row_log = @import("../../../data/managed_row_log.zig");
 
 /// Direct projections in a top-level point SELECT can request plaintext.
 /// Public scalar filters can narrow that read through the same row snapshot.
-pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
+pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    const projections = plaintextProjections(statement);
+    root.managed_plaintext_projections = projections;
+    root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
+}
+
+fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
     if (statement != .select) return &.{};
     const select = statement.select;
     if (select.table == null or select.source != null or select.ctes.len != 0 or select.distinct != null or
@@ -56,6 +62,24 @@ fn pointReadPredicate(predicate: *const local.sql_ast.Predicate, budget: usize) 
         },
         else => .unsupported,
     };
+}
+
+fn unqualified(field: []const u8) []const u8 {
+    const at = std.mem.lastIndexOfScalar(u8, field, 0) orelse return field;
+    return field[at + 1 ..];
+}
+
+fn requirePublicPointPredicate(predicate: *const local.sql_ast.Predicate, protected_names: []const []const u8) !void {
+    switch (predicate.*) {
+        inline .comparison, .is_null => |condition| {
+            if (columnOrdinal(protected_names, unqualified(condition.field)) != null) return error.Forbidden;
+        },
+        .conjunction => |both| {
+            try requirePublicPointPredicate(both.left, protected_names);
+            try requirePublicPointPredicate(both.right, protected_names);
+        },
+        else => return error.Forbidden,
+    }
 }
 
 pub const PointWrite = ManagedOperation.Ticket.Action;
@@ -361,6 +385,10 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     const protected_names = definition.protected_columns orelse &legacy_column;
     if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
         return error.InvalidSqlBackendResponse;
+    // Residual SQL filters can also see projected values. Check the bound
+    // table's policy before making any private projection available to SQL.
+    if (action == .read) if (root.managed_plaintext_predicate) |predicate|
+        try requirePublicPointPredicate(predicate, protected_names);
     const separate_roles = definition.column_decryptors;
     if (separate_roles) |roles| {
         if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
@@ -368,8 +396,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     }
     var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
-        const field = if (std.mem.lastIndexOfScalar(u8, projection.field, 0)) |at| projection.field[at + 1 ..] else projection.field;
-        const ordinal = columnOrdinal(protected_names, field) orelse continue;
+        const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
         if (selected.isSet(ordinal)) continue;
         const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
         for (authority.roles) |role| {
