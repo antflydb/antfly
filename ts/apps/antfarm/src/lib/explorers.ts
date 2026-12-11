@@ -454,15 +454,16 @@ export function rerankingRows(hits: SearchHit[], scores: number[]): RerankingRow
     }));
 }
 
-/** How far the model moved a document, as a status: "Up 2", "Down 1", "Same". */
-export function movedStatus(moved: number): {
-  kind: "ok" | "error" | "neutral";
-  label: string;
-} {
-  if (moved === 0) return { kind: "neutral", label: "Same" };
+/**
+ * How far the model moved a document, in words with a glyph that points the
+ * same way: "Up 2" with "▲", "Down 1" with "▼", "Same" with none. The words
+ * carry the meaning, so the change never rests on a color or a mark alone.
+ */
+export function movedLabel(moved: number): { glyph: "▲" | "▼" | null; words: string } {
+  if (moved === 0) return { glyph: null, words: "Same" };
   return moved > 0
-    ? { kind: "ok", label: `Up ${moved}` }
-    : { kind: "error", label: `Down ${Math.abs(moved)}` };
+    ? { glyph: "▲", words: `Up ${moved}` }
+    : { glyph: "▼", words: `Down ${Math.abs(moved)}` };
 }
 
 /** What the model answered for the documents a search found. */

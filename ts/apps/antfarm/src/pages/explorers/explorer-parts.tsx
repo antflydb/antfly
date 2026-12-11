@@ -15,6 +15,7 @@ import {
   explorerIndexes,
   FULL_TEXT,
   FULL_TEXT_LABEL,
+  movedLabel,
 } from "@/lib/explorers";
 import type { SearchIndex } from "@/lib/search";
 import type { Table } from "@/lib/tables";
@@ -74,6 +75,24 @@ export function ScoreCell({
       />
       <span className="w-14 text-right font-mono text-xs tabular-nums">{score}</span>
     </div>
+  );
+}
+
+/**
+ * How far a ranking moved a document, as plain text: the words say the
+ * direction and the distance, and the glyph before them shows the direction
+ * to the eye. Nothing is colored.
+ */
+export function RankChange({ moved }: { moved: number }) {
+  const { glyph, words } = movedLabel(moved);
+  return (
+    <span
+      className="inline-flex items-center gap-1 whitespace-nowrap text-sm"
+      data-slot="rank-change"
+    >
+      {glyph ? <span aria-hidden="true">{glyph}</span> : null}
+      {words}
+    </span>
   );
 }
 

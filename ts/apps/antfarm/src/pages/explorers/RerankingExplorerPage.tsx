@@ -1,6 +1,5 @@
 import {
   RecordsTable,
-  StatusLabel,
   WorkbenchPage,
   WorkbenchRequest,
   WorkbenchResult,
@@ -19,7 +18,6 @@ import {
   FULL_TEXT,
   FULL_TEXT_LABEL,
   formatExplorerScore,
-  movedStatus,
   NO_RERANKING_MODEL,
   RERANKING_BEFORE,
   RERANKING_DESCRIPTION,
@@ -44,7 +42,7 @@ import {
 } from "@/lib/explorers";
 import { formatSearchTime, searchHits } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
-import { DocumentCell, ExplorerPage, IndexField, ScoreCell } from "./explorer-parts";
+import { DocumentCell, ExplorerPage, IndexField, RankChange, ScoreCell } from "./explorer-parts";
 
 const RUN = "Search documents";
 const RERANK = "Rerank results";
@@ -80,7 +78,7 @@ function OrderList({
                   share={row.share}
                   label={scoreLabel}
                 />
-                {"moved" in row ? <StatusLabel {...movedStatus(row.moved)} /> : null}
+                {"moved" in row ? <RankChange moved={row.moved} /> : null}
               </div>
             </div>
           </li>
@@ -315,7 +313,7 @@ function RerankingExplorer({ table, indexes }: { table: string; indexes: Explore
                 columns={[
                   { header: "Reranked position", cell: (row) => row.position },
                   { header: "Search position", cell: (row) => row.searchPosition },
-                  { header: "Change", cell: (row) => <StatusLabel {...movedStatus(row.moved)} /> },
+                  { header: "Change", cell: (row) => <RankChange moved={row.moved} /> },
                   {
                     header: "Rerank score",
                     align: "end",

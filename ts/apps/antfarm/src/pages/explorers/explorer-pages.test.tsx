@@ -249,8 +249,13 @@ describe("Reranking explorer", () => {
     // The model scored the second document higher, so it moved up one place.
     const items = within(reranked).getAllByRole("listitem");
     expect(items[0]?.textContent).toContain("doc-1");
-    expect(items[0]?.textContent).toContain("Up 1");
-    expect(items[1]?.textContent).toContain("Down 1");
+    // A change of rank is plain text with a glyph that points its way, and no status color.
+    const up = items[0]?.querySelector('[data-slot="rank-change"]') as HTMLElement;
+    expect(up.textContent).toBe("▲Up 1");
+    expect(up.querySelector('[aria-hidden="true"]')?.textContent).toBe("▲");
+    expect(up.querySelector("[data-status]")).toBeNull();
+    expect(up.closest("[data-status]")).toBeNull();
+    expect(items[1]?.querySelector('[data-slot="rank-change"]')?.textContent).toBe("▼Down 1");
     expect(within(order).getAllByRole("progressbar")[0]?.getAttribute("aria-label")).toBe(
       "Search score, 100% of the highest"
     );
@@ -268,6 +273,8 @@ describe("Reranking explorer", () => {
     const table = await screen.findByRole("table", { name: "Reranked documents" });
     const rows = within(table).getAllByRole("row");
     expect(rows[1]?.textContent).toContain("Up 1");
+    expect(rows[1]?.querySelector('[data-slot="rank-change"]')?.textContent).toBe("▲Up 1");
+    expect(rows[1]?.querySelector("[data-status]")).toBeNull();
     expect(screen.getByRole("button", { name: "Copy documents" })).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
     await waitFor(() => expect(address()).toContain("view=raw"));

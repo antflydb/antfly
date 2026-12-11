@@ -821,7 +821,8 @@ found", with the way back to Eval sets.
 - **Result bar:** Documents, Model and Time (the reranking's), Search time, Index; "Copy
   documents" copies each document with both positions and both scores as JSON.
 - **Result:** Orders: the search order, and beside it the reranked order, one row per
-  document with a score bar and how far the model moved it ("Up 2", "Down 1", "Same").
+  document with a score bar and how far the model moved it, as text with a glyph that
+  points its way ("▲ Up 2", "▼ Down 1", "Same").
   Table: Reranked position, Search position, Change, Rerank score, Search score,
   Document. Raw: the request and the response of both steps.
 - **Header:** "Reset request".

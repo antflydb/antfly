@@ -20,7 +20,7 @@ import {
   explorerFailureData,
   FIXED_CHUNKER,
   findRequest,
-  movedStatus,
+  movedLabel,
   pickedDocuments,
   readChunkingForm,
   readEmbeddingForm,
@@ -129,9 +129,9 @@ describe("the reranking explorer's request", () => {
       ["a", 3, 1, -2],
     ]);
     expect(rows[2]?.searchShare).toBe(1);
-    expect(movedStatus(2)).toEqual({ kind: "ok", label: "Up 2" });
-    expect(movedStatus(-1)).toEqual({ kind: "error", label: "Down 1" });
-    expect(movedStatus(0)).toEqual({ kind: "neutral", label: "Same" });
+    expect(movedLabel(2)).toEqual({ glyph: "▲", words: "Up 2" });
+    expect(movedLabel(-1)).toEqual({ glyph: "▼", words: "Down 1" });
+    expect(movedLabel(0)).toEqual({ glyph: null, words: "Same" });
   });
 });
 

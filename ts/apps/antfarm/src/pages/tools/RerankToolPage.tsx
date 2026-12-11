@@ -3,7 +3,6 @@ import {
   FormField,
   RecordsTable,
   RepeatingGroup,
-  StatusLabel,
   WorkbenchPage,
   WorkbenchRequest,
   WorkbenchResult,
@@ -11,7 +10,7 @@ import {
 import { useEffect, useMemo } from "react";
 import { TextField } from "@/components/fields";
 import { useToolConnection, useToolForm, useToolModels, useToolRun } from "@/hooks/use-model-tools";
-import { formatExplorerScore, movedStatus, readView } from "@/lib/explorers";
+import { formatExplorerScore, readView } from "@/lib/explorers";
 import {
   formatToolTime,
   startingModel,
@@ -41,7 +40,7 @@ import {
   rerankSummary,
   runRerankTool,
 } from "@/lib/tools/rerank";
-import { ScoreCell } from "../explorers/explorer-parts";
+import { RankChange, ScoreCell } from "../explorers/explorer-parts";
 import { ConnectionField, ModelField, noModelNotice } from "./tool-parts";
 
 const RUN = "Rerank documents";
@@ -205,7 +204,7 @@ export function RerankToolPage() {
             columns={[
               { header: "Rank", cell: (row) => row.rank },
               { header: "Original position", cell: (row) => row.position },
-              { header: "Change", cell: (row) => <StatusLabel {...movedStatus(row.moved)} /> },
+              { header: "Change", cell: (row) => <RankChange moved={row.moved} /> },
               {
                 header: "Score",
                 align: "end",
