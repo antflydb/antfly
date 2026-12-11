@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build and test baseline Linux kernels plus the isolated AVX2 object.
+"""Build and test baseline Linux kernels and isolated AVX2 and AVX-512 objects.
 
 No model downloads or full inference build required. Optional QEMU coverage
 executes the baseline binary with AVX disabled and checks forced-AVX rejection.
@@ -27,6 +27,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+
+
+def cpu_flags():
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+            for line in cpuinfo:
+                if line.startswith("flags"):
+                    return " " + line.split(":", 1)[1].strip() + " "
+    except OSError:
+        pass
+    return ""
+
+
+host_flags = cpu_flags()
 
 
 def run(argv, *, env=None, success=True):
@@ -53,7 +67,9 @@ def main():
     qemu = shutil.which("qemu-x86_64")
     if args.require_qemu and not qemu:
         parser.error("--require-qemu needs qemu-x86_64")
-    with tempfile.TemporaryDirectory(prefix="antfly-x86-kernels-") as tmp:
+    fixture_root = root / ".zig-cache" / "x86-kernel-fixtures"
+    fixture_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=fixture_root) as tmp:
         out = Path(tmp)
         cache = ["--cache-dir", out / "cache", "--global-cache-dir", out / "global"]
         linalg_modules = [
@@ -84,6 +100,26 @@ def main():
             )
             if not re.search(r"\bvfmadd\w*ps\b", assembly.read_text()):
                 raise RuntimeError("accelerated object lacks packed FMA")
+            wide = out / f"avx512-{abi}.o"
+            wide_assembly = out / f"avx512-{abi}.s"
+            run(
+                [
+                    args.zig,
+                    "build-obj",
+                    source / "x86_avx512.zig",
+                    "-target",
+                    target,
+                    "-mcpu=baseline+avx+avx2+fma+f16c+avx512f+avx512bw+avx512dq+avx512vl",
+                    "-O",
+                    "fast",
+                    "-fPIC",
+                    f"-femit-bin={wide}",
+                    f"-femit-asm={wide_assembly}",
+                    *cache,
+                ]
+            )
+            if not re.search(r"\bvfmadd\w*ps\b[^\n]*%zmm", wide_assembly.read_text()):
+                raise RuntimeError("AVX-512 object lacks 512-bit packed FMA")
             portable_asm = out / f"portable-{abi}.s"
             run(
                 [
@@ -111,6 +147,7 @@ def main():
                     args.zig,
                     "test",
                     obj,
+                    wide,
                     "-target",
                     target,
                     "-mcpu=baseline",
@@ -133,6 +170,7 @@ def main():
                     args.zig,
                     "test",
                     obj,
+                    wide,
                     "-lc",
                     "-target",
                     target,
@@ -145,7 +183,9 @@ def main():
                     *linalg_modules,
                 ]
             )
-            for kernel in ("auto", "portable"):
+            # On AVX-512 hosts auto selects the AVX-512 object; also force AVX2.
+            forced = ("avx2",) if " avx512f" in host_flags else ()
+            for kernel in ("auto", *forced, "portable"):
                 env = dict(
                     os.environ,
                     ANTFLY_INFERENCE_X86_KERNEL=kernel,

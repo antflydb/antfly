@@ -32,6 +32,7 @@ pub const NativePolicy = struct {
     observe_allocations: bool = false,
     quantized_activations: native.QuantizedActivationPolicy = .automatic,
     borrow_bf16_linear_weights: bool = false,
+    bf16_decoder_prefill: bool = false,
     decoder_weight_prefix: []const u8 = "model",
     cache_bf16_weight_mirrors: bool = false,
     prepare_native_weight_matrices: bool = true,
@@ -76,6 +77,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
     compute.quantized_activation_policy = policy.quantized_activations;
     compute.prepare_native_weight_matrices = policy.prepare_native_weight_matrices;
     compute.borrow_bf16_linear_weights = policy.borrow_bf16_linear_weights;
+    compute.bf16_decoder_prefill = policy.bf16_decoder_prefill;
     compute.decoder_weight_prefix = policy.decoder_weight_prefix;
     compute.cache_embeddinggemma2_bf16_weights = policy.cache_bf16_weight_mirrors;
     return compute.computeBackend();
@@ -85,6 +87,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
 /// Historical backend field/native-symbol names are implementation adapters.
 pub const MetalPolicy = struct {
     require_f32_linears: bool = false,
+    prefer_vendor_batched_f32: bool = false,
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
     projection_fusions: bool = false,
@@ -131,6 +134,7 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.initInPlaceWithKernelJitOptions(allocator, weights, budget, io, jit);
     errdefer compute.deinit();
     compute.require_f32_linears = policy.require_f32_linears;
+    compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;
     // Engine callers carry this explicit provider-operation capability through

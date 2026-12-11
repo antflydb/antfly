@@ -293,7 +293,7 @@ pub fn reclaimStaleNativeSnapshotAttempts(
 }
 
 pub const local_schema_json_key = "\x00\x00__metadata__:schema_json";
-const owner_catalog_initialized_key = "\x00\x00__metadata__:owner_catalog_initialized";
+const owner_catalog_initialized_key = @import("internal_keys.zig").owner_catalog_initialized_key;
 
 fn loadOwnerCatalogContract(alloc: std.mem.Allocator, db: *db_mod.DB) !?[]u8 {
     return db.core.store.get(alloc, owner_catalog_initialized_key) catch |err| switch (err) {
@@ -1685,6 +1685,14 @@ pub fn applyLocalTableSchemaJson(
     schema_json: []const u8,
 ) !void {
     if (comptime storage_engine.enabled) return storage_engine.call("writeApplyLocalTableSchemaJson", .{ alloc, db, schema_json });
+    return applyLocalTableSchemaJsonMode(alloc, db, schema_json, false, null, null);
+}
+
+fn reportOwnerReconcile(id: ?u64, db: *db_mod.DB, phase: []const u8) void {
+    if (id) |n| std.log.info("antfly_stall_reconcile id={d} path={s} phase={s}", .{ n, db.core.path, phase });
+}
+
+fn applyLocalTableSchemaJsonMode(alloc: std.mem.Allocator, db: *db_mod.DB, schema_json: []const u8, reconcile: bool, prepared: ?*db_mod.DB.PreparedSchemaRehydration, reconcile_id: ?u64) !void {
     // The absent/empty catalog contract has the same canonical schema as
     // table creation. Never overwrite only the public marker: its validator
     // and the durable runtime layout must be committed in the same epoch.
@@ -1693,13 +1701,16 @@ pub fn applyLocalTableSchemaJson(
     // immediately use the same authoritative validator as API writes.
     // A cold owner may reopen while its durable backup fence is held. Opening
     // an exact descriptor is a read, not a schema mutation or a new HA event.
-    const rehydrated = try db.rehydrateSchemaJson(effective_schema_json);
+    reportOwnerReconcile(reconcile_id, db, "schema_rehydrate");
+    const rehydrated = if (prepared) |candidate| try candidate.publish(true) else try db.rehydrateSchemaJsonMode(effective_schema_json, reconcile);
     if (!rehydrated) {
-        try db.setSchemaJson(alloc, effective_schema_json);
+        reportOwnerReconcile(reconcile_id, db, "schema_install");
+        if (reconcile) try db.trySetOwnerSchemaJson(alloc, effective_schema_json) else try db.setSchemaJson(alloc, effective_schema_json);
     }
     // Propagate schema-derived changes to live algebraic indexes so dynamic
     // template updates take effect without a reopen.
-    try db.reloadAlgebraicSchemaConfigs(effective_schema_json);
+    reportOwnerReconcile(reconcile_id, db, "schema_algebraic_catalog");
+    try db.core.index_manager.reloadAlgebraicSchemaConfigsMode(effective_schema_json, reconcile);
 }
 
 /// Installed producer configuration for a live compiled owner. Reconciliation
@@ -2053,16 +2064,66 @@ pub fn reconcileStorageKernelOwnerDb(
     inference: InferenceDefaults,
     installed: ?*OwnerManagedConfig,
 ) !StorageKernelReconcileResult {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed });
+    return reconcileStorageKernelOwnerDbStaged(alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, null);
+}
+
+pub fn reconcileStorageKernelOwnerDbStaged(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    schema_json: []const u8,
+    indexes_json: []const u8,
+    target_index_name: ?[]const u8,
+    advance_index_repair: bool,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    antfly_provider: ?managed_embedder.AntflyProvider,
+    inference: InferenceDefaults,
+    installed: ?*OwnerManagedConfig,
+    publication: ?db_mod.types.RepairActivationCheck,
+) !StorageKernelReconcileResult {
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, publication });
+    const trace = db_mod.types.write_stall_trace;
+    const reconcile_id = if (trace.enabled()) trace.nextId() else null;
+    const report = reportOwnerReconcile;
+    defer report(reconcile_id, db, "returned");
+    // The caller holds a shared pin on the exact live owner. Preparation
+    // borrows immutable schema bytes and never installs a runtime or a catalog.
+    var staged: ?db_mod.DB.PreparedSchemaRehydration = null;
+    defer if (staged) |*candidate| candidate.deinit();
+    if (publication) |fence| {
+        if (target_index_name != null or advance_index_repair or schema_json.len == 0) return error.InvalidArgument;
+        report(reconcile_id, db, "schema_prepare");
+        staged = db.prepareSchemaRehydration(schema_json) catch |err| switch (err) {
+            error.PreparedGenerationChanged => {
+                report(reconcile_id, db, "schema_prepare_generation_changed");
+                return .{ .state = .busy };
+            },
+            else => return err,
+        };
+        report(reconcile_id, db, "schema_publication_admission");
+        if (!try fence.current()) return .{ .state = .busy };
+    }
+    report(reconcile_id, db, "child_fences");
     // A scheduler hint cannot repair or mutate this protected catalog, even
     // if the visible descriptor happens to equal the newly installed schema.
-    if (try db.schemaOwnerCatalogPolicy("", true) != .unprotected)
+    if (try db.schemaOwnerCatalogPolicyMode("", true, true) != .unprotected)
         return .{ .state = .busy };
-    if (schema_json.len > 0 and try db.childGenerationSourcePinsSchemaJson(schema_json))
+    if (try db.ownerReconcileMustDefer(schema_json)) {
+        report(reconcile_id, db, "child_fence_deferred");
         return .{ .state = .busy };
-    if (try db.childGenerationSourceDefersOwnerCatalog())
-        return .{ .state = .busy };
-    if (target_index_name == null and schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
+    }
+    report(reconcile_id, db, "schema");
+    if (target_index_name == null and schema_json.len > 0) {
+        applyLocalTableSchemaJsonMode(alloc, db, schema_json, true, if (staged) |*candidate| candidate else null, reconcile_id) catch |err| switch (err) {
+            // Retry from a fresh descriptor if publication raced a catalog change.
+            error.WriterLocked, error.PreparedGenerationChanged => {
+                report(reconcile_id, db, if (err == error.WriterLocked) "schema_writer_busy" else "schema_publish_generation_changed");
+                return .{ .state = .busy };
+            },
+            else => return err,
+        };
+    }
+    report(reconcile_id, db, "privacy");
     try persistPrivacyExecution(alloc, db, indexes_json);
     const installed_matches = if (installed) |state| state.matches(indexes_json) else false;
     const replace = indexes_json.len > 0 and backend_runtime != null and !installed_matches;
@@ -2080,6 +2141,7 @@ pub fn reconcileStorageKernelOwnerDb(
         null,
         inference.connections,
     );
+    report(reconcile_id, db, "indexes");
     const provisioned = if (indexes_json.len > 0) blk: {
         const options: metadata_table_provisioner.ReconcileDbIndexOptions = .{
             .drain_resolver_backfill = false,
@@ -2117,6 +2179,7 @@ pub fn reconcileStorageKernelOwnerDb(
     // structural pass so graph/artifact reconstruction remains bounded and
     // observable through the same compiled owner that serves the generation.
     // This work is independent of operator-controlled index-repair scheduling.
+    report(reconcile_id, db, "restore");
     if (try db.restoreRuntimeRepairNeeded()) {
         result.restore_repair_attempted = 1;
         const progressed = db.repairRestoreRuntimeStateStepIfNeeded(alloc) catch |err| switch (err) {
@@ -2142,6 +2205,7 @@ pub fn reconcileStorageKernelOwnerDb(
         }
     }
 
+    report(reconcile_id, db, "repair");
     const repair = try repairStorageKernelOwnerDb(alloc, db, target_index_name, advance_index_repair, .{});
     result.repair_discovered = repair.repair_discovered;
     result.repair_attempted = repair.repair_attempted;

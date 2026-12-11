@@ -198,6 +198,23 @@ pub fn detectArchitectureWithGgufFile(
             {
                 var cfg = try gpt_mod.parseConfig(allocator, config_bytes);
                 if (mf.usesGgufWeights()) {
+                    if (mf.isLightOnOcr3()) {
+                        // GGUF stores the additive RMSNorm offset in the weights.
+                        // Split recurrent matrices share HF head order when K and V head counts agree.
+                        if (!cfg.hasQwen35VisionArchitectureContract() or cfg.hidden_size != 1024 or cfg.num_hidden_layers != 24 or
+                            cfg.qwen35_linear_num_key_heads != 16 or cfg.qwen35_linear_num_value_heads != 16)
+                            return error.InvalidMultimodalConfig;
+                        const store = if (parsed_gguf == null) try tensor_store_mod.GgufStore.initAbsolute(allocator, mf.gguf_path.?) else null;
+                        defer if (store) |owned| owned.tensorStore().deinit();
+                        try validateLightOnGguf(parsed_gguf orelse &store.?.parsed, cfg);
+                        const projector = try tensor_store_mod.GgufStore.initAbsolute(allocator, mf.gguf_projector_path orelse return error.InvalidProjectorContract);
+                        projector.tensorStore().preserveFileCacheOnDeinit();
+                        defer projector.tensorStore().deinit();
+                        _ = try @import("projector_format.zig").inspectQwen35ClipContract(&projector.parsed, &cfg);
+                        cfg.norm_weight_offset = 0;
+                        cfg.weight_prefix = "";
+                        return .{ .gpt = cfg };
+                    }
                     const gguf_path = mf.gguf_path.?;
                     if (try detectArchitectureFromOptionalGgufFile(allocator, gguf_path, parsed_gguf)) |gguf_config| {
                         switch (gguf_config) {
@@ -350,6 +367,87 @@ fn loadGlinerModernBertEncoderConfigVerified(allocator: std.mem.Allocator, model
     defer allocator.free(bytes);
     if (expected != null) try verifyGlinerDecisionSnapshot(bytes, expected);
     return modern_bert_arch.parseConfig(allocator, bytes);
+}
+
+// Sidecars supply multimodal token IDs and preprocessing. Verify that the
+// decoder uses the matching hybrid geometry and Q4_K_M serialization.
+fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !void {
+    const view = gguf_mod.metadata.View.init(file);
+    if (!std.mem.eql(u8, view.getString("general.architecture") orelse "", "qwen35") or
+        view.getU64("general.file_type") != 15 or
+        view.getU64("qwen35.block_count") != cfg.num_hidden_layers or
+        view.getU64("qwen35.embedding_length") != cfg.hidden_size or
+        view.getU64("qwen35.feed_forward_length") != cfg.intermediate_size or
+        view.getU64("qwen35.attention.head_count") != cfg.num_attention_heads or
+        view.getU64("qwen35.attention.head_count_kv") != cfg.num_key_value_heads or
+        view.getU64("qwen35.attention.key_length") != cfg.headDim() or
+        view.getU64("qwen35.attention.value_length") != cfg.headDim() or
+        view.getU64("qwen35.full_attention_interval") != cfg.qwen35_full_attention_interval or
+        view.getU64("qwen35.ssm.conv_kernel") != cfg.qwen35_linear_conv_kernel_dim or
+        view.getU64("qwen35.ssm.group_count") != cfg.qwen35_linear_num_key_heads or
+        view.getU64("qwen35.ssm.time_step_rank") != cfg.qwen35_linear_num_value_heads or
+        view.getU64("qwen35.ssm.state_size") != cfg.qwen35_linear_key_head_dim or
+        view.getU64("qwen35.ssm.inner_size") != @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim)
+        return error.InvalidMultimodalConfig;
+    const layers = view.find("qwen35.attention.recurrent_layers") orelse return error.InvalidMultimodalConfig;
+    if (layers.value != .array or layers.value.array.values.len != cfg.num_hidden_layers) return error.InvalidMultimodalConfig;
+    for (layers.value.array.values, 0..) |flag, i| {
+        if (flag != .bool_ or flag.bool_ != cfg.layerUsesQwen35LinearAttention(i)) return error.InvalidMultimodalConfig;
+    }
+    const catalog = gguf_mod.tensor_catalog.Catalog.init(file);
+    const h = cfg.hidden_size;
+    const intermediate = cfg.intermediate_size;
+    const q = @as(u64, cfg.num_attention_heads) * cfg.headDim();
+    const kv = @as(u64, cfg.num_key_value_heads) * cfg.headDim();
+    const k = @as(u64, cfg.qwen35_linear_num_key_heads) * cfg.qwen35_linear_key_head_dim;
+    const v = @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim;
+    try requireLightOnTensor(catalog, "token_embd.weight", &.{ h, cfg.vocab_size }, true);
+    try requireLightOnTensor(catalog, "output_norm.weight", &.{h}, false);
+    const Spec = struct { []const u8, []const u64, bool };
+    const shared = [_]Spec{
+        .{ "attn_norm.weight", &.{h}, false },
+        .{ "post_attention_norm.weight", &.{h}, false },
+        .{ "ffn_gate.weight", &.{ h, intermediate }, true },
+        .{ "ffn_up.weight", &.{ h, intermediate }, true },
+        .{ "ffn_down.weight", &.{ intermediate, h }, true },
+    };
+    const recurrent = [_]Spec{
+        .{ "attn_qkv.weight", &.{ h, 2 * k + v }, true },
+        .{ "attn_gate.weight", &.{ h, v }, true },
+        .{ "ssm_alpha.weight", &.{ h, cfg.qwen35_linear_num_value_heads }, true },
+        .{ "ssm_beta.weight", &.{ h, cfg.qwen35_linear_num_value_heads }, true },
+        .{ "ssm_out.weight", &.{ v, h }, true },
+        .{ "ssm_conv1d.weight", &.{ cfg.qwen35_linear_conv_kernel_dim, 2 * k + v }, false },
+        .{ "ssm_a", &.{cfg.qwen35_linear_num_value_heads}, false },
+        .{ "ssm_dt.bias", &.{cfg.qwen35_linear_num_value_heads}, false },
+        .{ "ssm_norm.weight", &.{cfg.qwen35_linear_value_head_dim}, false },
+    };
+    const attention = [_]Spec{
+        .{ "attn_q.weight", &.{ h, 2 * q }, true },
+        .{ "attn_k.weight", &.{ h, kv }, true },
+        .{ "attn_v.weight", &.{ h, kv }, true },
+        .{ "attn_output.weight", &.{ q, h }, true },
+        .{ "attn_q_norm.weight", &.{cfg.headDim()}, false },
+        .{ "attn_k_norm.weight", &.{cfg.headDim()}, false },
+    };
+    var buf: [64]u8 = undefined;
+    for (0..cfg.num_hidden_layers) |i| {
+        const layer: []const Spec = if (cfg.layerUsesQwen35LinearAttention(i)) &recurrent else &attention;
+        for ([_][]const Spec{ &shared, layer }) |group| {
+            for (group) |spec| {
+                const suffix, const dims, const quantized = spec;
+                try requireLightOnTensor(catalog, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ i, suffix }), dims, quantized);
+            }
+        }
+    }
+}
+
+fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool) !void {
+    const tensor = catalog.find(name) orelse return error.MissingWeight;
+    if (!std.mem.eql(u64, tensor.dimensions, dims)) return error.InvalidTensorShape;
+    if (tensor.tensor_type != .known) return error.UnsupportedTensorType;
+    const supported = if (quantized) tensor.tensor_type.known == .Q4_K or tensor.tensor_type.known == .Q6_K else tensor.tensor_type.known == .F32;
+    if (!supported) return error.UnsupportedTensorType;
 }
 
 /// Whether every encoder-layer matrix in the selected GGUF is quantized. A

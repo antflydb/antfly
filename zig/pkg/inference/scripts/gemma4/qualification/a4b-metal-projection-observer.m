@@ -16,6 +16,7 @@
 // Loaded only in diagnostic runs. Preserve existing encoders and dispatch
 // order.
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
 #import <objc/runtime.h>
@@ -23,10 +24,23 @@
 #include <stdint.h>
 #include <string.h>
 
+static NSMutableSet<NSString *> *captured_flash_chunks;
+static char command_key, output_key, param_key, offset_key;
 static char record_key, pipeline_key, encoder_key, function_key;
 static id<MTLCounterSampleBuffer> buffer;
 static NSMutableArray *pages;
 static atomic_uint next_sample;
+static atomic_uint next_commit;
+static unsigned first_start, first_end, last_start, last_end;
+static bool windowed;
+
+// The single-request trace encodes and submits on one queue. Reserve counter
+// samples for the requested zero-based commit ranges (inclusive).
+static bool capture_encoder(void) {
+  unsigned ordinal = atomic_load(&next_commit);
+  return !windowed || (ordinal >= first_start && ordinal <= first_end) ||
+         (ordinal >= last_start && ordinal <= last_end);
+}
 static NSMutableArray *completed;
 static NSMutableArray *cpu_pipeline_spans;
 static NSObject *guard;
@@ -44,7 +58,9 @@ static NSMutableDictionary *record(id obj) {
   return r;
 }
 static void attach(id cb, id encoder, NSNumber *sample) {
-  if (!encoder || objc_getAssociatedObject(encoder, &encoder_key))
+  if (captured_flash_chunks && encoder)
+    objc_setAssociatedObject(encoder, &command_key, cb, OBJC_ASSOCIATION_ASSIGN);
+  if (!capture_encoder() || !encoder || objc_getAssociatedObject(encoder, &encoder_key))
     return;
   NSMutableDictionary *e = [@{
     @"sample" : sample ?: @(-1),
@@ -65,7 +81,7 @@ static void note_cpu_dispatch(NSMutableDictionary *encoder) {
   encoder[@"last_dispatch_cpu_ns"] = now;
 }
 static NSNumber *samples(MTLComputePassDescriptor *d) {
-  if (!buffer)
+  if (!capture_encoder() || !buffer)
     return nil;
   for (unsigned i = 0; i < 4; ++i)
     if (d.sampleBufferAttachments[i].sampleBuffer)
@@ -86,7 +102,84 @@ static void hook(Class cls, SEL s, id block) {
   class_replaceMethod(cls, s, imp_implementationWithBlock(block),
                       method_getTypeEncoding(m));
 }
+// Capture the first paired output at each width and prompt chunk. Separate
+// prefill encoders keep the blit before downstream reuse of the output buffer.
+static void observe_flash_outputs(Class c) {
+  SEL bind = @selector(setBuffer:offset:atIndex:);
+  IMP oldbind = orig(c, bind);
+  hook(c, bind, ^(id self, id buf, NSUInteger off, NSUInteger idx) {
+    if (idx == 5) {
+      objc_setAssociatedObject(self, &output_key, buf,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      objc_setAssociatedObject(self, &offset_key, @(off),
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    ((void (*)(id, SEL, id, NSUInteger, NSUInteger))oldbind)(self, bind, buf,
+                                                             off, idx);
+  });
+  SEL bytesel = @selector(setBytes:length:atIndex:);
+  IMP oldbytes = orig(c, bytesel);
+  hook(c, bytesel,
+       ^(id self, const void *data, NSUInteger len, NSUInteger idx) {
+         if (data && idx == 6 && len == 21 * sizeof(uint32_t))
+           objc_setAssociatedObject(self, &param_key,
+                                    [NSData dataWithBytes:data length:len],
+                                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+         ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))oldbytes)(
+             self, bytesel, data, len, idx);
+       });
+  SEL end = @selector(endEncoding);
+  IMP oldend = orig(c, end);
+  hook(c, end, ^(id self) {
+    id<MTLCommandBuffer> cb = objc_getAssociatedObject(self, &command_key);
+    NSDictionary *e = objc_getAssociatedObject(self, &encoder_key);
+    NSArray *dispatches = e[@"dispatches"];
+    NSString *kernel = dispatches.count == 1 ? dispatches[0][0] : nil;
+    NSData *params = objc_getAssociatedObject(self, &param_key);
+    id<MTLBuffer> src = objc_getAssociatedObject(self, &output_key);
+    NSUInteger off =
+        [objc_getAssociatedObject(self, &offset_key) unsignedIntegerValue];
+    ((void (*)(id, SEL))oldend)(self, end);
+    if (![kernel hasSuffix:@"_paired_heads"] ||
+        ![kernel containsString:@"attention_prefill_flash"] || !params ||
+        !src || !cb)
+      return;
+    // Generated paged-attention parameters: rows, query heads, head width
+    // and query offset are words 0, 2, 4 and 7.
+    const uint32_t *p = params.bytes;
+    NSString *tag = [NSString stringWithFormat:@"%u-%u-%u", p[4], p[0], p[7]];
+    @synchronized(captured_flash_chunks) {
+      if ([captured_flash_chunks containsObject:tag])
+        return;
+      [captured_flash_chunks addObject:tag];
+    }
+    NSUInteger len = (NSUInteger)p[0] * p[2] * p[4] * 4;
+    if (!len || len > UINT32_MAX || off > src.length || len > src.length - off)
+      abort();
+    id<MTLBuffer> dst = [gpu newBufferWithLength:len
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:src
+             sourceOffset:off
+                 toBuffer:dst
+        destinationOffset:0
+                     size:len];
+    [blit endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      if (done.error)
+        abort();
+      unsigned char digest[32];
+      CC_SHA256(dst.contents, (CC_LONG)len, digest);
+      char hex[65];
+      for (int i = 0; i < 32; i++)
+        snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+      fprintf(stderr, "flash_output %s %zu %s\n", tag.UTF8String, len, hex);
+    }];
+  });
+}
 static void observe_encoder(Class c) {
+  if (captured_flash_chunks)
+    observe_flash_outputs(c);
   SEL barrier = @selector(memoryBarrierWithScope:);
   if (class_getInstanceMethod(c, barrier)) {
     IMP sync = orig(c, barrier);
@@ -215,7 +308,9 @@ static void observe_cb(Class c) {
   SEL s = @selector(commit);
   IMP commit = orig(c, s);
   hook(c, s, ^(id<MTLCommandBuffer> cb) {
+    unsigned ordinal = atomic_fetch_add(&next_commit, 1);
     NSMutableDictionary *r = record(cb);
+    r[@"ordinal"] = @(ordinal);
     r[@"commit_cpu_ns"] = @(ns());
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
       r[@"gpu_start"] = @(done.GPUStartTime);
@@ -262,6 +357,15 @@ static void observe_residency(id<MTLDevice> device) {
 }
 
 __attribute__((constructor)) static void install(void) {
+  const char *windows = getenv("A4B_METAL_TRACE_WINDOWS");
+  if (windows) {
+    char extra;
+    if (sscanf(windows, "%u-%u,%u-%u%c", &first_start, &first_end,
+               &last_start, &last_end, &extra) != 4 ||
+        first_start > first_end || last_start > last_end)
+      abort();
+    windowed = true;
+  }
   @autoreleasepool {
     gpu = MTLCreateSystemDefaultDevice();
     if (!gpu)
@@ -319,6 +423,8 @@ __attribute__((constructor)) static void install(void) {
                                       OBJC_ASSOCIATION_COPY_NONATOMIC);
            return raw;
          });
+    if (getenv("A4B_METAL_HASH_FLASH_OUTPUTS"))
+      captured_flash_chunks = [NSMutableSet set];
     [gpu sampleTimestamps:&initial_cpu gpuTimestamp:&initial_gpu];
     id<MTLCommandQueue> q = [gpu newCommandQueue];
     NSMutableSet *encs = [NSMutableSet set], *cbs = [NSMutableSet set];

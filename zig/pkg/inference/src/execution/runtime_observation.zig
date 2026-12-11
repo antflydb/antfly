@@ -18,6 +18,7 @@
 //! remain excluded. These observations never
 //! pretend that an opaque vendor encode reveals its internal kernel launches.
 const build_options = @import("build_options");
+const linalg_selected_body_count = @import("inference_linalg").gemm.selected_body_count;
 
 /// Actual successful/declined/failed backend callback returns. These entry
 /// families do not claim vendor-internal kernel algorithms or completion.
@@ -939,9 +940,10 @@ pub const NativeWorkers = struct {
     not_entered_workers: u64 = 0,
     /// Order is lower-library SelectedBody: portable normal, AVX2 normal,
     /// portable transposed F32, AVX2 transposed F32, portable transposed F16,
-    /// AVX2 transposed F16. These are actual successful leaf returns, separate
-    /// from worker counts (a column worker can invoke several row leaves).
-    dense_successful_leaf_returns: [6]u64 = @splat(0),
+    /// AVX2 transposed F16, then column panels: portable, AVX2, AVX-512,
+    /// then few-row normal columns: portable, AVX2, AVX-512. These are
+    /// actual successful leaf returns, separate from worker counts.
+    dense_successful_leaf_returns: [linalg_selected_body_count]u64 = @splat(0),
     dense_dispatched_workers: u64 = 0,
     dense_entered_workers: u64 = 0,
     dense_returned_workers: u64 = 0,
@@ -1197,7 +1199,7 @@ pub fn nativeAttentionPrograms(value: anytype) void {
 test "Native attention returned error values survive nested observation and bounded projection" {
     const Family = enum { authored_test };
     const Record = struct { family: Family = .authored_test, program_identity: usize = 1, original_callback_identity: usize = 2, entries: u64 = 1, returns: u64 = 1, error_returns: u64 = 1, not_entered: u64 = 0, last_error: ?anyerror = error.ActualAttentionBodyCanceled };
-    const Value = struct { records: [1]Record = .{.{}}, count: u8 = 1, submitted: u64 = 1, entries: u64 = 1, returns: u64 = 1, error_returns: u64 = 1, not_entered: u64 = 0, unrecorded_events: u64 = 0, unobserved_capacity_jobs: u64 = 0, gemm_values: struct { successful_leaf_returns: [6]u64 = @splat(0), dispatched_workers: u64 = 0, entered_workers: u64 = 0, returned_workers: u64 = 0 } = .{} };
+    const Value = struct { records: [1]Record = .{.{}}, count: u8 = 1, submitted: u64 = 1, entries: u64 = 1, returns: u64 = 1, error_returns: u64 = 1, not_entered: u64 = 0, unrecorded_events: u64 = 0, unobserved_capacity_jobs: u64 = 0, gemm_values: struct { successful_leaf_returns: [linalg_selected_body_count]u64 = @splat(0), dispatched_workers: u64 = 0, entered_workers: u64 = 0, returned_workers: u64 = 0 } = .{} };
     var parent: KernelScope = .{};
     parent.begin();
     var child: KernelScope = .{};

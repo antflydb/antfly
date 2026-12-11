@@ -3342,6 +3342,27 @@ pub const SparseIndex = struct {
         return try self.segmentCountTxn(&txn);
     }
 
+    /// Read-only lower-cost eligibility check for the background worker.
+    /// Posting and docmap roots each have their own compaction threshold.
+    pub fn hasBackgroundCompactionCandidate(self: *SparseIndex) !bool {
+        const options: SegmentCompactionOptions = .{};
+        var txn = try self.beginReadTxn();
+        defer txn.abort();
+        var cur = try txn.openCursor();
+        defer cur.close();
+        for ([_]u8{ key_segment, key_docmap_segment }) |tag| {
+            var count: usize = 0;
+            var entry = try cur.seekAtOrAfter(&.{tag});
+            while (entry) |item| {
+                if (item.key.len == 0 or item.key[0] != tag) break;
+                count += 1;
+                if (count >= @max(2, options.min_segments)) return true;
+                entry = try cur.next();
+            }
+        }
+        return false;
+    }
+
     fn segmentCountTxn(self: *SparseIndex, txn: anytype) !usize {
         _ = self;
         var count: usize = 0;
@@ -8128,6 +8149,30 @@ test "sparse bulk append accounts resource working set" {
     const resource_stats = manager.snapshot().slices[@backingInt(resource_manager_mod.Slice.sparse_apply_working_set)];
     try std.testing.expectEqual(@as(u64, 0), resource_stats.used_bytes);
     try std.testing.expect(resource_stats.peak_bytes > 0);
+}
+
+test "sparse compaction discovery requires a full cohort and admits its capture" {
+    const alloc = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const path = tmpPath(&buf, "sparse-discovery");
+    defer cleanupTmp(path);
+    var idx = try SparseIndex.open(alloc, path, .{ .chunk_size = 2 });
+    defer idx.close();
+    const options: SparseIndex.SegmentCompactionOptions = .{};
+    for (0..options.min_segments) |i| {
+        try std.testing.expect(!try idx.hasBackgroundCompactionCandidate());
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "item-{d}", .{i});
+        try idx.batchWithOptions(&.{.{ .doc_id = key, .vec = .{ .indices = &.{7}, .values = &.{1.0} } }}, &.{}, .{
+            .backend_batch_options = .{ .mode = .bulk_ingest },
+            .defer_term_range_updates = true,
+            .prefer_bulk_build = true,
+            .assume_new_doc_ids = true,
+        });
+    }
+    try std.testing.expect(try idx.hasBackgroundCompactionCandidate());
+    var task = (try idx.beginSegmentCompactionTask(alloc, options)) orelse return error.MissingCompactionTask;
+    defer task.deinit(alloc);
 }
 
 test "sparse segment compaction preserves bulk search results" {
