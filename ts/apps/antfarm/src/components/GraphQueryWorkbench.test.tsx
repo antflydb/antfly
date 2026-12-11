@@ -82,6 +82,7 @@ describe("graph query workbench", () => {
       logout: vi.fn(),
       hasPermission: () => true,
       refreshUser: async () => {},
+      replacePassword: () => {},
     });
     const alice = authentication("alice");
     localStorage.setItem(

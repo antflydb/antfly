@@ -84,15 +84,6 @@ export function EmptyDocumentsState() {
   );
 }
 
-export function NoUsersState() {
-  return (
-    <AntyEmptyState
-      title="No users configured"
-      description="Create users and assign permissions to manage access to your Antfly instance."
-    />
-  );
-}
-
 export function PlaygroundEmptyState() {
   return (
     <AntyEmptyState

@@ -160,6 +160,14 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
     setError(null);
   }, []);
 
+  // The signed-in person changed their own password: later requests carry the new one.
+  const replacePassword = useCallback((password: string) => {
+    if (!session.current) return;
+    session.current = { username: session.current.username, password };
+    // The session is held outside React state, so the user is set again to hand it on.
+    setUser((current) => (current ? { ...current } : current));
+  }, []);
+
   // Check if user has a specific permission
   const hasPermission = useCallback(
     (resource: string, resourceType: string, permissionType: string) => {
@@ -201,6 +209,7 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
     logout,
     hasPermission,
     refreshUser,
+    replacePassword,
     authEnabled,
   };
 

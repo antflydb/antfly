@@ -34,6 +34,7 @@ import {
   USERS_PATH,
 } from "@/lib/routes";
 import { ADD_SECRET_PATH } from "@/lib/secrets";
+import { CREATE_USER_PATH } from "@/lib/users";
 import { isExternalAuthMode } from "@/runtime-config";
 import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
 import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
@@ -62,9 +63,12 @@ import { SecretsPage } from "./pages/secrets/SecretsPage";
 import TableDetailsPage from "./pages/TableDetailsPage";
 import TablesListPage from "./pages/TablesListPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
-import { UsersPage } from "./pages/UsersPage";
-
-const ADMIN = { resource: "*", resourceType: "*", permissionType: "admin" } as const;
+import { AddPermissionPage } from "./pages/users/AddPermissionPage";
+import { CreateUserPage } from "./pages/users/CreateUserPage";
+import { UserPage } from "./pages/users/UserPage";
+import { UserPermissionsPage } from "./pages/users/UserPermissionsPage";
+import { UserSettingsPage } from "./pages/users/UserSettingsPage";
+import { UsersPage } from "./pages/users/UsersPage";
 
 function SQLWorkbenchRoute() {
   const location = useLocation();
@@ -175,14 +179,23 @@ function AppContent() {
                       <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
                       <Route path={CLUSTER_PATH} element={<ClusterPage />} />
                       {showLocalAdminRoutes && (
-                        <Route
-                          path={USERS_PATH}
-                          element={
-                            <PrivateRoute requiredPermission={ADMIN}>
-                              <UsersPage />
-                            </PrivateRoute>
-                          }
-                        />
+                        <>
+                          <Route path={USERS_PATH} element={<UsersPage />} />
+                          <Route path={CREATE_USER_PATH} element={<CreateUserPage />} />
+                          <Route path={`${USERS_PATH}/:username`} element={<UserPage />} />
+                          <Route
+                            path={`${USERS_PATH}/:username/permissions`}
+                            element={<UserPermissionsPage />}
+                          />
+                          <Route
+                            path={`${USERS_PATH}/:username/permissions/new`}
+                            element={<AddPermissionPage />}
+                          />
+                          <Route
+                            path={`${USERS_PATH}/:username/settings`}
+                            element={<UserSettingsPage />}
+                          />
+                        </>
                       )}
                       {showLocalAdminRoutes && (
                         <>

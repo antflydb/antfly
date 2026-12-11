@@ -22,6 +22,11 @@ export interface AuthContextType {
   logout: () => void;
   hasPermission: (resource: string, resourceType: string, permissionType: string) => boolean;
   refreshUser: () => Promise<void>;
+  /**
+   * Goes on with a new password for the signed-in person, after they changed
+   * their own. Requests sent from then on carry it.
+   */
+  replacePassword: (password: string) => void;
 }
 
 export const AuthContext = createContext<AuthContextType | undefined>(undefined);
