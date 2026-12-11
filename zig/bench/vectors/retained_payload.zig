@@ -37,10 +37,8 @@ const Score = struct {
         return a.distance < b.distance or (a.distance == b.distance and a.id < b.id);
     }
 };
-fn now() u64 {
-    var clock: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &clock);
-    return @as(u64, @intCast(clock.sec)) * 1_000_000_000 + @as(u64, @intCast(clock.nsec));
+fn now(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 const Worker = struct {
     query: Query,
@@ -57,11 +55,11 @@ const Worker = struct {
     fn run(self: *@This()) void {
         _ = self.ready.fetchAdd(1, .release);
         self.gate.waitUncancelable(self.io);
-        const start = now();
+        const start = now(self.io);
         self.read() catch |err| {
             self.failure = err;
         };
-        self.elapsed = now() - start;
+        self.elapsed = now(self.io) - start;
     }
     fn read(self: *@This()) !void {
         const alloc = std.heap.smp_allocator;
@@ -126,7 +124,7 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(alloc);
-    if (args.len != 3) return error.Usage;
+    if (args.len != 3 and args.len != 4) return error.Usage;
     const packed_layout = std.mem.eql(u8, args[2], "posting");
     if (!packed_layout and !std.mem.eql(u8, args[2], "native")) return error.BadLayout;
     const data = try std.Io.Dir.cwd().readFileAlloc(io, args[1], alloc, .limited(16 * 1024 * 1024));
@@ -153,6 +151,19 @@ pub fn main(init: std.process.Init) !void {
             if (offset > std.math.maxInt(u64) - vector_bytes - 4096) return error.BadPlan;
         }
     }
+    // Select by frozen ordinal so the one-caller control uses the exact
+    // query and candidate set submitted in the corresponding eight-caller wave.
+    const selected = if (args.len == 4) selected: {
+        const ordinal = try std.fmt.parseUnsigned(usize, args[3], 10);
+        var found: ?usize = null;
+        for (plan.queries, 0..) |query, i| {
+            if (query.ordinal != ordinal) continue;
+            if (found != null) return error.DuplicateOrdinal;
+            found = i;
+        }
+        const i = found orelse return error.UnknownOrdinal;
+        break :selected plan.queries[i..][0..1];
+    } else plan.queries;
     for ([_]bool{ false, true }) |warm| {
         var gate: std.Io.Event = .unset;
         var ready = std.atomic.Value(u32).init(0);
@@ -163,23 +174,94 @@ pub fn main(init: std.process.Init) !void {
             gate.set(io);
             for (threads[0..started]) |t| t.join();
         }
-        for (&workers, &threads, plan.queries) |*w, *thread, q| {
+        for (workers[0..selected.len], threads[0..selected.len], selected) |*w, *thread, q| {
             w.* = .{ .query = q, .files = files, .packed_layout = packed_layout, .io = io, .ready = &ready, .gate = &gate };
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
             started += 1;
         }
-        while (ready.load(.acquire) != 8) std.atomic.spinLoopHint();
+        while (ready.load(.acquire) != selected.len) std.atomic.spinLoopHint();
         const before = try ioStat(io, alloc);
-        const start = now();
+        const start = now(io);
         gate.set(io);
-        for (threads) |t| t.join();
+        for (threads[0..started]) |t| t.join();
         started = 0;
-        const wave = now() - start;
+        const wave = now(io) - start;
         const after = try ioStat(io, alloc);
         std.debug.print("WAVE warm={} ns={d}\nBEFORE\n{s}AFTER\n{s}", .{ warm, wave, before, after });
-        for (workers) |w| {
+        for (workers[0..selected.len]) |w| {
             if (w.failure) |err| return err;
             std.debug.print("QUERY ordinal={d} n={d} ns={d} ops={d} bytes={d} sha={x}\n", .{ w.query.ordinal, w.query.rows.len, w.elapsed, w.ops, w.bytes, w.digest });
         }
     }
+}
+
+test "candidate offsets preserve exact ranking across files, ties and read waves" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: [3]std.Io.File = undefined;
+    var opened: usize = 0;
+    defer for (files[0..opened]) |f| f.close(io);
+    for ([_][]const u8{ "packed", "first", "second" }, &files) |path, *file| {
+        file.* = try tmp.dir.createFile(io, path, .{ .read = true });
+        opened += 1;
+    }
+    var query = @as([dimensions]f32, @splat(0));
+    query[0] = 1;
+    var rows: [21]Row = undefined;
+    for (&rows, 0..) |*row, id| {
+        var bytes = @as([vector_bytes]u8, @splat(0));
+        // Three analytically known cosine distances. Reverse both slots and
+        // native offsets so neither input order nor physical order breaks ties.
+        const coord: f32 = if (id % 3 == 2) -1 else 1;
+        const axis: usize = if (id % 3 == 1) 4 else 0;
+        std.mem.writeInt(u32, bytes[axis..][0..4], @bitCast(coord), .little);
+        row.* = .{ .id = id, .file = 1 + id % 2, .offset = (20 - id) * vector_bytes, .packed_offset = id * vector_bytes };
+        try files[row.file].writePositionalAll(io, &bytes, row.offset);
+        try files[0].writePositionalAll(io, &bytes, row.packed_offset);
+    }
+    std.mem.reverse(Row, &rows);
+    var expected = std.crypto.hash.sha2.Sha256.init(.{});
+    for (0..3) |dist| {
+        var member: u64 = dist;
+        const value: f64 = @floatFromInt(dist);
+        while (member < rows.len) : (member += 3) {
+            expected.update(std.mem.asBytes(&member));
+            expected.update(std.mem.asBytes(&value));
+        }
+    }
+    var digest: [32]u8 = undefined;
+    expected.final(&digest);
+    var gate: std.Io.Event = .unset;
+    var ready = std.atomic.Value(u32).init(0);
+    var worker: Worker = .{ .query = .{ .ordinal = 0, .rows = &rows, .vector = &query }, .files = &files, .packed_layout = false, .io = io, .gate = &gate, .ready = &ready };
+    for ([_]bool{ false, true }) |packed_layout| {
+        worker.packed_layout = packed_layout;
+        try worker.read();
+        try std.testing.expectEqual(digest, worker.digest);
+    }
+    var copies = @as([8]Worker, @splat(worker));
+    var threads: [copies.len]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        gate.set(io);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&copies, &threads, 0..) |*copy, *thread, i| {
+        copy.packed_layout = i % 2 == 0;
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{copy});
+        started += 1;
+    }
+    while (ready.load(.acquire) != copies.len) std.atomic.spinLoopHint();
+    gate.set(io);
+    for (threads) |thread| thread.join();
+    started = 0;
+    for (copies) |copy| {
+        if (copy.failure) |err| return err;
+        try std.testing.expectEqual(digest, copy.digest);
+    }
+    // A single valid but incorrectly located vector must invalidate the receipt.
+    rows[0].packed_offset = rows[1].packed_offset;
+    try worker.read();
+    try std.testing.expect(!std.mem.eql(u8, &digest, &worker.digest));
 }
