@@ -749,24 +749,32 @@ found", with the way back to Eval sets.
 
 ### Reranking explorer (`T/explore/reranking`, Workbench)
 
-- **Request:** Index (a vector index, or "Full-text search"), Query, Reranking model,
-  Field to rerank on, Limit.
-- **Reranking model:** a name, with the models the inference connection in use lists as
-  suggestions. The form starts with the first one. A connection that lists none says so.
+- **Request:** Index (a vector index, or "Full-text search"), Query, Limit, Reranking
+  model, Field to rerank on.
+- **Reranking model:** a select of the models the inference connection in use lists. The
+  form starts with the first one. A connection that lists none says so, and the field
+  takes a name.
 - **Field to rerank on:** the field whose text the model reads. Left empty, the model
   reads the text fields a document holds.
-- **Run:** "Rerank results". One run searches, then has the model score each document
-  the search found.
-- **Address:** the request that was run: `q`, `index`, `model`, `field` and `limit`. An
-  address that holds a request runs it.
-- **Result:** one row per document: Reranked position, Search position, Change ("Up 2
-  places"), Rerank score, Search score, Document. The summary says how long the search
-  and the model took.
+- **Run:** "Search documents" shows the documents in the order the search gave. "Rerank
+  results" then has the model score each of them. When the search fields change after
+  the search ran, "Rerank results" asks for the search again. A failed reranking retries
+  the reranking.
+- **Address:** the request that was run: `q`, `index`, `model`, `field` and `limit`;
+  `step=rerank` once the documents were reranked; and the view (`view`). An address
+  that holds a request runs it.
+- **Result bar:** Documents, Model and Time (the reranking's), Search time, Index; "Copy
+  documents" copies each document with both positions and both scores as JSON.
+- **Result:** Orders: the search order, and beside it the reranked order, one row per
+  document with a score bar and how far the model moved it ("Up 2", "Down 1", "Same").
+  Table: Reranked position, Search position, Change, Rerank score, Search score,
+  Document. Raw: the request and the response of both steps.
 - **Header:** "Reset request".
 - **Choices:** runs: on the button / steps: two steps, "Search documents", then "Rerank
-  results" / layout: beside / first view: Table (with score bars) / views: Table, Raw /
-  comparing: before and after inside one result: the search order beside the reranked
-  order, with how far each document moved / samples: none.
+  results" / layout: beside / first view: Orders (the search order beside the reranked
+  order, with score bars) / views: Orders, Table, Raw / comparing: before and after
+  inside one result: the search order beside the reranked order, with how far each
+  document moved / samples: none.
 
 ### Chunking explorer (`T/explore/chunking`, Workbench)
 

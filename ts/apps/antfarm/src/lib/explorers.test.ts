@@ -17,14 +17,17 @@ import {
   explorerErrorMessage,
   explorerFailureData,
   FIXED_CHUNKER,
-  movedLabel,
+  movedStatus,
   readChunkingForm,
   readEmbeddingForm,
   readRerankingForm,
   readView,
+  rerankedIn,
   rerankingParams,
-  rerankingRequest,
   rerankingRows,
+  rerankingSearch,
+  rerankingStep,
+  searchOrderRows,
   textChunks,
 } from "./explorers";
 
@@ -74,31 +77,31 @@ describe("the embedding explorer's request", () => {
 });
 
 describe("the reranking explorer's request", () => {
-  it("needs a query and a model, and searches by words when no index is chosen", () => {
-    expect(rerankingRequest(defaultRerankingForm("", "")).needs).toBe("Enter a query.");
-    expect(rerankingRequest({ ...defaultRerankingForm("", ""), query: "q" }).needs).toBe(
-      "Choose a reranking model."
-    );
-    const request = rerankingRequest({
-      index: "",
-      query: "q",
-      model: "reranker",
-      field: " body ",
-      limit: "3",
-    }).request;
-    expect(request).toEqual({
-      search: { full_text_search: { query: "q" }, limit: 3 },
+  it("searches first, by words when no index is chosen, and needs a model to rerank", () => {
+    expect(rerankingSearch(defaultRerankingForm("", "")).needs).toBe("Enter a query.");
+    const form = { index: "", query: "q", model: "", field: " body ", limit: "3" };
+    expect(rerankingSearch(form).request).toEqual({
+      full_text_search: { query: "q" },
+      limit: 3,
+    });
+    expect(rerankingStep(form).needs).toBe("Choose a reranking model.");
+    expect(rerankingStep({ ...form, model: "reranker" }).request).toEqual({
       query: "q",
       model: "reranker",
       field: "body",
     });
+    expect(rerankingSearch({ ...form, limit: "80" }).needs).toContain("from 1 to 50");
   });
 
-  it("goes to the address and back", () => {
+  it("goes to the address and back, and names the second step once it has run", () => {
     const form = { index: "by_meaning", query: "q", model: "a/b", field: "body", limit: "3" };
     const params = rerankingParams(form);
     expect(params.toString()).toBe("q=q&index=by_meaning&model=a%2Fb&field=body&limit=3");
     expect(readRerankingForm(params)).toEqual(form);
+    expect(rerankedIn(params)).toBe(false);
+    const reranked = rerankingParams(form, true);
+    expect(rerankedIn(reranked)).toBe(true);
+    expect(readRerankingForm(reranked)).toEqual(form);
   });
 
   it("orders documents by the model's score and says how far each moved", () => {
@@ -107,15 +110,21 @@ describe("the reranking explorer's request", () => {
       { _id: "b", _score: 2, _source: {} },
       { _id: "c", _score: 1, _source: {} },
     ] as never;
+    expect(searchOrderRows(hits).map((row) => [row.key, row.position, row.share])).toEqual([
+      ["a", 1, 1],
+      ["b", 2, 2 / 3],
+      ["c", 3, 1 / 3],
+    ]);
     const rows = rerankingRows(hits, [0.1, 0.9, 0.5]);
     expect(rows.map((row) => [row.key, row.position, row.searchPosition, row.moved])).toEqual([
       ["b", 1, 2, 1],
       ["c", 2, 3, 1],
       ["a", 3, 1, -2],
     ]);
-    expect(movedLabel(1)).toBe("Up 1 place");
-    expect(movedLabel(-2)).toBe("Down 2 places");
-    expect(movedLabel(0)).toBe("Same place");
+    expect(rows[2]?.searchShare).toBe(1);
+    expect(movedStatus(2)).toEqual({ kind: "ok", label: "Up 2" });
+    expect(movedStatus(-1)).toEqual({ kind: "error", label: "Down 1" });
+    expect(movedStatus(0)).toEqual({ kind: "neutral", label: "Same" });
   });
 });
 

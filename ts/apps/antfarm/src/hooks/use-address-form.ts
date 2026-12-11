@@ -52,15 +52,20 @@ export function useAddressForm<Form>({
     setForm,
     /** The request the address holds, or null when it holds none. */
     ran,
-    /** Runs what the form holds: the address takes the request, or the same request is asked again. */
-    submit: (refetch: () => void) => {
-      const key = write(form).toString();
+    /**
+     * Runs what the form holds: the address takes the request, or the same
+     * request is asked again. A page with steps gives the address of the step
+     * it runs. True when the address changed.
+     */
+    submit: (refetch: () => void, address?: URLSearchParams): boolean => {
+      const key = (address ?? write(form)).toString();
       if (ran && key === addressKey) {
         refetch();
-        return;
+        return false;
       }
       written.current = key;
       navigate(href(key, view), { preventScrollReset: true });
+      return true;
     },
     /** Empties the form and the address. */
     reset: () => {

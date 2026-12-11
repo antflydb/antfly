@@ -207,26 +207,37 @@ describe("Embedding explorer", () => {
 });
 
 describe("Reranking explorer", () => {
-  it("takes the connection's first model, searches, then reranks what the search found", async () => {
+  it("searches first and shows the search order, then reranks what the search found", async () => {
     const { fake, asked } = server();
     renderConsole(ROUTES, "/tables/docs/explore/reranking");
-    const run = (await screen.findByRole("button", {
-      name: "Rerank results",
+    const search = (await screen.findByRole("button", {
+      name: "Search documents",
     })) as HTMLButtonElement;
+    const rerank = screen.getByRole("button", { name: "Rerank results" }) as HTMLButtonElement;
     await waitFor(() =>
-      expect((screen.getByLabelText("Reranking model") as HTMLInputElement).value).toBe(
+      expect(screen.getByRole("combobox", { name: "Reranking model" }).textContent).toBe(
         "mock-rerank"
       )
     );
-    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "honey" } });
+    expect(rerank.disabled).toBe(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "Query" }), {
+      target: { value: "honey" },
+    });
     fireEvent.change(screen.getByLabelText("Field to rerank on"), { target: { value: "body" } });
-    fireEvent.click(run);
+    fireEvent.click(search);
 
-    const table = await screen.findByRole("table", { name: "Reranked documents" });
+    const order = await screen.findByRole("region", { name: "Search order" });
+    expect(within(order).getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.queryByRole("region", { name: "Reranked order" })).toBeNull();
+    expect(asked).toHaveLength(0);
     expect(fake.sent("POST", "/db/v1/tables/docs/query")[0]?.body).toMatchObject({
       semantic_search: "honey",
       indexes: ["by_meaning"],
     });
+
+    await waitFor(() => expect(rerank.disabled).toBe(false));
+    fireEvent.click(rerank);
+    const reranked = await screen.findByRole("region", { name: "Reranked order" });
     expect(asked[0]).toEqual({
       path: "/ai/v1/rerank",
       body: {
@@ -236,40 +247,82 @@ describe("Reranking explorer", () => {
       },
     });
     // The model scored the second document higher, so it moved up one place.
+    const items = within(reranked).getAllByRole("listitem");
+    expect(items[0]?.textContent).toContain("doc-1");
+    expect(items[0]?.textContent).toContain("Up 1");
+    expect(items[1]?.textContent).toContain("Down 1");
+    expect(within(order).getAllByRole("progressbar")[0]?.getAttribute("aria-label")).toBe(
+      "Search score, 100% of the highest"
+    );
+    expect(address()).toContain("step=rerank");
+    const facts = document.querySelector('[data-slot="workbench-facts"]');
+    expect(facts?.textContent).toContain("Modelmock-rerank");
+  });
+
+  it("shows both orders in a table, and the request and response of both steps as Raw", async () => {
+    server();
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank&view=table"
+    );
+    const table = await screen.findByRole("table", { name: "Reranked documents" });
     const rows = within(table).getAllByRole("row");
-    expect(rows[1]?.textContent).toContain("Up 1 place");
-    expect(rows[1]?.textContent).toContain("doc-1");
-    expect(rows[2]?.textContent).toContain("Down 1 place");
-    expect(address()).toContain("model=mock-rerank");
+    expect(rows[1]?.textContent).toContain("Up 1");
+    expect(screen.getByRole("button", { name: "Copy documents" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() => expect(address()).toContain("view=raw"));
+    const request = screen.getByRole("group", { name: "Request" }).textContent ?? "";
+    expect(request).toContain('"search"');
+    expect(request).toContain('"documents"');
+    expect(screen.getByRole("group", { name: "Response" }).textContent).toContain('"rerank"');
+  });
+
+  it("asks for the search again when its fields changed after it ran", async () => {
+    server();
+    renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10");
+    await screen.findByRole("region", { name: "Search order" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Query" }), {
+      target: { value: "nests" },
+    });
+    expect(screen.getByText(/the search fields changed/)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Rerank results" }) as HTMLButtonElement).disabled
+    ).toBe(true);
   });
 
   it("holds the run until a model is named, on a connection that lists none", async () => {
     models.reranker = [];
-    server({ indexes: { full_text_index_v0: { type: "full_text" } } });
-    renderConsole(ROUTES, "/tables/docs/explore/reranking");
-    await screen.findByRole("button", { name: "Rerank results" });
-    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "honey" } });
+    server({ ...DOCS, indexes: { full_text_index_v0: { type: "full_text" } } });
+    renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&limit=10");
+    await screen.findByRole("region", { name: "Search order" });
     expect(screen.getByText("Choose a reranking model.")).toBeTruthy();
     expect(screen.getByText(/lists no reranking model/)).toBeTruthy();
     expect(screen.getByText(/so the search is a full-text search/)).toBeTruthy();
   });
 
-  it("says that models are off, and never shows the server's words", async () => {
-    server(DOCS, () => ({
+  it("says that models are off, keeps the search, and retries the reranking", async () => {
+    const { asked } = server(DOCS, () => ({
       status: 403,
       body: { error: { code: "PublicInferenceDisabled", message: "set public_inference.enabled" } },
     }));
-    renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10");
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank"
+    );
     expect(await screen.findByText("Unable to rerank these results")).toBeTruthy();
     expect(screen.getByText(/public inference is turned off/)).toBeTruthy();
-    expect(screen.queryByText(/public_inference\.enabled/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByText(/public_inference\.enabled/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(asked).toHaveLength(2));
   });
 
   it("says so when the search finds nothing, and runs no model", async () => {
     const { asked } = server({ ...DOCS, documents: [] });
-    renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10");
-    expect(await screen.findByText("The search found no documents to rerank.")).toBeTruthy();
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank"
+    );
+    expect(await screen.findAllByText("The search found no documents to rerank.")).toBeTruthy();
     expect(asked).toHaveLength(0);
   });
 });

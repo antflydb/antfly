@@ -130,22 +130,29 @@ test("the embedding explorer offers Create index on a table with no vector index
   expect(api.errors).toEqual([]);
 });
 
-test("the reranking explorer searches, reranks and says how far each document moved", async ({
-  page,
-}) => {
+test("the reranking explorer searches, then reranks beside the search order", async ({ page }) => {
   const api = await install(page);
   await page.goto("/tables/docs/explore/reranking");
   await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Reranking explorer/);
-  await content(page).getByLabel("Query").fill("insects");
+  const rerank = content(page).getByRole("button", { name: "Rerank results" });
+  await expect(rerank).toBeDisabled();
+  await content(page).getByRole("textbox", { name: "Query" }).fill("insects");
   await content(page).getByLabel("Reranking model").fill("mock-rerank");
   await content(page).getByLabel("Field to rerank on").fill("body");
-  await content(page).getByRole("button", { name: "Rerank results" }).click();
+  await content(page).getByRole("button", { name: "Search documents" }).click();
 
-  const table = content(page).getByRole("table", { name: "Reranked documents" });
-  await expect(table.getByRole("row")).toHaveCount(4);
-  await expect(table.getByRole("row").nth(1)).toContainText("Up 2 places");
-  await expect(table.getByRole("row").nth(1)).toContainText("doc-2");
-  await expect(table.getByRole("row").nth(3)).toContainText("Down 2 places");
+  const searchOrder = content(page).getByRole("region", { name: "Search order" });
+  await expect(searchOrder.getByRole("listitem")).toHaveCount(3);
+  await expect(content(page).getByRole("region", { name: "Reranked order" })).toHaveCount(0);
+  expect(api.inference).toEqual([]);
+
+  await rerank.click();
+  const reranked = content(page).getByRole("region", { name: "Reranked order" });
+  await expect(reranked.getByRole("listitem")).toHaveCount(3);
+  await expect(reranked.getByRole("listitem").first()).toContainText("doc-2");
+  await expect(reranked.getByRole("listitem").first()).toContainText("Up 2");
+  await expect(reranked.getByRole("listitem").last()).toContainText("Down 2");
+  await expect(searchOrder.getByRole("listitem")).toHaveCount(3);
   expect(api.inference).toEqual([
     {
       path: "rerank",
@@ -156,7 +163,19 @@ test("the reranking explorer searches, reranks and says how far each document mo
       },
     },
   ]);
-  await expect(page).toHaveURL(/q=insects&index=by_meaning&model=mock-rerank&field=body&limit=10$/);
+  await expect(page).toHaveURL(
+    /q=insects&index=by_meaning&model=mock-rerank&field=body&limit=10&step=rerank$/
+  );
+
+  // The address holds both steps, and opening it runs them again.
+  await page.reload();
+  await expect(
+    content(page).getByRole("region", { name: "Reranked order" }).getByRole("listitem")
+  ).toHaveCount(3);
+  await content(page).getByRole("radio", { name: "Table" }).click();
+  const table = content(page).getByRole("table", { name: "Reranked documents" });
+  await expect(table.getByRole("row").nth(1)).toContainText("Up 2");
+  await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
   expect(api.errors).toEqual([]);
 });
 
@@ -165,15 +184,17 @@ test("the reranking explorer says when the server runs no models for the console
 }) => {
   const api = await install(page, false);
   api.state.inferenceOff = true;
-  await page.goto("/tables/docs/explore/reranking?q=insects&model=mock-rerank&limit=10");
+  await page.goto(
+    "/tables/docs/explore/reranking?q=insects&model=mock-rerank&limit=10&step=rerank"
+  );
   await expect(content(page).getByText("Unable to rerank these results")).toBeVisible();
   await expect(content(page).getByText(/public inference is turned off/)).toBeVisible();
-  await expect(content(page).getByText("set public_inference")).toHaveCount(0);
   // Without a vector index the search is a full-text search.
   expect(api.searches[0]).toEqual({ full_text_search: { query: "insects" }, limit: 10 });
   api.state.inferenceOff = false;
   await content(page).getByRole("button", { name: "Retry" }).click();
-  await expect(content(page).getByRole("table", { name: "Reranked documents" })).toBeVisible();
+  await expect(content(page).getByRole("region", { name: "Reranked order" })).toBeVisible();
+  expect(api.searches).toHaveLength(1);
 });
 
 test("the chunking explorer cuts documents and gives the chunker configuration", async ({

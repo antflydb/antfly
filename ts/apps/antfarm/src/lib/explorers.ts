@@ -331,45 +331,58 @@ export interface RerankingForm {
 
 export const RERANKING_LIMITS = { min: 1, max: 50 };
 
+export const RERANKING_VIEWS = [
+  { value: "orders", label: "Orders" },
+  { value: "table", label: "Table" },
+] as const;
+export type RerankingView = (typeof RERANKING_VIEWS)[number]["value"] | typeof RAW_VIEW;
+
+/** What the address names the second step with, once it has run. */
+const RERANK_STEP = "rerank";
+
 export function defaultRerankingForm(index: string, model: string): RerankingForm {
   return { index, query: "", model, field: "", limit: "10" };
 }
 
-export interface RerankingRequest {
-  search: SearchRequest;
+/** The first step: the search that finds the documents to rerank. */
+export function rerankingSearch(form: RerankingForm): {
+  request: SearchRequest | null;
+  needs: string | null;
+} {
+  const query = form.query.trim();
+  const limit = wholeNumber(form.limit, RERANKING_LIMITS);
+  if (!query) return { request: null, needs: "Enter a query." };
+  if (limit === null) return { request: null, needs: between("a limit", RERANKING_LIMITS) };
+  return { request: documentsRequest(form.index, query, limit), needs: null };
+}
+
+/** The second step: the model that scores what the search found, and the text it reads. */
+export interface RerankStep {
   query: string;
   model: string;
   field: string;
 }
 
-export function rerankingRequest(form: RerankingForm): {
-  request: RerankingRequest | null;
+export function rerankingStep(form: RerankingForm): {
+  request: RerankStep | null;
   needs: string | null;
 } {
   const query = form.query.trim();
   const model = form.model.trim();
-  const limit = wholeNumber(form.limit, RERANKING_LIMITS);
   if (!query) return { request: null, needs: "Enter a query." };
   if (!model) return { request: null, needs: "Choose a reranking model." };
-  if (limit === null) return { request: null, needs: between("a limit", RERANKING_LIMITS) };
-  return {
-    request: {
-      search: documentsRequest(form.index, query, limit),
-      query,
-      model,
-      field: form.field.trim(),
-    },
-    needs: null,
-  };
+  return { request: { query, model, field: form.field.trim() }, needs: null };
 }
 
-export function rerankingParams(form: RerankingForm): URLSearchParams {
+/** The address of a request, with the second step named once it has run. */
+export function rerankingParams(form: RerankingForm, reranked = false): URLSearchParams {
   const params = new URLSearchParams();
   params.set("q", form.query.trim());
   if (form.index) params.set("index", form.index);
   params.set("model", form.model.trim());
   if (form.field.trim()) params.set("field", form.field.trim());
   params.set("limit", form.limit.trim());
+  if (reranked) params.set("step", RERANK_STEP);
   return params;
 }
 
@@ -385,9 +398,38 @@ export function readRerankingForm(params: URLSearchParams): RerankingForm | null
   };
 }
 
-export function rerankingExplorerPath(table: string, form?: RerankingForm): string {
-  const params = form ? rerankingParams(form) : new URLSearchParams();
+/** True when the address holds a request whose second step has run. */
+export function rerankedIn(params: URLSearchParams): boolean {
+  return params.get("step") === RERANK_STEP;
+}
+
+export function rerankingExplorerPath(
+  table: string,
+  form?: RerankingForm,
+  reranked = false
+): string {
+  const params = form ? rerankingParams(form, reranked) : new URLSearchParams();
   return `${tablePagePath(table, "exploreReranking")}${withView(params, undefined, "")}`;
+}
+
+/** One document in the order the search gave. */
+export interface SearchOrderRow {
+  key: string;
+  position: number;
+  score: number;
+  share: number;
+  preview: DocumentPreview;
+}
+
+export function searchOrderRows(hits: SearchHit[]): SearchOrderRow[] {
+  const highest = Math.max(0, ...hits.map((hit) => hit._score ?? 0));
+  return hits.map((hit, at) => ({
+    key: hit._id ?? "",
+    position: at + 1,
+    score: hit._score ?? 0,
+    share: scoreShare(hit._score ?? 0, highest),
+    preview: documentPreview(hit._source),
+  }));
 }
 
 /** One document, with where the search put it and where the model put it. */
@@ -400,20 +442,14 @@ export interface RerankingRow {
   score: number;
   share: number;
   searchScore: number;
+  searchShare: number;
   preview: DocumentPreview;
-}
-
-export interface RerankingResult {
-  rows: RerankingRow[];
-  model: string;
-  /** How long the search and the model took, in milliseconds. */
-  searchTook: number;
-  rerankTook: number;
 }
 
 /** The documents in the order the model's scores give, each with the place the search gave it. */
 export function rerankingRows(hits: SearchHit[], scores: number[]): RerankingRow[] {
   const highest = Math.max(0, ...scores);
+  const highestSearch = Math.max(0, ...hits.map((hit) => hit._score ?? 0));
   return hits
     .map((hit, at) => ({ hit, searchPosition: at + 1, score: scores[at] ?? 0 }))
     .sort((a, b) => b.score - a.score || a.searchPosition - b.searchPosition)
@@ -425,58 +461,86 @@ export function rerankingRows(hits: SearchHit[], scores: number[]): RerankingRow
       score,
       share: scoreShare(score, highest),
       searchScore: hit._score ?? 0,
+      searchShare: scoreShare(hit._score ?? 0, highestSearch),
       preview: documentPreview(hit._source),
     }));
 }
 
-/** How far the model moved a document, in words. */
-export function movedLabel(moved: number): string {
-  if (moved === 0) return "Same place";
-  const places = `${Math.abs(moved)} ${Math.abs(moved) === 1 ? "place" : "places"}`;
-  return moved > 0 ? `Up ${places}` : `Down ${places}`;
+/** How far the model moved a document, as a status: "Up 2", "Down 1", "Same". */
+export function movedStatus(moved: number): {
+  kind: "ok" | "error" | "neutral";
+  label: string;
+} {
+  if (moved === 0) return { kind: "neutral", label: "Same" };
+  return moved > 0
+    ? { kind: "ok", label: `Up ${moved}` }
+    : { kind: "error", label: `Down ${Math.abs(moved)}` };
 }
 
-/** Searches, then has the model score each document against the query. */
-export async function runReranking(
+/** What the model answered for the documents a search found. */
+export interface RerankAnswer {
+  /** The score of each document, in the order the search gave. */
+  scores: number[];
+  model: string;
+  /** How long the model took, in milliseconds. */
+  took: number;
+  /** The request as it was sent, and the answer as it arrived. */
+  sent: { model: string; query: string; documents: string[] };
+  answer: RerankResponse;
+}
+
+/** Has the model score each document a search found against the query. */
+export async function runRerank(
   api: ExplorerApi,
-  table: string,
-  request: RerankingRequest,
+  hits: SearchHit[],
+  step: RerankStep,
   signal?: AbortSignal
-): Promise<RerankingResult> {
-  const searchStarted = performance.now();
-  const hits = searchHits(await asSearchStep(runSearch(api, table, request.search, signal)));
-  const searchTook = performance.now() - searchStarted;
-  if (hits.length === 0) return { rows: [], model: request.model, searchTook, rerankTook: 0 };
-  const rerankStarted = performance.now();
-  const answer = await apiRequest<RerankResponse>(
-    api.inference,
-    "POST",
-    "/rerank",
-    {
-      model: request.model,
-      query: request.query,
-      // The model reads at most this much of each document.
-      documents: hits.map((hit) => documentText(hit._source, request.field, " ").slice(0, 1000)),
-    },
-    signal
-  );
+): Promise<RerankAnswer> {
+  const started = performance.now();
+  const sent = {
+    model: step.model,
+    query: step.query,
+    // The model reads at most this much of each document.
+    documents: hits.map((hit) => documentText(hit._source, step.field, " ").slice(0, 1000)),
+  };
+  const answer = await apiRequest<RerankResponse>(api.inference, "POST", "/rerank", sent, signal);
   const scores = [...(answer?.data ?? [])]
     .sort((a, b) => a.index - b.index)
     .map((item) => item.score);
   if (scores.length !== hits.length) {
-    throw new ApiRequestError("The model scored another number of documents.", 502);
+    throw new ApiRequestError("The model scored another number of documents.", 502, answer);
   }
   return {
-    rows: rerankingRows(hits, scores),
-    model: answer.model || request.model,
-    searchTook,
-    rerankTook: performance.now() - rerankStarted,
+    scores,
+    model: answer.model || step.model,
+    took: performance.now() - started,
+    sent,
+    answer,
   };
 }
 
-export function rerankingSummary(result: RerankingResult): string {
-  const count = `${result.rows.length} ${result.rows.length === 1 ? "document" : "documents"}`;
-  return `${count} reranked by ${result.model}. The search took ${formatSearchTime(result.searchTook)} and the model ${formatSearchTime(result.rerankTook)}.`;
+/** The rows of a result as JSON: what "Copy documents" copies. */
+export function rerankingJson(rows: Array<SearchOrderRow | RerankingRow>): string {
+  return JSON.stringify(
+    rows.map((row) =>
+      "searchPosition" in row
+        ? {
+            position: row.position,
+            key: row.key,
+            rerank_score: row.score,
+            search_position: row.searchPosition,
+            search_score: row.searchScore,
+          }
+        : { position: row.position, key: row.key, search_score: row.score }
+    ),
+    null,
+    2
+  );
+}
+
+export function rerankingSummary(count: number, model: string | null): string {
+  const documents = `${count} ${count === 1 ? "document" : "documents"}`;
+  return model ? `${documents} reranked by ${model}.` : `${documents} found by the search.`;
 }
 
 // Chunking explorer.
@@ -768,7 +832,7 @@ export function chunkingSummary(result: ChunkingResult): string {
 export function explorerQueryKey(
   apiUrl: string,
   table: string,
-  explorer: "embeddings" | "reranking" | "chunking",
+  explorer: "embeddings" | "search" | "rerank" | "reranking" | "chunking",
   request: string
 ) {
   return [...tableQueryKey(apiUrl, table), "explore", explorer, request] as const;
@@ -786,7 +850,7 @@ export const NO_VECTOR_INDEX =
 export const RERANKING_DESCRIPTION =
   "Search this table, then have a reranking model order the documents, and compare the two orders.";
 export const RERANKING_BEFORE =
-  "Rerank the results to see where the model puts each document the search found.";
+  "Search the documents, then rerank them to see where the model puts each one.";
 export const RERANKING_EMPTY = "The search found no documents to rerank.";
 export const NO_RERANKING_MODEL =
   "The inference connection in use lists no reranking model. Enter the name of a model it can run.";

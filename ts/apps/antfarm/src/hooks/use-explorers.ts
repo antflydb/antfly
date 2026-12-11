@@ -12,11 +12,12 @@ import {
   type ChunkingResult,
   type ExplorerApi,
   explorerQueryKey,
-  type RerankingRequest,
-  type RerankingResult,
+  type RerankAnswer,
+  type RerankStep,
   runChunking,
-  runReranking,
+  runRerank,
 } from "@/lib/explorers";
+import type { SearchHit } from "@/lib/search";
 
 /** What an explorer sends its requests with. */
 export function useExplorerApi(): ExplorerApi {
@@ -40,7 +41,7 @@ export interface ExplorerRun<Result> {
  * is given: the request the address holds.
  */
 function useExplorerRun<Request, Result>(
-  explorer: "reranking" | "chunking",
+  explorer: "rerank" | "chunking",
   table: string,
   request: Request | null,
   run: (api: ExplorerApi, table: string, request: Request, signal: AbortSignal) => Promise<Result>
@@ -74,12 +75,24 @@ function useExplorerRun<Request, Result>(
   };
 }
 
-/** A search of the table, reranked by a model. */
-export function useReranking(
+/**
+ * The documents a search found, scored by a reranking model. Nothing is asked
+ * until the step and the documents are given.
+ */
+export function useRerank(
   table: string,
-  request: RerankingRequest | null
-): ExplorerRun<RerankingResult> {
-  return useExplorerRun("reranking", table, request, runReranking);
+  hits: SearchHit[] | null,
+  step: RerankStep | null
+): ExplorerRun<RerankAnswer> {
+  // The same model, query and documents answer the same, so the documents' keys name them.
+  const request = useMemo(
+    () =>
+      hits && hits.length > 0 && step ? { step, keys: hits.map((hit) => hit._id ?? "") } : null,
+    [hits, step]
+  );
+  return useExplorerRun("rerank", table, request, (api, _table, _request, signal) =>
+    runRerank(api, hits ?? [], step as RerankStep, signal)
+  );
 }
 
 /** Documents of the table, cut into chunks. */
