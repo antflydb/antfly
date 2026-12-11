@@ -2447,10 +2447,10 @@ extern "C" __global__ void antfly_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
     for (unsigned int ig = 0; ig < in_per_group; ++ig) {
         unsigned int ic = group * in_per_group + ig;
         for (unsigned int ky = 0; ky < kernel_h; ++ky) {
-            int iy = (int)(oy * stride_h + ky) - (int)padding_h;
+            int iy = (int)(oy * stride_h + ky * 1u) - (int)padding_h;
             if (iy < 0 || iy >= (int)height) continue;
             for (unsigned int kx = 0; kx < kernel_w; ++kx) {
-                int ix = (int)(ox * stride_w + kx) - (int)padding_w;
+                int ix = (int)(ox * stride_w + kx * 1u) - (int)padding_w;
                 if (ix < 0 || ix >= (int)width) continue;
                 unsigned int x_idx = ((b * in_channels + ic) * height + (unsigned int)iy) * width + (unsigned int)ix;
                 unsigned int w_idx = (((oc * in_per_group + ig) * kernel_h + ky) * kernel_w) + kx;

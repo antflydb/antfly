@@ -15411,19 +15411,20 @@ fn executeRuntimeConvGeneral(
     const weight_shape = graph.node(inputs[1]).output_shape;
     if (attrs.transposed) return null;
     if (@as(usize, attrs.num_spatial) > attrs.dilations.len) return null;
-    if (attrs.hasDilation()) return null;
     for (0..attrs.num_spatial) |axis| {
         if (attrs.output_padding[axis] != 0) return null;
     }
+    const groups = std.math.cast(usize, attrs.groups) orelse return null;
 
-    if (attrs.num_spatial == 1 and attrs.groups == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
+    if (attrs.num_spatial == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
         const out_channels = shapeDimUsize(weight_shape, 0) orelse return null;
         const bias_data = try std.heap.page_allocator.alloc(f32, out_channels);
         defer std.heap.page_allocator.free(bias_data);
         @memset(bias_data, 0.0);
         const bias = try cb.fromFloat32(bias_data);
         defer cb.free(bias);
-        return cb.conv1d(
+        return metal_compute_mod.MetalCompute.conv1dDilated(
+            cb,
             input,
             weight,
             bias,
@@ -15434,6 +15435,8 @@ fn executeRuntimeConvGeneral(
             shapeDimUsize(weight_shape, 2) orelse return null,
             std.math.cast(usize, attrs.strides[0]) orelse return null,
             std.math.cast(usize, attrs.padding[0][0]) orelse return null,
+            std.math.cast(usize, attrs.dilations[0]) orelse return null,
+            groups,
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
@@ -15446,7 +15449,8 @@ fn executeRuntimeConvGeneral(
         @memset(bias_data, 0.0);
         const bias = try cb.fromFloat32(bias_data);
         defer cb.free(bias);
-        return cb.conv2d(
+        return metal_compute_mod.MetalCompute.conv2dDilated(
+            cb,
             input,
             weight,
             bias,
@@ -15461,7 +15465,9 @@ fn executeRuntimeConvGeneral(
             std.math.cast(usize, attrs.strides[1]) orelse return null,
             std.math.cast(usize, attrs.padding[0][0]) orelse return null,
             std.math.cast(usize, attrs.padding[1][0]) orelse return null,
-            std.math.cast(usize, attrs.groups) orelse return null,
+            groups,
+            std.math.cast(usize, attrs.dilations[0]) orelse return null,
+            std.math.cast(usize, attrs.dilations[1]) orelse return null,
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
@@ -23096,4 +23102,274 @@ test "shared grouped projection matcher preserves rank one legacy activation and
     try std.testing.expectEqual(k, original.k_weight_id);
     try std.testing.expectEqual(v, original.v_weight_id);
     try std.testing.expect(@import("../ops/kernel_descriptor.zig").projectionHead(&graph) == null);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Dilated conv_general on Metal: the host interpreter is the correctness
+// reference (graph/interpreter.zig), the Metal direct-convolution kernels
+// (lib/tile/src/native_convolution.zig, routed here through conv1dDilated
+// and conv2dDilated) must match it exactly for dilation, stride, padding
+// and groups.
+// ─────────────────────────────────────────────────────────────────────────
+
+fn expectMetalConvGeneralMatchesInterpreter(
+    attrs: ml.graph.node.ConvAttrs,
+    input_declared: Shape,
+    weight_declared: Shape,
+    output_declared: Shape,
+    input_data: []const f32,
+    input_actual_shape: []const i32,
+    weight_data: []const f32,
+    weight_actual_shape: []const i32,
+) !void {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const input_id = try builder.parameter("input", input_declared);
+    const weight_id = try builder.parameter("weight", weight_declared);
+    const conv_id = try graph.addNode(.{
+        .op = .{ .conv_general = attrs },
+        .output_shape = output_declared,
+        .inputs = .{ input_id, weight_id, null_node, null_node },
+        .num_inputs = 2,
+    });
+    try graph.markOutput(conv_id);
+
+    // Host interpreter reference.
+    var native_store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitEmptyNativeWeightStore(&native_store, allocator);
+    var native = native_compute.NativeCompute.init(allocator, &native_store, null);
+    defer native.deinit();
+    var native_cb = native.computeBackend();
+    const native_input = try native_cb.fromFloat32Shape(input_data, input_actual_shape);
+    defer native_cb.free(native_input);
+    const native_weight = try native_cb.fromFloat32Shape(weight_data, weight_actual_shape);
+    defer native_cb.free(native_weight);
+    var host_result = try interpreter.execute(allocator, &graph, &native_cb, .{
+        .runtime_inputs = &.{
+            .{ .node_id = input_id, .value = native_input },
+            .{ .node_id = weight_id, .value = native_weight },
+        },
+    });
+    defer host_result.deinit(&native_cb);
+    const expected = try native_cb.toFloat32(host_result.outputs[0], allocator);
+    defer allocator.free(expected);
+
+    // Metal: the same conv_general dispatch the partition executor uses
+    // (executeRuntimeConvGeneral -> MetalCompute.conv1dDilated/conv2dDilated
+    // -> the direct convolution device kernels).
+    var metal_ws = metal_compute_mod.testMetalWeightStoreInit(allocator);
+    defer metal_ws.lazy_weights.deinit(allocator);
+    var metal_compute = try metal_compute_mod.MetalCompute.init(allocator, &metal_ws, null);
+    defer metal_compute.deinit();
+    var metal_cb = metal_compute.computeBackend();
+
+    const input_host = try metal_cb.fromFloat32Shape(input_data, input_actual_shape);
+    defer metal_cb.free(input_host);
+    const weight_host = try metal_cb.fromFloat32Shape(weight_data, weight_actual_shape);
+    defer metal_cb.free(weight_host);
+    const input_mt = try metal_compute.ownedDeviceMetalTensorFromCt(input_host);
+    const input_device = try metal_compute.ctFromOwnedMetalTensor(input_mt);
+    defer metal_cb.free(input_device);
+    const weight_mt = try metal_compute.ownedDeviceMetalTensorFromCt(weight_host);
+    const weight_device = try metal_compute.ctFromOwnedMetalTensor(weight_mt);
+    defer metal_cb.free(weight_device);
+
+    const count: usize = @intCast(graph.nodeCount());
+    const values = try allocator.alloc(?CT, count);
+    defer allocator.free(values);
+    @memset(values, null);
+    values[@intCast(input_id)] = input_device;
+    values[@intCast(weight_id)] = weight_device;
+
+    const metal_result = try executeRuntimeConvGeneral(&graph, &metal_cb, values, &.{ input_id, weight_id }, attrs);
+    try std.testing.expect(metal_result != null);
+    defer metal_cb.free(metal_result.?);
+    const actual = try metal_cb.toFloat32(metal_result.?, allocator);
+    defer allocator.free(actual);
+
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-4);
+}
+
+fn iotaF32(comptime n: usize) [n]f32 {
+    var buf: [n]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    return buf;
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 2 kernel 3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.groups = 1;
+    const input = comptime iotaF32(9);
+    const weight = [_]f32{ 1, 2, 3 };
+    // effective kernel = 2*(3-1)+1 = 5; out_time = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 5 }),
+        &input,
+        &.{ 1, 1, 9 },
+        &weight,
+        &.{ 1, 1, 3 },
+    );
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 3 kernel 3 stride 2 padding 1" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 3;
+    attrs.strides[0] = 2;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(10);
+    const weight = [_]f32{ 1, 1, 1 };
+    // effective kernel = 3*(3-1)+1 = 7; out_time = (10+2-7)/2+1 = 3
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 10 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        &input,
+        &.{ 1, 1, 10 },
+        &weight,
+        &.{ 1, 1, 3 },
+    );
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 2 kernel 5 padding 2" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.padding[0] = .{ 2, 2 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(12);
+    const weight = [_]f32{ 1, 1, 1, 1, 1 };
+    // effective kernel = 2*(5-1)+1 = 9; out_time = (12+4-9)/1+1 = 8
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 12 }),
+        Shape.init(.f32, &.{ 1, 1, 5 }),
+        Shape.init(.f32, &.{ 1, 1, 8 }),
+        &input,
+        &.{ 1, 1, 12 },
+        &weight,
+        &.{ 1, 1, 5 },
+    );
+}
+
+test "metal dilated conv1d grouped matches host interpreter: groups 2 dilation 2 padding 1" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 2;
+    const input = comptime iotaF32(4 * 8);
+    const weight = comptime iotaF32(4 * 2 * 3);
+    // effective kernel = 2*(3-1)+1 = 5; out_time = (8+2-5)/1+1 = 6
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 4, 8 }),
+        Shape.init(.f32, &.{ 4, 2, 3 }),
+        Shape.init(.f32, &.{ 1, 4, 6 }),
+        &input,
+        &.{ 1, 4, 8 },
+        &weight,
+        &.{ 4, 2, 3 },
+    );
+}
+
+test "metal dilated conv1d depthwise matches host interpreter: dilation 3 kernel 3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 3;
+    attrs.groups = 3;
+    const input = comptime iotaF32(3 * 10);
+    const weight = comptime iotaF32(3 * 1 * 3);
+    // depthwise: in_per_group = 1. effective kernel = 3*(3-1)+1 = 7;
+    // out_time = (10-7)/1+1 = 4
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 3, 10 }),
+        Shape.init(.f32, &.{ 3, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 3, 4 }),
+        &input,
+        &.{ 1, 3, 10 },
+        &weight,
+        &.{ 3, 1, 3 },
+    );
+}
+
+test "metal dilated conv2d dense matches host interpreter: dilation 2x2 kernel 3x3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 2;
+    attrs.groups = 1;
+    const input = comptime iotaF32(9 * 9);
+    const weight = [_]f32{ 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    // effective kernel = 2*(3-1)+1 = 5 on both axes; out = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 9, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 5, 5 }),
+        &input,
+        &.{ 1, 1, 9, 9 },
+        &weight,
+        &.{ 1, 1, 3, 3 },
+    );
+}
+
+test "metal dilated conv2d dense matches host interpreter: asymmetric dilation stride and padding" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 3;
+    attrs.strides[0] = 2;
+    attrs.strides[1] = 1;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(10 * 9);
+    const weight = comptime iotaF32(3 * 3);
+    // effective kh = 2*(3-1)+1 = 5; effective kw = 3*(3-1)+1 = 7
+    // out_h = (10+2-5)/2+1 = 4; out_w = (9-7)/1+1 = 3
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 10, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 4, 3 }),
+        &input,
+        &.{ 1, 1, 10, 9 },
+        &weight,
+        &.{ 1, 1, 3, 3 },
+    );
+}
+
+test "metal dilated conv2d grouped matches host interpreter: groups 2 dilation 2x2" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 2;
+    attrs.groups = 2;
+    const input = comptime iotaF32(4 * 9 * 9);
+    const weight = comptime iotaF32(4 * 2 * 3 * 3);
+    // effective kernel = 5x5; out = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 4, 9, 9 }),
+        Shape.init(.f32, &.{ 4, 2, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 4, 5, 5 }),
+        &input,
+        &.{ 1, 4, 9, 9 },
+        &weight,
+        &.{ 4, 2, 3, 3 },
+    );
 }

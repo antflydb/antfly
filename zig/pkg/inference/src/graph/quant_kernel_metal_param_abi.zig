@@ -348,12 +348,12 @@ const layouts = [_]Layout{
         .{ .uint32 = "out_rows value_rows dim reserved0" },
     } },
     .{ .name = "conv1d_f32", .groups = &.{
-        .{ .uint32 = "batch in_channels out_channels time_steps kernel_size stride padding out_time has_bias reserved0 reserved1 reserved2" },
+        .{ .uint32 = "batch in_channels out_channels time_steps kernel_size stride padding out_time has_bias dilation groups reserved2" },
     } },
     .{ .name = "conv1d_im2col", .groups = &.{
         .{ .uint32 = "batch in_channels time_steps kernel_size stride padding out_time time_major" },
     } },
     .{ .name = "conv2d_f32", .groups = &.{
-        .{ .uint32 = "batch in_channels out_channels height width kernel_h kernel_w stride_h stride_w padding_h padding_w groups out_h out_w has_bias reserved0" },
+        .{ .uint32 = "batch in_channels out_channels height width kernel_h kernel_w stride_h stride_w padding_h padding_w groups out_h out_w has_bias dilation_h dilation_w" },
     } },
 };

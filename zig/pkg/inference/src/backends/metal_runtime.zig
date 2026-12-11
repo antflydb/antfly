@@ -9724,10 +9724,14 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.time_steps == 0 or request.kernel_size == 0 or request.stride == 0) return null;
-    const out_time = kernel_geometry.convolutionOutput(request.time_steps, request.kernel_size, request.stride, request.padding) catch return null;
+    const dilation: usize = if (@hasField(@TypeOf(request), "dilation")) request.dilation else 1;
+    const groups: usize = if (@hasField(@TypeOf(request), "groups")) request.groups else 1;
+    if (groups == 0 or dilation == 0 or request.in_channels % groups != 0 or request.out_channels % groups != 0) return null;
+    const out_time = kernel_geometry.convolutionOutputDilated(request.time_steps, request.kernel_size, request.stride, request.padding, dilation) catch return null;
     if (out_time == 0) return null;
+    const ic_per_group = request.in_channels / groups;
     if (request.input.elemCount() != request.batch * request.in_channels * request.time_steps) return null;
-    if (request.weight.elemCount() != request.out_channels * request.in_channels * request.kernel_size) return null;
+    if (request.weight.elemCount() != request.out_channels * ic_per_group * request.kernel_size) return null;
     const bias_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "bias")) request.bias else null;
     if (bias_tensor) |bias| {
         if (!bias.isDevice() or bias.elemCount() != request.out_channels) return null;
@@ -9751,6 +9755,8 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
         request.kernel_size,
         request.stride,
         request.padding,
+        dilation,
+        groups,
         out_time,
         if (bias_tensor != null) 1 else 0,
         output_device.deviceHandle(),
@@ -9765,8 +9771,11 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.height == 0 or request.width == 0 or request.kernel_h == 0 or request.kernel_w == 0 or request.stride_h == 0 or request.stride_w == 0 or request.groups == 0) return null;
     if (request.in_channels % request.groups != 0 or request.out_channels % request.groups != 0) return null;
-    const out_h = kernel_geometry.convolutionOutput(request.height, request.kernel_h, request.stride_h, request.padding_h) catch return null;
-    const out_w = kernel_geometry.convolutionOutput(request.width, request.kernel_w, request.stride_w, request.padding_w) catch return null;
+    const dilation_h: usize = if (@hasField(@TypeOf(request), "dilation_h")) request.dilation_h else 1;
+    const dilation_w: usize = if (@hasField(@TypeOf(request), "dilation_w")) request.dilation_w else 1;
+    if (dilation_h == 0 or dilation_w == 0) return null;
+    const out_h = kernel_geometry.convolutionOutputDilated(request.height, request.kernel_h, request.stride_h, request.padding_h, dilation_h) catch return null;
+    const out_w = kernel_geometry.convolutionOutputDilated(request.width, request.kernel_w, request.stride_w, request.padding_w, dilation_w) catch return null;
     if (out_h == 0 or out_w == 0) return null;
     const ic_per_group = request.in_channels / request.groups;
     if (request.input.elemCount() != request.batch * request.in_channels * request.height * request.width) return null;
@@ -9799,6 +9808,8 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
         request.padding_h,
         request.padding_w,
         request.groups,
+        dilation_h,
+        dilation_w,
         out_h,
         out_w,
         if (bias_tensor != null) 1 else 0,
@@ -23877,6 +23888,8 @@ pub extern fn antfly_metal_decode_runtime_conv1d_f32_device(
     kernel_size: usize,
     stride: usize,
     padding: usize,
+    dilation: usize,
+    groups: usize,
     out_time: usize,
     has_bias: u32,
     output_handle: ?*anyopaque,
@@ -23902,6 +23915,8 @@ pub extern fn antfly_metal_decode_runtime_conv2d_f32_device(
     padding_h: usize,
     padding_w: usize,
     groups: usize,
+    dilation_h: usize,
+    dilation_w: usize,
     out_h: usize,
     out_w: usize,
     has_bias: u32,
