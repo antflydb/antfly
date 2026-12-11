@@ -8336,3 +8336,114 @@ test "vector block readback yields and bounds memory without a mapping" {
     fixed.reset();
     try std.testing.expectError(error.VectorBlockDescriptorMismatch, verifier.verifyStagedReceipt(receipt, expected, .none));
 }
+
+test "retained split matrix native lookup benchmark" {
+    const plan_path = std.c.getenv("ANTFLY_BENCH_SPLIT_PLAN") orelse return error.SkipZigTest;
+    const table_path = std.c.getenv("ANTFLY_BENCH_SPLIT_TABLE") orelse return error.MissingTablePath;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    const file = try std.Io.Dir.cwd().openFile(io, std.mem.span(plan_path), .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &read_buf);
+    const json = try reader.interface.allocRemaining(alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(json);
+    const Row = struct { key: []const u8, sha256: []const u8 };
+    const parsed = try std.json.parseFromSlice([]Row, alloc, json, .{});
+    defer parsed.deinit();
+    const rows = parsed.value;
+    try std.testing.expectEqual(@as(usize, 834), rows.len);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (rows) |*row| {
+        if (row.key.len == 0 or row.key.len % 2 != 0 or row.sha256.len != 64) return error.InvalidPlan;
+        row.key = try std.fmt.hexToBytes(try arena.allocator().alloc(u8, row.key.len / 2), row.key);
+    }
+    var disk = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    const table = std.mem.span(table_path);
+    const refs_path = try std.fs.path.join(alloc, &.{ table, "vector-blocks" });
+    defer alloc.free(refs_path);
+    const source_path = try std.fs.path.join(alloc, &.{ table, "source-vectors" });
+    defer alloc.free(source_path);
+    var refs = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), refs_path);
+    defer refs.deinit();
+    var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), source_path);
+    defer source.deinit();
+    refs.external_payloads = &source;
+    var pages: usize = 0;
+    for ([_]*Opened{ &refs, &source }) |opened| {
+        for (opened.blocks, opened.store.manifest_segments) |block, segment| {
+            if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+            const path = try checkpointBlockPathAlloc(alloc, opened.store.root_dir, segment.generation, segment.shard_id);
+            defer alloc.free(path);
+            const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer f.close(io);
+            pages += try bench.evictMappedFile(alloc, f, block.shared.payload.mapped.bytes);
+        }
+    }
+    try std.testing.expect(pages > 0);
+    const matrix = try alloc.alloc([768]f32, rows.len);
+    defer alloc.free(matrix);
+    const Slot = struct {
+        slot: usize,
+        hash: u64,
+        pub fn less(shards: u32, a: @This(), b: @This()) bool {
+            const mask: u64 = shards - 1;
+            if ((a.hash & mask) != (b.hash & mask)) return (a.hash & mask) < (b.hash & mask);
+            return a.hash < b.hash;
+        }
+    };
+    for (0..2) |wave| {
+        var location_ns: u64 = 0;
+        var payload_ns: u64 = 0;
+        var pos: usize = 0;
+        const before = try bench.Device.sample();
+        const start = readWindowClock({});
+        for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
+            var work: [167]Slot = undefined;
+            for (work[0..members], pos..) |*slot, n| slot.* = .{ .slot = n, .hash = vector_block.keyHash(rows[n].key) };
+            std.mem.sort(Slot, work[0..members], refs.store.manifest.?.shard_count, Slot.less);
+            var begin: usize = 0;
+            while (begin < members) {
+                const count = @min(64, members - begin);
+                const Located = struct { located: LocatedValue, slot: usize };
+                var reads: [64]Located = undefined;
+                const locating = readWindowClock({});
+                for (work[begin..][0..count], reads[0..count]) |w, *r| {
+                    const found = try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null);
+                    if (found != .vector) return error.MissingOracleMember;
+                    r.* = .{ .located = found.vector, .slot = w.slot };
+                }
+                const loading = readWindowClock({});
+                location_ns += loading - locating;
+                refs.orderPayloadReadsByLocation(Located, reads[0..count]);
+                for (reads[0..count]) |r| {
+                    const value = try refs.viewExact(r.located);
+                    if (value.dims != 768) return error.InvalidVectorDimensions;
+                    const v = try value.decodeExactInto(&matrix[r.slot]);
+                    if (v.ptr != matrix[r.slot][0..].ptr) @memcpy(&matrix[r.slot], v);
+                }
+                payload_ns += readWindowClock({}) - loading;
+                begin += count;
+            }
+            pos += members;
+        }
+        const elapsed = readWindowClock({}) - start;
+        const after = try bench.Device.sample();
+        for (matrix, rows) |*v, row| {
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(v), &actual, .{});
+            var expected: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&expected, row.sha256);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+        std.debug.print("retained_split wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        if (before) |first| {
+            const last = after orelse return error.MissingBenchmarkDevice;
+            std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
+        }
+    }
+}

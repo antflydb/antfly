@@ -7680,6 +7680,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")
         .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
+    const retained_split_bench = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{"retained split matrix native lookup benchmark"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, retained_split_bench, "install-retained-split-bench", "Install read-only retained vector split lookup benchmark", "retained-split-bench");
     const checkpoint_bench = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .filters = &.{ "source checkpoint foreground write latency benchmark", "durable passage writes during vector reads benchmark", "cold mapped exact candidate latency benchmark", "cold posting directory traversal benchmark" },
