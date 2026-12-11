@@ -19098,6 +19098,10 @@ fn searchDenseInternal(
                 profiled.profile.rerank_read_mapped_requests,
                 profiled.profile.rerank_resort_ns,
             });
+            profile.hbc_index_search_ns = profiled.profile.total_ns;
+            profile.hbc_setup_ns = profiled.profile.setup_ns;
+            profile.hbc_root_load_ns = profiled.profile.root_load_ns;
+            profile.hbc_rerank_ns = profiled.profile.rerank_ns;
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;

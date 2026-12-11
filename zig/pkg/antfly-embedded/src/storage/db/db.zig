@@ -147306,6 +147306,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             db_access_wait_ns: u64 = 0,
             request_prepare_ns: u64 = 0,
             hbc_search_ns: u64 = 0,
+            hbc_index_search_ns: u64 = 0,
+            hbc_setup_ns: u64 = 0,
+            hbc_root_load_ns: u64 = 0,
+            hbc_rerank_ns: u64 = 0,
             hbc_runtime_txn_ns: u64 = 0,
             hbc_admission_wait_ns: u64 = 0,
             hbc_scan_admission_wait_ns: u64 = 0,
@@ -147378,6 +147382,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
             defer result.result.deinit();
             const profile = result.dense_profile orelse return error.MissingDenseProfile;
             try std.testing.expect(profile.db_request_ns >= profile.total_ns);
+            if (profile.hbc_rerank_candidate_count > 0) {
+                try std.testing.expect(profile.hbc_index_search_ns > 0);
+                try std.testing.expect(profile.hbc_index_search_ns <= profile.hbc_search_ns);
+                try std.testing.expect(profile.hbc_setup_ns <= profile.hbc_index_search_ns);
+                try std.testing.expect(profile.hbc_rerank_ns <= profile.hbc_index_search_ns);
+            }
             // All 128 even IDs belong to archive. Sixteen fail the numeric
             // range. Post-filtering an unscoped ANN window can also return
             // the expected nearest hits on this tiny corpus, so assert the
