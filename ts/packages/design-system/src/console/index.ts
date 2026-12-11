@@ -75,6 +75,12 @@ export {
 } from "./detail-page";
 export { type EntryChoice, EntryPage, type EntryPageProps, type EntryRow } from "./entry-page";
 export {
+  JsonEditable,
+  type JsonEditableProps,
+  RepeatingGroup,
+  type RepeatingGroupProps,
+} from "./form-parts";
+export {
   type DateInput,
   formatBytes,
   formatCalendarDate,
@@ -120,6 +126,7 @@ export {
   type SettingsLeavingAction,
   SettingsPage,
   type SettingsPageProps,
+  type SettingsPreview,
   SettingsSection,
   type SettingsSectionProps,
 } from "./settings-page";

@@ -101,6 +101,12 @@ Making a new object is always a full page with its own URL.
   URL, so leaving and returning resumes it. Its progress and result are one section after
   the button, the last on the page. An operation that must finish before the object can
   be created (uploading the file it is made from) is shown inside the step it belongs to.
+- A step may hold a repeating group: each item is a row of inputs, with "Add {noun}"
+  after the last row and "Remove {noun}" on each. The group is created with the rest of
+  the form, by the page's create button.
+- A form that has an API representation may carry one switch, "Edit as JSON", which shows
+  the same values in a code editor. Switching back with JSON the form cannot show is
+  refused in place, with the reason.
 - A noun with nothing to fill in (a backup) has no create page. The list's create button
   opens the confirmation, and the new object appears in the list.
 
@@ -111,6 +117,11 @@ Changing how an existing object behaves.
 - A single column of titled sections. Each section is one form with its own Save button,
   enabled only when something changed. A section holds its form and nothing else: no
   links to other pages.
+- A section may hold a repeating group, as a create step may. The group is saved with
+  the rest of the form, by the section's one Save button.
+- A section may carry the "Edit as JSON" switch, as a create page may.
+- A section may carry one preview, after its fields and before Save, that shows what
+  saving would do to a few existing objects. The preview changes nothing.
 - A section that cannot be changed right now says why, in place, and shows its current
   values. A property that can never be changed has no section; it is a fact on the detail
   page.
@@ -179,12 +190,17 @@ workbench creates nothing and is run many times.
   menu behind a three-dot button when there are several.
 - One column, in this order: the request, the run button, the result.
 - The request is one form. Options that are rarely changed sit in a closed "Options"
-  group inside it.
+  group inside it. It may carry the "Edit as JSON" switch, as a create page may.
 - The run button is the page's one solid button, and it names the action and the noun
   ("Run search", "Run statement"). It sits after the request, because it acts on what was
   just filled in. While the request runs it becomes "Cancel request".
 - The result replaces the previous result. A result that is drawn follows the rule for
   charts: it states its unit and can show its values as a table.
+- A result section may carry one view control that changes only how the same result is
+  drawn (Table, Graph, JSON). The first view is a table or text. The chosen view is kept
+  in the address. This is the one exception to the rule against tabs.
+- A workbench whose result is an exchange (a conversation with a model) appends each turn
+  to the result, and offers "Clear conversation", which empties it.
 - Before the first run, the result section says in one sentence what running shows.
 - While the request runs, the result section shows a skeleton in the shape of the result.
   A result that arrives in parts is shown as it arrives.
@@ -246,6 +262,7 @@ inline editing on detail pages.
 - One primary (solid) button per page, top right. On a workbench it is the run button,
   after the request. Everything else is outline or text.
 - There are no tabs. A page shows one thing, and moving to another thing is navigation.
+  The one exception is the view control of a workbench result.
 
 ## Navigation
 

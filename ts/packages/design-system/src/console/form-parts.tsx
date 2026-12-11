@@ -1,0 +1,230 @@
+"use client";
+
+/**
+ * Two parts a form may hold, in a create step, a settings section or a
+ * workbench request: a repeating group of inputs, and the switch that shows the
+ * form's values as JSON.
+ */
+
+import { type ReactNode, useEffect, useId, useRef } from "react";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+
+export interface RepeatingGroupProps<Item> {
+  /** Names the group for assistive technology, usually the plural noun: "Fields". */
+  label: string;
+  /** What one item is, lower case: "field". The buttons read "Add field" and "Remove field". */
+  noun: string;
+  items: Item[];
+  itemKey: (item: Item, index: number) => string;
+  /** What tells one item from the others when read out: its name, or its place. */
+  itemName?: (item: Item, index: number) => string;
+  /** The inputs of one item, in a row. */
+  children: (item: Item, index: number) => ReactNode;
+  onAdd: () => void;
+  onRemove: (index: number) => void;
+  /** The fewest items the group may hold. An item cannot be removed below it. */
+  min?: number;
+  /** The most items the group may hold. */
+  max?: number;
+  /** One sentence shown in place of the rows when there are none. */
+  empty?: string;
+}
+
+/**
+ * A group of items that are each a row of inputs. "Add {noun}" follows the
+ * last row and each row has its own "Remove {noun}". The group has no save of
+ * its own: it is part of the form around it.
+ */
+export function RepeatingGroup<Item>({
+  label,
+  noun,
+  items,
+  itemKey,
+  itemName = (_item, index) => `${noun} ${index + 1}`,
+  children,
+  onAdd,
+  onRemove,
+  min = 0,
+  max,
+  empty,
+}: RepeatingGroupProps<Item>): React.JSX.Element {
+  const limitId = useId();
+  const atMost = max !== undefined && items.length >= max;
+  const atLeast = items.length <= min;
+  const addLabel = `Add ${noun}`;
+  const removeLabel = `Remove ${noun}`;
+
+  // A row that is added takes the focus, and a row that is removed hands it to
+  // the add button, so the keyboard is never left on something that is gone.
+  const listRef = useRef<HTMLUListElement>(null);
+  const addRef = useRef<HTMLButtonElement>(null);
+  const move = useRef<"added" | "removed" | null>(null);
+  const count = items.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the focus moves when the number of rows changes
+  useEffect(() => {
+    if (move.current === "added") {
+      const rows = listRef.current?.querySelectorAll<HTMLElement>(":scope > li");
+      rows?.[rows.length - 1]
+        ?.querySelector<HTMLElement>("input, select, textarea, button")
+        ?.focus();
+    } else if (move.current === "removed") {
+      addRef.current?.focus();
+    }
+    move.current = null;
+  }, [count]);
+
+  return (
+    <div className="flex flex-col items-start gap-3" data-slot="repeating-group">
+      {items.length > 0 ? (
+        <ul ref={listRef} aria-label={label} className="flex w-full flex-col gap-3">
+          {items.map((item, index) => {
+            const name = itemName(item, index);
+            return (
+              <li key={itemKey(item, index)} className="flex flex-wrap items-end gap-3">
+                <fieldset
+                  aria-label={name}
+                  className="flex min-w-0 flex-1 flex-wrap items-end gap-3"
+                >
+                  {children(item, index)}
+                </fieldset>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  // Every row carries the same words, so each button is named for its row.
+                  aria-label={`${removeLabel}: ${name}`}
+                  disabled={atLeast}
+                  onClick={() => {
+                    move.current = "removed";
+                    onRemove(index);
+                  }}
+                >
+                  {removeLabel}
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : empty ? (
+        <p className="text-sm text-muted-foreground">{empty}</p>
+      ) : null}
+      <div className="flex flex-col items-start gap-1">
+        <Button
+          ref={addRef}
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={atMost}
+          aria-describedby={atMost ? limitId : undefined}
+          onClick={() => {
+            move.current = "added";
+            onAdd();
+          }}
+        >
+          {addLabel}
+        </Button>
+        {atMost ? (
+          <p id={limitId} className="text-xs text-muted-foreground">
+            {`A group holds at most ${max}.`}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export interface JsonEditableProps {
+  /** Names what the JSON is, for the editor: "Schema". The editor reads "{label} as JSON". */
+  label: string;
+  /** True while the values are shown as JSON. */
+  editing: boolean;
+  /**
+   * Called when the switch is used. Switching back is the page's to allow: when
+   * the form cannot show the JSON, the page keeps `editing` true and sets
+   * `refused`.
+   */
+  onEditingChange: (editing: boolean) => void;
+  /** The same values as the form holds, as JSON text. */
+  json: string;
+  onJsonChange: (json: string) => void;
+  /**
+   * Why the form cannot show this JSON, as one sentence. It is shown at the
+   * switch, and the editor stays. Clear it when the JSON changes.
+   */
+  refused?: string | null;
+  /** Why the JSON cannot be used as it is, such as where it fails to parse. */
+  error?: string | null;
+  disabled?: boolean;
+  /** The form's fields. They are shown while the values are not edited as JSON. */
+  children: ReactNode;
+}
+
+/**
+ * A form's fields, with the one switch that shows the same values as JSON in
+ * a code editor. A form has one, and only when its values have an API
+ * representation.
+ */
+export function JsonEditable({
+  label,
+  editing,
+  onEditingChange,
+  json,
+  onJsonChange,
+  refused,
+  error,
+  disabled = false,
+  children,
+}: JsonEditableProps): React.JSX.Element {
+  const switchId = useId();
+  const editorId = useId();
+  const refusedId = useId();
+  const errorId = useId();
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-4" data-slot="json-editable">
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-2">
+          <Switch
+            id={switchId}
+            checked={editing}
+            onCheckedChange={onEditingChange}
+            disabled={disabled}
+            aria-describedby={refused ? refusedId : undefined}
+          />
+          <Label htmlFor={switchId}>Edit as JSON</Label>
+        </div>
+        {refused ? (
+          <p id={refusedId} role="alert" className="max-w-2xl text-sm text-destructive">
+            {refused}
+          </p>
+        ) : null}
+      </div>
+      {editing ? (
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={editorId} className="sr-only">{`${label} as JSON`}</Label>
+          <Textarea
+            id={editorId}
+            value={json}
+            onChange={(event) => onJsonChange(event.target.value)}
+            disabled={disabled}
+            spellCheck={false}
+            autoComplete="off"
+            rows={Math.min(24, Math.max(6, json.split("\n").length + 1))}
+            aria-invalid={!!error}
+            aria-describedby={error ? errorId : undefined}
+            className="font-mono text-sm"
+          />
+          {error ? (
+            <p id={errorId} role="alert" className="max-w-2xl text-sm text-destructive">
+              {error}
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        children
+      )}
+    </div>
+  );
+}

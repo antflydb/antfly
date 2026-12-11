@@ -17,6 +17,7 @@ import {
   type SectionName,
 } from "./page-parts";
 import { ConsoleLink as Link } from "./provider";
+import { TableSkeleton } from "./skeletons";
 
 export interface SettingsSectionProps {
   title: string;
@@ -82,8 +83,27 @@ export interface SettingsSectionProps {
      */
     leave?: SettingsLeavingAction[];
   } | null;
+  /**
+   * What saving would do to a few existing objects, shown after the fields and
+   * before Save. A section has one. The preview changes nothing.
+   */
+  preview?: SettingsPreview | null;
   /** The section's form fields. */
   children: ReactNode;
+}
+
+/** What saving a section would do, shown on a few existing objects. */
+export interface SettingsPreview {
+  /** Names what is shown: "Preview on three documents". */
+  title: string;
+  /** One sentence saying what the preview shows. */
+  sentence?: string;
+  /** True while the preview is being worked out. */
+  loading?: boolean;
+  /** Set when the preview could not be worked out. Saving does not depend on it. */
+  error?: { message: string; onRetry: () => void; retrying?: boolean } | null;
+  /** The preview: usually a RecordsTable of the objects, before and after. */
+  content?: ReactNode;
 }
 
 /** An action taken in place, after a confirmation. It has no address to lead to. */
@@ -152,9 +172,11 @@ export function SettingsSection({
   error,
   loadError,
   unavailable,
+  preview,
   children,
 }: SettingsSectionProps): React.JSX.Element {
   const headingId = useId();
+  const previewId = useId();
   const reasonId = useId();
 
   // A link from another page names a section by its anchor. The sections
@@ -257,6 +279,40 @@ export function SettingsSection({
         <fieldset disabled={saving} className="flex w-full min-w-0 max-w-2xl flex-col gap-4">
           {children}
         </fieldset>
+        {preview ? (
+          <section
+            aria-labelledby={previewId}
+            aria-busy={preview.loading || undefined}
+            className="flex w-full min-w-0 flex-col gap-2"
+            data-slot="settings-preview"
+          >
+            <h3 id={previewId} className="font-sans text-sm font-medium text-foreground">
+              {preview.title}
+            </h3>
+            {preview.sentence ? (
+              <p className="max-w-2xl text-sm text-muted-foreground">{preview.sentence}</p>
+            ) : null}
+            {preview.error ? (
+              <div className="flex flex-col items-start gap-3">
+                <Alert variant="destructive">
+                  <AlertDescription>{preview.error.message}</AlertDescription>
+                </Alert>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={preview.error.onRetry}
+                  disabled={preview.error.retrying}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : preview.loading ? (
+              <TableSkeleton rows={3} />
+            ) : (
+              preview.content
+            )}
+          </section>
+        ) : null}
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
