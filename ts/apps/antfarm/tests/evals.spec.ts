@@ -134,7 +134,9 @@ test("an eval set is imported from a promptfoo file, and an item is removed", as
   await content(page).getByRole("button", { name: "More actions" }).click();
   await page.getByRole("menuitem", { name: "Import eval set" }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/evals\/import$/);
-  await expect(content(page).getByRole("button", { name: "Import eval set" })).toBeDisabled();
+  await expect(
+    content(page).getByRole("button", { name: "Import eval set" })
+  ).toHaveAccessibleDescription(/\S/);
 
   await content(page)
     .getByLabel("JSON file")

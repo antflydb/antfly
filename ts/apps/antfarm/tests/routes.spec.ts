@@ -93,22 +93,23 @@ const moved = [
   ["/inference/playground/embed", "/tools/embed"],
   ["/inference/playground/read?model=a&connection=b", "/tools/read?model=a&connection=b"],
   ["/inference/playground/transcribe", "/tools/transcribe"],
+  ["/inference/playground/rewrite", "/models"],
+  ["/retrieval", "/?open=search"],
+  ["/retrieval/search", "/?open=search"],
+  ["/retrieval/ask", "/?open=ask"],
+  ["/retrieval/evaluate", "/?open=evals"],
+  ["/retrieval/graph", "/?open=graphIndex"],
+  ["/retrieval/graph?table=docs", "/tables/docs/graph-index"],
+  ["/ingest", "/?open=uploadDocuments"],
+  ["/ingest/upload", "/?open=uploadDocuments"],
+  ["/ingest/manual", "/?open=addDocument"],
+  ["/ingest/artifacts", "/?open=artifacts"],
+  ["/ingest/reprocess", "/?open=reprocess"],
+  ["/ingest/reprocess?table=docs", "/tables/docs/reprocess/new"],
   ["/sql?statement=SELECT+1", "/sql?statement=SELECT+1"],
 ] as const;
 
-const removed = [
-  "/inference/playground/rewrite",
-  "/retrieval",
-  "/retrieval/search",
-  "/retrieval/ask",
-  "/retrieval/evaluate",
-  "/retrieval/graph",
-  "/ingest",
-  "/ingest/upload",
-  "/ingest/manual",
-  "/ingest/artifacts",
-  "/ingest/reprocess",
-] as const;
+const removed = ["/data/playground/unknown"] as const;
 
 test.describe("addresses", () => {
   test.beforeEach(async ({ page }) => {

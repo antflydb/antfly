@@ -96,7 +96,7 @@ test("documents are uploaded from a file and added by hand", async ({ page }) =>
   await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Upload documents/);
 
   const upload = content(page).getByRole("button", { name: "Upload documents" });
-  await expect(upload).toBeDisabled();
+  await expect(upload).toHaveAccessibleDescription(/\S/);
   await content(page)
     .getByLabel("Newline-delimited JSON file")
     .setInputFiles({

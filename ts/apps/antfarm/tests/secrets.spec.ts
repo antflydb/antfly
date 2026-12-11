@@ -94,7 +94,7 @@ test("a secret is added, opened, changed and deleted", async ({ page }) => {
     /Secrets.*Add secret/
   );
   const add = content(page).getByRole("button", { name: "Add secret" });
-  await expect(add).toBeDisabled();
+  await expect(add).toHaveAccessibleDescription(/\S/);
   await content(page).getByRole("combobox", { name: "Provider" }).click();
   await page.getByRole("option", { name: "A custom key" }).click();
   await content(page).getByLabel("Key").fill("internal.token");

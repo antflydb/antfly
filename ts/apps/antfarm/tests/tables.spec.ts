@@ -23,7 +23,7 @@ test("a table is created, opened, changed and dropped", async ({ page }) => {
   await expect(page).toHaveURL(/\/tables\/new$/);
   await expect(breadcrumb(page)).toHaveText(/Tables.*Create table/);
   const create = content(page).getByRole("button", { name: "Create table" });
-  await expect(create).toBeDisabled();
+  await expect(create).toHaveAccessibleDescription(/\S/);
   await content(page).getByLabel("Table name").fill("orders");
   await content(page).getByRole("button", { name: "Add document type" }).click();
   await content(page).getByLabel("Document type", { exact: true }).fill("order");

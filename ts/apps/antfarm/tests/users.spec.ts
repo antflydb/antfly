@@ -172,7 +172,7 @@ test("a user is created, given a permission, changed and deleted", async ({ page
     /Users.*Create user/
   );
   const create = content(page).getByRole("button", { name: "Create user" });
-  await expect(create).toBeDisabled();
+  await expect(create).toHaveAccessibleDescription(/\S/);
   await content(page).getByLabel("Username").fill("alice");
   await content(page).getByLabel("Password", { exact: true }).fill("alice-pass");
   await expect(create).toBeEnabled();

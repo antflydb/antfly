@@ -30,7 +30,7 @@ test("an index is created, opened and dropped", async ({ page }) => {
   await expect(page).toHaveURL(/\/tables\/docs\/indexes\/new$/);
   await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Indexes.*Create index/);
   const create = content(page).getByRole("button", { name: "Create index" });
-  await expect(create).toBeDisabled();
+  await expect(create).toHaveAccessibleDescription(/\S/);
   await content(page).getByRole("radio", { name: "Full-text" }).click();
   await content(page).getByLabel("Index name").fill("everything");
   await content(page).getByRole("radio", { name: "Whole document" }).click();
