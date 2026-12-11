@@ -99,13 +99,31 @@ fn commitment(raw: *const [fixed]u8, wrapped: []const u8) [32]u8 {
     return sha.finalResult();
 }
 
+const local = @import("antfly_local_sources");
+
+/// A sequential verifier owns this accumulator for the entire file read.
+pub const CiphertextAudit = struct {
+    hasher: Sha = .init(.{}),
+    key_id: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
+    key_id_len: usize = 0,
+
+    pub fn keyId(self: *const CiphertextAudit) []const u8 {
+        return self.key_id[0..self.key_id_len];
+    }
+};
+
 pub const Open = struct {
     file: File,
     io: std.Io,
     h: Header,
     cipher: crypto.Cipher,
+    audit: ?*CiphertextAudit = null,
 
     pub fn init(a: A, file: File, io: std.Io, index: u64, term: u64, config: Config) !Open {
+        return initAudited(a, file, io, index, term, config, null);
+    }
+
+    pub fn initAudited(a: A, file: File, io: std.Io, index: u64, term: u64, config: Config, audit: ?*CiphertextAudit) !Open {
         var h = try peek(file, io, index, term);
         const wrapped = try a.alloc(u8, h.wrapped_len);
         defer a.free(wrapped);
@@ -116,7 +134,15 @@ pub const Open = struct {
         try cipher.openAt(crypto.header_domain, 0, &commitment(&h.encode(), wrapped), &h.sealed_receipt, &digests);
         h.receipt.digest = digests[0..32].*;
         h.receipt.manifest_digest = digests[32..64].*;
-        return .{ .file = file, .io = io, .h = h, .cipher = cipher };
+        if (audit) |state| {
+            const key_id = (try local.common_secret_record.decode(wrapped)).key_id;
+            state.* = .{};
+            state.hasher.update(&h.encode());
+            state.hasher.update(wrapped);
+            @memcpy(state.key_id[0..key_id.len], key_id);
+            state.key_id_len = key_id.len;
+        }
+        return .{ .file = file, .io = io, .h = h, .cipher = cipher, .audit = audit };
     }
 
     pub fn deinit(self: *Open) void {
@@ -138,6 +164,7 @@ pub const Open = struct {
         defer a.free(sealed);
         if (try self.file.readPositionalAll(self.io, sealed, self.h.bodyOffset()) != sealed.len) return error.SnapshotPayloadSizeMismatch;
         try self.cipher.openAt(crypto.manifest_domain, 0, &[0]u8{}, sealed, plain);
+        if (self.audit) |state| state.hasher.update(sealed);
         var digest: [32]u8 = undefined;
         Sha.hash(plain, &digest, .{});
         if (!std.crypto.timing_safe.eql([32]u8, digest, self.h.receipt.manifest_digest)) return error.SnapshotPayloadChecksumMismatch;
@@ -150,6 +177,7 @@ pub const Open = struct {
         const sealed = scratch[0 .. n + crypto.Cipher.overhead];
         const position = self.h.payloadOffset() + offset + (offset / crypto.block_bytes) * crypto.Cipher.overhead;
         if (try self.file.readPositionalAll(self.io, sealed, position) != sealed.len) return error.SnapshotPayloadSizeMismatch;
+        if (self.audit) |state| state.hasher.update(sealed);
         const block = if (dest) |output| output[0..n] else scratch[0..n];
         try self.cipher.openAt(crypto.body_domain, offset, &[0]u8{}, sealed, block);
         return block;
@@ -216,7 +244,9 @@ pub const BodyReader = struct {
         return fromOpened(a, opened, app, context);
     }
 
-    fn fromOpened(a: A, opened: Open, app: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !*BodyReader {
+    /// Take ownership of the opened cipher on success. The caller has already
+    /// authenticated the manifest and retains ownership of those bytes.
+    pub fn fromOpened(a: A, opened: Open, app: []const u8, context: local.api_operation.RequestContext) !*BodyReader {
         const r = opened.h.receipt;
         const self = try a.create(BodyReader);
         self.* = .{ .allocator = a, .opened = opened, .context = context, .logical = store.logicalHasher(r.identity.index, r.identity.term, r.payload_len, app), .interface = .{ .vtable = &.{ .stream = stream }, .buffer = &self.buffer, .seek = 0, .end = 0 } };

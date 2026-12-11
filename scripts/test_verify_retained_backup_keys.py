@@ -1806,3 +1806,139 @@ def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys
     }
     assert retained["status"] == "requires_key"
     assert retained["wrapping_key_id"] == "retiring-key"
+
+
+@pytest.mark.parametrize(
+    ("retiring", "expected_code"),
+    [
+        ("wal", 1),
+        ("manifest", 1),
+        ("projection", 1),
+        ("primary", 1),
+        ("unrelated", 0),
+        (None, 1),
+    ],
+)
+def test_raft_cohort_snapshot_checks_every_wrapper(
+    tmp_path, monkeypatch, capsys, retiring, expected_code
+):
+    snapshot = tmp_path / "retained.snap"
+    snapshot.write_bytes(b"retained managed cohort snapshot")
+    snapshot_keys = tmp_path / "wal-keys.json"
+    transfer_keys = tmp_path / "transfer-keys.json"
+    for path in (snapshot_keys, transfer_keys):
+        path.write_text("{}")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"transfer-2026": {"keyring": transfer_keys.name}}))
+    identity = dict(
+        owner="wal-owner",
+        group=17,
+        term=2,
+        index=27,
+        donor=5,
+        cohort="31" * 32,
+        scope="12" * 16,
+    )
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    copy = dict(
+        ref="snapshot-27",
+        path=snapshot.name,
+        format="raft_cohort_snapshot",
+        sha256=digest,
+        transfer_recovery_profile="transfer-2026",
+        **identity,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    report = dict(
+        format=copy["format"],
+        sha256=digest,
+        **identity,
+        **{
+            role: {
+                "wrapping_key_id": wrapper,
+                "cipher": "aes256-gcm" if role == "primary" else "xchacha20-poly1305",
+            }
+            for role, wrapper in zip(
+                retention.RAFT_COHORT_ROLES,
+                ("wal", "manifest", "projection", "primary"),
+            )
+        },
+    )
+    calls = []
+
+    def native_scan(command, **_):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(snapshot_keys),
+        "--keyring-profiles",
+        str(profiles),
+        "--max-input-bytes",
+        "1024",
+        *(
+            ("--retiring-key", retiring)
+            if retiring
+            else ("--retiring-archive-cipher", "aes256-gcm")
+        ),
+    ]
+    assert retention.main(args) == expected_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
+        "wal",
+        "manifest",
+        "projection",
+        "primary",
+    ]
+    assert calls == [
+        [
+            "antfly",
+            "storage",
+            "verify-raft-cohort-snapshot",
+            snapshot,
+            "wal-owner",
+            str(snapshot_keys),
+            transfer_keys,
+            "17",
+            "2",
+            "27",
+            "5",
+            identity["cohort"],
+            identity["scope"],
+            "--max-input-bytes",
+            "1024",
+        ]
+    ]
+
+    report["index"] = 28
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "invalid_identity"
+    )
+    report["index"] = 27
+    report["sha256"] = "ab" * 32
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "digest_mismatch"
+    )
+    report["sha256"] = digest
+    del report["projection"]
+    assert retention.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "unverified"
+    inventory.write_text(
+        json.dumps(
+            {"version": 1, "copies": [{**copy, "transfer_recovery_profile": "unknown"}]}
+        )
+    )
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "missing_recovery_configuration"
+    )
+    inventory.write_text(json.dumps({"version": 1, "copies": [{**copy, "term": True}]}))
+    assert retention.main(args) == 2
+    assert "invalid Raft cohort snapshot identity" in capsys.readouterr().err

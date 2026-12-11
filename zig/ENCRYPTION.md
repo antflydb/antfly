@@ -3412,8 +3412,19 @@ the successor-only recovery configuration.
 Reconcile predecessor directories, previously staged generations, and
 retained checkpoints and backups before retiring a provider key. Other
 replicas can still need the predecessor key even after one target
-successfully cold-opens with the successor credentials. Repeat the drill
-across platforms, larger fleets and rolling versions.
+successfully cold-opens with the successor credentials. For a retained
+managed Raft snapshot, the retirement audit streams the authenticated
+outer snapshot, transfer manifest, projection and primary archive. It
+reports the wrapping dependency and cipher of each component and the
+digest of the complete ciphertext. The macOS arm64 native verifier test
+with runner SHA-256 prefix `49f2656265f3` checked four distinct wrappers
+and rejected an invalid inner terminator under a newly authenticated
+outer snapshot. The packaged server with SHA-256 prefix `efe7c213108f`
+rejected malformed CLI evidence and passed the six-process successor-only
+rotation drill. A complete retirement inventory still includes the local
+selection records and any separate live or staged storage. Repeat the
+rotation drill across platforms, larger fleets and rolling versions.
+[Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and

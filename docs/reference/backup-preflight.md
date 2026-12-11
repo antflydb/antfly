@@ -121,7 +121,7 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
-`directory_index_artifact` or `native_repository`), and the lowercase
+`directory_index_artifact`, `raft_cohort_snapshot` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -363,6 +363,29 @@ with kind `lsm_run`, its run ID and logical index name, and the same
 the retained artifact. The HBC compatibility LSM scope covers that
 store's ordinary LSM files. The native HBC posting transaction log and
 exact-vector transaction log have separate formats.
+
+For a retained managed Raft snapshot file, run
+`antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.
+Take the storage owner, committed group, term and index, donor node ID,
+cohort digest and transfer scope from the trusted capture record. Supply
+`COHORT` as 64 lowercase hexadecimal digits and `SCOPE` as 32. Use
+`--max-input-bytes N` to bound the ciphertext read. A successful scan
+authenticates the local snapshot, its transfer manifest and both nested
+archives through their final frames. It returns the SHA-256 digest of the
+exact encrypted file and the observed wrapping key and cipher for each
+of the four components. The scan streams the file without writing scratch
+data. A separate cold-restore drill qualifies data and schema recovery.
+
+Use a `raft_cohort_snapshot` inventory entry with `owner`, numeric
+`group`, `term`, `index` and `donor`, plus `cohort`, `scope` and the
+retained `sha256`. The audit uses `--directory-keyring` for the local
+snapshot and `--snapshot-transfer-keyring` for the nested components.
+For independently keyed copies, use `recovery_profile` and
+`transfer_recovery_profile` to select the two keyrings from the trusted
+`--keyring-profiles` file. The audit checks every reported wrapper
+against the retirement list and records the per-component cipher.
+Inventory local selection records, the live WAL and apply directories,
+and other retained checkpoints according to their own storage paths.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

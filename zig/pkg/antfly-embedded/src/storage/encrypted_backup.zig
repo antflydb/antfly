@@ -362,8 +362,12 @@ pub const Verification = struct {
 
 /// Return the recovery key reference only after the last frame and EOF verify.
 pub fn verify(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, max_plaintext_bytes: u64) !Verification {
+    return verifyScoped(alloc, provider, input, null, max_plaintext_bytes);
+}
+
+pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: ?record.Identity, max_plaintext_bytes: u64) !Verification {
     var key_id: []u8 = undefined;
-    var header = try Header.read(alloc, provider, input, &key_id);
+    var header = try Header.readScoped(alloc, provider, input, &key_id, expected);
     defer header.key.deinit(alloc);
     errdefer alloc.free(key_id);
     const manifest_len = blk: {

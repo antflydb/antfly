@@ -316,6 +316,10 @@ pub const Authority = struct {
         };
     }
 
+    pub fn cohortProjectionIdentity(self: Authority, cut: CohortCut, key: []u8) !record.Identity {
+        return payloadIdentity(try self.name(key, cut.group, cut.index));
+    }
+
     fn cohortManifestIdentity(self: Authority, cut: CohortCut, key: []u8) !record.Identity {
         var short: [96]u8 = undefined;
         const owner = try self.name(&short, cut.group, cut.index);

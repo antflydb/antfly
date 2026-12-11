@@ -58,6 +58,8 @@ CONTROL_SEGMENT_KINDS = {
     "hbc_posting": "hbc_posting_segment",
 }
 SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
+RAFT_COHORT_IDS = ("group", "term", "index", "donor")
+RAFT_COHORT_ROLES = ("snapshot", "manifest", "projection", "primary")
 
 
 def unique_fields(pairs):
@@ -98,6 +100,7 @@ def inventory(raw):
             "directory_source_control",
             "directory_manifest_artifact",
             "directory_index_artifact",
+            "raft_cohort_snapshot",
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -118,6 +121,13 @@ def inventory(raw):
             or not copy["control_ref"].strip()
         ):
             raise ValueError(f"invalid index WAL control reference at index {i}")
+        if "transfer_recovery_profile" in copy and (
+            fmt != "raft_cohort_snapshot"
+            or "disposition" in copy
+            or not isinstance(copy["transfer_recovery_profile"], str)
+            or not copy["transfer_recovery_profile"].strip()
+        ):
+            raise ValueError(f"invalid snapshot transfer profile at index {i}")
         if "disposition" in copy:
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
@@ -143,6 +153,7 @@ def inventory(raw):
             "directory_source_control": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
+            "raft_cohort_snapshot": ("owner", "cohort", "scope"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -150,6 +161,17 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "raft_cohort_snapshot" and (
+            any(
+                type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                for field in RAFT_COHORT_IDS
+            )
+            or not re.fullmatch("[0-9a-f]{64}", copy["cohort"])
+            or not re.fullmatch("[0-9a-f]{32}", copy["scope"])
+            or int(copy["cohort"], 16) == 0
+            or int(copy["scope"], 16) == 0
+        ):
+            raise ValueError(f"invalid Raft cohort snapshot identity at index {i}")
         if fmt == "directory_wal_segment" and (
             copy.get("lane") not in ("main", "changefeed")
             or type(copy.get("segment")) is not int
@@ -1050,6 +1072,74 @@ def verify_directory_artifact(
     }
 
 
+def verify_raft_cohort_snapshot(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    transfer_profile = copy.get("transfer_recovery_profile")
+    transfer_keyring = (
+        args.keyring_profiles.get(transfer_profile, {}).get("keyring")
+        if transfer_profile is not None
+        else args.snapshot_transfer_keyring
+    )
+    if transfer_keyring is None:
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    identity = {
+        field: copy[field] for field in ("owner", *RAFT_COHORT_IDS, "cohort", "scope")
+    }
+    command = [
+        args.antfly,
+        "storage",
+        "verify-raft-cohort-snapshot",
+        source,
+        copy["owner"],
+        keyring,
+        transfer_keyring,
+        *(str(copy[field]) for field in RAFT_COHORT_IDS),
+        copy["cohort"],
+        copy["scope"],
+    ]
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+
+    try:
+        initial = source.stat()
+        if not stat.S_ISREG(initial.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        observed = [(source, file_generation(initial))]
+        for recovery_path in dict.fromkeys((Path(keyring), Path(transfer_keyring))):
+            observed.append(recovery_generation(recovery_path))
+        if transfer_profile is not None or profile_generation is not None:
+            observed.append(args.keyring_profiles_generation)
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != copy["format"] or any(
+            type(report[field]) is not type(expected) or report[field] != expected
+            for field, expected in identity.items()
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        if report["sha256"] != copy["sha256"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        wrappers = []
+        for role in RAFT_COHORT_ROLES:
+            key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
+            if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
+                return {"status": "unverified", "reason": "incomplete_scan"}
+            wrappers.append({"role": role, "wrapping_key_id": key, "cipher": cipher})
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args,
+            [item["wrapping_key_id"] for item in wrappers],
+            [item["cipher"] for item in wrappers],
+        ),
+        **identity,
+        "wrappers": wrappers,
+    }
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -1095,12 +1185,17 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_source_control": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
+            "raft_cohort_snapshot": args.directory_keyring,
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt == "raft_cohort_snapshot":
+        return verify_raft_cohort_snapshot(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
     if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
         return verify_directory_checkpoint(
             copy, args, source_path, keyring, profile_generation, verified_sources
@@ -1237,7 +1332,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
 def mark_unverified(result, reason):
     identity = {
         field: result[field]
-        for field in ("ref", "format", "expected_sha256", "recovery_profile")
+        for field in (
+            "ref",
+            "format",
+            "expected_sha256",
+            "recovery_profile",
+            "transfer_recovery_profile",
+        )
         if field in result
     }
     result.clear()
@@ -1372,6 +1473,10 @@ def main(argv=None):
     parser.add_argument(
         "--directory-keyring", help="authorized directory envelope recovery keyring"
     )
+    parser.add_argument(
+        "--snapshot-transfer-keyring",
+        help="authorized managed Raft snapshot transfer keyring",
+    )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
     parser.add_argument(
         "--managed-options", help="trusted JSON protected table recovery options"
@@ -1458,11 +1563,11 @@ def main(argv=None):
             "ref": c["ref"],
             "format": c["format"],
             "expected_sha256": c["sha256"],
-            **(
-                {"recovery_profile": c["recovery_profile"]}
-                if "recovery_profile" in c
-                else {}
-            ),
+            **{
+                field: c[field]
+                for field in ("recovery_profile", "transfer_recovery_profile")
+                if field in c
+            },
             **verify(c, args, verified_sources, blob_reports),
         }
         for c in copies

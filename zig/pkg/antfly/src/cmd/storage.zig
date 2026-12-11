@@ -34,6 +34,29 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    if (std.mem.eql(u8, kind, "verify-raft-cohort-snapshot")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
+        const group = try readPositiveId(iterator);
+        const term = try readPositiveId(iterator);
+        const index = try readPositiveId(iterator);
+        const donor = try readPositiveId(iterator);
+        const cohort = try readHexIdentity(32, iterator);
+        const scope = try readHexIdentity(16, iterator);
+        const report = try @import("../raft/storage/retained_cohort_evidence.zig").verify(init.gpa, init.io, .{
+            .path = path,
+            .owner = owner,
+            .keyring = keyring,
+            .transfer_keyring = transfer_keyring,
+            .cut = .{ .group = group, .term = term, .index = index, .donor = donor, .cohort = cohort },
+            .scope = scope,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
     const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
@@ -163,11 +186,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, owner, keyring);
         };
         defer init.gpa.free(json);
-        var buffer: [2048]u8 = undefined;
-        var stdout = std.Io.File.stdout().writer(init.io, &buffer);
-        try stdout.interface.print("{s}\n", .{json});
-        try stdout.interface.flush();
-        return;
+        return printVerification(init.io, json);
     }
     if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -349,6 +368,27 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
     std.debug.print("{s}\n", .{raw});
 }
 
+fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
+    const encoded = iterator.next() orelse return error.InvalidArguments;
+    if (encoded.len != len * 2) return error.InvalidArguments;
+    var result: [len]u8 = undefined;
+    _ = std.fmt.hexToBytes(&result, encoded) catch return error.InvalidArguments;
+    return result;
+}
+
+fn readPositiveId(iterator: *std.process.Args.Iterator) !u64 {
+    const id = std.fmt.parseUnsigned(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+    if (id == 0) return error.InvalidArguments;
+    return id;
+}
+
+fn printVerification(io: std.Io, json: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    try stdout.interface.print("{s}\n", .{json});
+    try stdout.interface.flush();
+}
+
 fn parseInputLimit(iterator: *std.process.Args.Iterator) !u64 {
     const flag = iterator.next() orelse return @import("antfly_local_sources").common_backup_files.default_input_limit;
     if (!std.mem.eql(u8, flag, "--max-input-bytes")) return error.InvalidArguments;
@@ -384,6 +424,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
