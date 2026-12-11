@@ -409,12 +409,12 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .chunker_outputs => std.mem.eql(u8, field, "boundary_model") or std.mem.eql(u8, field, "targets"),
         .chunker_output_targets, .chunker_output_windows => false,
         .chunker_output_target => blk: {
-            inline for (.{ "name", "kind", "model", "execute", "skip_windows", "required", "model_identity", "task_type", "dimensions", "language", "diarize", "diarization", "top_k" }) |allowed|
+            inline for (.{ "name", "kind", "model", "execute", "skip_windows", "required", "model_identity", "task_type", "dimensions", "language", "diarization", "top_k" }) |allowed|
                 if (std.mem.eql(u8, field, allowed)) break :blk true;
             break :blk false;
         },
         .chunker_diarization => blk: {
-            inline for (.{ "model", "model_identity", "similarity_threshold", "ambiguity_margin", "min_rms", "max_speakers" }) |allowed|
+            inline for (.{ "model", "model_identity", "max_speakers" }) |allowed|
                 if (std.mem.eql(u8, field, allowed)) break :blk true;
             break :blk false;
         },
@@ -746,7 +746,7 @@ fn chunkOutputTargetFieldValueMatches(field: []const u8, value: std.json.Value) 
     if (std.mem.eql(u8, field, "kind")) return isString(value) and
         (std.mem.eql(u8, value.string, "embedding") or std.mem.eql(u8, value.string, "transcribe") or std.mem.eql(u8, value.string, "classify") or std.mem.eql(u8, value.string, "diarize"));
     if (std.mem.eql(u8, field, "name") or std.mem.eql(u8, field, "model")) return isNonEmptyString(value);
-    if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "required") or std.mem.eql(u8, field, "diarize")) return isBool(value);
+    if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "required")) return isBool(value);
     if (std.mem.eql(u8, field, "dimensions") or std.mem.eql(u8, field, "top_k")) return isInteger(value);
     if (std.mem.eql(u8, field, "skip_windows")) return createdValueMatchesShape(.chunker_output_windows, value);
     if (std.mem.eql(u8, field, "diarization")) return createdValueMatchesShape(.chunker_diarization, value);
@@ -756,13 +756,8 @@ fn chunkOutputTargetFieldValueMatches(field: []const u8, value: std.json.Value) 
 fn chunkDiarizationFieldValueMatches(field: []const u8, value: std.json.Value) bool {
     if (std.mem.eql(u8, field, "model")) return isString(value);
     if (std.mem.eql(u8, field, "model_identity")) return isNonEmptyString(value);
-    if (std.mem.eql(u8, field, "max_speakers")) return isInteger(value) and value.integer >= 1 and value.integer <= 64;
-    const number: f64 = switch (value) {
-        .integer => |v| @floatFromInt(v),
-        .float => |v| v,
-        else => return false,
-    };
-    return std.math.isFinite(number) and number >= 0 and number <= 1;
+    if (std.mem.eql(u8, field, "max_speakers")) return isInteger(value) and value.integer >= 1 and value.integer <= 8;
+    return false;
 }
 
 fn chunkerFieldValueMatches(field: []const u8, value: std.json.Value) bool {

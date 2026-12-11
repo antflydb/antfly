@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -25,8 +25,10 @@ class InferenceDictationSegment:
         end_ms (int): Phrase end offset in the clip, in milliseconds.
         words (list[InferenceDictationWord]): Word spans estimated inside the phrase by distributing its duration over
             word lengths.
-        speaker (str | Unset): Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when
+        speaker (str | Unset): Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when
             the phrase had no usable audio.
+        speakers (list[str] | Unset): Every speaker heard during the phrase; more than one for overlapping speech.
+            Absent without diarization.
     """
 
     text: str
@@ -34,6 +36,7 @@ class InferenceDictationSegment:
     end_ms: int
     words: list[InferenceDictationWord]
     speaker: str | Unset = UNSET
+    speakers: list[str] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -50,6 +53,10 @@ class InferenceDictationSegment:
 
         speaker = self.speaker
 
+        speakers: list[str] | Unset = UNSET
+        if not isinstance(self.speakers, Unset):
+            speakers = self.speakers
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -62,6 +69,8 @@ class InferenceDictationSegment:
         )
         if speaker is not UNSET:
             field_dict["speaker"] = speaker
+        if speakers is not UNSET:
+            field_dict["speakers"] = speakers
 
         return field_dict
 
@@ -85,12 +94,15 @@ class InferenceDictationSegment:
 
         speaker = d.pop("speaker", UNSET)
 
+        speakers = cast(list[str], d.pop("speakers", UNSET))
+
         inference_dictation_segment = cls(
             text=text,
             start_ms=start_ms,
             end_ms=end_ms,
             words=words,
             speaker=speaker,
+            speakers=speakers,
         )
 
         inference_dictation_segment.additional_properties = d

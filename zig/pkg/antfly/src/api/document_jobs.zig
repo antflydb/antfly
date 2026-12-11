@@ -489,7 +489,7 @@ test "httpx inference gateway document job accepts typed audio options for readi
     const a = arena.allocator();
     for ([_]Operation{ .read, .extract }) |operation| {
         const request = try std.json.parseFromSliceLeaky(V, a,
-            \\{"model":"transcribers/speech","documents":[{"id":"recording","url":"fixture","media_type":"audio/wav"}],"audio_options":{"language":"fr","timestamps":true,"diarization":false}}
+            \\{"model":"transcribers/speech","documents":[{"id":"recording","url":"fixture","media_type":"audio/wav"}],"audio_options":{"language":"fr","timestamps":true,"diarization":{}}}
         , .{});
         try validateSubmission(a, operation, request);
         for ([_][]const u8{

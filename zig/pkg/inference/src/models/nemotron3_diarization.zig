@@ -44,6 +44,25 @@ pub const Profile = struct {
     }
 };
 
+/// How activity probabilities become speaker regions: hysteresis thresholds
+/// (on at `onset`, off below `offset`), padding of every run, runs closer
+/// than `min_silence_ms` merged and runs shorter than `min_speech_ms`
+/// dropped. Tuned per profile on the qualification harness's development
+/// splits and shipped with the model; not public API.
+pub const PostProcessing = struct {
+    onset: f32 = 0.5,
+    offset: f32 = 0.5,
+    pad_onset_ms: u32 = 0,
+    pad_offset_ms: u32 = 0,
+    min_speech_ms: u32 = 0,
+    min_silence_ms: u32 = 0,
+
+    fn valid(self: PostProcessing) bool {
+        return std.math.isFinite(self.onset) and std.math.isFinite(self.offset) and
+            self.onset > 0 and self.onset < 1 and self.offset > 0 and self.offset <= self.onset;
+    }
+};
+
 pub const ProfileName = enum {
     offline,
     low_latency,
@@ -83,6 +102,9 @@ pub const Config = struct {
     low_latency: [2]u32 = .{ 9, 4 },
     very_low_latency: [2]u32 = .{ 6, 2 },
     ultra_low_latency: [2]u32 = .{ 3, 1 },
+    /// Post-processing per profile, indexed by `ProfileName`. A checkpoint
+    /// may carry its own under `antfly_post_processing`.
+    post_processing: [4]PostProcessing = default_post_processing,
     // Feature extractor.
     sampling_rate: u32 = 16000,
     n_fft: u32 = 512,
@@ -119,6 +141,10 @@ pub const Config = struct {
         };
     }
 
+    pub fn postProcessing(self: Config, name: ProfileName) PostProcessing {
+        return self.post_processing[@backingInt(name)];
+    }
+
     pub fn validate(self: Config) !void {
         if (self.hidden_size == 0 or self.num_attention_heads == 0 or self.hidden_size % self.num_attention_heads != 0 or
             self.headDim() % 2 != 0 or self.num_hidden_layers == 0 or self.intermediate_size == 0 or self.num_mel_bins == 0 or
@@ -133,7 +159,20 @@ pub const Config = struct {
             const p = self.profile(@field(ProfileName, name));
             if (p.chunk_length == 0 or p.fifo_length == 0 or p.speaker_cache_update_period == 0) return error.InvalidNemotron3DiarizationConfig;
         }
+        for (self.post_processing) |post| if (!post.valid()) return error.InvalidNemotron3DiarizationConfig;
     }
+};
+
+/// Tuned on the AMI SDM and VoxConverse development splits.
+pub const default_post_processing: [4]PostProcessing = .{
+    // offline
+    .{},
+    // low_latency
+    .{},
+    // very_low_latency
+    .{},
+    // ultra_low_latency
+    .{},
 };
 
 pub fn isNemotron3DiarizationModel(model_type: []const u8) bool {
@@ -239,6 +278,22 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8, process
     setU32(root, "fifo_length", &config.offline.fifo_length);
     setU32(root, "speaker_cache_update_period", &config.offline.speaker_cache_update_period);
 
+    if (root.get("antfly_post_processing")) |v| {
+        if (v != .object) return error.InvalidNemotron3DiarizationConfig;
+        inline for (@typeInfo(ProfileName).@"enum".field_names, 0..) |name, i| {
+            if (v.object.get(name)) |entry| {
+                if (entry != .object) return error.InvalidNemotron3DiarizationConfig;
+                const post = &config.post_processing[i];
+                setF32(entry.object, "onset", &post.onset);
+                setF32(entry.object, "offset", &post.offset);
+                setU32(entry.object, "pad_onset_ms", &post.pad_onset_ms);
+                setU32(entry.object, "pad_offset_ms", &post.pad_offset_ms);
+                setU32(entry.object, "min_speech_ms", &post.min_speech_ms);
+                setU32(entry.object, "min_silence_ms", &post.min_silence_ms);
+            }
+        }
+    }
+
     if (processor_json) |bytes| try applyProcessorConfig(allocator, &config, bytes);
     try config.validate();
     return config;
@@ -299,6 +354,23 @@ test "nemotron3 diarization config parses the transformers layout" {
     try std.testing.expectEqual(@as(u32, 1040), low.latencyMs(config.encoderFrameMs()));
     try std.testing.expectEqual(@as(u32, 30400), config.profile(.offline).latencyMs(config.encoderFrameMs()));
     try std.testing.expectError(error.UnsupportedNemotron3DiarizationModel, parseConfig(a, "{\"model_type\":\"parakeet_ctc\"}", null));
+    try std.testing.expectEqual(default_post_processing[1], config.postProcessing(.low_latency));
+}
+
+test "nemotron3 diarization post-processing can ship with the checkpoint" {
+    const a = std.testing.allocator;
+    const config = try parseConfig(a,
+        \\{"model_type":"nemotron3_diarization","audio_config":{},"head_config":{},"streaming_config":{},
+        \\ "antfly_post_processing":{"very_low_latency":{"onset":0.6,"offset":0.4,"min_speech_ms":120}}}
+    , null);
+    const post = config.postProcessing(.very_low_latency);
+    try std.testing.expectEqual(@as(f32, 0.6), post.onset);
+    try std.testing.expectEqual(@as(u32, 120), post.min_speech_ms);
+    try std.testing.expectEqual(default_post_processing[0], config.postProcessing(.offline));
+    try std.testing.expectError(error.InvalidNemotron3DiarizationConfig, parseConfig(a,
+        \\{"model_type":"nemotron3_diarization","audio_config":{},"head_config":{},"streaming_config":{},
+        \\ "antfly_post_processing":{"offline":{"onset":0.3,"offset":0.6}}}
+    , null));
 }
 
 test "nemotron3 diarization config rejects unsupported variants" {

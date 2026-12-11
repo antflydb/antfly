@@ -65,6 +65,24 @@ security: []
 
 components:
   schemas:
+    AudioDiarizationOptions:
+      type: object
+      additionalProperties: false
+      description: "Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it."
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: "Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization."
+        model_identity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: "Optional SHA-256 pin of the diarization model revision."
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
     Error:
       type: object
       required:
@@ -432,7 +450,7 @@ components:
     AudioReadOptions:
       type: object
       additionalProperties: false
-      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option.
+      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option.
       properties:
         language:
           type: string
@@ -443,9 +461,9 @@ components:
           x-go-type-skip-optional-pointer: false
           description: Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment.
         diarization:
-          type: boolean
           x-go-type-skip-optional-pointer: false
-          description: Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding.
+          description: Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error.
+          $ref: '#/components/schemas/AudioDiarizationOptions'
     AudioReadSegment:
       type: object
       required: [text, start_ms, end_ms, text_start, text_end]
@@ -456,7 +474,12 @@ components:
         end_ms: {type: integer, format: int64, minimum: 0, description: Exclusive end in milliseconds relative to the original recording.}
         text_start: {type: integer, format: int64, minimum: 0, description: Start UTF-8 byte offset in the containing read result text.}
         text_end: {type: integer, format: int64, minimum: 0, description: Exclusive end UTF-8 byte offset in the containing read result text.}
-        speaker: {type: string, nullable: true, description: Speaker label when diarization was requested and established.}
+        speaker: {type: string, nullable: true, description: Dominant speaker of the segment when diarization was requested and established.}
+        speakers:
+          type: array
+          nullable: true
+          items: {type: string}
+          description: Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
     AudioReadMetadata:
       type: object
       required: [duration_ms]
@@ -473,6 +496,10 @@ components:
           type: array
           nullable: true
           items: {type: string}
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     ReadRequest:
       type: object
       required:

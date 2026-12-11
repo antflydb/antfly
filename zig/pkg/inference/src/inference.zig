@@ -379,6 +379,10 @@ test {
     _ = @import("architectures/nemotron3_diarization.zig");
     _ = @import("pipelines/speaker_diarization.zig");
     _ = @import("pipelines/speaker_attribution.zig");
+    _ = @import("pipelines/speaker_analysis.zig");
+    _ = @import("pipelines/speaker_smoothing.zig");
+    _ = @import("pipelines/live_speakers.zig");
+    _ = @import("execution/nemotron3_diarization_session.zig");
     _ = @import("web/weight_pool.zig");
     _ = whisper_prompt;
     _ = native_read;

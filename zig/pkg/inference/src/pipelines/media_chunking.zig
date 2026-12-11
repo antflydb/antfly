@@ -99,6 +99,13 @@ pub const SpeakerAnalysis = struct {
     /// Only a selected speaker boundary affects parent identities.
     recipe_id: ?[]const u8 = null,
 };
+/// Stamp a turn's speakers on chunk coordinates: `speaker` when exactly
+/// one person spoke, `speakers` whenever anyone did.
+fn setTurnSpeakers(coordinates: *planning.Coordinates, set: u8) void {
+    coordinates.speaker = if (@popCount(set) == 1) .{ .index = @ctz(set) } else null;
+    coordinates.speakers = if (set == 0) null else .{ .bits = set };
+}
+
 pub const Request = struct {
     speaker_analysis: ?SpeakerAnalysis = null,
     audio_plan_store: ?@import("media_audio_plan.zig").Store.Context = null,
@@ -747,7 +754,7 @@ pub const Runner = struct {
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
                 speaker_cut = turn.end_ns < descriptor.coordinates.end_ns.?;
                 descriptor.coordinates.end_ns = turn.end_ns;
-                descriptor.coordinates.speaker_index = turn.speaker_index;
+                setTurnSpeakers(&descriptor.coordinates, turn.speakers);
                 cursor.offset_ns = turn.end_ns;
             }
             const first: usize = @intCast(@min(provider.samples, @divFloor(@as(u128, @intCast(descriptor.coordinates.start_ns.?)) * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)));
@@ -856,7 +863,7 @@ pub const Runner = struct {
                 if (last < actual_samples) descriptor.coordinates.end_ns = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
                 const analysis = self.request.speaker_analysis.?;
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
-                descriptor.coordinates.speaker_index = if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.speaker_index else null;
+                setTurnSpeakers(&descriptor.coordinates, if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.speakers else 0);
             }
             if (last < actual_samples) {
                 const stop: i64 = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
@@ -3688,7 +3695,7 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         fn boundary(raw: *anyopaque, start: i64, end: i64) !chunker.diarization.Span {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const stop = self.timeline.turnEnd(start, end);
-            return .{ .start_ns = start, .end_ns = stop, .speaker_index = self.timeline.label(start, stop) };
+            return .{ .start_ns = start, .end_ns = stop, .speakers = self.timeline.heard(start, stop).mask() };
         }
         fn accept(raw: *anyopaque, item: Item) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3701,8 +3708,8 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         var cache = @import("media_index_cache.zig").Cache{};
         defer cache.deinit();
         defer fixture.timeline.deinit(a);
-        try fixture.timeline.append(a, .{ .start_ns = 0, .end_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .speaker_index = 0 });
-        try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .end_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .speaker_index = 1 });
+        try fixture.timeline.append(a, .{ .start_ns = 0, .end_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .speakers = 0b01 });
+        try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 3 / 2) * std.time.ns_per_s / rate)), .end_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .speakers = 0b10 });
         try fixture.timeline.append(a, .{ .start_ns = @as(i64, @intCast(@as(u64, rate * 9 / 2) * std.time.ns_per_s / rate)), .end_ns = 5000 * std.time.ns_per_ms });
         const samples = try a.alloc(f32, rate * 5);
         defer a.free(samples);
@@ -3718,13 +3725,15 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         var runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
         const full = try runner.run();
         try std.testing.expect(full.complete);
-        try std.testing.expectEqual(@as(usize, 4), fixture.count);
+        // The trailing pause is not a turn: it stays with the last speaker.
+        try std.testing.expectEqual(@as(usize, 3), fixture.count);
         try std.testing.expectEqual(@as(u64, rate * 3 / 2), fixture.coordinates[0].end_sample.?);
         const hard_end = @as(u64, rate * 3 / 2 + rate * 2);
         try std.testing.expect(fixture.coordinates[1].end_sample.? <= hard_end and fixture.coordinates[1].end_sample.? >= hard_end - 1);
-        try std.testing.expectEqual(@as(?u32, 0), fixture.coordinates[0].speaker_index);
-        try std.testing.expectEqual(@as(?u32, 1), fixture.coordinates[2].speaker_index);
-        try std.testing.expectEqual(@as(?u32, null), fixture.coordinates[3].speaker_index);
+        try std.testing.expectEqual(@as(?u8, 0), if (fixture.coordinates[0].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(?u8, 1), if (fixture.coordinates[1].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(?u8, 1), if (fixture.coordinates[2].speaker) |id| id.index else null);
+        try std.testing.expectEqual(@as(u8, 0b10), fixture.coordinates[2].speakers.?.bits);
         for (fixture.coordinates[0..fixture.count], 0..) |coordinates, i| {
             try std.testing.expect(coordinates.end_ns.? - coordinates.start_ns.? <= 2 * std.time.ns_per_s);
             if (i != 0) try std.testing.expectEqual(fixture.coordinates[i - 1].end_sample, coordinates.start_sample);
@@ -3741,10 +3750,9 @@ test "model aware media speaker turns preserve hard model caps source clocks and
         fixture.count = 0;
         runner = try Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept });
         try std.testing.expect((try runner.run()).complete);
-        try std.testing.expectEqual(@as(usize, 2), fixture.analysis_count);
+        try std.testing.expectEqual(@as(usize, 1), fixture.analysis_count);
         try std.testing.expectEqual(expected[2].start_ns.?, fixture.first_analysis);
         try std.testing.expectEqualDeep(expected[2], fixture.coordinates[0]);
-        try std.testing.expectEqualDeep(expected[3], fixture.coordinates[1]);
         request.speaker_analysis.?.recipe_id = "speaker-recipe2";
         try std.testing.expectError(error.StaleChunkContinuation, Runner.init(a, request, executor, .{}, .{ .context = &fixture, .accept = Fixture.accept }));
         request.continuation = null;

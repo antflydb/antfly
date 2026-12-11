@@ -100,6 +100,7 @@ pub const friendly_aliases = [_]FriendlyAlias{
     .{ .alias = "lightonocr3-0.8b", .ref = lightonocr3.pinned_ref },
     .{ .alias = "lightonocr3-4b", .ref = lightonocr3.pinned_ref_4b },
     .{ .alias = "bge-m3", .ref = "BAAI/bge-m3" },
+    .{ .alias = "nemotron-3-diarization", .ref = "nvidia/Nemotron-3-Diarization:safetensors" },
     .{ .alias = "gemma4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma-4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma4-e2b-it", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
@@ -1792,6 +1793,8 @@ fn normalizeTaskHint(raw_task: []const u8) []const u8 {
         "extract"
     else if (std.mem.eql(u8, raw_task, "vads") or std.mem.eql(u8, raw_task, "voice-activity"))
         "vad"
+    else if (std.mem.eql(u8, raw_task, "diarizers") or std.mem.eql(u8, raw_task, "diarization") or std.mem.eql(u8, raw_task, "speaker-diarization"))
+        "diarize"
     else
         raw_task;
 }
@@ -1801,8 +1804,12 @@ fn normalizeTaskHint(raw_task: []const u8) []const u8 {
 /// audio input so dictation and session requests can find them.
 pub const vad_task = "vad";
 
-fn tasksIncludeVad(tasks: []const []const u8) bool {
-    for (tasks) |task| if (std.mem.eql(u8, task, vad_task)) return true;
+/// Speaker diarizers (Nemotron 3 Diarization) are audio frame classifiers
+/// too, advertised with the `diarize` task.
+pub const diarize_task = "diarize";
+
+fn tasksIncludeAudioFrameClassifier(tasks: []const []const u8) bool {
+    for (tasks) |task| if (std.mem.eql(u8, task, vad_task) or std.mem.eql(u8, task, diarize_task)) return true;
     return false;
 }
 
@@ -1924,7 +1931,7 @@ fn manifestTypeFromTasks(tasks: []const []const u8, fallback: manifest_mod.Model
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "extract") or std.mem.eql(u8, task, "extractors")) return .extractor;
     }
-    if (tasksIncludeVad(tasks)) return .classifier;
+    if (tasksIncludeAudioFrameClassifier(tasks)) return .classifier;
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "rerank") or std.mem.eql(u8, task, "rerankers")) return .reranker;
     }
@@ -2135,7 +2142,7 @@ fn synthesizePulledModelManifestJsonInternal(
         for (inputs.items) |input| allocator.free(input);
         inputs.deinit(allocator);
     }
-    if (tasksIncludeVad(tasks.items))
+    if (tasksIncludeAudioFrameClassifier(tasks.items))
         try appendUniqueOwnedString(allocator, &inputs, "audio")
     else
         try appendInferredInputs(allocator, &manifest, manifest_type, &inputs);

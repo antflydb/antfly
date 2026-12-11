@@ -36,6 +36,12 @@ pub const max_ttl_seconds: u32 = 3600;
 
 const ns_per_s: u64 = std.time.ns_per_s;
 
+/// Live speaker labelling owned by a session; opaque to the registry.
+pub const Speakers = struct {
+    context: *anyopaque,
+    destroy: *const fn (context: *anyopaque) void,
+};
+
 pub const CreateParams = struct {
     id: [id_len]u8,
     model: []const u8,
@@ -43,6 +49,8 @@ pub const CreateParams = struct {
     parakeet_revision: ?[32]u8 = null,
     streaming: streaming.Config = .{},
     ttl_seconds: u32 = default_ttl_seconds,
+    /// Owned by the entry from a successful create on.
+    speakers: ?Speakers = null,
     now_wall_s: i64,
     now_mono_ns: u64,
     /// Io used to wake event streams of entries retired during the sweep.
@@ -90,6 +98,7 @@ pub const Entry = struct {
     /// destroyed by whoever drops the last reference.
     watchers: u32 = 0,
     closed: bool = false,
+    speakers: ?Speakers = null,
 
     pub fn expiresAt(self: *const Entry) i64 {
         const idle_base_s: i64 = @intCast((self.last_used_mono_ns -| self.created_mono_ns) / ns_per_s);
@@ -116,6 +125,7 @@ pub const Entry = struct {
     }
 
     fn destroy(self: *Entry, allocator: std.mem.Allocator) void {
+        if (self.speakers) |speakers| speakers.destroy(speakers.context);
         self.session.deinit();
         for (self.pending.items) |*event| event.deinit(allocator);
         self.pending.deinit(allocator);
@@ -181,6 +191,7 @@ pub const Registry = struct {
             .language = language,
             .prompt = prompt,
             .parakeet_revision = params.parakeet_revision,
+            .speakers = params.speakers,
             .session = session,
             .ttl_ns = @as(u64, params.ttl_seconds) * ns_per_s,
             .created_wall_s = params.now_wall_s,

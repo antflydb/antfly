@@ -35,6 +35,14 @@ const vad = @import("vad.zig");
 const transcription = @import("transcription.zig");
 const whisper_timestamps = @import("whisper_timestamps.zig");
 
+/// Source of finalized speaker turns on the session timeline.
+pub const TurnSource = struct {
+    context: *anyopaque,
+    /// First turn change after `start_ms` and before `end_ms`, in session
+    /// milliseconds, or null when none is final.
+    turnBefore: *const fn (context: *anyopaque, start_ms: u64, end_ms: u64) ?u64,
+};
+
 pub const Config = struct {
     /// Internal buffer rate. Whisper consumes 16 kHz.
     sample_rate: u32 = audio.WHISPER_SAMPLE_RATE,
@@ -59,6 +67,9 @@ pub const Config = struct {
     /// re-decode short open segments many times, so trimming the encoder to
     /// the audio present is the default here.
     audio_context: transcription.AudioContext = .dynamic,
+    /// Speaker turns: an open segment closes at a finalized turn change,
+    /// like silence closes it.
+    turns: ?TurnSource = null,
 
     pub fn validate(self: Config) !void {
         try self.vad.validate();
@@ -90,6 +101,10 @@ pub const Event = struct {
     language: ?[]u8,
     /// Word spans on the session timeline. Empty for partials.
     words: []Word = &.{},
+    /// Dominant speaker of a final event when the session diarizes.
+    speaker: ?u8 = null,
+    /// Every speaker heard during a final event, a bit per speaker index.
+    speakers: u8 = 0,
 
     pub fn deinit(self: *Event, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
@@ -284,6 +299,21 @@ pub const Session = struct {
                 try self.finalize(transcriber, events, first.start, split);
                 self.drop(split);
                 continue;
+            }
+
+            // A finalized speaker change inside the segment closes it there.
+            if (self.config.turns) |turns| {
+                const start_ms = vad.samplesToMs(rate, self.buffer_start + first.start);
+                const end_ms = vad.samplesToMs(rate, self.buffer_start + span_end);
+                if (turns.turnBefore(turns.context, start_ms + 1, end_ms)) |turn_ms| {
+                    const turn_sample = vad.msToSamples(rate, @intCast(turn_ms));
+                    const cut: usize = @intCast(@max(turn_sample, self.buffer_start) - self.buffer_start);
+                    if (cut > first.start and cut < span_end) {
+                        try self.finalize(transcriber, events, first.start, cut);
+                        self.drop(cut);
+                        continue;
+                    }
+                }
             }
 
             if (settled) {

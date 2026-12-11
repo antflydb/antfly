@@ -12,6 +12,7 @@ pub const ElevenLabsTTSConfig = types.ElevenLabsTTSConfig;
 pub const OpenAISTTConfig = types.OpenAISTTConfig;
 pub const OpenAITTSConfig = types.OpenAITTSConfig;
 pub const STTConfig = types.STTConfig;
+pub const STTDiarization = types.STTDiarization;
 pub const STTProvider = types.STTProvider;
 pub const STTRequest = types.STTRequest;
 pub const STTResponse = types.STTResponse;

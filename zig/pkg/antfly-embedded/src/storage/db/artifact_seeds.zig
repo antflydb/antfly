@@ -382,27 +382,29 @@ pub const ChunkFields = struct {
     end_time_ms: ?f32 = null,
     /// Unit-scoped chunk of a document extraction (`_parent_unit_id`).
     parent_unit_id: ?[]const u8 = null,
-    /// Diarized speaker index (`_speaker`: `SPEAKER_NN` or an index).
+    /// Diarized dominant speaker index (`_speaker`: `SPEAKER_NNN`).
     speaker: ?u8 = null,
+    /// Every speaker heard, bits 0-7 of the dense indices (`_speakers`).
+    speakers: u8 = 0,
 };
 
 pub const max_speakers: u16 = 255;
 
-/// A speaker as chunk reads label it (`SPEAKER_00`, ...) or as a bare index.
+/// A speaker as chunk reads label it: `SPEAKER_NNN`, string-only.
 pub fn parseSpeaker(value: std.json.Value) !u8 {
-    const index: u64 = switch (value) {
-        .integer => |i| std.math.cast(u64, i) orelse return error.InvalidArtifactSeed,
-        .number_string => |text| std.fmt.parseInt(u64, text, 10) catch return error.InvalidArtifactSeed,
-        .string => |text| blk: {
-            const prefix = "SPEAKER_";
-            if (!std.mem.startsWith(u8, text, prefix) or text.len == prefix.len or text.len > prefix.len + 3) return error.InvalidArtifactSeed;
-            for (text[prefix.len..]) |c| if (!std.ascii.isDigit(c)) return error.InvalidArtifactSeed;
-            break :blk std.fmt.parseInt(u64, text[prefix.len..], 10) catch return error.InvalidArtifactSeed;
-        },
-        else => return error.InvalidArtifactSeed,
-    };
+    if (value != .string) return error.InvalidArtifactSeed;
+    const text = value.string;
+    const prefix = "SPEAKER_";
+    if (!std.mem.startsWith(u8, text, prefix) or text.len == prefix.len or text.len > prefix.len + 3) return error.InvalidArtifactSeed;
+    for (text[prefix.len..]) |c| if (!std.ascii.isDigit(c)) return error.InvalidArtifactSeed;
+    const index = std.fmt.parseInt(u64, text[prefix.len..], 10) catch return error.InvalidArtifactSeed;
     if (index >= max_speakers) return error.InvalidArtifactSeed;
     return @intCast(index);
+}
+
+/// The bit for a dense speaker index below 8, or 0 when at or beyond it.
+fn speakerBit(index: u8) u8 {
+    return if (index < 8) @as(u8, 1) << @intCast(index) else 0;
 }
 
 fn jsonU32(value: std.json.Value) !u32 {
@@ -468,12 +470,16 @@ pub fn parseChunkObject(value: std.json.Value) !ChunkFields {
             out.parent_unit_id = item.string;
         } else if (std.mem.eql(u8, key, "_speaker")) {
             out.speaker = try parseSpeaker(item);
+        } else if (std.mem.eql(u8, key, "_speakers")) {
+            if (item != .array) return error.InvalidArtifactSeed;
+            for (item.array.items) |label| out.speakers |= speakerBit(try parseSpeaker(label));
         } else return error.InvalidArtifactSeed;
     }
     if (chunk_id == null and alias_id == null) return error.InvalidArtifactSeed;
     if (chunk_id != null and alias_id != null and chunk_id.? != alias_id.?) return error.InvalidArtifactSeed;
     out.chunk_id = chunk_id orelse alias_id.?;
     out.content = content orelse return error.InvalidArtifactSeed;
+    if (out.speaker) |speaker| out.speakers |= speakerBit(speaker);
     if ((out.start_char == null) != (out.end_char == null)) return error.InvalidArtifactSeed;
     if (out.start_char) |start| if (start > out.end_char.?) return error.InvalidArtifactSeed;
     if ((out.start_time_ms == null) != (out.end_time_ms == null)) return error.InvalidArtifactSeed;
@@ -1212,7 +1218,7 @@ pub fn decodeChunksAlloc(alloc: Allocator, items: []const std.json.Value, source
         const fields = try parseChunkObject(item);
         // Unit-scoped and diarized chunks belong to a document extraction
         // consumer; a plain chunk producer cannot accept them.
-        if (fields.parent_unit_id != null or fields.speaker != null) return error.ArtifactSeedNotAccepted;
+        if (fields.parent_unit_id != null or fields.speaker != null or fields.speakers != 0) return error.ArtifactSeedNotAccepted;
         if (previous) |prior| if (fields.chunk_id <= prior) return error.InvalidArtifactSeed;
         previous = fields.chunk_id;
         if (source_len) |len| if (fields.end_char) |end| if (end > len) return error.InvalidArtifactSeed;
@@ -1246,6 +1252,8 @@ pub const TranscriptSpan = struct {
     start_ms: u64,
     end_ms: u64,
     speaker: ?u8 = null,
+    /// Every speaker heard, bits 0-7 of the dense indices.
+    speakers: u8 = 0,
 };
 
 /// One unit of a rich document extraction seed (`{"units": [...]}`): a page,
@@ -1517,6 +1525,7 @@ fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]Extract
                 var start_ms: ?u64 = null;
                 var end_ms: ?u64 = null;
                 var speaker: ?u8 = null;
+                var speakers: u8 = 0;
                 var span_it = raw.object.iterator();
                 while (span_it.next()) |entry| {
                     const key = entry.key_ptr.*;
@@ -1531,14 +1540,19 @@ fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]Extract
                         end_ms = try jsonU64(field);
                     } else if (std.mem.eql(u8, key, "speaker")) {
                         speaker = try parseSpeaker(field);
+                    } else if (std.mem.eql(u8, key, "speakers")) {
+                        if (field != .array) return error.InvalidArtifactSeed;
+                        for (field.array.items) |label| speakers |= speakerBit(try parseSpeaker(label));
                     } else return error.InvalidArtifactSeed;
                 }
+                if (speaker) |index| speakers |= speakerBit(index);
                 span.* = .{
                     .char_start = char_start orelse return error.InvalidArtifactSeed,
                     .char_end = char_end orelse return error.InvalidArtifactSeed,
                     .start_ms = start_ms orelse return error.InvalidArtifactSeed,
                     .end_ms = end_ms orelse return error.InvalidArtifactSeed,
                     .speaker = speaker,
+                    .speakers = speakers,
                 };
                 // Disjoint, ordered phrases within the unit text.
                 if (span.char_start > span.char_end or span.char_end > parsed.text.len or span.char_start < covered) return error.InvalidArtifactSeed;
@@ -1894,7 +1908,7 @@ test "artifact seed extraction units carry pages and transcript phrases" {
 
     var rich = try parseForTest(alloc,
         \\{"units":[{"text":"Page one.","page_number":1,"page_label":"i","page_bbox":[0,0,612,792],"page_rotation":90},
-        \\ {"text":"Hello there. Hi.","spans":[{"char_start":0,"char_end":12,"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00"},{"char_start":13,"char_end":16,"start_ms":1000,"end_ms":1400,"speaker":1}]},
+        \\ {"text":"Hello there. Hi.","spans":[{"char_start":0,"char_end":12,"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00"},{"char_start":13,"char_end":16,"start_ms":1000,"end_ms":1400,"speaker":"SPEAKER_01"}]},
         \\ {"text":"Notes","unit_type":"slide"}]}
     );
     defer rich.deinit();
@@ -1949,7 +1963,8 @@ test "artifact seed extraction units carry pages and transcript phrases" {
     var speakers = try parseForTest(alloc, "[\"SPEAKER_07\",3,\"SPEAKER_255\",255]");
     defer speakers.deinit();
     try std.testing.expectEqual(@as(u8, 7), try parseSpeaker(speakers.value.array.items[0]));
-    try std.testing.expectEqual(@as(u8, 3), try parseSpeaker(speakers.value.array.items[1]));
+    // Integer forms are rejected now: only the `SPEAKER_NNN` string is accepted.
+    try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[1]));
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[2]));
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[3]));
 }

@@ -60,7 +60,8 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         inline for (.{ "char_start", "char_end", "start_ms", "end_ms" }) |field| {
             if (item.object.get(field)) |value| try span.put(a, field, value);
         }
-        if (item.object.get("speaker_index")) |value| if (value != .null) try span.put(a, "speaker", value);
+        if (item.object.get("speaker")) |value| if (value != .null) try span.put(a, "speaker", value);
+        if (item.object.get("speakers")) |value| if (value != .null) try span.put(a, "speakers", value);
         try out.append(.{ .object = span });
     }
     return .{ .array = out };
@@ -383,6 +384,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
             const unit_id = ref.unit_id;
             if (unit_id == null and (parsed.object.get("_parent_unit_id") != null or parsed.object.get("_parent_unit_key") != null)) continue;
             const speaker = parsed.object.get("_speaker");
+            const speakers = parsed.object.get("_speakers");
             try db_query_projection.normalizeChunkArtifactForQuery(a, &parsed);
             var chunk = std.json.ObjectMap.empty;
             try chunk.put(a, "_chunk_id", .{ .integer = ref.chunk_id orelse continue });
@@ -407,6 +409,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
             if (unit_id) |id| {
                 try chunk.put(a, "_parent_unit_id", .{ .string = id });
                 if (speaker) |label| if (label == .string) try chunk.put(a, "_speaker", label);
+                if (speakers) |list| if (list == .array) try chunk.put(a, "_speakers", list);
             }
             const set = try chunk_sets.getOrPut(a, ref.name);
             if (!set.found_existing) set.value_ptr.* = .{ .array = std.json.Array.init(a) };

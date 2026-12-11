@@ -537,6 +537,48 @@ pub const STTConfig = struct {
     }
 };
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const STTDiarization = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// The STT provider to use.
 pub const STTProvider = enum {
     cloudflare,
@@ -583,8 +625,8 @@ pub const STTRequest = struct {
     language: ?[]const u8 = null,
     /// Include word-level timestamps.
     timestamps: ?bool = null,
-    /// Enable speaker diarization.
-    diarization: ?bool = null,
+    /// Label segments with their speakers. Present (even empty) enables diarization; speakers are SPEAKER_00, ... in order of first appearance, at most 8.
+    diarization: ?STTDiarization = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -646,6 +688,8 @@ pub const STTResponse = struct {
     duration_ms: ?i64 = null,
     segments: ?[]const TranscriptSegment = null,
     speakers: ?[]const Speaker = null,
+    /// Diarization used every speaker slot; the recording may hold more voices than it separates, so some labels may be merged.
+    speakers_saturated: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -655,6 +699,7 @@ pub const STTResponse = struct {
         .{ "duration_ms", "duration_ms", true },
         .{ "segments", "segments", true },
         .{ "speakers", "speakers", true },
+        .{ "speakers_saturated", "speakers_saturated", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -689,6 +734,10 @@ pub const STTResponse = struct {
         }
         if (self.speakers) |value| {
             try jw.objectField("speakers");
+            try jw.write(value);
+        }
+        if (self.speakers_saturated) |value| {
+            try jw.objectField("speakers_saturated");
             try jw.write(value);
         }
         try jw.endObject();
@@ -1006,7 +1055,10 @@ pub const TranscriptSegment = struct {
     text: ?[]const u8 = null,
     start_ms: ?i64 = null,
     end_ms: ?i64 = null,
+    /// Dominant speaker of the segment when diarized.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the segment; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
     words: ?[]const WordTimestamp = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1015,6 +1067,7 @@ pub const TranscriptSegment = struct {
         .{ "start_ms", "start_ms", true },
         .{ "end_ms", "end_ms", true },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
         .{ "words", "words", true },
     };
 
@@ -1042,6 +1095,10 @@ pub const TranscriptSegment = struct {
         }
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         if (self.words) |value| {

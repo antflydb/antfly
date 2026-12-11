@@ -166,6 +166,14 @@ The GB10 results include supported codec checks, silent video behavior and the t
 
 Gemma 4 26B-A4B accepts only the exact Q4_0 layout it was built for, on Metal or on a CUDA GPU with the required resident kernels and a 16 GiB inference envelope. Other geometries are rejected at load time. [Gemma 4 26B-A4B serving](https://github.com/antflydb/antfly/blob/main/docs/design/inference/gemma4-a4b.md) covers memory headroom, the CUDA load pipeline, and prepared expert packs.
 
+## Speaker Diarization
+
+| Model | Pull | Notes |
+|---|---|---|
+| NVIDIA Nemotron 3 Diarization | `nvidia/Nemotron-3-Diarization:safetensors` | Up to 8 speakers with overlapping speech, 10 ms resolution. Runs on native CPU, Metal and CUDA. |
+
+The diarizer labels speakers for `/ai/v1/read`, `/ai/v1/dictate`, transcription sessions, the `transcriber` enrichment and media-pass `diarize` outputs, whichever speech recognizer produced the words. Pull the `:safetensors` variant: the repository's GGUF export uses tensor names Antfly does not load. Qualification numbers and how they were measured are in the [speaker diarization design](https://github.com/antflydb/antfly/blob/main/docs/design/audio/speaker-diarization.md).
+
 ## Known Incompatible Artifacts and Families
 
 Rejected with HTTP 400 before any load. Some of these do not merely fail; they would crash the server, so blocking them protects every other caller.

@@ -21,10 +21,12 @@ import (
 	"testing"
 )
 
-func TestSpeakerIndexPresence(t *testing.T) {
+func TestSpeakerPresence(t *testing.T) {
+	// Speakers are labels: present when established, absent for nobody.
+	// Generated types must keep that presence through a round trip.
 	for _, input := range []string{
-		`{"start_ns":0,"end_ns":1500000000,"speaker_index":0}`,
-		`{"start_ns":0,"end_ns":1500000000,"speaker_index":3}`,
+		`{"start_ns":0,"end_ns":1500000000,"speaker":"SPEAKER_00"}`,
+		`{"start_ns":0,"end_ns":1500000000,"speaker":"SPEAKER_03","speakers":["SPEAKER_01","SPEAKER_03"]}`,
 		`{"start_ns":0,"end_ns":1500000000}`,
 	} {
 		t.Run(input, func(t *testing.T) {
@@ -32,26 +34,7 @@ func TestSpeakerIndexPresence(t *testing.T) {
 			if err := json.Unmarshal([]byte(input), &original); err != nil {
 				t.Fatal(err)
 			}
-			// Both direct /chunk responses and nested inference SDK responses use
-			// generated types; each must distinguish the first voice from silence.
-			var span ChunkSpeakerSpan
-			if err := json.Unmarshal([]byte(input), &span); err != nil {
-				t.Fatal(err)
-			}
-			encoded, err := json.Marshal(span)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var roundtrip map[string]json.RawMessage
-			if err := json.Unmarshal(encoded, &roundtrip); err != nil {
-				t.Fatal(err)
-			}
-			want, present := original["speaker_index"]
-			got, gotPresent := roundtrip["speaker_index"]
-			if present != gotPresent || string(want) != string(got) {
-				t.Fatalf("speaker presence changed: %s -> %s", input, encoded)
-			}
-			for _, value := range []any{&ChunkCoordinates{}, &ChunkTranscriptSpan{}, &oapi.ChunkSpeakerSpan{}, &oapi.ChunkCoordinates{}, &oapi.ChunkTranscriptSpan{}} {
+			for _, value := range []any{&ChunkCoordinates{}, &ChunkTranscriptSpan{}, &oapi.ChunkCoordinates{}, &oapi.ChunkTranscriptSpan{}} {
 				if err := json.Unmarshal([]byte(input), value); err != nil {
 					t.Fatal(err)
 				}
@@ -59,17 +42,17 @@ func TestSpeakerIndexPresence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				roundtrip = nil
+				var roundtrip map[string]json.RawMessage
 				if err := json.Unmarshal(encoded, &roundtrip); err != nil {
 					t.Fatal(err)
 				}
-				got, gotPresent := roundtrip["speaker_index"]
-				if present != gotPresent || string(want) != string(got) {
-					t.Fatalf("%T lost speaker presence: %s -> %s", value, input, encoded)
+				for _, field := range []string{"speaker", "speakers"} {
+					want, present := original[field]
+					got, gotPresent := roundtrip[field]
+					if present != gotPresent || string(want) != string(got) {
+						t.Fatalf("%T changed %s: %s -> %s", value, field, input, encoded)
+					}
 				}
-			}
-			if present != (span.SpeakerIndex != nil) {
-				t.Fatalf("presence lost on decode: %s", input)
 			}
 		})
 	}

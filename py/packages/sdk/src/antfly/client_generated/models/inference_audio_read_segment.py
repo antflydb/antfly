@@ -24,7 +24,9 @@ class InferenceAudioReadSegment:
         granularity (InferenceAudioReadSegmentGranularity | Unset): phrase uses recognizer-supplied phrase clocks;
             window provides only the original recognition-window bounds. Neither claims word alignment. Absent means
             unspecified.
-        speaker (None | str | Unset): Speaker label when diarization was requested and established.
+        speaker (None | str | Unset): Dominant speaker of the segment when diarization was requested and established.
+        speakers (list[str] | None | Unset): Every speaker heard during the segment when diarization was requested; more
+            than one for overlapping speech.
     """
 
     text: str
@@ -34,6 +36,7 @@ class InferenceAudioReadSegment:
     text_end: int
     granularity: InferenceAudioReadSegmentGranularity | Unset = UNSET
     speaker: None | str | Unset = UNSET
+    speakers: list[str] | None | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -57,6 +60,15 @@ class InferenceAudioReadSegment:
         else:
             speaker = self.speaker
 
+        speakers: list[str] | None | Unset
+        if isinstance(self.speakers, Unset):
+            speakers = UNSET
+        elif isinstance(self.speakers, list):
+            speakers = self.speakers
+
+        else:
+            speakers = self.speakers
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -72,6 +84,8 @@ class InferenceAudioReadSegment:
             field_dict["granularity"] = granularity
         if speaker is not UNSET:
             field_dict["speaker"] = speaker
+        if speakers is not UNSET:
+            field_dict["speakers"] = speakers
 
         return field_dict
 
@@ -104,6 +118,23 @@ class InferenceAudioReadSegment:
 
         speaker = _parse_speaker(d.pop("speaker", UNSET))
 
+        def _parse_speakers(data: object) -> list[str] | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, list):
+                    raise TypeError()
+                speakers_type_0 = cast(list[str], data)
+
+                return speakers_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(list[str] | None | Unset, data)
+
+        speakers = _parse_speakers(d.pop("speakers", UNSET))
+
         inference_audio_read_segment = cls(
             text=text,
             start_ms=start_ms,
@@ -112,6 +143,7 @@ class InferenceAudioReadSegment:
             text_end=text_end,
             granularity=granularity,
             speaker=speaker,
+            speakers=speakers,
         )
 
         inference_audio_read_segment.additional_properties = d

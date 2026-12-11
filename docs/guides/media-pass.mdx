@@ -23,7 +23,7 @@ Model-aware `/chunk` requests name their boundary model explicitly. Only that mo
     "boundary_model": "embedding",
     "targets": [
       {"name": "embedding", "kind": "embedding", "model": "google/embeddinggemma-2:bf16-safetensors-bundle-v1", "dimensions": 768},
-      {"name": "speech", "kind": "transcribe", "model": "openai/whisper-small", "diarize": true, "required": false}
+      {"name": "speech", "kind": "transcribe", "model": "openai/whisper-small", "diarization": {}, "required": false}
     ]
   },
   "embedding": {"model": "google/embeddinggemma-2:bf16-safetensors-bundle-v1", "dimensions": 768, "allow_partial": true},
@@ -95,21 +95,21 @@ Use a versioned `source` object for large media that should stay on the range-ba
 
 These are entries in an index's `enrichments` list. The embeddings index's `embedder` must match the primary embedding model, task, and dimensions; its source is `media_vectors`. A full-text index can select `transcript_chunks` as its source. Model-aware chunk rows always retain descriptors; `store_chunks` additionally retains their payloads. Output payloads are stored separately from chunk recipes.
 
-A `media_output` asset has `object: "media.output.list"`, its boundary `plan_id`, `source_fingerprint`, and `source_version`, per-parent output results, searchable `text`, and `transcript_spans`. Cached hydration checks that source identity before reusing any output payload. Spans retain UTF-8 byte offsets, exact nanosecond phrase clocks, parent ordinal, sub-index, and speaker index with its scope. Text chunks cut from that asset retain `_media.transcript_spans` with offsets relative to the text chunk, plus `_media.start_ns` and `_media.end_ns`. Cutting through a phrase preserves that phrase's timing envelope; it does not invent word timestamps. Transcript stamping validates offset ordering and uses a single sweep for ordered spans and cuts. Imported unordered offsets retain the general scan path. New diarized outputs and projected transcript spans carry `speaker_scope: "source"`: the same voice keeps its index across parent chunks and output sub-windows for this source and diarization recipe. Older receipts without that marker retain their parent/sub-window scope. Go SDK speaker indices are presence-aware: index `0` identifies the first voice, while an omitted index remains unassigned.
+A `media_output` asset has `object: "media.output.list"`, its boundary `plan_id`, `source_fingerprint`, and `source_version`, per-parent output results, searchable `text`, and `transcript_spans`. Cached hydration checks that source identity before reusing any output payload. Spans retain UTF-8 byte offsets, exact nanosecond phrase clocks, parent ordinal, sub-index, and `speaker` and `speakers` labels. Text chunks cut from that asset retain `_media.transcript_spans` with offsets relative to the text chunk, plus `_media.start_ns` and `_media.end_ns`. Cutting through a phrase preserves that phrase's timing envelope; it does not invent word timestamps. Transcript stamping validates offset ordering and uses a single sweep for ordered spans and cuts. Imported unordered offsets retain the general scan path. A voice keeps its label across parent chunks and output sub-windows for this source and diarization recipe.
 
 For a new fused media pipeline, replace the recording's `transcriber`/`document_extraction` enrichment with the named transcription output and `media_output` asset above. Text consumers read that asset. This removes the separate extraction decode from the new pipeline. The older transcription shorthand remains available for existing provider configurations and PDF/document extraction workflows.
 
 ## Speaker Diarization and Turn Boundaries
 
-A named `diarize` output runs the speaker embedding model without speech recognition. Its `speaker_spans` contain original-source `start_ns`, `end_ns`, and an optional `speaker_index`. Silence, ambiguous voices, and voices beyond the configured speaker limit remain unassigned. Speaker numbers follow first appearance within the recording; they do not identify people across recordings.
+A named `diarize` output runs the diarizer without speech recognition. Its `speaker_spans` list each speaker's speech in the window as `start_ns`, `end_ns` and `speaker` (`SPEAKER_NN`), ordered by start. Spans of different speakers may overlap; silence has no span. Speakers are numbered by first appearance and stay the same across every window of the source. They do not identify people across recordings. `speakers_saturated` reports that all eight speaker slots have been used so far, which means the recording may hold more voices than the diarizer can separate.
 
-Pull the speaker model once:
+Pull the diarizer once:
 
 ```sh
-antfly inference pull csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+antfly inference pull nvidia/Nemotron-3-Diarization:safetensors
 ```
 
-This `/ai/v1/chunk` request produces audio chunks split at detected speaker transitions, with a maximum duration of two seconds:
+This `/ai/v1/chunk` request produces audio chunks that close at speaker turns, with a maximum duration of two seconds:
 
 ```json
 {
@@ -119,19 +119,21 @@ This `/ai/v1/chunk` request produces audio chunks split at detected speaker tran
     "targets": [{
       "name": "voices",
       "kind": "diarize",
-      "model": "csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-      "diarization": {"similarity_threshold": 0.45, "max_speakers": 64}
+      "model": "nvidia/Nemotron-3-Diarization:safetensors",
+      "diarization": {"max_speakers": 8}
     }]
   },
   "policy": {"audio_speaker_turns": true, "window_ns": 2000000000}
 }
 ```
 
-The selected boundary target must enable diarization. A transcription boundary can use `diarize: true` or a `diarization` object; an audio embedding boundary can set `diarization: {}` to select the default speaker model for turn boundaries while retaining its own model limits. Use a separate `diarize` output for annotations with ordinary model windows. Turn boundaries currently require zero `overlap_ns` and zero `audio_pause_ns`. Long turns split further to satisfy model limits. Unassigned intervals remain part of the source coverage. Homogeneous attributed chunks carry `descriptor.coordinates.speaker_index`.
+The selected boundary target must enable diarization. A transcription target enables it with a `diarization` object (`{}` for the defaults); an audio embedding boundary can set `diarization: {}` to cut at turns while keeping its own model limits. Use a separate `diarize` output for annotations with ordinary model windows. Turn boundaries require zero `overlap_ns` and zero `audio_pause_ns`. Long turns split further to satisfy model limits. Silence is not a turn: a pause stays with the speaker before it, and a change of speaker across a pause is cut in the middle of the pause. A chunk carries `descriptor.coordinates.speaker` when exactly one person spoke in it and `speakers` listing everyone who did.
 
-Adding a diarization output preserves existing parent IDs. Selecting `audio_speaker_turns` changes the plan, which includes the boundary speaker model's SHA-256 revision and clustering settings. Each diarized output also hashes those dependencies into its own `recipe_id`. `diarization.model_identity` optionally pins the speaker file, including when it accompanies a transcription target. On a transcription target, `diarization.model` selects the companion speaker model; on a `diarize` target, use the target's `model`.
+A video whose boundary target consumes audio (a transcriber or an audio embedder) is chunked on its soundtrack, so speaker turns apply to it too, and chunk times are playback offsets. When a video model sets the windows, speaker analysis annotates them but does not yet move their boundaries.
 
-The analysis pass reads three-second windows on a 1.5-second grid, so turn boundaries are approximate at that resolution. Transcription phrases split at word timestamps when words change speaker; text with no usable word alignment stays unattributed when it spans a turn.
+Adding a diarization output preserves existing parent IDs. Selecting `audio_speaker_turns` changes the plan, which includes the diarizer's revision and settings. Each diarized output also hashes those dependencies into its own `recipe_id`. `diarization.model_identity` optionally pins the diarizer revision, including when it accompanies a transcription target. On a transcription target, `diarization.model` selects the diarizer; on a `diarize` target, use the target's `model`.
+
+Analysis finalizes speaker activity at 10 ms resolution, a chunk of about 27 seconds at a time, so the first window of a source analyzes up to half a minute ahead. Transcription phrases split at word timestamps when words change speaker; a phrase with no usable word alignment goes to whoever spoke longest in it and lists everyone heard.
 
 ## Failures and Status
 

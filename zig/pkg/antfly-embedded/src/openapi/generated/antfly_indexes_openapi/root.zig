@@ -223,6 +223,7 @@ pub const SortDirection = types.SortDirection;
 pub const SortField = types.SortField;
 pub const TextAnalysisComponent = types.TextAnalysisComponent;
 pub const TextAnalysisConfig = types.TextAnalysisConfig;
+pub const TranscriberDiarizationConfig = types.TranscriberDiarizationConfig;
 pub const TranscriberEnrichmentConfig = types.TranscriberEnrichmentConfig;
 pub const TraversalResult = types.TraversalResult;
 pub const TraversalRules = types.TraversalRules;

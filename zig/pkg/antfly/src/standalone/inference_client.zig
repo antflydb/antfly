@@ -522,10 +522,12 @@ fn cloneTranscriptionResponse(
                 .start_ms = segment.start_ms,
                 .end_ms = segment.end_ms,
                 .speaker = null,
+                .speakers = null,
                 .words = null,
             };
             errdefer freeTranscriptionSegment(alloc, &item);
             item.speaker = if (segment.speaker) |value| try alloc.dupe(u8, value) else null;
+            item.speakers = if (segment.speakers) |labels| try transcribing.dupLabels(alloc, labels) else null;
             item.words = try cloneTranscriptionWords(alloc, segment.words);
             owned[i] = item;
             initialized += 1;
@@ -560,6 +562,10 @@ fn cloneTranscriptionResponse(
 fn freeTranscriptionSegment(alloc: std.mem.Allocator, segment: *transcribing.Segment) void {
     if (segment.text) |value| alloc.free(@constCast(value));
     if (segment.speaker) |value| alloc.free(@constCast(value));
+    if (segment.speakers) |labels| {
+        for (labels) |label| alloc.free(@constCast(label));
+        alloc.free(@constCast(labels));
+    }
     if (segment.words) |words| {
         for (words) |word| if (word.word) |value| alloc.free(@constCast(value));
         alloc.free(@constCast(words));

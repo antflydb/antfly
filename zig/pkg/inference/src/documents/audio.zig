@@ -34,7 +34,7 @@ pub const Capabilities = struct {
     pub fn validate(self: @This(), options: Options) !void {
         if ((options.language != null and !self.forced_language) or
             ((options.timestamps orelse false) and !self.timestamps) or
-            ((options.diarization orelse false) and !self.diarization)) return error.UnsupportedAudioReadCapability;
+            (options.diarization != null and !self.diarization)) return error.UnsupportedAudioReadCapability;
         if (options.language) |language| if (std.mem.trim(u8, language, " \t\r\n").len == 0) return error.InvalidTranscriptionLanguage;
     }
     pub fn validateDuration(self: @This(), duration_ms: u64) !void {
@@ -48,13 +48,13 @@ pub fn capabilities(whisper: bool) Capabilities {
 test "audio read backend features reject downgrades and bound only generator duration" {
     const asr = capabilities(true);
     const generator = capabilities(false);
-    try asr.validate(.{ .language = "es", .timestamps = true, .diarization = true });
+    try asr.validate(.{ .language = "es", .timestamps = true, .diarization = .{} });
     try asr.validateDuration(3_600_000);
-    try generator.validate(.{ .timestamps = false, .diarization = false });
+    try generator.validate(.{ .timestamps = false });
     try generator.validateDuration(30_000);
     try std.testing.expectError(error.AudioTooLong, generator.validateDuration(30_001));
     try std.testing.expectError(error.UnsupportedAudioReadCapability, generator.validate(.{ .timestamps = true }));
-    try std.testing.expectError(error.UnsupportedAudioReadCapability, generator.validate(.{ .diarization = true }));
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, generator.validate(.{ .diarization = .{} }));
     try std.testing.expectError(error.UnsupportedAudioReadCapability, generator.validate(.{ .language = "en" }));
     try std.testing.expectError(error.InvalidTranscriptionLanguage, asr.validate(.{ .language = " " }));
 }

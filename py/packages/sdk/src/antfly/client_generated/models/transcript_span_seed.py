@@ -18,14 +18,16 @@ class TranscriptSpanSeed:
         char_end (int):
         start_ms (int):
         end_ms (int):
-        speaker (int | str | Unset): `SPEAKER_NN` or a speaker index.
+        speaker (str | Unset): Dominant speaker of the span, `SPEAKER_NN`.
+        speakers (list[str] | Unset): Every speaker heard during the span; more than one for overlapping speech.
     """
 
     char_start: int
     char_end: int
     start_ms: int
     end_ms: int
-    speaker: int | str | Unset = UNSET
+    speaker: str | Unset = UNSET
+    speakers: list[str] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         char_start = self.char_start
@@ -36,11 +38,11 @@ class TranscriptSpanSeed:
 
         end_ms = self.end_ms
 
-        speaker: int | str | Unset
-        if isinstance(self.speaker, Unset):
-            speaker = UNSET
-        else:
-            speaker = self.speaker
+        speaker = self.speaker
+
+        speakers: list[str] | Unset = UNSET
+        if not isinstance(self.speakers, Unset):
+            speakers = self.speakers
 
         field_dict: dict[str, Any] = {}
 
@@ -54,6 +56,8 @@ class TranscriptSpanSeed:
         )
         if speaker is not UNSET:
             field_dict["speaker"] = speaker
+        if speakers is not UNSET:
+            field_dict["speakers"] = speakers
 
         return field_dict
 
@@ -68,12 +72,9 @@ class TranscriptSpanSeed:
 
         end_ms = d.pop("end_ms")
 
-        def _parse_speaker(data: object) -> int | str | Unset:
-            if isinstance(data, Unset):
-                return data
-            return cast(int | str | Unset, data)
+        speaker = d.pop("speaker", UNSET)
 
-        speaker = _parse_speaker(d.pop("speaker", UNSET))
+        speakers = cast(list[str], d.pop("speakers", UNSET))
 
         transcript_span_seed = cls(
             char_start=char_start,
@@ -81,6 +82,7 @@ class TranscriptSpanSeed:
             start_ms=start_ms,
             end_ms=end_ms,
             speaker=speaker,
+            speakers=speakers,
         )
 
         return transcript_span_seed

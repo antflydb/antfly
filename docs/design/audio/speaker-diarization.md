@@ -198,7 +198,11 @@ Why Nemotron 3:
   and dictation.
 - **It loads like Parakeet.** The checkpoint ships in the Hugging Face
   `transformers` layout (`AutoModelForAudioFrameClassification`), the layout
-  the Parakeet loader already reads.
+  the Parakeet loader already reads. The repository also ships a Q8_0 GGUF
+  with NeMo tensor names (`encoder.pre_encode.proj`, ...) and its own config
+  keys, which a plain pull would prefer; the default reference is therefore
+  `nvidia/Nemotron-3-Diarization:safetensors` (alias
+  `nemotron-3-diarization`).
 
 Caveats:
 
@@ -541,6 +545,10 @@ existing `DictationSegment.speaker` field, which today can't be requested.
 - The added delay is small. Finals already wait for `vad.min_silence_ms`
   (600 ms by default), and the 1.04 s profile needs about 0.32 s of audio
   after the segment end (4 frames of 80 ms).
+
+**The session holds its diarizer.** Each append re-acquires the
+transcriber, but the diarizer's speaker cache and FIFO are stream state, so
+a diarizing session keeps its diarizer handle and analysis for its lifetime.
 
 **A speaker change closes the open segment,** just like silence,
 `max_segment_ms` or `commit: true`. A final then never contains two speakers,

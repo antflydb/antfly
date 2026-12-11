@@ -27396,7 +27396,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         const body = try std.json.Stringify.valueAlloc(a, .{ .request = .{
             .model = case.selector,
             .audio = "AAAA",
-            .audio_options = .{ .timestamps = false, .diarization = false },
+            .audio_options = .{ .timestamps = false, .diarization = .{} },
         } }, .{});
         defer a.free(body);
         request.body = body;
@@ -27414,7 +27414,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         try std.testing.expectEqualStrings(case.backend, effective.object.get("model").?.string);
         const options = effective.object.get("audio_options").?.object;
         try std.testing.expect(!options.get("timestamps").?.bool);
-        try std.testing.expect(!options.get("diarization").?.bool);
+        try std.testing.expect(options.get("diarization").? == .object);
         if (case.language) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
         try server.scheduleDocumentsOnce();
         const expected = index + 2;

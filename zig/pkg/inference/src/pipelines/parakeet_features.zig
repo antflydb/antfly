@@ -180,7 +180,6 @@ pub const LogMelPlan = struct {
 
     /// `rangeAlloc` that checks `control` every 32 frames.
     pub fn rangeAllocWithControl(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, control: ?Control) ![]f32 {
-        if (control) |active| try active.check();
         const n_fft: usize = self.config.n_fft;
         const hop: u64 = self.config.hop_length;
         const n_mels: usize = self.config.num_mel_bins;
@@ -193,7 +192,7 @@ pub const LogMelPlan = struct {
         errdefer allocator.free(out);
         const pre = self.config.preemphasis;
         for (0..count) |i| {
-            if (i % 32 == 0 and i != 0) if (control) |active| try active.check();
+            if (i % 32 == 0) if (control) |active| try active.check();
             const center = (first + i) * hop;
             for (self.segment, 0..) |*value, k| {
                 const position = @as(i128, center) + @as(i128, k) - @as(i128, n_fft / 2);
@@ -216,6 +215,7 @@ pub fn computeLogMel(allocator: std.mem.Allocator, config: LogMelConfig, samples
 }
 
 pub fn computeLogMelWithControl(allocator: std.mem.Allocator, config: LogMelConfig, samples: []const f32, control: ?Control) !Features {
+    if (control) |active| try active.check();
     const hop: usize = config.hop_length;
     const n_mels: usize = config.num_mel_bins;
     const frames = samples.len / hop;

@@ -13,87 +13,61 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Speaker attribution of transcript phrases from frame-level speaker
-//! activity (`speaker_diarization.Result`).
+//! Speaker attribution of transcript phrases from a speaker timeline
+//! (contiguous regions of active speakers, `inference_chunker.diarization`).
 //!
-//! Every word goes to the speaker with the greatest summed activity over the
-//! word's own frames. A single word attributed differently from both
-//! neighbours is treated as timing jitter. A phrase whose words change
-//! speaker is split at the change, so each returned segment has one
-//! dominant `speaker_index`; `speakers` additionally lists every speaker
-//! active during the segment (overlapping speech).
+//! Every word goes to the speaker heard longest during the word's own time
+//! span. A single word attributed differently from both neighbours is
+//! treated as timing jitter. A phrase whose words change speaker is split at
+//! the change, so each returned segment has one dominant `speaker_index`;
+//! `speakers` additionally marks every speaker heard during the segment
+//! (overlapping speech).
 
 const std = @import("std");
 const long_transcription = @import("long_transcription.zig");
-const diarization = @import("speaker_diarization.zig");
+const timeline_mod = @import("inference_chunker").diarization;
 
 pub const Options = struct {
     /// Split phrases at word-level speaker changes. Source reading keeps the
     /// recognizer's phrase boundaries and labels each phrase as a whole.
     split_words: bool = true,
-    /// A speaker counts as present in a segment when active (above 0.5) for
-    /// at least this long, or for the whole of a shorter segment.
+    /// A speaker counts as present in a segment when heard for at least this
+    /// long, or for the whole of a shorter segment.
     min_presence_ms: u64 = 200,
     /// Words in silence look this far either side for the nearest speech.
     search_ms: u64 = 1000,
+    /// Renumber speakers by first appearance in the transcript. Off when the
+    /// timeline's source-scoped numbering must be kept.
+    renumber: bool = true,
 };
 
-pub const Activity = struct {
-    result: diarization.Result,
-    frame_ms: u32,
+fn ns(ms: u64) i64 {
+    return @intCast(@min(ms, std.math.maxInt(i64) / std.time.ns_per_ms) * std.time.ns_per_ms);
+}
 
-    fn frameAt(self: Activity, ms: u64) usize {
-        return @min(@as(usize, @intCast(ms / self.frame_ms)), self.result.frames);
+/// Speaker heard longest in `[start_ms, end_ms)`, widening by 250 ms steps
+/// up to `search_ms` when nobody spoke there.
+pub fn dominant(timeline: anytype, start_ms: u64, end_ms: u64, search_ms: u64) ?u8 {
+    var widen: u64 = 0;
+    while (true) : (widen += 250) {
+        const heard = timeline.heard(ns(start_ms -| widen), ns(@max(end_ms, start_ms + 1) + widen));
+        if (heard.count != 0) return heard.order[0];
+        if (widen >= search_ms) return null;
     }
+}
 
-    /// Speaker with the greatest summed activity in `[start_ms, end_ms)`
-    /// (at least one frame), or null when no speaker reaches a mean
-    /// activity of 0.2 there or within `search_ms` around it.
-    pub fn dominant(self: Activity, start_ms: u64, end_ms: u64, search_ms: u64) ?u8 {
-        var widen: u64 = 0;
-        while (true) : (widen += 250) {
-            if (self.dominantIn(start_ms -| widen, end_ms + widen)) |speaker| return speaker;
-            if (widen >= search_ms) return null;
-        }
+/// Bit per speaker heard for at least `min_ms` (or the whole span when
+/// shorter) in `[start_ms, end_ms)`.
+pub fn present(timeline: anytype, start_ms: u64, end_ms: u64, min_ms: u64) u8 {
+    const span = @max(end_ms, start_ms + 1) - start_ms;
+    const needed = ns(@min(min_ms, span));
+    const heard = timeline.heard(ns(start_ms), ns(start_ms + span));
+    var mask: u8 = 0;
+    for (heard.slice()) |speaker| {
+        if (heard.time[speaker] >= needed) mask |= @as(u8, 1) << @intCast(speaker);
     }
-
-    fn dominantIn(self: Activity, start_ms: u64, end_ms: u64) ?u8 {
-        const s = self.result.speakers;
-        const first = self.frameAt(start_ms);
-        const last = @max(first + 1, self.frameAt(end_ms));
-        if (first >= self.result.frames) return null;
-        const stop = @min(last, self.result.frames);
-        var sums: [8]f32 = @splat(0);
-        for (first..stop) |frame| {
-            for (0..s) |speaker| sums[speaker] += self.result.probabilities[frame * s + speaker];
-        }
-        var best: usize = 0;
-        for (1..s) |speaker| if (sums[speaker] > sums[best]) {
-            best = speaker;
-        };
-        const mean = sums[best] / @as(f32, @floatFromInt(stop - first));
-        return if (mean >= 0.2) @intCast(best) else null;
-    }
-
-    /// Bit per speaker active for at least `min_ms` (or the whole span when
-    /// shorter) in `[start_ms, end_ms)`.
-    pub fn present(self: Activity, start_ms: u64, end_ms: u64, min_ms: u64) u8 {
-        const s = self.result.speakers;
-        const first = self.frameAt(start_ms);
-        const stop = @min(@max(first + 1, self.frameAt(end_ms)), self.result.frames);
-        if (first >= stop) return 0;
-        const needed = @max(@as(usize, 1), @min(@as(usize, @intCast(min_ms / self.frame_ms)), stop - first));
-        var mask: u8 = 0;
-        for (0..s) |speaker| {
-            var count: usize = 0;
-            for (first..stop) |frame| {
-                if (self.result.probabilities[frame * s + speaker] > 0.5) count += 1;
-            }
-            if (count >= needed) mask |= @as(u8, 1) << @intCast(speaker);
-        }
-        return mask;
-    }
-};
+    return mask;
+}
 
 fn sameLabel(a: ?u8, b: ?u8) bool {
     if (a) |left| {
@@ -106,7 +80,7 @@ fn sameLabel(a: ?u8, b: ?u8) bool {
 /// Speaker-attributed copies of `segments`. Speakers are renumbered by
 /// first appearance in the transcript, so labels are dense. Caller owns the
 /// result (free with `long_transcription.freeSegments`).
-pub fn attributeSegmentsAlloc(allocator: std.mem.Allocator, activity: Activity, segments: []const long_transcription.Segment, options: Options) ![]long_transcription.Segment {
+pub fn attributeSegmentsAlloc(allocator: std.mem.Allocator, timeline: anytype, segments: []const long_transcription.Segment, options: Options) ![]long_transcription.Segment {
     var out: std.ArrayListUnmanaged(long_transcription.Segment) = .empty;
     errdefer {
         for (out.items) |segment| freeSegment(allocator, segment);
@@ -118,13 +92,13 @@ pub fn attributeSegmentsAlloc(allocator: std.mem.Allocator, activity: Activity, 
         if (!options.split_words or segment.words.len == 0) {
             var copy = try dupeSegment(allocator, segment, segment.words, segment.start_ms, segment.end_ms);
             errdefer freeSegment(allocator, copy);
-            copy.speaker_index = activity.dominant(segment.start_ms, segment.end_ms, options.search_ms);
-            copy.speakers = activity.present(segment.start_ms, segment.end_ms, options.min_presence_ms);
+            copy.speaker_index = dominant(timeline, segment.start_ms, segment.end_ms, options.search_ms);
+            copy.speakers = present(timeline, segment.start_ms, segment.end_ms, options.min_presence_ms);
             try out.append(allocator, copy);
             continue;
         }
         word_labels.clearRetainingCapacity();
-        for (segment.words) |word| try word_labels.append(allocator, activity.dominant(word.start_ms, word.end_ms, options.search_ms));
+        for (segment.words) |word| try word_labels.append(allocator, dominant(timeline, word.start_ms, word.end_ms, options.search_ms));
         const labels = word_labels.items;
         if (labels.len >= 3) {
             for (1..labels.len - 1) |i| {
@@ -141,12 +115,12 @@ pub fn attributeSegmentsAlloc(allocator: std.mem.Allocator, activity: Activity, 
             var piece = try dupeSegment(allocator, segment, words, start_ms, end_ms);
             errdefer freeSegment(allocator, piece);
             piece.speaker_index = labels[run_start];
-            piece.speakers = activity.present(start_ms, end_ms, options.min_presence_ms);
+            piece.speakers = present(timeline, start_ms, end_ms, options.min_presence_ms);
             try out.append(allocator, piece);
             run_start = run_end;
         }
     }
-    renumber(out.items);
+    if (options.renumber) renumber(out.items);
     return out.toOwnedSlice(allocator);
 }
 
@@ -219,6 +193,7 @@ fn freeSegment(allocator: std.mem.Allocator, segment: long_transcription.Segment
 /// strings.
 pub fn speakerLabel(index: u8) []const u8 {
     const labels = comptime blk: {
+        @setEvalBranchQuota(200_000);
         var out: [256][]const u8 = undefined;
         for (&out, 0..) |*label, i| label.* = std.fmt.comptimePrint("SPEAKER_{d:0>2}", .{i});
         break :blk out;
@@ -226,17 +201,24 @@ pub fn speakerLabel(index: u8) []const u8 {
     return labels[index];
 }
 
-fn testActivity(probs: []f32, frames: usize) Activity {
-    return .{ .result = .{ .probabilities = probs, .frames = frames, .speakers = 2, .saturated = false }, .frame_ms = 100 };
+fn testTimeline(a: std.mem.Allocator, regions: []const timeline_mod.Span) !timeline_mod.Timeline {
+    var timeline = timeline_mod.Timeline{};
+    errdefer timeline.deinit(a);
+    for (regions) |region| try timeline.append(a, region);
+    return timeline;
 }
+
+const ms_ns = std.time.ns_per_ms;
 
 test "phrases split where the speaking voice changes and overlap is reported" {
     const a = std.testing.allocator;
-    // 100 ms frames: speaker 1 talks 0-0.5 s, speaker 0 0.5-1.0 s, both 0.8-1.0 s.
-    var probs: [10 * 2]f32 = @splat(0);
-    for (0..5) |frame| probs[frame * 2 + 1] = 0.9;
-    for (5..10) |frame| probs[frame * 2] = 0.9;
-    for (8..10) |frame| probs[frame * 2 + 1] = 0.7;
+    // Speaker 1 talks 0-0.5 s, speaker 0 0.5-0.8 s, both 0.8-1.0 s.
+    var timeline = try testTimeline(a, &.{
+        .{ .start_ns = 0, .end_ns = 500 * ms_ns, .speakers = 0b10 },
+        .{ .start_ns = 500 * ms_ns, .end_ns = 800 * ms_ns, .speakers = 0b01 },
+        .{ .start_ns = 800 * ms_ns, .end_ns = 1000 * ms_ns, .speakers = 0b11 },
+    });
+    defer timeline.deinit(a);
     const segment = try long_transcription.makeSegment(a, "one two three four", 0, 1000, .phrase);
     var source = [_]long_transcription.Segment{segment};
     defer for (source) |s| {
@@ -244,7 +226,7 @@ test "phrases split where the speaking voice changes and overlap is reported" {
         for (s.words) |w| a.free(w.word);
         a.free(s.words);
     };
-    const out = try attributeSegmentsAlloc(a, testActivity(&probs, 10), &source, .{});
+    const out = try attributeSegmentsAlloc(a, timeline, &source, .{});
     defer long_transcription.freeSegments(a, out);
     try std.testing.expectEqual(@as(usize, 2), out.len);
     // Speaker 1 spoke first, so it becomes SPEAKER_00.
@@ -256,10 +238,14 @@ test "phrases split where the speaking voice changes and overlap is reported" {
 }
 
 test "phrases in silence borrow the nearest speech within the search window" {
-    var probs: [20 * 2]f32 = @splat(0);
-    for (0..3) |frame| probs[frame * 2] = 0.9;
-    const activity = testActivity(&probs, 20);
-    try std.testing.expectEqual(@as(?u8, 0), activity.dominant(500, 600, 1000));
-    try std.testing.expectEqual(@as(?u8, null), activity.dominant(1800, 1900, 1000));
+    const a = std.testing.allocator;
+    var timeline = try testTimeline(a, &.{
+        .{ .start_ns = 0, .end_ns = 300 * ms_ns, .speakers = 0b01 },
+        .{ .start_ns = 300 * ms_ns, .end_ns = 2000 * ms_ns, .speakers = 0 },
+    });
+    defer timeline.deinit(a);
+    try std.testing.expectEqual(@as(?u8, 0), dominant(timeline, 500, 600, 1000));
+    try std.testing.expectEqual(@as(?u8, null), dominant(timeline, 1800, 1900, 1000));
+    try std.testing.expectEqual(@as(u8, 0), present(timeline, 500, 600, 200));
     try std.testing.expectEqualStrings("SPEAKER_07", speakerLabel(7));
 }

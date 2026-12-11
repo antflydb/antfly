@@ -42,13 +42,27 @@ pub const Config = struct {
     use_enhanced: ?bool = null,
     api_url: ?[]u8 = null,
     provider: Provider = .antfly,
+    diarization: ?Diarization = null,
 };
+
+/// Request-level diarization settings; present means diarize. Mirrors
+/// `antfly_transcribing.Diarization` (`audio.STTDiarization`).
+pub const Diarization = struct {
+    model: ?[]const u8 = null,
+    model_identity: ?[]const u8 = null,
+    max_speakers: ?i64 = null,
+};
+
+/// The diarization a provider configuration asks for by default.
+pub fn configDiarization(cfg: Config) ?Diarization {
+    return cfg.diarization;
+}
 
 pub const Request = struct {
     url: []const u8,
     language: ?[]const u8 = null,
     timestamps: ?bool = null,
-    diarization: ?bool = null,
+    diarization: ?Diarization = null,
 };
 
 pub const WordTimestamp = struct {};
@@ -56,7 +70,23 @@ pub const WordTimestamp = struct {};
 pub const Segment = struct {
     text: ?[]const u8 = null,
     speaker: ?[]const u8 = null,
+    speakers: ?[]const []const u8 = null,
 };
+
+/// Owned copies of speaker labels. Caller frees each label and the slice.
+pub fn dupLabels(alloc: Allocator, labels: []const []const u8) ![]const []const u8 {
+    const out = try alloc.alloc([]const u8, labels.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |label| alloc.free(label);
+        alloc.free(out);
+    }
+    for (labels, out) |label, *slot| {
+        slot.* = try alloc.dupe(u8, label);
+        filled += 1;
+    }
+    return out;
+}
 
 pub const Speaker = struct {
     name: ?[]const u8 = null,
@@ -218,6 +248,7 @@ pub fn cloneConfig(alloc: Allocator, cfg: Config) !Config {
         .use_enhanced = cfg.use_enhanced,
         .api_url = try dupOpt(alloc, cfg.api_url),
         .provider = cfg.provider,
+        .diarization = if (cfg.diarization) |d| .{ .model = try dupOpt(alloc, d.model), .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers } else null,
     };
 }
 
@@ -230,6 +261,10 @@ pub fn deinitConfig(alloc: Allocator, cfg: *Config) void {
     freeOpt(alloc, cfg.credentials_path);
     freeOpt(alloc, cfg.language_code);
     freeOpt(alloc, cfg.api_url);
+    if (cfg.diarization) |d| {
+        freeOpt(alloc, d.model);
+        freeOpt(alloc, d.model_identity);
+    }
     cfg.* = undefined;
 }
 
@@ -251,6 +286,10 @@ pub fn deinitResponse(alloc: Allocator, response: *Response) void {
             const owned = segment;
             freeOpt(alloc, owned.text);
             freeOpt(alloc, owned.speaker);
+            if (owned.speakers) |labels| {
+                for (labels) |label| alloc.free(@constCast(label));
+                alloc.free(@constCast(labels));
+            }
         }
         alloc.free(@constCast(segments));
     }

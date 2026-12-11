@@ -25,7 +25,7 @@ pub fn hashSpan(hash: *Hash, span: speakers.Span) void {
     var raw: [20]u8 = undefined;
     std.mem.writeInt(i64, raw[0..8], span.start_ns, .little);
     std.mem.writeInt(i64, raw[8..16], span.end_ns, .little);
-    std.mem.writeInt(u32, raw[16..20], span.speaker_index orelse std.math.maxInt(u32), .little);
+    std.mem.writeInt(u32, raw[16..20], span.speakers, .little);
     hash.update(&raw);
 }
 pub const Block = struct {
@@ -33,7 +33,8 @@ pub const Block = struct {
     allocator: std.mem.Allocator,
     lease: ?memory.AdmissionLease = null,
     prefix: Hash = .init(.{}),
-    max_label_plus_one: u32 = 0,
+    /// Union of the speakers in this block and every earlier one.
+    speakers_seen: u8 = 0,
     spans: [block_size]speakers.Span = undefined,
     fn create(a: std.mem.Allocator, admission: ?Admission) !*Block {
         var lease: ?memory.AdmissionLease = if (admission) |admit| try admit.acquire(admit.context, @sizeOf(Block)) else null;
@@ -81,9 +82,9 @@ pub const View = struct {
         self.releaseBlocks();
         a.free(self.blocks);
     }
-    pub fn validate(self: View, registry_count: usize) !void {
+    pub fn validate(self: View, max_speakers: u8) !void {
         if (self.count > speakers.max_spans or self.blocks.len != (self.count + block_size - 1) / block_size) return error.InvalidSpeakerCheckpoint;
-        if (self.count != 0 and self.blocks[self.blocks.len - 1].max_label_plus_one > registry_count) return error.InvalidSpeakerCheckpoint;
+        if (self.count != 0 and self.blocks[self.blocks.len - 1].speakers_seen & ~(speakers.Config{ .max_speakers = max_speakers }).mask() != 0) return error.InvalidSpeakerCheckpoint;
     }
 };
 /// Read-only geometry from immutable blocks or a decoded checkpoint.
@@ -106,32 +107,12 @@ pub const ReadView = union(enum) {
     pub fn coverage(self: ReadView) i64 {
         return if (self.len() == 0) 0 else self.at(self.len() - 1).end_ns;
     }
-    pub fn first(self: ReadView, start: i64) usize {
-        var lo: usize = 0;
-        var hi = self.len();
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (self.at(mid).end_ns <= start) lo = mid + 1 else hi = mid;
-        }
-        return lo;
-    }
-    pub fn label(self: ReadView, start: i64, end: i64) ?u32 {
-        const i = self.first(start);
-        if (start >= end or i == self.len()) return null;
-        const span = self.at(i);
-        return if (span.start_ns <= start and span.end_ns >= end) span.speaker_index else null;
-    }
-    pub fn slice(self: ReadView, a: std.mem.Allocator, start: i64, end: i64) ![]const speakers.Span {
-        var out: std.ArrayList(speakers.Span) = .empty;
-        errdefer out.deinit(a);
-        var i = self.first(start);
-        while (i < self.len()) : (i += 1) {
-            const span = self.at(i);
-            if (span.start_ns >= end) break;
-            try out.append(a, .{ .start_ns = @max(start, span.start_ns), .end_ns = @min(end, span.end_ns), .speaker_index = span.speaker_index });
-        }
-        return out.toOwnedSlice(a);
-    }
+    const Q = speakers.Queries(ReadView);
+    pub const first = Q.first;
+    pub const heard = Q.heard;
+    pub const label = Q.label;
+    pub const turnEnd = Q.turnEnd;
+    pub const speakerSpans = Q.speakerSpans;
 };
 
 pub const Timeline = struct {
@@ -168,7 +149,7 @@ pub const Timeline = struct {
         if (old.refs.load(.acquire) == 1) return old;
         const block = try Block.create(self.backing, self.admission);
         block.prefix = old.prefix;
-        block.max_label_plus_one = old.max_label_plus_one;
+        block.speakers_seen = old.speakers_seen;
         const n = self.count - index * block_size;
         @memcpy(block.spans[0..n], old.spans[0..n]);
         self.blocks.items[index] = block;
@@ -182,11 +163,11 @@ pub const Timeline = struct {
         return self.appendImpl(a, span, false);
     }
     fn appendImpl(self: *Timeline, a: std.mem.Allocator, span: speakers.Span, merge: bool) !void {
-        if (span.start_ns < 0 or span.end_ns <= span.start_ns or (span.speaker_index != null and span.speaker_index.? >= 64)) return error.InvalidSpeakerTimeline;
+        if (span.start_ns < 0 or span.end_ns <= span.start_ns) return error.InvalidSpeakerTimeline;
         if (self.count > 0) {
             const last = self.at(self.count - 1);
             if (last.end_ns != span.start_ns) return error.InvalidSpeakerTimeline;
-            if (merge and last.speaker_index == span.speaker_index) {
+            if (merge and last.speakers == span.speakers) {
                 const block = try self.mutableLast();
                 block.spans[(self.count - 1) % block_size].end_ns = span.end_ns;
                 return;
@@ -201,35 +182,28 @@ pub const Timeline = struct {
                 const previous = self.blocks.items[self.blocks.items.len - 1];
                 block.prefix = previous.prefix;
                 for (previous.spans) |item| hashSpan(&block.prefix, item);
-                block.max_label_plus_one = previous.max_label_plus_one;
+                block.speakers_seen = previous.speakers_seen;
             }
             self.blocks.appendAssumeCapacity(block);
         }
         const block = try self.mutableLast();
         block.spans[self.count % block_size] = span;
-        if (span.speaker_index) |index| block.max_label_plus_one = @max(block.max_label_plus_one, index + 1);
+        block.speakers_seen |= span.speakers;
         self.count += 1;
     }
-    pub fn first(self: Timeline, start: i64) usize {
-        return (ReadView{ .shared = self.view() }).first(start);
-    }
-    pub fn label(self: Timeline, start: i64, end: i64) ?u32 {
-        return (ReadView{ .shared = self.view() }).label(start, end);
-    }
-    pub fn turnEnd(self: Timeline, start: i64, end: i64) i64 {
-        const i = self.first(start);
-        return if (i < self.count) @min(end, self.at(i).end_ns) else end;
-    }
-    pub fn slice(self: Timeline, a: std.mem.Allocator, start: i64, end: i64) ![]const speakers.Span {
-        return (ReadView{ .shared = self.view() }).slice(a, start, end);
-    }
+    const Q = speakers.Queries(Timeline);
+    pub const first = Q.first;
+    pub const heard = Q.heard;
+    pub const label = Q.label;
+    pub const turnEnd = Q.turnEnd;
+    pub const speakerSpans = Q.speakerSpans;
 };
 
 test "model aware media shared speaker blocks isolate open turns and retain incremental prefix hashes" {
     const a = std.testing.allocator;
     var original = Timeline{ .backing = a };
     defer original.deinit(a);
-    for (0..512) |i| try original.append(a, .{ .start_ns = @intCast(i * 10), .end_ns = @intCast((i + 1) * 10), .speaker_index = @intCast(i % 2) });
+    for (0..512) |i| try original.append(a, .{ .start_ns = @intCast(i * 10), .end_ns = @intCast((i + 1) * 10), .speakers = @intCast(i % 2 + 1) });
     const saved = try original.view().copy(a);
     defer saved.deinit(a);
     var resumed = Timeline{ .backing = a };
@@ -237,12 +211,12 @@ test "model aware media shared speaker blocks isolate open turns and retain incr
     try resumed.restore(a, saved);
     try std.testing.expect(resumed.blocks.items[0] == saved.blocks[0]);
     try std.testing.expect(resumed.blocks.items[1] == saved.blocks[1]);
-    try resumed.append(a, .{ .start_ns = 5120, .end_ns = 5130, .speaker_index = 1 });
+    try resumed.append(a, .{ .start_ns = 5120, .end_ns = 5130, .speakers = 0b10 });
     try std.testing.expect(resumed.blocks.items[0] == saved.blocks[0]);
     try std.testing.expect(resumed.blocks.items[1] != saved.blocks[1]);
     try std.testing.expectEqual(@as(i64, 5120), saved.at(511).end_ns);
     try std.testing.expectEqual(@as(i64, 5130), resumed.at(511).end_ns);
-    try resumed.append(a, .{ .start_ns = 5130, .end_ns = 5140, .speaker_index = 0 });
+    try resumed.append(a, .{ .start_ns = 5130, .end_ns = 5140, .speakers = 0b01 });
     for ([_]usize{ 0, 1, 255, 256, 257, 511, 512, 513 }) |count| {
         var hash = Hash.init(.{});
         for (0..count) |i| hashSpan(&hash, resumed.at(i));
@@ -250,11 +224,11 @@ test "model aware media shared speaker blocks isolate open turns and retain incr
     }
     try saved.validate(2);
     try std.testing.expectError(error.InvalidSpeakerCheckpoint, saved.validate(1));
-    const slice = try resumed.slice(a, 5105, 5135);
-    defer a.free(slice);
-    try std.testing.expectEqual(@as(usize, 3), slice.len);
-    try std.testing.expectEqual(@as(i64, 5105), slice[0].start_ns);
-    try std.testing.expectEqual(@as(i64, 5135), slice[2].end_ns);
+    const spans = try resumed.speakerSpans(a, 5105, 5135, 0xff);
+    defer a.free(spans);
+    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(@as(i64, 5105), spans[0].start_ns);
+    try std.testing.expectEqual(@as(i64, 5135), spans[2].end_ns);
 }
 
 test "model aware media speaker block allocation faults release shared roots and writable tails" {
@@ -262,13 +236,13 @@ test "model aware media speaker block allocation faults release shared roots and
         fn run(a: std.mem.Allocator) !void {
             var timeline_ = Timeline{ .backing = a };
             defer timeline_.deinit(a);
-            for (0..257) |i| try timeline_.append(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speaker_index = @intCast(i % 2) });
+            for (0..257) |i| try timeline_.append(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speakers = @intCast(i % 2 + 1) });
             const view_ = try timeline_.view().copy(a);
             defer view_.deinit(a);
             var next = Timeline{ .backing = a };
             defer next.deinit(a);
             try next.restore(a, view_);
-            try next.append(a, .{ .start_ns = 257, .end_ns = 258, .speaker_index = 0 });
+            try next.append(a, .{ .start_ns = 257, .end_ns = 258, .speakers = 0b01 });
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
@@ -286,10 +260,10 @@ test "model aware media shared speaker blocks keep admission until the last read
     var owner: Owner = .{};
     var timeline_ = Timeline{ .backing = a, .admission = .{ .context = &owner, .acquire = Owner.acquire } };
     defer timeline_.deinit(a);
-    try timeline_.append(a, .{ .start_ns = 0, .end_ns = 10, .speaker_index = 0 });
+    try timeline_.append(a, .{ .start_ns = 0, .end_ns = 10, .speakers = 0b01 });
     const saved = try timeline_.view().copy(a);
     defer saved.deinit(a);
-    try timeline_.append(a, .{ .start_ns = 10, .end_ns = 20, .speaker_index = 0 });
+    try timeline_.append(a, .{ .start_ns = 10, .end_ns = 20, .speakers = 0b01 });
     try std.testing.expectEqual(@as(usize, @sizeOf(Block) * 2), owner.controller.snapshot().hostTotalBytes());
     timeline_.deinit(a);
     try std.testing.expectEqual(@as(usize, @sizeOf(Block)), owner.controller.snapshot().hostTotalBytes());
@@ -299,6 +273,6 @@ test "model aware media incremental speaker blocks respect small working budgets
     const a = std.testing.allocator;
     var timeline_ = Timeline{ .backing = a, .max_blocks = 1 };
     defer timeline_.deinit(a);
-    for (0..block_size) |i| try timeline_.append(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speaker_index = @intCast(i % 2) });
-    try std.testing.expectError(error.ChunkWorkingBudgetExceeded, timeline_.append(a, .{ .start_ns = block_size, .end_ns = block_size + 1, .speaker_index = 0 }));
+    for (0..block_size) |i| try timeline_.append(a, .{ .start_ns = @intCast(i), .end_ns = @intCast(i + 1), .speakers = @intCast(i % 2 + 1) });
+    try std.testing.expectError(error.ChunkWorkingBudgetExceeded, timeline_.append(a, .{ .start_ns = block_size, .end_ns = block_size + 1, .speakers = 0b01 }));
 }

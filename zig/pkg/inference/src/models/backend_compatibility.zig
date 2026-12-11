@@ -483,6 +483,13 @@ pub fn compatibilitySummaryForBackend(
 
 fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model_dir: []const u8, man: *const manifest_mod.ModelManifest, backend: backends.BackendType, control: InferenceExecutionControl) !?CompatibilitySummary {
     try control.check();
+    if (man.native_arch_hint == .nemotron3_diarization) {
+        const supported = @import("../execution/nemotron3_diarization_session.zig").supportsBackend(backend);
+        return if (supported and man.nativeWeightArtifactKind() == .safetensors)
+            .{ .level = .compatible, .code = .compatible, .message = "Nemotron 3 Diarization checkpoint route" }
+        else
+            .{ .level = .incompatible, .code = if (supported) .artifact_unreadable else .unsupported_backend, .message = "Nemotron 3 Diarization requires a supported backend and a single safetensors checkpoint" };
+    }
     if (man.native_arch_hint == .parakeet) {
         const supported = @import("../execution/parakeet_session.zig").supportsBackend(backend);
         const artifact = man.nativeWeightArtifactKind();

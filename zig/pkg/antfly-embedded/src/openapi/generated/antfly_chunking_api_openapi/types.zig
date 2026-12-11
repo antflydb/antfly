@@ -183,8 +183,10 @@ pub const Chunk = struct {
 
 /// Original-source coordinates; time intervals are half-open integer nanoseconds and text spans are UTF-8 byte offsets.
 pub const ChunkCoordinates = struct {
-    /// Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned intervals.
-    speaker_index: ?i64 = null,
+    /// The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted when nobody or several people spoke.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking time.
+    speakers: ?[]const []const u8 = null,
     kind: []const u8,
     start_byte: ?i64 = null,
     end_byte: ?i64 = null,
@@ -215,7 +217,8 @@ pub const ChunkCoordinates = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "speaker_index", "speaker_index", true },
+        .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
         .{ "kind", "kind", false },
         .{ "start_byte", "start_byte", true },
         .{ "end_byte", "end_byte", true },
@@ -249,8 +252,12 @@ pub const ChunkCoordinates = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        if (self.speaker_index) |value| {
-            try jw.objectField("speaker_index");
+        if (self.speaker) |value| {
+            try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.objectField("kind");
@@ -345,65 +352,6 @@ pub const ChunkDescriptor = struct {
     ordinal: i64,
     coordinates: ChunkCoordinates,
     input_tokens: i64,
-};
-
-/// Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required prefix deterministically.
-pub const ChunkDiarizationConfig = struct {
-    /// Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize the target model selects the speaker model.
-    model: ?[]const u8 = null,
-    /// Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription model.
-    model_identity: ?[]const u8 = null,
-    similarity_threshold: ?f32 = null,
-    ambiguity_margin: ?f32 = null,
-    min_rms: ?f32 = null,
-    max_speakers: ?i64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "model", "model", true },
-        .{ "model_identity", "model_identity", true },
-        .{ "similarity_threshold", "similarity_threshold", true },
-        .{ "ambiguity_margin", "ambiguity_margin", true },
-        .{ "min_rms", "min_rms", true },
-        .{ "max_speakers", "max_speakers", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.model_identity) |value| {
-            try jw.objectField("model_identity");
-            try jw.write(value);
-        }
-        if (self.similarity_threshold) |value| {
-            try jw.objectField("similarity_threshold");
-            try jw.write(value);
-        }
-        if (self.ambiguity_margin) |value| {
-            try jw.objectField("ambiguity_margin");
-            try jw.write(value);
-        }
-        if (self.min_rms) |value| {
-            try jw.objectField("min_rms");
-            try jw.write(value);
-        }
-        if (self.max_speakers) |value| {
-            try jw.objectField("max_speakers");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
 };
 
 pub const ChunkEmbeddingContext = struct {
@@ -869,12 +817,12 @@ pub const ChunkOutputLabel = struct {
 };
 
 pub const ChunkOutputResult = struct {
-    /// SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
+    /// SHA-256 revision of the diarization model used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
     speaker_model_revision: ?[]const u8 = null,
-    /// Speaker indices are shared across all windows of this source and diarization recipe.
-    speaker_scope: ?[]const u8 = null,
-    /// Timed voice annotations for kind=diarize, including unassigned intervals. No transcript is required.
+    /// Speech of each speaker in this window for kind=diarize, ordered by start then speaker. Spans may overlap; silence has no span. No transcript is required.
     speaker_spans: ?[]const ChunkSpeakerSpan = null,
+    /// Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
+    speakers_saturated: ?bool = null,
     name: []const u8,
     kind: []const u8,
     required: bool,
@@ -899,8 +847,8 @@ pub const ChunkOutputResult = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "speaker_model_revision", "speaker_model_revision", true },
-        .{ "speaker_scope", "speaker_scope", true },
         .{ "speaker_spans", "speaker_spans", true },
+        .{ "speakers_saturated", "speakers_saturated", true },
         .{ "name", "name", false },
         .{ "kind", "kind", false },
         .{ "required", "required", false },
@@ -934,12 +882,12 @@ pub const ChunkOutputResult = struct {
             try jw.objectField("speaker_model_revision");
             try jw.write(value);
         }
-        if (self.speaker_scope) |value| {
-            try jw.objectField("speaker_scope");
-            try jw.write(value);
-        }
         if (self.speaker_spans) |value| {
             try jw.objectField("speaker_spans");
+            try jw.write(value);
+        }
+        if (self.speakers_saturated) |value| {
+            try jw.objectField("speakers_saturated");
             try jw.write(value);
         }
         try jw.objectField("name");
@@ -1009,10 +957,8 @@ pub const ChunkOutputTarget = struct {
     task_type: ?[]const u8 = null,
     dimensions: ?i64 = null,
     language: ?[]const u8 = null,
-    /// Convenience option on transcription outputs; enables source-wide diarization with the default speaker model.
-    diarize: ?bool = null,
-    /// Speaker settings for diarize or transcribe outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true.
-    diarization: ?ChunkDiarizationConfig = null,
+    /// Speaker diarization for transcribe outputs, and settings for diarize outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true. Present (even empty) enables diarization on a transcribe output.
+    diarization: ?DiarizationConfig = null,
     top_k: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1027,7 +973,6 @@ pub const ChunkOutputTarget = struct {
         .{ "task_type", "task_type", true },
         .{ "dimensions", "dimensions", true },
         .{ "language", "language", true },
-        .{ "diarize", "diarize", true },
         .{ "diarization", "diarization", true },
         .{ "top_k", "top_k", true },
     };
@@ -1074,10 +1019,6 @@ pub const ChunkOutputTarget = struct {
         }
         if (self.language) |value| {
             try jw.objectField("language");
-            try jw.write(value);
-        }
-        if (self.diarize) |value| {
-            try jw.objectField("diarize");
             try jw.write(value);
         }
         if (self.diarization) |value| {
@@ -1148,54 +1089,30 @@ pub const ChunkSourceReference = struct {
     }
 };
 
+/// One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
 pub const ChunkSpeakerSpan = struct {
     start_ns: i64,
     end_ns: i64,
-    /// Source-scoped voice index in order of first appearance; absent for silence or ambiguous audio.
-    speaker_index: ?i64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "start_ns", "start_ns", false },
-        .{ "end_ns", "end_ns", false },
-        .{ "speaker_index", "speaker_index", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("start_ns");
-        try jw.write(self.start_ns);
-        try jw.objectField("end_ns");
-        try jw.write(self.end_ns);
-        if (self.speaker_index) |value| {
-            try jw.objectField("speaker_index");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
+    /// Source-scoped speaker in order of first appearance.
+    speaker: []const u8,
 };
 
 pub const ChunkTranscriptSpan = struct {
     text: []const u8,
     start_ns: i64,
     end_ns: i64,
-    /// Source-scoped when the output carries speaker_scope=source. Older receipts without that marker use sub-window-local numbering.
-    speaker_index: ?i64 = null,
+    /// Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard during the phrase, more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "text", "text", false },
         .{ "start_ns", "start_ns", false },
         .{ "end_ns", "end_ns", false },
-        .{ "speaker_index", "speaker_index", true },
+        .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1214,8 +1131,54 @@ pub const ChunkTranscriptSpan = struct {
         try jw.write(self.start_ns);
         try jw.objectField("end_ns");
         try jw.write(self.end_ns);
-        if (self.speaker_index) |value| {
-            try jw.objectField("speaker_index");
+        if (self.speaker) |value| {
+            try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+pub const DiarizationConfig = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -1433,7 +1396,7 @@ pub const MediaChunkPolicy = struct {
     tile_width: ?i64 = null,
     tile_height: ?i64 = null,
     tile_overlap: ?i64 = null,
-    /// Split audio chunks at detected speaker transitions, additionally respecting the boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
+    /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,

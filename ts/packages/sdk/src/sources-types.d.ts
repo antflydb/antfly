@@ -68,6 +68,7 @@ export interface Run {
   outcome: "unknown" | "success" | "partial" | "failed";
   authoritative: boolean;
   created_at: number;
+  retry_at?: number;
   finished_at?: number;
   code?: string;
   operation?: "sync" | "purge";

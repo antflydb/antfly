@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const model = @import("../models/nemotron3_diarization.zig");
+const smoothing = @import("speaker_smoothing.zig");
 
 /// One encoder step: host embeddings `[rows, hidden]` to logits
 /// `[rows * subsampling_factor, speakers]`. The result is owned by the caller.
@@ -311,8 +312,10 @@ pub const Stream = struct {
     /// Encoder frames received, and the first frame of the next chunk.
     received: usize = 0,
     next: usize = 0,
-    /// Probabilities `[frames, speakers]` emitted so far, one per hop.
+    /// Probabilities `[frames, speakers]` emitted and not yet drained, one
+    /// per hop, after `drained` earlier frames.
     probabilities: std.ArrayListUnmanaged(f32) = .empty,
+    drained: usize = 0,
     check: ?*const fn () anyerror!void = null,
 
     pub fn init(allocator: std.mem.Allocator, step: Step, config: model.Config, profile: model.Profile, silence: []const f32) !Stream {
@@ -337,7 +340,16 @@ pub const Stream = struct {
 
     /// Spectrogram frames with final activity so far.
     pub fn emittedFrames(self: *const Stream) usize {
-        return self.probabilities.items.len / self.speakers;
+        return self.drained + self.probabilities.items.len / self.speakers;
+    }
+
+    /// Hand out the undrained probabilities (valid until the next call that
+    /// emits) and mark them drained.
+    pub fn drain(self: *Stream) []const f32 {
+        const out = self.probabilities.items;
+        self.drained += out.len / self.speakers;
+        self.probabilities.items.len = 0;
+        return out;
     }
 
     /// Append encoder embeddings `[rows, hidden]` and score every chunk whose
@@ -356,7 +368,7 @@ pub const Stream = struct {
     pub fn finish(self: *Stream, frames: usize) !void {
         if (frames > self.received * self.factor) return error.InvalidInputShape;
         while (self.next < self.received) try self.runChunk(@min(self.next + self.profile.chunk_length, self.received), frames);
-        if (self.emittedFrames() > frames) self.probabilities.shrinkRetainingCapacity(frames * self.speakers);
+        if (self.emittedFrames() > frames) self.probabilities.shrinkRetainingCapacity((frames -| self.drained) * self.speakers);
     }
 
     fn runChunk(self: *Stream, end: usize, total_frames: ?usize) !void {
@@ -442,67 +454,30 @@ pub const Result = struct {
     }
 };
 
-/// Turns per-frame activity into speaker segments: hysteresis thresholds
-/// (a segment opens above `onset` and closes below `offset`), padding, then
-/// gaps shorter than `min_silence_ms` closed and segments shorter than
-/// `min_speech_ms` dropped. The defaults reproduce the reference
-/// `extract_speaker_dict` (one 0.5 threshold, nothing else).
-pub const PostProcessing = struct {
-    onset: f32 = 0.5,
-    offset: f32 = 0.5,
-    pad_onset_ms: u32 = 0,
-    pad_offset_ms: u32 = 0,
-    min_speech_ms: u32 = 0,
-    min_silence_ms: u32 = 0,
-};
-
 pub const Segment = struct {
     start_ms: u64,
     end_ms: u64,
     speaker: u8,
 };
 
-/// Segments of every speaker, ordered by start time then speaker. Segments
-/// of different speakers may overlap. Caller frees.
-pub fn segmentsAlloc(allocator: std.mem.Allocator, result: Result, frame_ms: u32, post: PostProcessing) ![]Segment {
+/// Segments of every speaker after `post` (`speaker_smoothing.zig`),
+/// ordered by start time then speaker. Segments of different speakers may
+/// overlap. Caller frees.
+pub fn segmentsAlloc(allocator: std.mem.Allocator, result: Result, frame_ms: u32, post: model.PostProcessing) ![]Segment {
     var out: std.ArrayListUnmanaged(Segment) = .empty;
     errdefer out.deinit(allocator);
     const step: u64 = frame_ms;
-    const total_ms = result.frames * step;
+    const column = try allocator.alloc(f32, result.frames);
+    defer allocator.free(column);
     for (0..result.speakers) |speaker| {
-        const first = out.items.len;
-        var open: ?u64 = null;
-        for (0..result.frames) |frame| {
-            const p = result.probabilities[frame * result.speakers + speaker];
-            if (open == null and p > post.onset) {
-                open = frame * step;
-            } else if (open != null and p < post.offset) {
-                try out.append(allocator, .{ .start_ms = open.?, .end_ms = frame * step, .speaker = @intCast(speaker) });
-                open = null;
-            }
-        }
-        if (open) |start| try out.append(allocator, .{ .start_ms = start, .end_ms = total_ms, .speaker = @intCast(speaker) });
-
-        // Pad, close short gaps, drop short segments, within this speaker.
-        var kept = first;
-        for (out.items[first..]) |segment| {
-            var padded = segment;
-            padded.start_ms -|= post.pad_onset_ms;
-            padded.end_ms = @min(total_ms, padded.end_ms + post.pad_offset_ms);
-            if (kept > first and padded.start_ms <= out.items[kept - 1].end_ms + post.min_silence_ms) {
-                out.items[kept - 1].end_ms = @max(out.items[kept - 1].end_ms, padded.end_ms);
-            } else {
-                out.items[kept] = padded;
-                kept += 1;
-            }
-        }
-        var filtered = first;
-        for (out.items[first..kept]) |segment| {
-            if (segment.end_ms - segment.start_ms < post.min_speech_ms) continue;
-            out.items[filtered] = segment;
-            filtered += 1;
-        }
-        out.shrinkRetainingCapacity(filtered);
+        for (column, 0..) |*p, frame| p.* = result.probabilities[frame * result.speakers + speaker];
+        const runs = try smoothing.runsAlloc(allocator, column, smoothing.Frames.fromMs(post, frame_ms));
+        defer allocator.free(runs);
+        for (runs) |run| try out.append(allocator, .{
+            .start_ms = run.start * step,
+            .end_ms = @min(run.end, result.frames) * step,
+            .speaker = @intCast(speaker),
+        });
     }
     std.sort.pdq(Segment, out.items, {}, struct {
         fn less(_: void, lhs: Segment, rhs: Segment) bool {
@@ -542,9 +517,9 @@ test "segments follow thresholds, padding and minimum durations" {
         .{ .start_ms = 50, .end_ms = 70, .speaker = 0 },
         .{ .start_ms = 80, .end_ms = 90, .speaker = 1 },
     }, plain);
-    const smoothed = try segmentsAlloc(a, result, 10, .{ .min_silence_ms = 10, .min_speech_ms = 20, .pad_offset_ms = 5 });
+    const smoothed = try segmentsAlloc(a, result, 10, .{ .min_silence_ms = 20, .min_speech_ms = 30, .pad_offset_ms = 10 });
     defer a.free(smoothed);
-    try std.testing.expectEqualSlices(Segment, &.{.{ .start_ms = 10, .end_ms = 75, .speaker = 0 }}, smoothed);
+    try std.testing.expectEqualSlices(Segment, &.{.{ .start_ms = 10, .end_ms = 80, .speaker = 0 }}, smoothed);
 }
 
 test "streaming pushes match one offline pass" {

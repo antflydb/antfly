@@ -39,10 +39,15 @@ pub const Coordinates = struct {
     timescale: ?u32 = null,
     page_box: ?[4]f64 = null,
     page_rotation: ?i32 = null,
-    speaker_index: ?u32 = null,
+    /// The one speaker heard in a chunk cut at speaker turns.
+    speaker: ?@import("diarization.zig").SpeakerId = null,
+    /// Every speaker heard in a chunk cut at speaker turns, ordered by index.
+    speakers: ?@import("diarization.zig").SpeakerSet = null,
 
     pub fn validate(self: Coordinates) !void {
-        if (self.speaker_index) |index| if (self.kind != .audio or index >= 64) return error.InvalidChunkCoordinates;
+        const timed = self.kind == .audio or self.kind == .video;
+        if (self.speaker) |id| if (!timed or id.index >= 8) return error.InvalidChunkCoordinates;
+        if (self.speakers) |set| if (!timed or (self.speaker != null and set.bits & (@as(u8, 1) << @intCast(self.speaker.?.index)) == 0)) return error.InvalidChunkCoordinates;
         if ((self.raster_width == null) != (self.raster_height == null)) return error.InvalidChunkCoordinates;
         if (self.raster_width) |width| if (width == 0 or self.raster_height.? == 0) return error.InvalidChunkCoordinates;
         if (self.region) |box| {

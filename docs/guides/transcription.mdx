@@ -34,16 +34,16 @@ Move the old `language`, `timestamps`, and `diarization` fields into `audio_opti
 {
   "model": "transcribers/meeting-reader",
   "audio": "data:audio/mpeg;base64,...",
-  "audio_options": {"language": "en", "timestamps": true, "diarization": true},
+  "audio_options": {"language": "en", "timestamps": true, "diarization": {}},
   "retain_artifact": true
 }
 ```
 
-For local Whisper, omit `language` for detection; supplying it forces recognition in that language, without translating or cleaning up the transcript. Hosted providers that require a language use their configured or default language and report it as forced. Explicit `false` options override named deployment defaults. `images`, `documents`, and `audio` are mutually exclusive. Framed audio attachments are supported. Video containers are read from their audio track; this operation does not caption frames.
+For local Whisper, omit `language` for detection; supplying it forces recognition in that language, without translating or cleaning up the transcript. Hosted providers that require a language use their configured or default language and report it as forced. Explicit `language` and `timestamps` values, including `false`, override named deployment defaults; a `diarization` object replaces the deployment's diarization settings. `images`, `documents`, and `audio` are mutually exclusive. Framed audio attachments are supported. Video containers are read from their audio track; this operation does not caption frames.
 
 | Backend | Language | Temporal segments | Speakers | Recording duration |
 |---------|----------|-------------------|----------|--------------------|
-| Whisper | Forced or detected | Requested with `timestamps`; also enabled by diarization | Requested with `diarization`, requires the local speaker model | Pause-aware windows over the whole recording, bounded by source, memory, execution and deadline budgets |
+| Whisper | Forced or detected | Requested with `timestamps`; also enabled by diarization | Requested with `diarization`, requires the local diarization model | Pause-aware windows over the whole recording, bounded by source, memory, execution and deadline budgets |
 | Gemma 4 audio generator | No language control or detected-language metadata | Unsupported | Unsupported | Up to 30 seconds; larger recordings fail explicitly |
 
 Named hosted ASR providers also use `/read`. Their existing provider adapters retain recognition features such as Vertex diarization and Whisper phrase timestamps. Unsupported feature requests fail before submission. When a hosted provider does not report recording duration, `audio.duration_ms` stays null; recognition result or word endpoints do not establish the recording’s full duration. Unmeasured token work is charged using the deployment’s declared ceiling and reported separately in `usage.unmeasured_tokens`.
@@ -79,7 +79,7 @@ SDK migration examples:
 ```typescript
 const result = await inference.readAudio(audioBase64, {
   model: "openai/whisper-small",
-  audio_options: { language: "en", timestamps: true, diarization: true },
+  audio_options: { language: "en", timestamps: true, diarization: {} },
 });
 console.log(result.data[0].text, result.data[0].audio?.segments);
 ```
@@ -88,7 +88,7 @@ console.log(result.data[0].text, result.data[0].audio?.segments);
 result = client.read({
     "model": "openai/whisper-small",
     "audio": audio_base64,
-    "audio_options": {"language": "en", "timestamps": True, "diarization": True},
+    "audio_options": {"language": "en", "timestamps": True, "diarization": {}},
 })
 ```
 
@@ -220,9 +220,9 @@ The chunk is cut on a character boundary, so it can start or end mid-word; its t
 
 | Provider | Timestamps | Speaker labels | Notes |
 |----------|------------|----------------|-------|
-| `antfly` | Phrase timestamps from Whisper, word spans estimated | Yes, with `"diarization": true` | Local, no network. `model` is required. Speaker labels come from a local speaker-embedding model (see below). |
+| `antfly` | Phrase timestamps from Whisper, word spans estimated | Yes, with `"diarization": {}` | Local, no network. `model` is required. Speaker labels come from the local diarization model (see below). |
 | `openai` | Segment timestamps (`verbose_json`) | No | `whisper-1` only; 25 MB request limit on their side. |
-| `vertex` | Word offsets | Yes, with `"diarization": true` | Speech-to-Text v2 `recognize`; one minute of audio per request on Google's side. Each speaker turn becomes its own segment with a `speaker` label. |
+| `vertex` | Word offsets | Yes, with `"diarization": {}` | Speech-to-Text v2 `recognize`; one minute of audio per request on Google's side. Each speaker turn becomes its own segment with a `speaker` label. |
 
 `timestamps` defaults to true. Setting it to false tells `vertex` not to request word offsets, which leaves the transcript as one untimed unit; the `antfly` and `openai` routes always return their phrase timing.
 
@@ -244,17 +244,37 @@ and configured transcription pool.
 
 ### Local Speaker Labels
 
-With `"diarization": true` on the `antfly` provider (or in `/ai/v1/read` audio options), each phrase is labelled `SPEAKER_00`, `SPEAKER_01`, ... in order of first appearance, and the response lists the speakers found. The labels come from a speaker verification model run in-process: 3 s windows every 1.5 s over the spoken parts of the recording are embedded with 3D-Speaker's CAM++, the embeddings are clustered by voice similarity, each word takes the speaker of the window nearest to it, and a phrase whose words change speaker is split at the change. So a turn change that Whisper folded into one phrase still comes out as two segments. Pull the model once:
+Add a `diarization` object (an empty `{}` uses the defaults) on the `antfly` provider, in `/ai/v1/read` audio options, or on a `/ai/v1/dictate` or transcription-session request. Each phrase is then labelled `SPEAKER_00`, `SPEAKER_01`, ... in order of first appearance, and the response lists the speakers found. The labels come from NVIDIA Nemotron 3 Diarization running in-process, independently of the speech recognizer, so Whisper and Parakeet transcripts get the same labels:
+
+- The diarizer reports which of up to eight speakers is talking every 10 ms, including overlapping speech.
+- Every word goes to the speaker heard longest during it, and a phrase whose words change speaker is split at the change.
+- A phrase in which two people spoke also lists both in `speakers`; `speaker` is the one heard longest.
+
+Pull the model once:
 
 ```bash
-antfly inference pull csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+antfly inference pull nvidia/Nemotron-3-Diarization:safetensors
 ```
 
-Without it, a diarization request fails with `SPEAKER_MODEL_UNAVAILABLE` rather than silently returning an unlabelled transcript. Diarization adds roughly a tenth of a second per phrase on CPU. A transcript produced as text (rather than JSON) keeps the turns as `SPEAKER_00: ...` lines; the JSON form carries `speaker` on each segment and a `speakers` list. Labels are per recording: `SPEAKER_00` in one file is not the same person as `SPEAKER_00` in another.
+The repository also ships a GGUF export with different tensor names; Antfly loads the transformers checkpoint, which the `:safetensors` variant selects. Without the model, a diarization request fails with `SpeakerModelUnavailable` rather than silently returning an unlabelled transcript.
 
-As an enrichment, the labels are durable. Each transcript phrase keeps the speaker who said it, and every chunk cut from a phrase carries `_speaker` alongside `_start_time_ms` and `_end_time_ms`, so a search hit says who was talking. A chunk that straddles a turn carries no label rather than crediting the wrong person. Providers that name speakers their own way, such as Vertex, are renumbered into the same `SPEAKER_NN` order.
+The `diarization` object accepts:
 
-For audio and video chunking, `/ai/v1/chunk` also supports standalone `diarize` outputs, source-scoped speaker indices across windows, and optional boundaries at detected speaker turns. See [Speaker Diarization and Turn Boundaries](/docs/guides/media-pass#speaker-diarization-and-turn-boundaries).
+| Field | Meaning |
+|---|---|
+| `model` | Diarization model. Defaults to `nvidia/Nemotron-3-Diarization:safetensors` (alias `nemotron-3-diarization`). |
+| `model_identity` | Optional SHA-256 pin of the model revision. |
+| `max_speakers` | Speakers reported, 1 to 8. Defaults to 8. |
+
+Eight speakers is a hard limit. A recording with more voices, such as a large panel, gets merged labels; the response then reports `speakers_saturated: true` so callers can warn about it. Labels are per recording: `SPEAKER_00` in one file is not the same person as `SPEAKER_00` in another.
+
+A transcript produced as text (rather than JSON) keeps the turns as `SPEAKER_00: ...` lines; the JSON form carries `speaker` and `speakers` on each segment and a `speakers` list.
+
+As an enrichment, the labels are durable. Each transcript phrase keeps who said it, and every chunk cut from the transcript carries `_speakers`, everyone heard in it, alongside `_start_time_ms` and `_end_time_ms`. A chunk in which exactly one person spoke also carries `_speaker`, so a search hit says who was talking and `_speakers` works as a filter. Providers that name speakers their own way, such as Vertex, are renumbered into the same `SPEAKER_NN` order; Vertex takes `max_speakers` from the request.
+
+For live transcription sessions, labels arrive on `final` events only, once the diarizer has heard past the end of the segment (about a second behind the audio), and are never revised afterwards. `partial` events carry no speaker. A speaker change closes the open segment, just as silence does. A `commit` releases held finals with the speakers known at that moment.
+
+For audio and video chunking, `/ai/v1/chunk` also supports standalone `diarize` outputs, source-scoped speakers across windows, and boundaries at detected speaker turns. See [Speaker Diarization and Turn Boundaries](/docs/guides/media-pass#speaker-diarization-and-turn-boundaries).
 
 ## Tradeoffs
 

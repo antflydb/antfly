@@ -27,6 +27,7 @@ const arch = @import("architectures/nemotron3_diarization.zig");
 const features_mod = @import("pipelines/parakeet_features.zig");
 const diarization = @import("pipelines/speaker_diarization.zig");
 const audio = @import("pipelines/audio.zig");
+const analysis = @import("pipelines/speaker_analysis.zig");
 const native = @import("ops/native_compute.zig");
 const build_options = @import("build_options");
 const compute_factory = @import("backends/compute_factory.zig");
@@ -104,6 +105,11 @@ pub const Model = struct {
         const config = try loadConfig(allocator, model_dir);
         const weights_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
         defer allocator.free(weights_path);
+        return loadCheckpoint(allocator, io, config, weights_path, backend);
+    }
+
+    /// Load a parsed configuration's `model.safetensors` checkpoint.
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: Config, weights_path: []const u8, backend: Backend) !Model {
         const tensor_store = (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
         var source: ?tensor_store_mod.TensorStore = tensor_store;
         defer if (source) |store| store.deinit();
@@ -243,15 +249,25 @@ pub const Model = struct {
         return .{ .context = self, .run = step };
     }
 
-    /// Diarize mono PCM at the model's sampling rate with the offline
-    /// profile. Returns `[frames, speakers]` probabilities, one frame per hop.
-    pub fn diarizePcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32, check: ?*const fn () anyerror!void) !Result {
+    fn embedFeatures(context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
+        const self: *Model = @ptrCast(@alignCast(context));
+        return arch.embed(&self.compute, allocator, self.config, features, frames);
+    }
+
+    /// Model operations for incremental `speaker_analysis.Analyzer`s.
+    pub fn analysisBackend(self: *Model) analysis.Backend {
+        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence };
+    }
+
+    /// Diarize mono PCM at the model's sampling rate with `profile`'s
+    /// chunking. Returns `[frames, speakers]` probabilities, one frame per hop.
+    pub fn diarizePcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32, profile: ProfileName, check: ?*const fn () anyerror!void) !Result {
         var features = try features_mod.computeLogMel(allocator, self.featureConfig(), samples);
         defer features.deinit(allocator);
         const embeds = try arch.embed(&self.compute, allocator, self.config, features.data, features.frames);
         defer allocator.free(embeds);
         const embed_frames = arch.embedFrames(self.config, features.frames);
-        return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(.offline), embeds, embed_frames, features.frames, self.silence, check);
+        return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(profile), embeds, embed_frames, features.frames, self.silence, check);
     }
 };
 
@@ -270,7 +286,7 @@ fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore
 
 // ---------------------------------------------------------------------------
 // CLI: `antfly-inference diarize <audio> --model <dir> [--backend native|metal|cuda]
-//      [--profile offline] [--format rttm|json|probs] [--output <path>]`
+//      [--profile offline|low_latency|very_low_latency|ultra_low_latency] [--format rttm|json|probs] [--output <path>]`
 
 const OutputFormat = enum { rttm, json, probs };
 
@@ -309,7 +325,7 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Usage: antfly-inference diarize <audio>... --model <dir> [--backend native|metal|cuda]
-                \\         [--profile offline] [--format rttm|json|probs] [--output <path>]
+                \\         [--profile offline|low_latency|very_low_latency|ultra_low_latency] [--format rttm|json|probs] [--output <path>]
                 \\
                 \\Speaker diarization with Nemotron 3 Diarization. rttm and json print to stdout;
                 \\probs writes [frames, speakers] float32 probabilities (10 ms frames) as .npy to --output.
@@ -323,7 +339,6 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
     const model_dir = opts.model_dir orelse return error.MissingModel;
     if (paths.items.len == 0) return error.InvalidArguments;
     if (opts.format == .probs and (opts.output == null or paths.items.len != 1)) return error.InvalidArguments;
-    if (opts.profile != .offline) return error.UnsupportedProfile;
 
     const load_start = platform.time.monotonicNs();
     var model = try Model.load(allocator, io, model_dir, opts.backend);
@@ -341,10 +356,10 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
         const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
         defer allocator.free(pcm);
         const start = platform.time.monotonicNs();
-        var result = try model.diarizePcm(allocator, pcm, null);
+        var result = try model.diarizePcm(allocator, pcm, opts.profile, null);
         defer result.deinit(allocator);
         const diarize_ms = msSince(start);
-        const segments = try diarization.segmentsAlloc(allocator, result, model.config.frameMs(), .{});
+        const segments = try diarization.segmentsAlloc(allocator, result, model.config.frameMs(), model.config.postProcessing(opts.profile));
         defer allocator.free(segments);
         const audio_seconds = @as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(model.config.sampling_rate));
         switch (opts.format) {
@@ -470,7 +485,7 @@ test "nemotron3 diarization matches the transformers reference" {
     inline for (.{ "short", "long" }) |name| {
         const pcm = try readF32File(a, env.reference_dir, name ++ "_audio.f32");
         defer a.free(pcm);
-        var result = try model.diarizePcm(a, pcm, null);
+        var result = try model.diarizePcm(a, pcm, .offline, null);
         defer result.deinit(a);
         const reference = try readF32File(a, env.reference_dir, name ++ "_logits.f32");
         defer a.free(reference);

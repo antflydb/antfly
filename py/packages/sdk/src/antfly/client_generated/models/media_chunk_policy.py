@@ -29,8 +29,9 @@ class MediaChunkPolicy:
         tile_width (int | Unset):  Default: 0.
         tile_height (int | Unset):  Default: 0.
         tile_overlap (int | Unset):  Default: 0.
-        audio_speaker_turns (bool | Unset): Split audio chunks at detected speaker transitions, additionally respecting
-            the boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and zero
+        audio_speaker_turns (bool | Unset): Close chunks at detected speaker transitions, within the boundary model's
+            minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence
+            between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero
             audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with
             execute=false because these boundaries depend on audio inference. Default: False.
         audio_pause_ns (int | Unset): Optional minimum silence duration for choosing an earlier boundary; no samples are

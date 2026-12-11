@@ -984,7 +984,19 @@ pub const TranscriptSpan = struct {
     /// and `speakerLabel` renders it; keeping the span free of owned text
     /// also keeps every caller that copies or frees spans unchanged.
     speaker_index: ?u8 = null,
+    /// Every speaker heard during the phrase, one bit per dense speaker
+    /// index (`speaker_index`'s bit is always included). More than one bit
+    /// means overlapping speech within the phrase. Indices at or beyond 8
+    /// (a provider-numbering edge case no shipped diarizer produces) carry
+    /// no bit here, though `speaker_index` still renders their `_speaker`.
+    speakers: u8 = 0,
 };
+
+/// The bit for a dense speaker index, or 0 when absent or out of range.
+fn speakerBit(index: ?u8) u8 {
+    const value = index orelse return 0;
+    return if (value < 8) @as(u8, 1) << @intCast(value) else 0;
+}
 
 /// The stable label for a speaker index: `SPEAKER_00`, `SPEAKER_01`, ...
 /// The buffer must hold at least 11 bytes.
@@ -997,6 +1009,7 @@ pub fn transcriptSpeakerCount(spans: []const TranscriptSpan) u8 {
     var count: u8 = 0;
     for (spans) |span| {
         if (span.speaker_index) |index| count = @max(count, index +| 1);
+        if (span.speakers != 0) count = @max(count, 8 - @clz(span.speakers));
     }
     return count;
 }
@@ -1017,6 +1030,9 @@ pub const TranscriptSegmentInput = struct {
     words: []const TranscriptWordInput = &.{},
     /// The provider's speaker label for this phrase, if it diarized.
     speaker: ?[]const u8 = null,
+    /// Every speaker label heard during the phrase, for overlapping speech.
+    /// `speaker`'s label need not be repeated here.
+    speakers: []const []const u8 = &.{},
 };
 
 /// Locates each phrase inside the transcript text, in order, and returns the
@@ -1060,13 +1076,16 @@ pub fn transcriptSpansFromSegmentsAlloc(alloc: Allocator, text: []const u8, segm
         const end = start + phrase.len;
         const segment_end_ms = @max(segment.end_ms, segment.start_ms);
         const speaker_index = speakers.indexOf(segment.speaker);
-        if (!try appendWordSentenceSpans(alloc, &spans, text[0..end], start, segment, segment_end_ms, speaker_index)) {
+        var speaker_bits = speakerBit(speaker_index);
+        for (segment.speakers) |label| speaker_bits |= speakerBit(speakers.indexOf(label));
+        if (!try appendWordSentenceSpans(alloc, &spans, text[0..end], start, segment, segment_end_ms, speaker_index, speaker_bits)) {
             try spans.append(alloc, .{
                 .char_start = std.math.cast(u32, start) orelse break,
                 .char_end = std.math.cast(u32, end) orelse break,
                 .start_ms = segment.start_ms,
                 .end_ms = segment_end_ms,
                 .speaker_index = speaker_index,
+                .speakers = speaker_bits,
             });
         }
         cursor = end;
@@ -1111,6 +1130,7 @@ fn appendWordSentenceSpans(
     segment: TranscriptSegmentInput,
     segment_end_ms: u64,
     speaker_index: ?u8,
+    speaker_bits: u8,
 ) !bool {
     if (segment.words.len == 0) return false;
     const first_len = spans.items.len;
@@ -1142,6 +1162,7 @@ fn appendWordSentenceSpans(
                 .start_ms = group_start_ms,
                 .end_ms = group_end_ms,
                 .speaker_index = speaker_index,
+                .speakers = speaker_bits,
             });
             group_start = null;
         }
@@ -1153,6 +1174,7 @@ fn appendWordSentenceSpans(
             .start_ms = group_start_ms,
             .end_ms = group_end_ms,
             .speaker_index = speaker_index,
+            .speakers = speaker_bits,
         });
     }
     if (located == 0) {
@@ -1186,12 +1208,15 @@ pub fn applyTranscriptTiming(unit: Unit, chunks: anytype) void {
         if (end <= start) continue;
         var first: ?u64 = null;
         var last: ?u64 = null;
-        var speaker: ?u8 = null;
-        var one_speaker = true;
-        // Text this chunk contains that no span accounts for is speech by
-        // somebody: a phrase the provider worded differently is skipped
-        // when spans are built, and crediting the chunk to the speakers on
-        // either side of it would put words in their mouths.
+        // Every speaker heard in a span the chunk overlaps, dense index bits.
+        var heard: u8 = 0;
+        // False when the chunk straddles a turn (more than one speaker
+        // heard), or holds speech no span claims: a phrase the provider
+        // worded differently is skipped when spans are built, and crediting
+        // the chunk to the speakers on either side of it would put words in
+        // their mouths. `_speakers` is unaffected by either: everyone heard
+        // in a span the chunk covers is listed, coverage gaps or not.
+        var coverage_ok = true;
         var covered_to = start;
         // Spans are disjoint and ordered in text coordinates. Seek directly
         // to this chunk so long recordings do not scan every phrase per chunk.
@@ -1207,27 +1232,25 @@ pub fn applyTranscriptTiming(unit: Unit, chunks: anytype) void {
             if (first == null) first = span.start_ms;
             last = span.end_ms;
             if (span.char_start > covered_to and
-                !isBlankRange(unit.text, covered_to, span.char_start)) one_speaker = false;
+                !isBlankRange(unit.text, covered_to, span.char_start)) coverage_ok = false;
             covered_to = @max(covered_to, span.char_end);
-            if (span.speaker_index) |index| {
-                if (speaker) |known| {
-                    if (known != index) one_speaker = false;
-                } else {
-                    speaker = index;
-                }
+            const span_bits = speakerBit(span.speaker_index) | span.speakers;
+            if (span_bits == 0) {
+                coverage_ok = false;
             } else {
-                one_speaker = false;
+                heard |= span_bits;
             }
         }
-        if (covered_to < end and !isBlankRange(unit.text, covered_to, end)) one_speaker = false;
+        if (covered_to < end and !isBlankRange(unit.text, covered_to, end)) coverage_ok = false;
         if (first) |value| chunk.start_time_ms = @floatFromInt(value);
         if (last) |value| chunk.end_time_ms = @floatFromInt(value);
-        // A chunk that straddles a turn, or holds speech no span claims,
-        // belongs to no single speaker: it is left unattributed rather than
-        // credited to whoever spoke around it.
-        if (one_speaker) {
-            if (speaker) |index| chunk.speaker_index = index;
-        }
+        // Everyone heard in a covered span, whether or not coverage of the
+        // whole chunk is complete.
+        chunk.speakers = heard;
+        // A chunk that straddles a turn, holds overlap, or holds speech no
+        // span claims, belongs to no single speaker: it is left
+        // unattributed rather than credited to whoever spoke around it.
+        if (coverage_ok and @popCount(heard) == 1) chunk.speaker_index = @ctz(heard);
     }
 }
 
@@ -7084,6 +7107,7 @@ test "speech no span claims blocks chunk attribution" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7128,6 +7152,7 @@ test "whitespace between phrases does not block attribution" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7237,6 +7262,7 @@ test "diarized phrases carry their speaker into spans and chunks" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     const unit = Unit{
         .unit_id = @constCast("audio:000001"),
@@ -7273,6 +7299,7 @@ test "transcript timing stamps chunks with the phrases they overlap" {
         start_time_ms: ?f32 = null,
         end_time_ms: ?f32 = null,
         speaker_index: ?u8 = null,
+        speakers: u8 = 0,
     };
     var spans = [_]TranscriptSpan{
         .{ .char_start = 0, .char_end = 12, .start_ms = 0, .end_ms = 900 },

@@ -39,6 +39,48 @@ pub const A4bResidencyMode = enum {
 
 pub const AudioChunkConfig = antfly_chunking_api_openapi.InferenceAudioChunkConfig;
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const AudioDiarizationOptions = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const AudioReadCapabilities = struct {
     forced_language: bool,
     detected_language: bool,
@@ -83,6 +125,8 @@ pub const AudioReadMetadata = struct {
     language_source: ?[]const u8 = null,
     segments: OpenApiOptionalNullable([]const AudioReadSegment) = .absent,
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
+    /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+    speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -91,6 +135,7 @@ pub const AudioReadMetadata = struct {
         .{ "language_source", "language_source", true },
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
+        .{ "speakers_saturated", "speakers_saturated", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -142,18 +187,29 @@ pub const AudioReadMetadata = struct {
                 try jw.write(value);
             },
         }
+        switch (self.speakers_saturated) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_saturated");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
         try jw.endObject();
     }
 };
 
-/// Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option.
+/// Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option.
 pub const AudioReadOptions = struct {
     /// Force recognition in this language (e.g. en). Omitted means detect language where supported; this is not a translation or cleanup request. Gemma does not support language control or detection metadata.
     language: ?[]const u8 = null,
     /// Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment.
     timestamps: ?bool = null,
-    /// Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding.
-    diarization: ?bool = null,
+    /// Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error.
+    diarization: ?AudioDiarizationOptions = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -200,8 +256,10 @@ pub const AudioReadSegment = struct {
     text_start: i64,
     /// Exclusive end UTF-8 byte offset in the containing read result text.
     text_end: i64,
-    /// Speaker label when diarization was requested and established.
+    /// Dominant speaker of the segment when diarization was requested and established.
     speaker: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
+    speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -234,6 +292,17 @@ pub const AudioReadSegment = struct {
             },
             .value => |value| {
                 try jw.objectField("speaker");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers");
                 try jw.write(value);
             },
         }
