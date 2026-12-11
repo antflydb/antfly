@@ -1299,6 +1299,27 @@ describe("WorkbenchPage steps", () => {
     expect(screen.getByRole("button", { name: "Profile statement" })).toBeDisabled();
   });
 
+  it("keeps a way to run that changes nothing available while the run button is not", () => {
+    const also = [
+      { label: "Explain statement", onRun: vi.fn(), changesNothing: true },
+      { label: "Profile statement", onRun: vi.fn() },
+    ];
+    const held = "Inspect the last write before running another statement.";
+    const { rerender } = render(
+      page({ run: { label: "Run statement", also, unavailableReason: held } })
+    );
+    expect(screen.getByRole("button", { name: "Run statement" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Explain statement" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Profile statement" })).toBeDisabled();
+
+    rerender(
+      page({
+        run: { label: "Run statement", also, unavailableReason: held, needs: "Enter a statement." },
+      })
+    );
+    expect(screen.getByRole("button", { name: "Explain statement" })).toBeDisabled();
+  });
+
   it("refuses three other ways to run, both kinds of step, and a one-word step", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const step = (label: string) => ({ label, onRun: vi.fn() });
@@ -1862,8 +1883,7 @@ describe("WorkbenchResult raw view", () => {
 
   it("draws the request and the response taller in the stacked layout", async () => {
     const user = userEvent.setup();
-    const block = () =>
-      screen.getByRole("group", { name: "Request" }).getAttribute("class") ?? "";
+    const block = () => screen.getByRole("group", { name: "Request" }).getAttribute("class") ?? "";
     render(page({}, { raw }));
     await user.click(screen.getByRole("radio", { name: "Raw" }));
     expect(block()).toContain("max-h-64");

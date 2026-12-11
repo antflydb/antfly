@@ -979,6 +979,12 @@ export interface WorkbenchStep {
   running?: boolean;
   /** What is still needed before it can run, as one sentence. */
   needs?: string | null;
+  /**
+   * True for a way to run that changes nothing, as a plan does. It stays
+   * available while the run button is unavailable, as when a write is not
+   * yet resolved. Only for `run.also`.
+   */
+  changesNothing?: boolean;
 }
 
 export interface WorkbenchRun {
@@ -1331,7 +1337,9 @@ export function WorkbenchPage({
                 thenReason && !running ? thenId : undefined
               )
             : null}
-          {also.map((step) => stepButton(step, !canRun || !!step.needs))}
+          {also.map((step) =>
+            stepButton(step, (step.changesNothing ? running || !!needs : !canRun) || !!step.needs)
+          )}
         </div>
         {reason ? (
           <p id={reasonId} className="max-w-md text-xs text-muted-foreground">
