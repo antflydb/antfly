@@ -3584,12 +3584,30 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
             assert select(reader_conn, public_query).fetchall() == [(7,)]
-            assert (
-                writer_conn.execute(
-                    pg_update, (8, "visit-1"), prepare=True
-                ).statusmessage
-                == "UPDATE 1"
+            update_params = (8, "visit-1")
+            update_receipt = select(
+                writer_conn,
+                "MANAGED WRITE PREPARE " + pg_update,
+                update_params,
+                prepare=True,
             )
+            update_ticket = json.loads(update_receipt.fetchone()[0])["ticket"]
+            execute_update = f"MANAGED WRITE EXECUTE '{update_ticket}' " + pg_update
+
+            def update_from_surviving_voter():
+                try:
+                    return select(
+                        writer_conn, execute_update, update_params, prepare=True
+                    ).statusmessage
+                except psycopg.errors.StatementCompletionUnknown:
+                    # Reuse the same operation so a commit can be safely observed
+                    # after an election or lost response.
+                    return None
+
+            assert (
+                wait_until(update_from_surviving_voter, timeout_s=30, interval_s=0.25)
+                == "UPDATE 1"
+            ), cluster.debug_logs()
             assert select(reader_conn, public_query).fetchall() == [(8,)]
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
