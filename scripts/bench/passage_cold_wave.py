@@ -98,6 +98,8 @@ def wave(path, oracle=None, width=8, *, warm=False):
 
 
 def compare(control, candidate, oracle=None, width=8, *, check_warm=False):
+    if check_warm and oracle is None:
+        raise ValueError("--check-warm requires --oracle")
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
