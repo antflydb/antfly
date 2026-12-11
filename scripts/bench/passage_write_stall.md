@@ -1540,3 +1540,16 @@ the applied sequence advanced through intermediate values while the marker
 remained absent. Smaller publications made progress observable but delayed
 this marker and completion in this pair. These are one historical start
 per arm without new writes. They give no basis for reducing the default.
+
+A synthetic cold-reopen negative control used the fixed-backlog Linux binary
+(SHA-256 `64df4df792d43c67dfad47125a35fad16494584793bcd2b365ac915aa5f43d59`)
+on the matched VM, with 8,192 existing vectors and 32 batches of 32 new
+vectors. With repair enabled and replay paused during writes, eviction covered
+11,564 pages. Reopen took 51 ms. Between worker release and the final probes,
+the container issued 29 physical reads for 823,296 bytes. The retained batch
+control evicted 1,410,991 pages, reopened in 34.96 s and issued 15,914 reads
+for 239,886,336 bytes in the corresponding interval. Both clocks include probe
+I/O. With `ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS=15000`, the synthetic run
+correctly failed `ReplayDeviceReadSignatureMissing` despite reaching broad
+rank one at 193 ms. Use the data disk's cgroup device number (253:16 on this
+VM). Its mounted partition (253:17) produced no usable counter.
