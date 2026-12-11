@@ -8407,7 +8407,8 @@ test "retained split matrix native lookup benchmark" {
         source.source_directory = d;
         std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
     }
-    if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP") != null) {
+    const membership_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP")) |raw| std.mem.span(raw) else "";
+    if (std.mem.eql(u8, membership_mode, "1")) {
         const started = readWindowClock({});
         try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
         std.debug.print("split_membership build_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, source.shared_catalog.?.membership.?.bytes() });
@@ -8443,6 +8444,10 @@ test "retained split matrix native lookup benchmark" {
         var pos: usize = 0;
         const before = try bench.Device.sample();
         const start = readWindowClock({});
+        if (wave == 0 and std.mem.eql(u8, membership_mode, "cold-build")) {
+            try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
+            std.debug.print("split_membership cold_build_ns={d} bytes={d}\n", .{ readWindowClock({}) - start, source.shared_catalog.?.membership.?.bytes() });
+        }
         for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
             var work: [167]Slot = undefined;
             for (work[0..members], pos..) |*slot, n| slot.* = .{ .slot = n, .hash = vector_block.keyHash(rows[n].key) };
