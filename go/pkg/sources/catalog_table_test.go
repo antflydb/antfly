@@ -29,6 +29,35 @@ import (
 	"testing"
 )
 
+// Point lookups need only the primary key, even while secondary indexes rebuild.
+func TestCatalogReadUsesOnlyDocumentIDs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Query struct {
+				DocID struct {
+					IDs []string `json:"ids"`
+				} `json:"doc_id"`
+			} `json:"query"`
+			OrderBy json.RawMessage `json:"order_by"`
+			Limit   int             `json:"limit"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		ids := request.Query.DocID.IDs
+		if request.OrderBy != nil || request.Limit != 1 || len(ids) != 1 || ids[0] != testSourceID {
+			t.Errorf("unexpected catalog lookup: %+v", request)
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"snapshot","hits":{"hits":[]}}]}`)
+	}))
+	defer server.Close()
+
+	store := CatalogStore{Client: &Publisher{Endpoint: server.URL}}
+	if _, err := store.Read(t.Context(), []string{testSourceID}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunnerRetiresCatalogWithoutPurgingContent(t *testing.T) {
 	runner, _, backend := runnerFixture(t)
 	if err := runner.Sync(t.Context()); err != nil {
