@@ -214,7 +214,17 @@ class LifecycleProbes:
             for future in pending:
                 future.result()
 
-    def freshness(self, expected, targeted, broad, status, *, ack_time, deadline):
+    def freshness(
+        self,
+        expected,
+        targeted,
+        broad,
+        status,
+        *,
+        ack_time,
+        deadline,
+        before_write_target=None,
+    ):
         """Report first observed matching targeted hit and broad rank one separately."""
         self.record("ack", ack_seconds=ack_time - self.start)
 
@@ -244,7 +254,12 @@ class LifecycleProbes:
                         final_row_witnessed=witnessed,
                         since_ack_s=end - ack_time,
                     )
-                    if witnessed and applied == target and end <= deadline:
+                    if (
+                        witnessed
+                        and applied == target
+                        and target > before_write_target
+                        and end <= deadline
+                    ):
                         return end - ack_time
                 time.sleep(max(0, min(self.interval, deadline - time.monotonic())))
             return None
@@ -339,6 +354,12 @@ def qualify(
             raise RuntimeError(
                 "replacement preflight requires a successful empty result"
             )
+        before_write_target = None
+        if probes.scheduled:
+            before_write_target = index_status()["dense_replay_target_sequence"]
+            if type(before_write_target) is not int or before_write_target < 0:
+                raise ValueError("invalid pre-write replacement target")
+            probes.record("sequence_preflight", target=before_write_target)
         probes.record("write_dispatch")
         dispatch = time.monotonic() - probes.start
         wake_reader()
@@ -359,6 +380,7 @@ def qualify(
             index_status,
             ack_time=ack,
             deadline=ack + timeout,
+            before_write_target=before_write_target,
         )
     skipped = overlapping = sequence_samples = 0
     scheduled_events = []
