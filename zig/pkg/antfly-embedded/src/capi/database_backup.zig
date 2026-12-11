@@ -76,7 +76,9 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
         if (handle.protected_records.get(entry.value_ptr.*)) |policy| {
             if (encrypted_output == null or handle.protected_authority == null) return error.Forbidden;
             try policy.value.requireStable();
-            try managed.append(handle.alloc, .{ .id = entry.value_ptr.*, .name = entry.key_ptr.*, .protection = policy.value });
+            var captured = policy.value;
+            captured.retired_generations = null;
+            try managed.append(handle.alloc, .{ .id = entry.value_ptr.*, .name = entry.key_ptr.*, .protection = captured });
         }
     }
     const total: usize = if (selected != null) requested.count() + 1 else handle.embedded_table_records.count() + 1;
@@ -563,6 +565,7 @@ fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, p
         slot.* = try std.json.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         const desc = slot.protection orelse return error.InvalidBackupRequest;
         try desc.requireStable();
+        if (desc.retired_generations != null) return error.InvalidBackupRequest;
         if (slot.id == archive.images[0].id or slot.name.len > 1024 or std.mem.indexOfScalar(u8, slot.name, 0) != null) return error.InvalidBackupRequest;
         try catalog_mod.validate(alloc, .{ .next_id = archive.next_id, .tables = &.{slot.*} });
         _ = try authority.config(desc);

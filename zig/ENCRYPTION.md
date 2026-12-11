@@ -3072,7 +3072,27 @@ vitals.rewrap_key("file", "clinical-disk-2027", operator_secret=issuer_secret)
 
 Field rotation authenticates the current key envelope, rewraps the same private data key, checks the successor can unwrap it, and commits one metadata record. The operation leaves existing row ciphertext and public index entries in place. File rotation uses the stable-snapshot copier to write a consistent encrypted image under the successor wrapping key to a new `embedded/tables/<id>-<generation>.aflite` file. The writer root serializes table operations during this copy and cutover. A cold open verifies the recipient file before an atomic root catalog update switches the named table to it. Rotation preserves the table identity, grants and data keys. A retry authenticates the current wrapping key and returns `false` if the requested key already owns the committed generation.
 
-Retain both keys through an ambiguous publication and retry after reopening. The database retains preceding encrypted file generations on disk. An interruption before catalog publication can leave an unreferenced encrypted candidate. Provision space for a complete successor copy and keep the credentials needed by existing readers and backups. Automatic reclamation of predecessor files remains open. The embedded Zig owner also supports writing a new standalone physical snapshot with `copyRewrappedFile`. [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+Retain both keys through an ambiguous publication and retry after reopening.
+The same catalog commit records the predecessor's file suffix, file ID,
+cipher and both wrapping key IDs in `retired_generations.files`. The
+mounted owner authenticates the ordered history against the active file
+suffix. A null predecessor suffix identifies the original `<id>.aflite`.
+The inventory records dependencies at cutover and remains readable after
+the old wrapping keys are withdrawn. An encrypted table archive contains
+the active file and its recovery metadata. Use the source directory's
+inventory for local predecessors. Older cutovers and candidates left by an
+interrupted publication still require filesystem reconciliation.
+Reconcile the catalog inventory against independently retained copies and the
+filesystem before using it to retire a wrapping key.
+The macOS arm64 embedded library with SHA-256 prefix `b520d5807ac2`
+passed the successive rewrap, cold reopen and data-key replacement archive
+tests. File rewrap recorded the field wrapper while its key was unavailable.
+
+Provision space for a complete successor copy and keep the credentials
+needed by existing readers and backups. Automatic reclamation of predecessor
+files remains open. The embedded Zig owner also supports writing a new
+standalone physical snapshot with `copyRewrappedFile`.
+[Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
 Include retained embedded managed-table exports in the key-retirement
 inventory as `managed_afe`. The audit checks the outer wrapper and

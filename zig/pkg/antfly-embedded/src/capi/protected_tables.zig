@@ -81,6 +81,11 @@ pub const Mount = struct {
             const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
             if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
         }
+        if (desc.retired_generations) |history| {
+            const active = desc.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
+            const expected = try history.authenticate(self.disk.alloc, desc.policy, active.version, self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, history.tag)) return error.Forbidden;
+        }
         if (desc.enrollment_tag) |tag| {
             const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
             try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);

@@ -23,6 +23,33 @@ const protected_prefix = "AFTCAT2\x00";
 /// are the immutable inputs needed to verify the child file after a restart.
 pub const FileRotation = struct { version: [16]u8, wrapping_key_id: []const u8 };
 
+pub const RetiredGeneration = struct {
+    /// A null suffix names the first file allocated to the table.
+    version: ?[16]u8,
+    keys: @import("protected_documents.zig").GenerationKeyDependencies,
+};
+
+pub const RetiredGenerations = struct {
+    files: []const RetiredGeneration,
+    tag: [32]u8 = @splat(0),
+
+    pub fn authenticate(self: RetiredGenerations, a: A, policy: @import("protected_documents.zig").Policy, active_version: [16]u8, secret: []const u8) ![32]u8 {
+        const body = try std.json.Stringify.valueAlloc(a, self.files, .{});
+        defer a.free(body);
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+        mac.update("antfly/embedded/retired-generations/v1\x00");
+        mac.update(&policy.id);
+        var table: [8]u8 = undefined;
+        std.mem.writeInt(u64, &table, policy.table_id, .little);
+        mac.update(&table);
+        mac.update(&active_version);
+        mac.update(body);
+        var tag: [32]u8 = undefined;
+        mac.final(&tag);
+        return tag;
+    }
+};
+
 pub const FieldRekey = struct {
     operation_id: [16]u8,
     source_file_id: [16]u8,
@@ -55,6 +82,7 @@ pub const Protection = struct {
     file_cipher: ?@import("file_cipher.zig").Suite = null,
     file_rotation: ?FileRotation = null,
     field_rekey: ?FieldRekey = null,
+    retired_generations: ?RetiredGenerations = null,
 
     /// The authenticated Lite file created for this catalog entry. Existing
     /// catalogs and archives predate the physical enrollment receipt.
@@ -71,7 +99,7 @@ pub const Protection = struct {
             try writer.objectField(field);
             try writer.write(@field(self, field));
         }
-        inline for (.{ "file_cipher", "file_rotation", "enrolled_file_id", "enrollment_tag", "field_rekey" }) |field| {
+        inline for (.{ "file_cipher", "file_rotation", "enrolled_file_id", "enrollment_tag", "field_rekey", "retired_generations" }) |field| {
             if (@field(self, field)) |value| {
                 try writer.objectField(field);
                 try writer.write(value);
@@ -177,7 +205,7 @@ pub fn validate(a: A, catalog: Catalog) !void {
         const record: Record = if (i < catalog.tables.len) catalog.tables[i] else pending: {
             const reserved = catalog.reservations[i - catalog.tables.len];
             const protection = reserved.protection;
-            if (protection.enrolled_file_id != null or protection.enrollment_tag != null or protection.file_rotation != null or protection.field_rekey != null) return error.InvalidEmbeddedTableCatalog;
+            if (protection.enrolled_file_id != null or protection.enrollment_tag != null or protection.file_rotation != null or protection.field_rekey != null or protection.retired_generations != null) return error.InvalidEmbeddedTableCatalog;
             break :pending .{ .name = protection.policy.table, .id = protection.policy.table_id, .protection = protection };
         };
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
@@ -194,11 +222,27 @@ pub fn validate(a: A, catalog: Catalog) !void {
                 if (std.mem.allEqual(u8, &rotation.version, 0)) return error.InvalidEmbeddedTableCatalog;
                 @import("../../common/secret_contract.zig").validateName(rotation.wrapping_key_id) catch return error.InvalidEmbeddedTableCatalog;
             }
+            if (protection.retired_generations) |history| try validateRetiredGenerations(a, protection, history);
             if (protection.issuer.len == 0 or protection.policy.table_id != record.id or
                 !std.mem.eql(u8, protection.policy.table, record.name) or
                 (protection.relational_schema != null and protection.relational_schema.?.len > 64 * 1024)) return error.InvalidEmbeddedTableCatalog;
         }
         if ((try ids.getOrPut(a, record.id)).found_existing or (try names.getOrPut(a, record.name)).found_existing) return error.InvalidEmbeddedTableCatalog;
+    }
+}
+
+fn validateRetiredGenerations(a: A, protection: Protection, history: RetiredGenerations) !void {
+    const active = protection.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
+    if (history.files.len == 0) return error.InvalidEmbeddedTableCatalog;
+    var versions: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer versions.deinit(a);
+    try versions.put(a, active.version, {});
+    for (history.files) |retired| {
+        if (retired.version) |version| if (std.mem.allEqual(u8, &version, 0)) return error.InvalidEmbeddedTableCatalog;
+        if (std.mem.allEqual(u8, &retired.keys.file_id, 0)) return error.InvalidEmbeddedTableCatalog;
+        if ((try versions.getOrPut(a, retired.version orelse @splat(0))).found_existing) return error.InvalidEmbeddedTableCatalog;
+        inline for (.{ retired.keys.file_wrapping_key_id, retired.keys.field_wrapping_key_id }) |key_id|
+            @import("../../common/secret_contract.zig").validateName(key_id) catch return error.InvalidEmbeddedTableCatalog;
     }
 }
 
@@ -246,4 +290,38 @@ test "managed embedded catalog fences legacy readers and retains ordinary encodi
     try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(Catalog, a, bytes, .{ .ignore_unknown_fields = true }));
     try std.testing.expectError(error.InvalidEmbeddedTableCatalog, decode(a, bytes[protected_prefix.len..]));
     try std.testing.expectError(error.InvalidEmbeddedTableCatalog, validate(a, .{ .next_id = 4, .tables = &.{ ordinary, ordinary } }));
+}
+
+test "managed embedded catalog binds retired files to the active suffix" {
+    const a = std.testing.allocator;
+    const secret = "test operator secret";
+    var protection: Protection = .{
+        .issuer = "hospital",
+        .policy = .{ .id = @splat(1), .database = "main", .table = "reports", .table_id = 3, .field = "notes", .generation = 1, .catalog_epoch = 2, .read_role = "read", .write_role = "write", .decrypt_role = "decrypt" },
+        .file_rotation = .{ .version = @splat(3), .wrapping_key_id = "current" },
+    };
+    var files = [_]RetiredGeneration{.{
+        .version = null,
+        .keys = .{
+            .file_id = @splat(4),
+            .file_cipher = .aes256_gcm,
+            .file_wrapping_key_id = "previous-file",
+            .field_wrapping_key_id = "previous-field",
+        },
+    }};
+    var history: RetiredGenerations = .{ .files = &files };
+    const active = protection.file_rotation.?.version;
+    history.tag = try history.authenticate(a, protection.policy, active, secret);
+    protection.retired_generations = history;
+    const bytes = try encode(a, .{ .next_id = 4, .tables = &.{.{ .id = 3, .name = "reports", .protection = protection }} });
+    defer a.free(bytes);
+    const parsed = try decode(a, bytes);
+    defer parsed.deinit();
+    const restored = parsed.value.tables[0].protection.?.retired_generations.?;
+    try std.testing.expectEqual(history.tag, try restored.authenticate(a, protection.policy, active, secret));
+    try std.testing.expect(!std.meta.eql(history.tag, try restored.authenticate(a, protection.policy, @splat(9), secret)));
+    files[0].keys.field_wrapping_key_id = "different";
+    try std.testing.expect(!std.meta.eql(history.tag, try history.authenticate(a, protection.policy, active, secret)));
+    files[0].version = active;
+    try std.testing.expectError(error.InvalidEmbeddedTableCatalog, validateRetiredGenerations(a, protection, history));
 }

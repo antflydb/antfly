@@ -679,7 +679,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.rewrap_key(scope, "new", operator_secret=secret)
             deploy(scope, "old", ["old", "new"])
+            if scope == "file":
+                deploy("field", "old", ["old"])
             assert table.rewrap_key(scope, "new", operator_secret=secret)
+            if scope == "file":
+                deploy("field", "new", ["new"])
             assert json.loads(Path(options[scope + "_keyring"]).read_text())["active"] == "old"
             deploy(scope, "new", ["new"])
             expected[scope + "_wrapping_key_id"] = "new"
@@ -688,6 +692,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         enrollment = table.policy()
         assert enrollment["policy"] == policy
         assert enrollment["file_rotation"]["wrapping_key_id"] == "new"
+        (predecessor,) = enrollment["retired_generations"]["files"]
+        assert predecessor["version"] is None
+        assert bytes(predecessor["keys"]["file_id"]).hex() == before["file_id"]
+        assert predecessor["keys"]["file_wrapping_key_id"] == "old"
+        assert predecessor["keys"]["field_wrapping_key_id"] == "new"
         prefix = str(policy["table_id"])
         files = path / "embedded" / "tables"
         assert (files / (prefix + ".aflite")).exists()
@@ -710,6 +719,21 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             db.protected_table("reports").get(proof, "one", decrypt=True)
+    deploy("file", "old", ["old", "new"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.rewrap_key("file", "old", operator_secret=secret)
+        first, second = table.policy()["retired_generations"]["files"]
+        assert first == predecessor
+        assert second["version"] == enrollment["file_rotation"]["version"]
+        assert second["keys"]["file_wrapping_key_id"] == "new"
+    deploy("file", "old", ["old"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy()["retired_generations"]["files"] == [first, second]
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
 
 
 @pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
@@ -893,6 +917,11 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             "field_wrapping_key_id": "new",
         }
         assert table.key_dependencies(operator_secret=secret) == successor
+        (predecessor,) = table.policy()["retired_generations"]["files"]
+        assert predecessor["version"] is None
+        assert bytes(predecessor["keys"]["file_id"]).hex() == original["file_id"]
+        assert predecessor["keys"]["file_wrapping_key_id"] == "old"
+        assert predecessor["keys"]["field_wrapping_key_id"] == "old"
         db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
 
     deploy("new", ["new"])
@@ -923,6 +952,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         table = db.protected_table("reports")
         assert table.rekey_field(**request) == result
         assert table.policy()["policy"] == policy
+        assert "retired_generations" not in table.policy()
         assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
         assert table.key_dependencies(operator_secret=secret) == successor
         if multiple_columns:

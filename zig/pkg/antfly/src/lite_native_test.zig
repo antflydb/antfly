@@ -28,6 +28,7 @@ test {
     _ = @import("antfly_local_sources").storage_lite_index_storage;
     _ = @import("antfly_local_sources").storage_lite_native;
     _ = @import("antfly_local_sources").storage_lite_protected_documents;
+    _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
     _ = @import("metadata/managed_table_file.zig");
     _ = @import("antfly_local_sources").storage_lite_native_catalog_sink;
     _ = @import("antfly_local_sources").storage_posting_segment_store;

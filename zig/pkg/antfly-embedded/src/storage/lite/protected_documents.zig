@@ -30,6 +30,13 @@ const Sha = std.crypto.hash.sha2.Sha256;
 const nonce_len = Cipher.nonce_length;
 const field_overhead = nonce_len + Cipher.tag_length;
 const max_document = 256 * 1024;
+
+pub const GenerationKeyDependencies = struct {
+    file_id: [16]u8,
+    file_cipher: @import("file_cipher.zig").Suite,
+    file_wrapping_key_id: []const u8,
+    field_wrapping_key_id: []const u8,
+};
 const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
 pub const column_schema = @import("protected_column_schema.zig");
@@ -1458,6 +1465,31 @@ pub const Table = opaque {
         }, .{});
     }
 
+    /// Capture the predecessor's wrapper identifiers from the authenticated
+    /// file. The field envelope is inside authenticated pages. Its provider
+    /// may be unavailable during a file-only rewrap.
+    pub fn generationKeyDependencies(self: *Table, a: A, operator_secret: []const u8) !GenerationKeyDependencies {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const field = (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey())) orelse
+            return error.ProtectedFieldKeyRequired;
+        defer s.alloc.free(field);
+        const envelope = try record.decode(field);
+        if (!envelope.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        const file_wrapping_key_id = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+        errdefer a.free(file_wrapping_key_id);
+        return .{
+            .file_id = generation.cipher.file_id,
+            .file_cipher = generation.cipher.suite,
+            .file_wrapping_key_id = file_wrapping_key_id,
+            .field_wrapping_key_id = try a.dupe(u8, envelope.key_id),
+        };
+    }
+
     pub fn signedEnrollment(self: *Table, operator_secret: []const u8) !EnrollmentReceipt {
         const id = try self.confirmEnrollment(operator_secret);
         const s = self.state();
@@ -1843,6 +1875,10 @@ pub const ColumnTable = opaque {
 
     pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {
         return self.table().keyDependenciesJson(a, operator_secret);
+    }
+
+    pub fn generationKeyDependencies(self: *ColumnTable, a: A, operator_secret: []const u8) !GenerationKeyDependencies {
+        return self.table().generationKeyDependencies(a, operator_secret);
     }
 
     pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {

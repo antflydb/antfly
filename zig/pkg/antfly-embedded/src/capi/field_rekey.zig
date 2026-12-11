@@ -60,6 +60,7 @@ fn destinationRecord(desc: catalog.Protection, job: catalog.FieldRekey) catalog.
     var target = desc;
     target.enrolled_file_id = null;
     target.enrollment_tag = null;
+    target.retired_generations = null;
     target.file_rotation = .{ .version = job.successor.file_id, .wrapping_key_id = job.file_key_id };
     return .{ .id = desc.policy.table_id, .name = desc.policy.table, .protection = target };
 }
@@ -152,6 +153,9 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
         destination.protection.?.enrolled_file_id = receipt.file_id;
         destination.protection.?.enrollment_tag = receipt.tag;
     }
+    var scratch = std.heap.ArenaAllocator.init(handle.alloc);
+    defer scratch.deinit();
+    try tables.rememberRetiredGeneration(scratch.allocator(), entry.value, &destination.protection.?, source, secret);
     const reopened = try protected.mountNamed(handle, destination, .open);
     errdefer reopened.close();
     switch (reopened) {

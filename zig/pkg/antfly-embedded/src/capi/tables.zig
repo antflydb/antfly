@@ -451,6 +451,24 @@ pub fn replaceProtection(handle: *h.Handle, id: u64, next: catalog.Protection) !
 
 pub const RotationScope = enum { file, field };
 
+/// Include the authenticated predecessor in the same catalog write that
+/// publishes the successor. The caller owns the temporary allocations.
+pub fn rememberRetiredGeneration(a: std.mem.Allocator, previous: catalog.Protection, next: *catalog.Protection, owner: protected.Owner, secret: []const u8) !void {
+    const successor = next.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
+    const old_files = if (previous.retired_generations) |history| history.files else &.{};
+    const files = try a.alloc(catalog.RetiredGeneration, old_files.len + 1);
+    @memcpy(files[0..old_files.len], old_files);
+    files[old_files.len] = .{
+        .version = if (previous.file_rotation) |rotation| rotation.version else null,
+        .keys = switch (owner) {
+            inline else => |t| try t.generationKeyDependencies(a, secret),
+        },
+    };
+    var history: catalog.RetiredGenerations = .{ .files = files };
+    history.tag = try history.authenticate(a, next.policy, successor.version, secret);
+    next.retired_generations = history;
+}
+
 /// The caller holds the root mutation guard. The destination stays private
 /// until its wrapping key has been checked on a cold open and the catalog
 /// transaction has committed. Retain the predecessor for pinned readers.
@@ -468,8 +486,8 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
         };
     }
     const id = handle.embedded_table_records.get(name).?;
-    const record = handle.protected_records.getPtr(id).?;
-    var next = record.value;
+    const previous = handle.protected_records.get(id).?.value;
+    var next = previous;
     const already = switch (owner) {
         inline else => |t| try t.fileUsesWrappingKey(secret, key_id),
     };
@@ -481,6 +499,9 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     try authority.io.io().randomSecure(&version);
     if (std.mem.allEqual(u8, &version, 0)) return error.InvalidArgument;
     next.file_rotation = .{ .version = version, .wrapping_key_id = key_id };
+    var scratch = std.heap.ArenaAllocator.init(handle.alloc);
+    defer scratch.deinit();
+    try rememberRetiredGeneration(scratch.allocator(), previous, &next, owner, secret);
     const destination: Record = .{ .id = id, .name = name, .protection = next };
     const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, destination);
     defer handle.alloc.free(path);
@@ -489,15 +510,9 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     }
     const opened = try protected.mountNamed(handle, destination, .open);
     errdefer opened.close();
-    const replacement = try next.clone(handle.alloc);
-    errdefer replacement.deinit();
-    const previous = record.*;
-    record.* = replacement;
-    errdefer record.* = previous;
-    try persist(handle);
+    try replaceProtection(handle, id, next);
     handle.protected_owners.getPtr(id).?.* = opened;
     owner.close();
-    previous.deinit();
     return true;
 }
 
