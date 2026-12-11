@@ -207,6 +207,8 @@ workbench creates nothing and is run many times.
 - The run button is the page's one solid button, and it names the action and the noun
   ("Run search", "Run statement"). It sits after the request, because it acts on what was
   just filled in. While the request runs it becomes "Cancel request".
+- Cmd+Enter, or Ctrl+Enter, anywhere inside the request runs it, when the run button
+  could be pressed.
 - The result replaces the previous result. A result that is drawn follows the rule for
   charts: it states its unit and can show its values as a table.
 - A result section may carry one view control that changes only how the same result is

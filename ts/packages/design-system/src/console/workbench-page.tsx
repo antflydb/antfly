@@ -1,6 +1,15 @@
 "use client";
 
-import { createContext, type FormEvent, type ReactNode, useContext, useId } from "react";
+import {
+  createContext,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+} from "react";
 import {
   DashboardPageActions,
   DashboardPageDescription,
@@ -29,7 +38,8 @@ import { Unavailable } from "./unavailable";
 /** What the result section needs from the page around it. */
 interface Workbench {
   running: boolean;
-  onRun: () => void;
+  /** Runs the request again after a failure, and moves the focus to the run button. */
+  onRetry: () => void;
 }
 
 const WorkbenchContext = createContext<Workbench | null>(null);
@@ -75,13 +85,17 @@ export interface WorkbenchViews {
 export interface WorkbenchResultProps {
   /** Names the section. Defaults to "Result". */
   title?: string;
-  /** One line about the result that is shown: "12 documents in 3 ms". */
+  /**
+   * One line about the result that is shown: "12 documents in 3 ms". It is
+   * also what is announced when the result arrives.
+   */
   summary?: string;
   /** One sentence saying what running shows. It is shown until the first run. */
   before: string;
   /**
    * Set when the request returned nothing: one sentence, shown in place of the
-   * result.
+   * result. An empty string is no sentence. In an exchange the earlier turns
+   * stay above it.
    */
   empty?: string | null;
   /**
@@ -117,7 +131,8 @@ const VIEW_LIMITS = { min: 2, max: 4 };
 /**
  * The result of a workbench. It shows one thing at a time: what running will
  * show, a skeleton while the request runs, the failure, the sentence for
- * nothing returned, or the result.
+ * nothing returned, or the result. A result that arrives, and the sentence
+ * for nothing returned, are announced through a region that is always there.
  */
 export function WorkbenchResult({
   title = "Result",
@@ -143,7 +158,7 @@ export function WorkbenchResult({
   if (views && !views.options.some((option) => option.value === views.value)) {
     throw new Error("A result's chosen view is one of its views. See DESIGN.md.");
   }
-  const { running, onRun } = workbench;
+  const { running, onRetry } = workbench;
   const { navigate } = useConsole();
   const headingId = useId();
   const hasResult = children !== null && children !== undefined && children !== false;
@@ -164,15 +179,12 @@ export function WorkbenchResult({
       <>
         {/* The earlier turns of an exchange stay above the turn that failed. */}
         {conversation && hasResult ? children : null}
-        <PageError title={error.title} message={error.message} onRetry={onRun} />
+        <PageError title={error.title} message={error.message} onRetry={onRetry} />
       </>
     );
   } else if (empty) {
-    body = (
-      <p role="status" className="text-sm text-muted-foreground">
-        {empty}
-      </p>
-    );
+    // The earlier turns of an exchange stay above the turn that returned nothing.
+    body = conversation && hasResult ? children : null;
   } else if (hasResult) {
     body = children;
   } else {
@@ -229,6 +241,14 @@ export function WorkbenchResult({
         aside={aside}
       />
       {body}
+      {/* The live region is here before its words change, so the change is announced. */}
+      <div role="status" aria-live="polite" data-slot="workbench-announcement">
+        {running || error ? null : empty ? (
+          <p className="text-sm text-muted-foreground">{empty}</p>
+        ) : hasResult ? (
+          <span className="sr-only">{summary || "The result is shown."}</span>
+        ) : null}
+      </div>
     </section>
   );
 }
@@ -253,16 +273,22 @@ export interface WorkbenchPageProps {
     label: string;
     /** True while the request runs. The button then reads "Cancel request". */
     running?: boolean;
-    /** Shows the button disabled with this one line beside it. */
+    /**
+     * Shows the button disabled with this one line beside it. A request that
+     * is already running can still be canceled.
+     */
     unavailableReason?: string;
     /**
      * What is still needed before the request can run, as one sentence:
      * "Enter a statement." While it is set the button is disabled and the
-     * sentence is shown beside it.
+     * sentence is shown beside it. An empty string is nothing needed.
      */
     needs?: string | null;
   };
-  /** Runs the request. Also called by the retry of a failed request. */
+  /**
+   * Runs the request. Also called by the retry of a failed request, and by
+   * Cmd+Enter or Ctrl+Enter inside the request.
+   */
   onRun: () => void;
   /** Stops the request that is running. The request stays as it was filled in. */
   onCancel: () => void;
@@ -289,6 +315,7 @@ export interface WorkbenchPageProps {
 /**
  * Asking something and reading the answer: the request, the run button, then
  * the result, in one column. The run button is the page's one solid button.
+ * Cmd+Enter or Ctrl+Enter anywhere inside the request runs it too.
  */
 export function WorkbenchPage({
   title,
@@ -320,24 +347,53 @@ export function WorkbenchPage({
     );
   }
   const running = run.running === true;
-  const needs = run.needs ?? null;
+  // An empty string is no reason.
+  const needs = run.needs || null;
+  // A reason the person may not run does not stop them canceling a run.
+  const unavailableReason = running ? null : run.unavailableReason || null;
+  const canRun = !running && !needs && !unavailableReason;
   const needsId = useId();
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     // Enter in a field while the request runs does not start a second one.
-    if (running || needs || run.unavailableReason) return;
+    if (canRun) onRun();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+    if (event.nativeEvent.isComposing) return;
+    // The key runs the request once, and never submits the form as well.
+    event.preventDefault();
+    if (canRun) onRun();
+  };
+
+  // The retry of a failed request is taken away when the run starts, so the
+  // focus goes to the run button, which stops the run.
+  const runRef = useRef<HTMLButtonElement>(null);
+  const retried = useRef(false);
+  const handleRetry = () => {
+    retried.current = true;
+    runRef.current?.focus();
     onRun();
   };
+  // A run button that was held cannot take the focus until the run has begun.
+  // The mark lasts for one render, so a later run does not move the focus.
+  useEffect(() => {
+    if (!retried.current) return;
+    retried.current = false;
+    if (running) runRef.current?.focus();
+  });
 
   // One button: it runs the request, and stops it while it runs. It is the
   // same element in both states, so it keeps the focus through the change.
   const runButton = (
     <Button
+      ref={runRef}
       type={running ? "button" : "submit"}
       onClick={running ? onCancel : undefined}
       disabled={!running && needs !== null}
-      aria-describedby={!running && needs && !run.unavailableReason ? needsId : undefined}
+      aria-describedby={!running && needs && !unavailableReason ? needsId : undefined}
     >
       {running ? "Cancel request" : run.label}
     </Button>
@@ -402,13 +458,14 @@ export function WorkbenchPage({
       {header}
       <form
         onSubmit={handleSubmit}
+        onKeyDown={handleKeyDown}
         // The page says what is wrong with a field in its own words, at the field.
         noValidate
         className="flex flex-col items-start gap-6"
       >
         {requests[0]?.element}
-        {run.unavailableReason ? (
-          <Unavailable reason={run.unavailableReason}>{runButton}</Unavailable>
+        {unavailableReason ? (
+          <Unavailable reason={unavailableReason}>{runButton}</Unavailable>
         ) : (
           <div className="flex flex-col items-start gap-1">
             {runButton}
@@ -420,7 +477,7 @@ export function WorkbenchPage({
           </div>
         )}
       </form>
-      <WorkbenchContext.Provider value={{ running, onRun }}>
+      <WorkbenchContext.Provider value={{ running, onRetry: handleRetry }}>
         {results[0]?.element}
       </WorkbenchContext.Provider>
     </PageColumn>

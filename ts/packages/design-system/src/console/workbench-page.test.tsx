@@ -200,13 +200,14 @@ describe("WorkbenchPage", () => {
     const result = screen.getByRole("region", { name: "Result" });
     expect(result).toHaveAttribute("aria-busy", "true");
     expect(within(result).getByRole("cell", { name: "first part" })).toBeVisible();
-    expect(within(result).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(result).queryByRole("status", { name: "Loading" })).not.toBeInTheDocument();
   });
 
   it("replaces the previous result with the new one, and says a line about it", () => {
     const { rerender } = render(page({}, { content: hits(["a"]), summary: "1 document in 3 ms" }));
     expect(screen.getAllByRole("table")).toHaveLength(1);
-    expect(screen.getByText("1 document in 3 ms")).toBeVisible();
+    // The line is shown once. The announcement of it is not drawn.
+    expect(screen.getByText("1 document in 3 ms", { ignore: ".sr-only" })).toBeVisible();
 
     rerender(page({}, { content: hits(["b", "c"]), summary: "2 documents in 4 ms" }));
     expect(screen.getAllByRole("table")).toHaveLength(1);
@@ -220,6 +221,148 @@ describe("WorkbenchPage", () => {
     const result = screen.getByRole("region", { name: "Result" });
     expect(within(result).getByRole("status")).toHaveTextContent("No documents match this query.");
     expect(within(result).queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("announces a result and the sentence for nothing through one region that is there first", () => {
+    const announcer = () =>
+      document.querySelector("[data-slot=workbench-announcement]") as HTMLElement;
+    const { rerender } = render(page());
+    // The region exists, empty, before there is anything to say.
+    const region = announcer();
+    expect(region).toHaveAttribute("role", "status");
+    expect(region).toBeEmptyDOMElement();
+
+    rerender(page({ run: { label: "Run search", running: true } }));
+    expect(announcer()).toBe(region);
+    expect(region).toBeEmptyDOMElement();
+
+    rerender(page({}, { content: hits(["a"]), summary: "1 document in 3 ms" }));
+    expect(announcer()).toBe(region);
+    expect(region).toHaveTextContent("1 document in 3 ms");
+
+    rerender(page({}, { content: hits(["a"]) }));
+    expect(region).toHaveTextContent("The result is shown.");
+
+    rerender(page({}, { empty: "No documents match this query." }));
+    expect(announcer()).toBe(region);
+    expect(region).toHaveTextContent("No documents match this query.");
+    // The sentence is on the page once.
+    expect(screen.getAllByText("No documents match this query.")).toHaveLength(1);
+
+    rerender(page({}, { error: { title: "The search failed" } }));
+    expect(announcer()).toBe(region);
+    expect(region).toBeEmptyDOMElement();
+  });
+
+  it("moves the focus to the run button when a retry starts a run", async () => {
+    const user = userEvent.setup();
+    function Page() {
+      const [state, setState] = useState<"failed" | "running">("failed");
+      return page(
+        {
+          run: { label: "Run search", running: state === "running" },
+          onRun: () => setState("running"),
+        },
+        { error: state === "failed" ? { title: "The search failed" } : null }
+      );
+    }
+    render(<Page />);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    // The retry is gone with the alert. The focus is on the button that stops the run.
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel request" })).toHaveFocus();
+  });
+
+  it("moves the focus from a retry to the run button that was held until the run began", async () => {
+    const user = userEvent.setup();
+    function Page() {
+      const [state, setState] = useState<"failed" | "running">("failed");
+      return page(
+        {
+          run: { label: "Run search", running: state === "running", needs: "Enter a query." },
+          onRun: () => setState("running"),
+        },
+        { error: state === "failed" ? { title: "The search failed" } : null }
+      );
+    }
+    render(<Page />);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByRole("button", { name: "Cancel request" })).toHaveFocus();
+  });
+
+  it("keeps Cancel request usable when the person could not start another run", () => {
+    const onCancel = vi.fn();
+    render(
+      page({
+        onCancel,
+        run: {
+          label: "Run search",
+          running: true,
+          unavailableReason: "Only administrators can search.",
+        },
+      })
+    );
+    const cancel = screen.getByRole("button", { name: "Cancel request" });
+    expect(cancel).toBeEnabled();
+    expect(screen.queryByText("Only administrators can search.")).not.toBeInTheDocument();
+    fireEvent.click(cancel);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes an empty sentence of what is needed as nothing needed", () => {
+    const onRun = vi.fn();
+    render(page({ onRun, run: { label: "Run search", needs: "" } }));
+    const run = screen.getByRole("button", { name: "Run search" });
+    expect(run).toBeEnabled();
+    expect(run).not.toHaveAttribute("aria-describedby");
+    fireEvent.click(run);
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
+  describe("Cmd+Enter and Ctrl+Enter", () => {
+    it("run the request from anywhere inside the request form", () => {
+      const onRun = vi.fn();
+      render(page({ onRun }));
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Query" }), {
+        key: "Enter",
+        metaKey: true,
+      });
+      expect(onRun).toHaveBeenCalledTimes(1);
+      // From an option as well, and with Ctrl.
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Limit" }), {
+        key: "Enter",
+        ctrlKey: true,
+      });
+      expect(onRun).toHaveBeenCalledTimes(2);
+      // Enter alone is left to the form.
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Query" }), { key: "Enter" });
+      expect(onRun).toHaveBeenCalledTimes(2);
+    });
+
+    it("do nothing while the request runs or the run button is held", () => {
+      const onRun = vi.fn();
+      const press = () =>
+        fireEvent.keyDown(screen.getByRole("textbox", { name: "Query" }), {
+          key: "Enter",
+          metaKey: true,
+        });
+      const { rerender } = render(page({ onRun, run: { label: "Run search", running: true } }));
+      press();
+      rerender(page({ onRun, run: { label: "Run search", needs: "Enter a query." } }));
+      press();
+      rerender(
+        page({ onRun, run: { label: "Run search", unavailableReason: "Only administrators." } })
+      );
+      press();
+      expect(onRun).not.toHaveBeenCalled();
+    });
+
+    it("do nothing outside the request form", () => {
+      const onRun = vi.fn();
+      render(page({ onRun }, { content: hits(["a"]) }));
+      fireEvent.keyDown(screen.getByRole("cell", { name: "a" }), { key: "Enter", metaKey: true });
+      expect(onRun).not.toHaveBeenCalled();
+    });
   });
 
   it("shows a failed request as an alert with a retry that runs it again", () => {
@@ -529,6 +672,21 @@ describe("WorkbenchResult that is an exchange", () => {
     );
     expect(screen.getByRole("list", { name: "Conversation" })).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("The question could not be answered");
+    expect(screen.getByRole("button", { name: "Clear conversation" })).toBeEnabled();
+  });
+
+  it("keeps the earlier turns above the sentence for a turn that returned nothing", () => {
+    render(
+      page(ask, {
+        conversation: { onClear: vi.fn() },
+        content: turns(["What is a table?"]),
+        empty: "The model returned no answer.",
+      })
+    );
+    const list = screen.getByRole("list", { name: "Conversation" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+    const sentence = screen.getByText("The model returned no answer.");
+    expect(list.compareDocumentPosition(sentence) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByRole("button", { name: "Clear conversation" })).toBeEnabled();
   });
 });
