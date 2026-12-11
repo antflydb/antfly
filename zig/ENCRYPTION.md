@@ -3111,8 +3111,12 @@ file. A busy file stays available for its readers. The operation syncs the
 directory and retains the signed history and lock sidecars. Retrying with
 the same digest syncs an already absent path and returns `false`.
 Older inventory entries without envelope digests and untracked files
-require separate reconciliation. The embedded Zig owner also supports writing a new
-standalone physical snapshot with `copyRewrappedFile`.
+require separate reconciliation. The macOS arm64 library with SHA-256
+prefix `a4050a16f2a2` passed the SDK remove-and-retry tests, including a
+retry after reopening. A catalog-upgrade drill kept a predecessor whose
+older record lacked an envelope digest and removed a newer recorded
+predecessor. The embedded Zig owner also supports writing a new standalone
+physical snapshot with `copyRewrappedFile`.
 [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
 Include retained embedded managed-table exports in the key-retirement
