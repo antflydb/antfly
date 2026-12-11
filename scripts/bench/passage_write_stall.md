@@ -1255,3 +1255,21 @@ misses, half sequential and half dispersed, with identical IDs and
 synthetic directory contents. Cold passes verify zero resident pages
 across the base and deltas. The retained DB trial additionally exercises
 the writer overlay, reads primary mappings and inserts the vectors.
+
+#### Calibrating the replacement metadata fixture
+
+On the matched VM at 300 read IOPS, four cold repetitions of 2,048 absent
+IDs over a base and four immutable deltas took 6.89–6.91 s with scalar lookup
+and 4.99–5.01 s with batched lookup. Device reads fell from 2,071 to 1,506
+at the same 17,883,136 bytes. This isolates one operation seen in the
+retained replacement trace. The retained standalone control took about 50 s
+to expose the acknowledged vector and also spent time inserting into leaves.
+
+Set `ANTFLY_BENCH_POSTING_PRESENCE=resident_filter` to compare against a
+prebuilt base membership filter. The fixture checks all 293,888 inserted keys
+for false negatives and still consults newer deltas first. The filter occupied
+440,848 bytes, needed 3,091,264 temporary bytes for hashes, and sent 27 of
+2,048 absent IDs to the base directory. Four cold repetitions took 4.49–4.93 s
+(1,367 reads, 5,861,376 bytes). This experiment measures a resident filter.
+Persisting it, opening it on restart, and looking up positive rerank candidates
+require separate measurements.
