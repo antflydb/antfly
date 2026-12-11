@@ -29,6 +29,35 @@ pub const LiteDb = connection.Connection;
 pub const portable_generation_lease_magic = "antfly-lite-portable-generation-v1\n";
 var test_fail_published_file_directory_sync: std.atomic.Value(bool) = .init(false);
 
+/// A portable restore owns its data file and coordination files until
+/// publication. Reusing a staging path could associate stale redo state
+/// with a newly allocated inode.
+pub const PrivateRestoreFile = struct {
+    directory: []const u8,
+    path: []const u8,
+
+    pub fn create(allocator: Allocator, io: std.Io, destination: []const u8) !PrivateRestoreFile {
+        var nonce: [16]u8 = undefined;
+        try io.randomSecure(&nonce);
+        const directory = try std.fmt.allocPrint(allocator, "{s}/.antfly-lite-restore-{x}", .{
+            std.fs.path.dirname(destination) orelse ".", nonce,
+        });
+        errdefer allocator.free(directory);
+        const path = try std.fs.path.join(allocator, &.{ directory, "restore.aflite" });
+        errdefer allocator.free(path);
+        try std.Io.Dir.cwd().createDir(io, directory, .fromMode(0o700));
+        return .{ .directory = directory, .path = path };
+    }
+
+    pub fn deinit(self: PrivateRestoreFile, allocator: Allocator, io: std.Io) void {
+        std.Io.Dir.cwd().deleteTree(io, self.directory) catch |err| {
+            std.log.warn("cannot remove Lite restore staging directory {s}: {s}", .{ self.directory, @errorName(err) });
+        };
+        allocator.free(self.path);
+        allocator.free(self.directory);
+    }
+};
+
 const PreparedGenerationAdoption = struct {
     live: *@import("backend.zig").Handle,
     prepared: *@import("backend.zig").Handle,

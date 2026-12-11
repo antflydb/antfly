@@ -5033,13 +5033,11 @@ pub fn restorePortableSourceToLiteFile(
     // scratch. A protected database can be restored via its mounted handle.
     if (replace) _ = try antfly.lite.native.replacementGenerationKey(alloc, io, dest_path, null);
 
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.restore-tmp.aflite", .{dest_path});
-    defer alloc.free(tmp_path);
-    try capiDeleteFileIfExists(io, tmp_path);
-    errdefer capiDeleteFilePath(io, tmp_path) catch {};
+    const staged = try lite_restore_staging.PrivateRestoreFile.create(alloc, io, dest_path);
+    defer staged.deinit(alloc, io);
 
     {
-        var backend = try lite_backend.Handle.createWithOptions(alloc, tmp_path, .{
+        var backend = try lite_backend.Handle.createWithOptions(alloc, staged.path, .{
             .exclusive = true,
             .io = io,
         });
@@ -5060,7 +5058,7 @@ pub fn restorePortableSourceToLiteFile(
         if (backend_runtime != null) opts.executor = .{ .backend = .manual };
         try backend.configureDbOpenOptions(&opts);
 
-        var db = try db_mod.DB.open(alloc, tmp_path, opts);
+        var db = try db_mod.DB.open(alloc, staged.path, opts);
         defer db.close();
         if (comptime @TypeOf(populate) == @TypeOf(null)) {
             try @import("database_backup.zig").populate(alloc, &db, &backend, db.core.path, &archive, null);
@@ -5075,15 +5073,12 @@ pub fn restorePortableSourceToLiteFile(
         // The populated temporary inode has no remaining borrowers. Bind its
         // epoch authority to the final name before the rename commit point;
         // publishing the temporary namespace would disable reuse after restore.
-        var prepared = try antfly.lite.native.NativeFile.openWithIo(alloc, io, tmp_path, .{ .externally_locked = true });
+        var prepared = try antfly.lite.native.NativeFile.openWithIo(alloc, io, staged.path, .{ .externally_locked = true });
         defer prepared.close();
         try prepared.preparePrivatePublication(dest_path);
     }
 
-    capiRenameFilePath(io, tmp_path, dest_path) catch |err| {
-        capiDeleteFilePath(io, tmp_path) catch {};
-        return err;
-    };
+    try capiRenameFilePath(io, staged.path, dest_path);
     lite_restore_staging.confirmPublishedFileDurability(io, dest_path) catch |err| {
         std.log.err(
             "Lite restore published but crash durability could not be confirmed path={s} class={s}",

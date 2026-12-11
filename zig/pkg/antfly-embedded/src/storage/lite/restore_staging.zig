@@ -52,6 +52,8 @@ const LiteDb = @import("portable_restore.zig").LiteDb;
 
 const portable_generation_lease_magic = @import("portable_restore.zig").portable_generation_lease_magic;
 
+pub const PrivateRestoreFile = @import("portable_restore.zig").PrivateRestoreFile;
+
 pub const confirmPublishedFileDurability = @import("portable_restore.zig").confirmPublishedFileDurability;
 
 pub const failNextPublishedFileDirectorySyncForTest = @import("portable_restore.zig").failNextPublishedFileDirectorySyncForTest;

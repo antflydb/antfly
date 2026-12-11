@@ -784,24 +784,11 @@ fn publishRestoreFromSourceFileLocked(
         try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
     }
 
-    // Each attempt needs its own coordination files. A new database at a
-    // reused staging path can receive the discarded generation's inode and
-    // pick up its published redo state from the old lock region.
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const staging_dir = try std.fmt.allocPrint(allocator, "{s}/.antfly-lite-restore-{x}", .{
-        std.fs.path.dirname(out_path) orelse ".", nonce,
-    });
-    defer allocator.free(staging_dir);
-    try std.Io.Dir.cwd().createDir(io, staging_dir, .fromMode(0o700));
-    defer std.Io.Dir.cwd().deleteTree(io, staging_dir) catch |err| {
-        std.log.warn("cannot remove Lite restore staging directory {s}: {s}", .{ staging_dir, @errorName(err) });
-    };
-    const tmp_path = try std.fs.path.join(allocator, &.{ staging_dir, "restore.aflite" });
-    defer allocator.free(tmp_path);
+    const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
+    defer staged.deinit(allocator, io);
 
     {
-        var lite = try LiteDb.createGeneration(allocator, tmp_path, true, .{ .file_key_provider = protection.file_key, .file_cipher = protection.cipher }, if (target_key) |*key| key else null);
+        var lite = try LiteDb.createGeneration(allocator, staged.path, true, .{ .file_key_provider = protection.file_key, .file_cipher = protection.cipher }, if (target_key) |*key| key else null);
         defer lite.close();
         if (protection.archive_keyring) |key_path| {
             try lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity());
@@ -815,7 +802,7 @@ fn publishRestoreFromSourceFileLocked(
         );
     }
 
-    try renameFilePath(io, tmp_path, out_path);
+    try renameFilePath(io, staged.path, out_path);
     try confirmRestorePublicationDurability(io, out_path);
 
     writeJsonLine(io, json);
