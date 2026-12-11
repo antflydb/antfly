@@ -135457,7 +135457,8 @@ test "db removing one repair pin preserves pressure gate for another index" {
 }
 
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
-    const timing = benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null;
+    const require_write_latency = platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_WRITE_LATENCY");
+    const timing = benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null or require_write_latency;
     const a = if (timing) platform.allocator.processAllocator(std.heap.page_allocator) else std.testing.allocator;
     var active_dir = try TestDirectory.init("passage-active");
     defer active_dir.cleanup();
@@ -135739,11 +135740,15 @@ test "passage replacement times final acknowledgement through autonomous dense c
         try std.testing.expect(initial_reads > 0);
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
+        var batch_ack_ns: [32]u64 = undefined;
         const started = monotonicTimeNs();
-        for (0..32) |batch| {
+        var ack = started;
+        for (&batch_ack_ns, 0..) |*duration, batch| {
+            const dispatched = monotonicTimeNs();
             try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
+            ack = monotonicTimeNs();
+            duration.* = ack - dispatched;
         }
-        const ack = monotonicTimeNs();
         const applied_at_ack = replacement.executor.appliedSequence("vec") orelse 0;
         // With the worker paused, this snapshot separates dispatch I/O from
         // replay and the three concurrent probes, without moving the ack clock.
@@ -135812,6 +135817,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
         std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} frozen_shard={} supplied_plan={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, frozen_shard != null, plan_path != null, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        // Nearest-rank p95 and p99 over 32 acknowledged batches are the
+        // 31st and 32nd observations in sorted order. Keep dispatch order in
+        // the receipt so an isolated stall can be tied to its batch.
+        var sorted_ack_ns = batch_ack_ns;
+        std.mem.sort(u64, &sorted_ack_ns, {}, std.sort.asc(u64));
+        std.debug.print("passage_write_acks batch_ns={f} p95_ns={d} p99_ns={d} max_ns={d}\n", .{ std.json.fmt(batch_ack_ns, .{}), sorted_ack_ns[30], sorted_ack_ns[31], sorted_ack_ns[31] });
         if (device_before) |first| {
             const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
             std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
@@ -135825,6 +135836,10 @@ test "passage replacement times final acknowledgement through autonomous dense c
         // The exact IDs and projected pages from the timed result are checked
         // against primary documents after closing the device measurement.
         try projection.verify(&replacement);
+        if (require_write_latency) {
+            if (sorted_ack_ns[30] > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
+            if (sorted_ack_ns[31] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;
+        }
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
             if (caught_up.? > 10 * std.time.ns_per_s) return error.ReplacementCatchUpExceededTenSeconds;

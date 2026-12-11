@@ -189,6 +189,16 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaisesRegex(ValueError, "requires --oracle"):
                 compare(paths[:2], paths[2:], width=1, check_warm=True)
             self.assertTrue(score()["warm_repeats_correct"])
+
+            def reproduced():
+                return compare(paths[:2], paths[2:], oracle, 1, control_tail_s=2)[
+                    "control_tail_reproduced"
+                ]
+
+            self.assertTrue(reproduced())
+            receipt(paths[0], 1.9, digest)
+            self.assertFalse(reproduced())
+            receipt(paths[0], 2, digest)
             receipt(paths[-1], 1, "b" * 64)
             result = score()
             self.assertTrue(result["cold_latency_passed"])

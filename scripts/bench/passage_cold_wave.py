@@ -185,7 +185,14 @@ def db_wave(path, plan, width, *, warm=False):
 
 
 def compare(
-    control, candidate, oracle=None, width=8, *, check_warm=False, db_plan=None
+    control,
+    candidate,
+    oracle=None,
+    width=8,
+    *,
+    check_warm=False,
+    db_plan=None,
+    control_tail_s=None,
 ):
     if db_plan is not None and oracle is not None:
         raise ValueError("select one receipt format")
@@ -239,7 +246,22 @@ def compare(
         max(w[k] for w in new["waves"]) < min(w[k] for w in old["waves"])
         for k in ("slowest_s", "wave_s")
     )
+    # Require a repeatable slow successful request on the predecessor when
+    # claiming to reproduce a qualification latency tail.
+    if control_tail_s is not None and not (
+        math.isfinite(control_tail_s) and control_tail_s > 0
+    ):
+        raise ValueError("control tail threshold must be finite and positive")
     return dict(
+        control_tail_s=control_tail_s,
+        control_tail_reproduced=(
+            all(
+                w["correct"] == width and w["slowest_s"] >= control_tail_s
+                for w in old["waves"]
+            )
+            if control_tail_s is not None
+            else None
+        ),
         control=old,
         candidate=new,
         cold_latency_passed=limits,
@@ -276,6 +298,11 @@ if __name__ == "__main__":
         action="store_true",
         help="require a complete oracle-checked warm repeat for every cold wave",
     )
+    parser.add_argument(
+        "--require-control-tail-s",
+        type=float,
+        help="minimum slowest successful request in every cold control wave",
+    )
     args = parser.parse_args()
     if bool(args.zig_plan) != bool(args.zig_input_receipt):
         parser.error("--zig-plan and --zig-input-receipt must be supplied together")
@@ -287,6 +314,7 @@ if __name__ == "__main__":
         args.candidate,
         json.loads(args.oracle.read_text()) if args.oracle else None,
         args.width,
+        control_tail_s=args.require_control_tail_s,
         check_warm=args.check_warm or args.zig_plan is not None,
         db_plan=load_db_plan(args.zig_plan, args.zig_input_receipt)
         if args.zig_plan
@@ -295,5 +323,8 @@ if __name__ == "__main__":
     print(json.dumps(result, indent=2))
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
         raise SystemExit(1)
-    if result["warm_repeats_correct"] is False:
+    if (
+        result["warm_repeats_correct"] is False
+        or result["control_tail_reproduced"] is False
+    ):
         raise SystemExit(1)
