@@ -1,9 +1,12 @@
 "use client";
 
-import { Input, Label, Textarea } from "@antfly/design-system";
+import { Input, Skeleton, Slider, Textarea } from "@antfly/design-system";
 import {
+  CodeValue,
   type ConsoleLinkProps,
   ConsoleProvider,
+  FormField,
+  HighlightedText,
   RecordsTable,
   WorkbenchPage,
   WorkbenchRequest,
@@ -11,7 +14,7 @@ import {
 } from "@antfly/design-system/console";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { WORKBENCH_DEMOS } from "@/lib/workbench-demos";
 
 type DemoLayout = (typeof WORKBENCH_DEMOS)[number]["layout"];
@@ -116,28 +119,8 @@ function ChunkViews({ result, view }: { result: Chunked; view: string }) {
       />
     );
   }
-  return (
-    <div className="flex flex-col gap-2">
-      <p className="text-xs text-muted-foreground">
-        Each band is one chunk, numbered in order. Sizes are in characters, and the Table view lists
-        them.
-      </p>
-      <p className="rounded-md border p-3 text-sm leading-7 whitespace-pre-wrap">
-        {result.chunks.map((piece, at) => (
-          <span
-            key={piece.start}
-            // Neighbouring chunks take turns between two tints of the text color.
-            style={{
-              backgroundColor: `color-mix(in oklab, currentColor ${at % 2 === 0 ? 8 : 20}%, transparent)`,
-            }}
-          >
-            <sup className="px-0.5 font-mono text-[10px]">{at + 1}</sup>
-            {piece.text}
-          </span>
-        ))}
-      </p>
-    </div>
-  );
+  // The drawing is the console's own: each chunk is a numbered band of the text.
+  return <HighlightedText text={result.text} noun="chunk" spans={result.chunks} />;
 }
 
 function BesideDemo() {
@@ -147,8 +130,6 @@ function BesideDemo() {
   const [kept, setKept] = useState<Chunked | null>(null);
   const { running, start, cancel } = useFakeRun();
   const { view, hrefFor } = useView("text");
-  const textId = useId();
-  const sizeId = useId();
 
   const request = useMemo(() => JSON.stringify({ text, size }, null, 2), [text, size]);
   const run = () => {
@@ -187,27 +168,29 @@ function BesideDemo() {
       onCancel={cancel}
     >
       <WorkbenchRequest>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={textId}>Text</Label>
-          <Textarea
-            id={textId}
-            rows={8}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-          />
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={sizeId}>Chunk size: {size} characters</Label>
-          <input
-            id={sizeId}
-            type="range"
-            min={20}
-            max={200}
-            step={10}
-            value={size}
-            onChange={(event) => setSize(Number(event.target.value))}
-          />
-        </div>
+        <FormField label="Text">
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={8}
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+            />
+          )}
+        </FormField>
+        <FormField label="Chunk size" description={`${size} characters`}>
+          {(control) => (
+            <Slider
+              {...control}
+              aria-label="Chunk size"
+              min={20}
+              max={200}
+              step={10}
+              value={[size]}
+              onValueChange={([next]) => setSize(next ?? 80)}
+            />
+          )}
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Chunks"
@@ -277,7 +260,6 @@ function StackedDemo() {
   const [explaining, setExplaining] = useState(false);
   const { running, start, cancel } = useFakeRun();
   const { view, hrefFor } = useView("table");
-  const statementId = useId();
 
   const send = (explain: boolean) => {
     setFailure(null);
@@ -333,17 +315,18 @@ function StackedDemo() {
       onCancel={cancel}
     >
       <WorkbenchRequest>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={statementId}>Statement</Label>
-          <Textarea
-            id={statementId}
-            rows={6}
-            className="font-mono"
-            spellCheck={false}
-            value={statement}
-            onChange={(event) => setStatement(event.target.value)}
-          />
-        </div>
+        <FormField label="Statement">
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={6}
+              className="font-mono"
+              spellCheck={false}
+              value={statement}
+              onChange={(event) => setStatement(event.target.value)}
+            />
+          )}
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         before="Running a statement shows its rows. Explaining it shows how it would be run."
@@ -393,7 +376,7 @@ function StackedDemo() {
               ]}
             />
           ) : (
-            <pre className="rounded-md border p-3 font-mono text-sm">{answer.plan}</pre>
+            <CodeValue value={answer.plan} label="Plan" />
           )
         ) : undefined}
       </WorkbenchResult>
@@ -418,8 +401,6 @@ function ConversationDemo() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [running, setRunning] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const questionId = useId();
-  const topicId = useId();
 
   const stop = useCallback(() => {
     if (timer.current) clearInterval(timer.current);
@@ -468,45 +449,50 @@ function ConversationDemo() {
     >
       <WorkbenchRequest
         options={
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor={topicId}>Topic</Label>
-            <Input id={topicId} value={topic} onChange={(event) => setTopic(event.target.value)} />
-          </div>
+          <FormField label="Topic">
+            {(control) => (
+              <Input
+                {...control}
+                value={topic}
+                onChange={(event) => setTopic(event.target.value)}
+              />
+            )}
+          </FormField>
         }
       >
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={questionId}>Question</Label>
-          <Textarea
-            id={questionId}
-            rows={3}
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-          />
-        </div>
+        <FormField label="Question">
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={3}
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+            />
+          )}
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Conversation"
         before="Asking a question shows the answer under it, and each later turn after that."
         summary={turns.length === 1 ? "1 question asked." : `${turns.length} questions asked.`}
         partial
+        // The template draws the list of turns. The page gives what each one holds.
         conversation={{
           onClear: () => {
             stop();
             setTurns([]);
           },
+          turns: turns.map((turn) => ({
+            id: `${turn.id}`,
+            asked: turn.question,
+            answer: turn.answer ? (
+              <p className="whitespace-pre-wrap">{turn.answer}</p>
+            ) : (
+              <Skeleton className="h-4 w-2/3" />
+            ),
+          })),
         }}
-      >
-        {turns.length > 0 ? (
-          <ol className="flex flex-col divide-y divide-border border-y">
-            {turns.map((turn) => (
-              <li key={turn.id} className="flex flex-col gap-2 py-4">
-                <p className="text-sm font-medium text-foreground">{turn.question}</p>
-                <p className="text-sm text-foreground">{turn.answer || "…"}</p>
-              </li>
-            ))}
-          </ol>
-        ) : undefined}
-      </WorkbenchResult>
+      />
     </WorkbenchPage>
   );
 }
