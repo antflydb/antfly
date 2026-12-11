@@ -2389,8 +2389,47 @@ pub const Opened = struct {
         return catalog.membership != null;
     }
 
+    /// Source-store admission is the last point at which newly validated
+    /// index pages are known to be hot. WAL successors already own this exact
+    /// catalog. A checkpoint can reuse unchanged blocks without faulting them.
+    pub fn prepareSourceSegmentCatalog(self: *Opened, previous: ?*const Opened) !void {
+        if (self.shared_catalog != null) return;
+        try self.shareSegmentCatalog();
+        const manifest = self.store.manifest orelse return;
+        if (self.readers.len <= manifest.shard_count) return;
+        const Reuse = struct {
+            before: ?*const Opened,
+            after: *const Opened,
+            pub fn copy(reuse: @This(), i: usize, dest: []u64) bool {
+                const old = reuse.before orelse return false;
+                const reader = reuse.after.readers[i];
+                const index = old.readerIndexForGenerationShard(reader.generation, reader.shard_id) orelse return false;
+                if (old.blocks[index].shared != reuse.after.blocks[i].shared) return false;
+                if (old.shared_catalog) |catalog| if (catalog.membership) |membership| {
+                    @memcpy(dest, membership.words[membership.offsets[index]..membership.offsets[index + 1]]);
+                    return true;
+                };
+                // This retained block predates the filter. Leave it searchable
+                // without scanning cold index pages on the checkpoint path.
+                @memset(dest, std.math.maxInt(u64));
+                return true;
+            }
+        };
+        const catalog = self.shared_catalog.?;
+        catalog.membership = @import("vector_segment_membership.zig").Membership.buildReusing(
+            catalog.alloc,
+            catalog.readers,
+            4 * 1024 * 1024,
+            Reuse{ .before = previous, .after = self },
+        ) catch null;
+    }
+
     pub fn catalogMetadataBytes(self: *const Opened) u64 {
-        return self.blocks.len * @sizeOf(RetainedBlock) + self.readers.len * @sizeOf(vector_block.Reader) +
+        const membership_bytes = if (self.shared_catalog) |catalog|
+            if (catalog.membership) |membership| membership.bytes() else 0
+        else
+            0;
+        return membership_bytes + self.blocks.len * @sizeOf(RetainedBlock) + self.readers.len * @sizeOf(vector_block.Reader) +
             (self.reader_order.len + self.shard_offsets.len) * @sizeOf(usize) +
             self.store.manifest_segments.len * @sizeOf(vector_manifest.Segment) +
             self.store.manifest_coverages.len * @sizeOf(vector_manifest.Coverage);
@@ -8408,6 +8447,8 @@ test "retained split matrix native lookup benchmark" {
         std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
     }
     const membership_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP")) |raw| std.mem.span(raw) else "";
+    if (membership_mode.len != 0 and !std.mem.eql(u8, membership_mode, "1") and !std.mem.eql(u8, membership_mode, "cold-build"))
+        return error.InvalidMembershipMode;
     if (std.mem.eql(u8, membership_mode, "1")) {
         const started = readWindowClock({});
         try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
