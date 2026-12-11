@@ -1148,3 +1148,15 @@ Use `ANTFLY_BENCH_POSTING_VERIFICATION=fresh|fresh_demand|validated`. Each arm v
 With fresh verification, both paging policies read identical bytes at each width (21,823,488 / 41,099,264). All immediate warm repeats issued zero device reads. The fresh sparse eight-caller wave issued 26 reads and completed in 101–108 ms. The retained solo DB search spent 4.27 s loading native leaves. These synthetic runs reproduce its traversal width and latency scale. They isolate the benefit of coalescing reads and show the cost of serving cold data even after integrity verification.
 
 For a private capture, enable `ANTFLY_BENCH_CAPTURE_SHORTLIST=1` on the untimed eight-query frozen DB diagnostic. Run `python3 scripts/bench/passage_posting_plan.py capture.log slots.json`, then mount the resulting plan and set `ANTFLY_BENCH_POSTING_OPENING_PLAN=/path/to/slots.json`. The extractor checks each ordered visit count against the cold query profile, requires eight successful cold and warm queries and rejects contradictory slot assignments. The small benchmark uses those slots in its generated directory. Actual payload sizes and physical addresses remain properties of the retained data.
+
+The frozen visit capture included 9,226 base-directory hits and 470 hits in 73 distinct single-posting delta directories. Ordinals 0–1 had one traversal order and 2–7 had another. The orders shared 992 of 1,212 postings. The extractor assigns each singleton its own fixture directory, so a delta's slot zero cannot alias slot zero in the base. The generated fixture preserves base slot, request order, repeated singleton identities and cross-caller overlap. It synthesizes leaf contents and delta placement. All 16 cold and warm ranked projections passed the source oracle during the untimed DB capture.
+
+Set `ANTFLY_BENCH_POSTING_VERIFICATION=adjacent` to test read-ahead on access. The benchmark groups adjacent selected entries of the same base directory into spans of at most 128 KiB and checks each posting in its original request order. Sparse callers and singleton delta readers retain their ordinary reads. The exported native base had 2,624 entries of 9,856–23,296 bytes, with no separate projection payloads.
+
+| Matched VM, captured order, 300 read IOPS | Default wave | Adjacent wave | Default / adjacent physical reads | Bytes read in either arm |
+|---|---:|---:|---:|---:|
+| One broad caller | 4.30–5.08 s | 2.00–2.01 s | 1,304 / 616 | 20,983,808 |
+| Eight broad callers | 5.40–5.51 s | 3.80–4.11 s | 1,617–1,656 / 1,140–1,244 | 24,584,192 |
+| Eight sparse callers | 2–105 ms | 2–92 ms | 10–11 / 10–11 | 73,728 |
+
+Each range spans four cold waves per arm. Every immediate warm repeat issued zero device reads. Eight-caller broad warm wave time peaked at 3.64 ms in both arms. This experiment times posting access and checksums. The retained DB and HTTP gates also charge for filter preparation, exact reranking, document projection, admission and concurrent recovery.

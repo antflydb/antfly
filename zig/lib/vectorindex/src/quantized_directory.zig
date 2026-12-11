@@ -1369,6 +1369,12 @@ pub const VerifiedReader = struct {
         return try self.getAt(index, posting_id);
     }
 
+    /// Scheduling hint for a pinned reader. getAt always checks the actual
+    /// verification state before returning a view.
+    pub fn needsVerificationAt(self: *const VerifiedReader, index: usize) bool {
+        return index < self.verification.len and self.verification[index].load(.acquire) == unknown;
+    }
+
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
         if (index >= self.reader.posting_count or self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
         const state = self.verification[index].load(.acquire);

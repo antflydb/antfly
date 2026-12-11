@@ -25,6 +25,7 @@ def parse_plan(lines):
     orders = [[] for _ in range(8)]
     posting_by_slot = {}
     slot_by_posting = {}
+    singleton_by_posting = {}
     cold_profiles = {}
     correct = {False: set(), True: set()}
     passed = 0
@@ -37,10 +38,19 @@ def parse_plan(lines):
             if not match:
                 raise ValueError("malformed posting capture")
             ordinal, slot, posting, rows = map(int, match.groups())
-            if ordinal >= 8 or slot >= rows or rows != 2624:
+            if ordinal >= 8 or slot >= rows or rows not in (1, 2624):
                 raise ValueError("captured directory differs from fixture")
-            if (
-                posting_by_slot.setdefault(slot, posting) != posting
+            if rows == 1:
+                if posting in slot_by_posting:
+                    raise ValueError("conflicting base and singleton versions")
+                slot = 2624 + singleton_by_posting.setdefault(
+                    posting, len(singleton_by_posting)
+                )
+                if slot >= 5248:
+                    raise ValueError("too many singleton postings")
+            elif (
+                posting in singleton_by_posting
+                or posting_by_slot.setdefault(slot, posting) != posting
                 or slot_by_posting.setdefault(posting, slot) != slot
             ):
                 raise ValueError("ambiguous posting directory")
