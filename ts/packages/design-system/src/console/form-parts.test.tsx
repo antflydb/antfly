@@ -118,7 +118,57 @@ describe("RepeatingGroup", () => {
     const add = screen.getByRole("button", { name: "Add field" });
     expect(add).toBeDisabled();
     expect(add).toHaveAccessibleDescription("A group holds at most 2.");
-    expect(screen.getByRole("button", { name: "Remove field: title" })).toBeDisabled();
+    const remove = screen.getByRole("button", { name: "Remove field: title" });
+    expect(remove).toBeDisabled();
+    // The minimum is said where Remove is held, once for the group.
+    expect(remove).toHaveAccessibleDescription("A group holds at least 2.");
+    expect(screen.getByRole("button", { name: "Remove field: body" })).toHaveAccessibleDescription(
+      "A group holds at least 2."
+    );
+    expect(screen.getAllByText("A group holds at least 2.")).toHaveLength(1);
+  });
+
+  it("says no minimum while a row can still be removed", () => {
+    render(
+      <Fields
+        initial={[
+          { id: "f1", name: "title" },
+          { id: "f2", name: "body" },
+        ]}
+        min={1}
+      />
+    );
+    expect(screen.queryByText(/at least/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove field: title" })).toBeEnabled();
+  });
+
+  it("does not move the focus for a change of length that its own buttons did not make", async () => {
+    const user = userEvent.setup();
+    const one = [{ id: "f1", name: "title" }];
+    const three = [...one, { id: "f2", name: "body" }, { id: "f3", name: "tags" }];
+    const group = (items: Field[]) => (
+      <>
+        <input aria-label="Table name" />
+        <RepeatingGroup
+          label="Fields"
+          noun="field"
+          items={items}
+          itemKey={(field) => field.id}
+          itemName={(field) => field.name}
+          // The page refuses the add: the list stays as it was.
+          onAdd={() => {}}
+          onRemove={() => {}}
+        >
+          {(field) => <input aria-label="Field name" defaultValue={field.name} />}
+        </RepeatingGroup>
+      </>
+    );
+    const { rerender } = render(group(one));
+    await user.click(screen.getByRole("button", { name: "Add field" }));
+    await user.click(screen.getByRole("textbox", { name: "Table name" }));
+    // Later the page loads more fields while the person is typing elsewhere.
+    rerender(group(three));
+    expect(screen.getByRole("textbox", { name: "Table name" })).toHaveFocus();
   });
 
   it("says one sentence when it has no items", () => {

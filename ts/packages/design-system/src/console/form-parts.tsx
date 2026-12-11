@@ -25,7 +25,10 @@ export interface RepeatingGroupProps<Item> {
   children: (item: Item, index: number) => ReactNode;
   onAdd: () => void;
   onRemove: (index: number) => void;
-  /** The fewest items the group may hold. An item cannot be removed below it. */
+  /**
+   * The fewest items the group may hold. An item cannot be removed below it,
+   * and the group says so where Remove is disabled.
+   */
   min?: number;
   /** The most items the group may hold. */
   max?: number;
@@ -52,28 +55,34 @@ export function RepeatingGroup<Item>({
   empty,
 }: RepeatingGroupProps<Item>): React.JSX.Element {
   const limitId = useId();
+  const minimumId = useId();
   const atMost = max !== undefined && items.length >= max;
   const atLeast = items.length <= min;
+  // The minimum is said only while it is what holds the Remove buttons.
+  const saysMinimum = atLeast && min > 0 && items.length > 0;
   const addLabel = `Add ${noun}`;
   const removeLabel = `Remove ${noun}`;
 
   // A row that is added takes the focus, and a row that is removed hands it to
   // the add button, so the keyboard is never left on something that is gone.
+  // The press records the number of rows it expects. A change to any other
+  // number was not made by the press, and moves nothing.
   const listRef = useRef<HTMLUListElement>(null);
   const addRef = useRef<HTMLButtonElement>(null);
-  const move = useRef<"added" | "removed" | null>(null);
+  const move = useRef<{ kind: "added" | "removed"; count: number } | null>(null);
   const count = items.length;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the focus moves when the number of rows changes
   useEffect(() => {
-    if (move.current === "added") {
+    const expected = move.current;
+    move.current = null;
+    if (!expected || expected.count !== count) return;
+    if (expected.kind === "added") {
       const rows = listRef.current?.querySelectorAll<HTMLElement>(":scope > li");
       rows?.[rows.length - 1]
         ?.querySelector<HTMLElement>("input, select, textarea, button")
         ?.focus();
-    } else if (move.current === "removed") {
+    } else {
       addRef.current?.focus();
     }
-    move.current = null;
   }, [count]);
 
   return (
@@ -97,8 +106,9 @@ export function RepeatingGroup<Item>({
                   // Every row carries the same words, so each button is named for its row.
                   aria-label={`${removeLabel}: ${name}`}
                   disabled={atLeast}
+                  aria-describedby={saysMinimum ? minimumId : undefined}
                   onClick={() => {
-                    move.current = "removed";
+                    move.current = { kind: "removed", count: count - 1 };
                     onRemove(index);
                   }}
                 >
@@ -111,6 +121,11 @@ export function RepeatingGroup<Item>({
       ) : empty ? (
         <p className="text-sm text-muted-foreground">{empty}</p>
       ) : null}
+      {saysMinimum ? (
+        <p id={minimumId} className="text-xs text-muted-foreground">
+          {`A group holds at least ${min}.`}
+        </p>
+      ) : null}
       <div className="flex flex-col items-start gap-1">
         <Button
           ref={addRef}
@@ -120,7 +135,7 @@ export function RepeatingGroup<Item>({
           disabled={atMost}
           aria-describedby={atMost ? limitId : undefined}
           onClick={() => {
-            move.current = "added";
+            move.current = { kind: "added", count: count + 1 };
             onAdd();
           }}
         >
