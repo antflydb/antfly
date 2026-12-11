@@ -37351,14 +37351,22 @@ pub const IndexManager = struct {
         defer txn.abort();
         // If a writer intervened, resolve the whole result at this snapshot.
         if (entry.vector_ordinals.revision() != reverse_epoch) @memset(out, null);
-        for (vector_ids, out) |vector_id, *slot| {
-            if (slot.* != null) continue;
-            const ordinal = (try self.lookupDenseVectorOrdinalTxn(&txn, index_name, vector_id)) orelse continue;
-            slot.* = ordinal;
+        pos = 0;
+        while (pos < vector_ids.len) {
+            const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
+            const slots = out[pos..end];
+            var missed: [dense_ordinal_probe_batch]bool = undefined;
+            for (slots, missed[0..slots.len]) |slot, *missing| missing.* = slot == null;
+            try readDenseVectorOrdinalMisses(alloc, &txn, index_name, vector_ids[pos..end], slots);
             if (!entry.memberBacked() and entry.embedding_names.len == 0) {
-                try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
-                try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, vector_id);
+                for (vector_ids[pos..end], slots, missed[0..slots.len]) |vector_id, slot, missing| {
+                    if (!missing) continue;
+                    const ordinal = slot orelse continue;
+                    try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
+                    try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, vector_id);
+                }
             }
+            pos = end;
         }
         return out;
     }
@@ -37510,7 +37518,7 @@ pub const IndexManager = struct {
             for (legacy_keys) |key| self.alloc.free(@constCast(key));
         }
 
-        sortLegacyOrdinalProbes(legacy_keys, missing_ordinals);
+        sortDenseOrdinalProbes(legacy_keys, missing_ordinals);
         var mutable_txn = txn;
         try mutable_txn.getManySorted(legacy_keys, legacy_values);
         for (legacy_values, missing_ordinals) |maybe_raw, ordinal| {
@@ -42349,7 +42357,7 @@ fn legacyDenseOrdinalMappingKey(alloc: Allocator, index_name: []const u8, ordina
 /// byte order ("...:999" sorts after "...:1000"). Sorted multi-gets require
 /// ascending keys; Lite rejects anything else with InvalidBatch. Reorder the
 /// keys byte-wise, keeping each ordinal paired with its key.
-fn sortLegacyOrdinalProbes(keys: [][]const u8, ordinals: []doc_identity.DocOrdinal) void {
+fn sortDenseOrdinalProbes(keys: [][]const u8, ordinals: []doc_identity.DocOrdinal) void {
     std.debug.assert(keys.len == ordinals.len);
     if (keys.len < 2) return;
     var ordered = true;
@@ -42385,7 +42393,7 @@ test "legacy dense ordinal probes are byte-ordered for sorted multi-gets" {
     // Numeric order is not byte order once the decimal widths differ.
     try std.testing.expect(std.mem.order(u8, keys[1], keys[2]) == .gt);
 
-    sortLegacyOrdinalProbes(&keys, &ordinals);
+    sortDenseOrdinalProbes(&keys, &ordinals);
     for (keys[1..], keys[0 .. keys.len - 1]) |key, previous| {
         try std.testing.expect(std.mem.order(u8, previous, key) == .lt);
     }
@@ -42407,11 +42415,11 @@ test "legacy dense ordinal probes preserve pairs through partition sorting" {
         key.* = try legacyDenseOrdinalMappingKey(alloc, "vec:ordinal_member", ordinal.*);
         initialized += 1;
     }
-    sortLegacyOrdinalProbes(keys[0..0], ordinals[0..0]);
-    sortLegacyOrdinalProbes(keys[0..1], ordinals[0..1]);
-    sortLegacyOrdinalProbes(&keys, &ordinals);
+    sortDenseOrdinalProbes(keys[0..0], ordinals[0..0]);
+    sortDenseOrdinalProbes(keys[0..1], ordinals[0..1]);
+    sortDenseOrdinalProbes(&keys, &ordinals);
     // Repeat an already sorted batch to exercise the allocation-free fast path.
-    sortLegacyOrdinalProbes(&keys, &ordinals);
+    sortDenseOrdinalProbes(&keys, &ordinals);
     for (keys, ordinals, 0..) |key, ordinal, i| {
         if (i > 0) try std.testing.expect(std.mem.lessThan(u8, keys[i - 1], key));
         const expected = try legacyDenseOrdinalMappingKey(alloc, "vec:ordinal_member", ordinal);
@@ -42430,6 +42438,95 @@ fn legacyDenseOrdinalMemberKey(alloc: Allocator, index_name: []const u8, ordinal
 
 fn legacyDenseVectorOrdinalMappingKey(alloc: Allocator, index_name: []const u8, vector_id: u64) ![]u8 {
     return std.fmt.allocPrint(alloc, "\x00\x00__metadata__:dense:{s}:vector_ordinal:{d}", .{ index_name, vector_id });
+}
+
+const dense_ordinal_probe_batch = 128;
+
+/// Resolve a page in the ranking's original order at one transaction snapshot.
+/// Current keys shadow legacy decimal keys, including malformed current values.
+fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: anytype, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
+    std.debug.assert(ids.len == out.len and ids.len <= dense_ordinal_probe_batch);
+    var keys: [dense_ordinal_probe_batch][]const u8 = undefined;
+    var slots: [dense_ordinal_probe_batch]u32 = undefined;
+    var values: [dense_ordinal_probe_batch]?[]const u8 = undefined;
+    for ([_]bool{ false, true }) |legacy| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var count: usize = 0;
+        for (out, 0..) |slot, i| {
+            if (slot == null) {
+                slots[count] = @intCast(i);
+                count += 1;
+            }
+        }
+        if (count == 0) return;
+        if (legacy) {
+            for (keys[0..count], slots[0..count]) |*key, slot| {
+                key.* = try legacyDenseVectorOrdinalMappingKey(scratch, index_name, ids[slot]);
+            }
+        } else {
+            const prefix = try denseMetadataPrefixAlloc(scratch, index_name, "vector_ordinal");
+            const stride = try std.math.add(usize, prefix.items.len, @sizeOf(u64));
+            const storage = try scratch.alloc(u8, try std.math.mul(usize, count, stride));
+            for (keys[0..count], slots[0..count], 0..) |*key, slot, i| {
+                const bytes = storage[i * stride ..][0..stride];
+                @memcpy(bytes[0..prefix.items.len], prefix.items);
+                std.mem.writeInt(u64, bytes[prefix.items.len..][0..8], ids[slot], .big);
+                key.* = bytes;
+            }
+        }
+        sortDenseOrdinalProbes(keys[0..count], slots[0..count]);
+        var unique: usize = 0;
+        var value_slots: [dense_ordinal_probe_batch]usize = undefined;
+        for (0..count) |i| {
+            if (unique == 0 or !std.mem.eql(u8, keys[unique - 1], keys[i])) {
+                keys[unique] = keys[i];
+                unique += 1;
+            }
+            value_slots[i] = unique - 1;
+        }
+        @memset(values[0..unique], null);
+        try txn.getManySorted(keys[0..unique], values[0..unique]);
+        for (slots[0..count], value_slots[0..count]) |slot, source| {
+            const raw = values[source] orelse continue;
+            if (raw.len != 4) return error.InvalidDenseVectorMetadata;
+            out[slot] = std.mem.readInt(u32, raw[0..4], .little);
+        }
+    }
+}
+
+test "cold reverse ordinal misses batch sorted current and legacy keys" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        current: []const u8,
+        legacy: []const u8,
+        calls: usize = 0,
+        malformed: bool = false,
+        fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+            self.calls += 1;
+            try std.testing.expectEqual(if (self.calls == 1) @as(usize, 3) else 2, keys.len);
+            for (keys, values, 0..) |key, *slot, i| {
+                if (i != 0) try std.testing.expect(std.mem.lessThan(u8, keys[i - 1], key));
+                slot.* = if (std.mem.eql(u8, key, self.current)) (if (self.malformed) "x" else "\x66\x00\x00\x00") else if (std.mem.eql(u8, key, self.legacy)) "\x21\x00\x00\x00" else null;
+            }
+        }
+    };
+    const current = try denseVectorOrdinalMappingKey(alloc, "v", 999);
+    defer alloc.free(current);
+    const legacy = try legacyDenseVectorOrdinalMappingKey(alloc, "v", 10);
+    defer alloc.free(legacy);
+    var probe: Probe = .{ .current = current, .legacy = legacy };
+    const ids = [_]u64{ 999, 8, 10, 99, 999 };
+    var out = [_]?doc_identity.DocOrdinal{ null, 7, null, null, null };
+    try readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out);
+    try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, &.{ 102, 7, 33, null, 102 }, &out);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    probe.calls = 0;
+    probe.malformed = true;
+    out = .{ null, 7, null, null, null };
+    try std.testing.expectError(error.InvalidDenseVectorMetadata, readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
 
 fn legacyDenseNextIdKey(alloc: Allocator, index_name: []const u8) ![]u8 {
