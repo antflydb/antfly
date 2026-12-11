@@ -265,6 +265,9 @@ Parts a page or a shell uses beside its template:
   and a field. `readTextFilter` reads the text from the address, and the field writes it
   back with `sorted.hrefForFilters`, so a change of text keeps the order and starts at
   page 1. See the example below.
+- **`HeaderBreadcrumb`** draws the breadcrumb of a console's header. Give it the crumbs
+  the navigation knows for the current address (`base`), and it adds the crumbs the
+  page published through its template. At phone width it shows the current page alone.
 
 ### Connect your router
 

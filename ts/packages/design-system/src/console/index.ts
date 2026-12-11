@@ -102,6 +102,7 @@ export {
   midSentence,
 } from "./format";
 export { HiddenValueField, type HiddenValueFieldProps } from "./hidden-value-field";
+export { HeaderBreadcrumb, type HeaderBreadcrumbProps } from "./header-breadcrumb";
 export { ListFilter, type ListFilterProps } from "./list-filter";
 export { ListPage, type ListPageProps } from "./list-page";
 export { PageError, type PageErrorProps } from "./page-error";

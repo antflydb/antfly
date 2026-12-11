@@ -1,56 +1,22 @@
-import {
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbLink,
-  BreadcrumbList,
-  BreadcrumbPage,
-  BreadcrumbSeparator,
-  Button,
-  Separator,
-  SidebarTrigger,
-} from "@antfly/design-system";
-import { usePageBreadcrumb } from "@antfly/design-system/console";
+import { Button, Separator, SidebarTrigger } from "@antfly/design-system";
+import { HeaderBreadcrumb } from "@antfly/design-system/console";
 import { MoonIcon, SunIcon } from "@radix-ui/react-icons";
 import { Monitor, Rows2, Rows3, Rows4, Search } from "lucide-react";
-import { Fragment } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import { useCommandPalette } from "@/components/command-palette-provider";
 import { DashboardGeneratorControl } from "@/components/playground/DashboardGeneratorControl";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { useDensity } from "@/hooks/use-density";
 import { useTheme } from "@/hooks/use-theme";
-import { breadcrumbs } from "@/lib/navigation";
+import { navCrumbs } from "@/lib/navigation";
 
 /** The sidebar item, the table, the page and the object, by name. */
 function Breadcrumbs() {
-  const { pathname } = useLocation();
-  const crumbs = breadcrumbs(pathname, usePageBreadcrumb(pathname));
-  if (crumbs.length === 0) return null;
+  const crumbs = navCrumbs(useLocation().pathname);
   return (
     <>
       <Separator orientation="vertical" className="mx-1 hidden h-4 md:block" />
-      <Breadcrumb className="min-w-0">
-        <BreadcrumbList className="flex-nowrap">
-          {crumbs.map((crumb, index) => {
-            const isLast = index === crumbs.length - 1;
-            return (
-              // biome-ignore lint/suspicious/noArrayIndexKey: two crumbs can read alike, and the trail never reorders
-              <Fragment key={`${index}:${crumb.href ?? "current"}`}>
-                {index > 0 && <BreadcrumbSeparator className="hidden md:block" />}
-                <BreadcrumbItem className={isLast ? "min-w-0" : "hidden md:inline-flex"}>
-                  {isLast || !crumb.href ? (
-                    <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
-                  ) : (
-                    <BreadcrumbLink asChild>
-                      <Link to={crumb.href}>{crumb.label}</Link>
-                    </BreadcrumbLink>
-                  )}
-                </BreadcrumbItem>
-              </Fragment>
-            );
-          })}
-        </BreadcrumbList>
-      </Breadcrumb>
+      <HeaderBreadcrumb base={crumbs} />
     </>
   );
 }

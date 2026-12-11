@@ -270,16 +270,16 @@ export function switchTablePath(pathname: string, table: string): string {
 
 export interface Crumb {
   label: string;
-  /** Absent on the current page. */
   href?: string;
 }
 
 /**
- * The breadcrumb of an address: the sidebar item, with the table before it
- * inside a table, then the crumbs the page published for what is below the
- * item. Objects are named by the page, never by the address.
+ * The crumbs the sidebar knows for an address: the sidebar item, with the
+ * table before it inside a table. The header's breadcrumb adds the crumbs the
+ * page published for what is below the item, so objects are named by the page
+ * and never by the address.
  */
-export function breadcrumbs(pathname: string, trail: Crumb[] | null): Crumb[] {
+export function navCrumbs(pathname: string): Crumb[] {
   const { table, groups } = navFor(pathname);
   const active = activeNavItem(groups, pathname);
   const crumbs: Crumb[] = [];
@@ -292,8 +292,5 @@ export function breadcrumbs(pathname: string, trail: Crumb[] | null): Crumb[] {
   } else if (active) {
     crumbs.push({ label: active.label, href: active.href });
   }
-  for (const crumb of trail ?? []) crumbs.push({ ...crumb });
-  const last = crumbs[crumbs.length - 1];
-  if (last) crumbs[crumbs.length - 1] = { label: last.label };
   return crumbs;
 }

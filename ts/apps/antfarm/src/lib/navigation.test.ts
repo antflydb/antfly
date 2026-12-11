@@ -8,8 +8,8 @@ vi.mock("@/runtime-config", () => ({ isExternalAuthMode: () => flags.external })
 
 import {
   activeNavItem,
-  breadcrumbs,
   instanceNav,
+  navCrumbs,
   navFor,
   switchTablePath,
   tableNav,
@@ -151,40 +151,33 @@ describe("the table switcher", () => {
   });
 });
 
-describe("the breadcrumb", () => {
+describe("the crumbs the sidebar knows", () => {
   it("names the sidebar item on an instance page", () => {
-    expect(breadcrumbs("/secrets", null)).toEqual([{ label: "Secrets" }]);
+    expect(navCrumbs("/secrets")).toEqual([{ label: "Secrets", href: "/secrets" }]);
   });
 
-  it("adds what the page published below the item, and links all but the last", () => {
-    expect(
-      breadcrumbs("/secrets/openai.api_key/settings", [
-        { label: "openai.api_key", href: "/secrets/openai.api_key" },
-        { label: "Settings" },
-      ])
-    ).toEqual([
+  it("names the item a page below it belongs to, and leaves the rest to the page", () => {
+    expect(navCrumbs("/secrets/openai.api_key/settings")).toEqual([
       { label: "Secrets", href: "/secrets" },
-      { label: "openai.api_key", href: "/secrets/openai.api_key" },
-      { label: "Settings" },
     ]);
   });
 
   it("names Tables and the table before a table's page", () => {
-    expect(breadcrumbs("/tables/docs/search", null)).toEqual([
+    expect(navCrumbs("/tables/docs/search")).toEqual([
       { label: "Tables", href: "/" },
       { label: "docs", href: "/tables/docs" },
-      { label: "Search" },
+      { label: "Search", href: "/tables/docs/search" },
     ]);
   });
 
   it("ends at the table on its Overview", () => {
-    expect(breadcrumbs("/tables/docs", null)).toEqual([
+    expect(navCrumbs("/tables/docs")).toEqual([
       { label: "Tables", href: "/" },
-      { label: "docs" },
+      { label: "docs", href: "/tables/docs" },
     ]);
   });
 
   it("is empty for an address no item owns", () => {
-    expect(breadcrumbs("/nowhere", null)).toEqual([]);
+    expect(navCrumbs("/nowhere")).toEqual([]);
   });
 });

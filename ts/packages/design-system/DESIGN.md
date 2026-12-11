@@ -303,7 +303,8 @@ The sidebar is the only navigation. It is scoped: the top of the sidebar names t
 you are inside, and is where you switch to another or step back out. Every sidebar item
 is a List, a Detail, a Settings page or a Workbench for that object. Pages below those
 (one object from a list, a create page) keep their parent highlighted, and the breadcrumb
-carries the rest of the path, naming objects by name and never by ID.
+carries the rest of the path, naming objects by name and never by ID. At phone width the
+breadcrumb shows the current page alone.
 
 ## Shared vocabulary
 
