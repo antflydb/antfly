@@ -135468,32 +135468,42 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 values[dimensions - 2] = @intCast(1 + id % 7);
             }
             const key = try std.fmt.allocPrint(arena, "row-{d}", .{id});
-            const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, ._embeddings = .{ .vec = &values } }, .{});
+            const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, .tenant = @as([]const u8, if (id % 2 == 0) "archive" else "other"), ._embeddings = .{ .vec = &values } }, .{});
             return .{ .key = key, .value = value };
         }
         fn lookup(db: *DB, key: []const u8, targeted: bool) !bool {
             var vector: [dimensions]f32 = @splat(0);
             vector[dimensions - 1] = 1;
+            const width: u32 = if (targeted) 1 else 100;
             var result = try db.search(db.alloc, .{
                 .index_name = "vec",
-                .limit = 1,
-                .dense = .{ .vector = &vector, .k = 1 },
+                .primary_text_index_name = "text",
+                .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
+                .limit = width,
+                .dense = .{ .vector = &vector, .k = width },
                 .filter_doc_ids = if (targeted) &.{key} else &.{},
-                .fields = &.{"page"},
+                .fields = &.{ "page", "tenant" },
                 .include_all_fields = false,
             });
             defer result.deinit();
-            if (result.hits.len == 0 or !std.mem.eql(u8, key, result.hits[0].id)) return false;
-            const json = try std.json.parseFromSlice(std.json.Value, db.alloc, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
-            defer json.deinit();
-            const page = json.value.object.get("page") orelse return error.MissingPageProjection;
-            try std.testing.expectEqualStrings(key, page.string);
-            return true;
+            for (result.hits) |hit| {
+                const json = try std.json.parseFromSlice(std.json.Value, db.alloc, hit.stored_data orelse return error.MissingPageProjection, .{});
+                defer json.deinit();
+                const page = json.value.object.get("page") orelse return error.MissingPageProjection;
+                const tenant = json.value.object.get("tenant") orelse return error.MissingTenantProjection;
+                try std.testing.expectEqualStrings(hit.id, page.string);
+                try std.testing.expectEqualStrings("archive", tenant.string);
+            }
+            return result.hits.len != 0 and std.mem.eql(u8, key, result.hits[0].id);
         }
     };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     for ([_]*DB{ &active, &replacement }) |db| {
+        try db.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}" });
         const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active);
         try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
