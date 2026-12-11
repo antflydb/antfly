@@ -1634,7 +1634,10 @@ and withholding after a source-row image changed. Transitive graph and
 ranked query membership evidence remain open. The graph regression checks
 that a row-filtered reader can see the descendant document's public fields
 while its derived artifact and dependency report are withheld, including
-after a cold restart.
+after a cold restart. The ranked snapshot regression checks the same
+withholding even when the row filter allows the returned hit. The
+reader's access to that hit does not establish access to the corpus that
+determined its ranking.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured

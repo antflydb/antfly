@@ -1024,6 +1024,123 @@ def test_artifact_row_filter_checks_bound_source_image(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
+    stateful_auth_api: AuthApi, echo_generator
+):
+    api = stateful_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table(
+        "ranked_inputs",
+        {
+            "num_shards": 1,
+            "indexes": {"titles": {"type": "full_text", "field": "title"}},
+        },
+    )
+    api.create_table("ranked_outputs", {"num_shards": 1})
+    api.create_table("ranked_descendants", {"num_shards": 1})
+    api.batch_write(
+        "ranked_inputs",
+        {
+            "inserts": {
+                "visible": {"org": "one", "title": "horizon visible member"},
+                "other": {"org": "two", "title": "unrelated corpus member"},
+            },
+            "sync_level": "full_index",
+        },
+    )
+    registered = api.put(
+        "/tables/ranked_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "ranked": {
+                    "query": {
+                        "table": "ranked_inputs",
+                        "full_text_index": "titles",
+                        "full_text_search": {"field": "title", "match": "horizon"},
+                        "limit": 1,
+                    },
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    assert registered["context_sources"]["ranked"]["tracking"] == "snapshot"
+    api.batch_write(
+        "ranked_outputs",
+        {"inserts": {"origin": {"body": "ranked source"}}, "sync_level": "enrichments"},
+    )
+    assert _wait_until(
+        lambda: (
+            "horizon visible member"
+            in (_statement(api, "ranked_outputs", "origin", "brief") or "")
+        ),
+        timeout=30,
+    ), api._server.debug_logs()
+    api.put(
+        "/tables/ranked_descendants/artifacts/digest/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "upstream": {
+                    "document": {"table": "ranked_outputs", "key_from": "/upstream"},
+                    "fields": ["_artifacts.brief"],
+                }
+            },
+        ),
+    )
+    api.batch_write(
+        "ranked_descendants",
+        {
+            "inserts": {"leaf": {"body": "public descendant", "upstream": "origin"}},
+            "sync_level": "enrichments",
+        },
+    )
+    reader = "ranked_descendant_reader"
+    _create_user(
+        api,
+        reader,
+        [
+            (table, "read")
+            for table in ("ranked_inputs", "ranked_outputs", "ranked_descendants")
+        ],
+    )
+    api.put(
+        f"/auth/v1/users/{reader}/row-filters/ranked_inputs",
+        {"term": {"org": "one"}},
+    )
+    base = "/tables/ranked_descendants/documents/leaf"
+    for restart in (False, True):
+        if restart:
+            api._server.restart()
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert _wait_until(
+            lambda: (
+                "public descendant"
+                in (_statement(api, "ranked_descendants", "leaf", "digest") or "")
+            ),
+            timeout=30,
+        ), api._server.debug_logs()
+        assert api.get(base + "/artifacts/digest/dependencies")["versions"]
+        _as(api, reader, reader)
+        assert (
+            api.get("/tables/ranked_inputs/documents/visible")["title"]
+            == "horizon visible member"
+        )
+        assert (
+            api.request_raw("GET", "/tables/ranked_inputs/documents/other").status_code
+            == 404
+        )
+        visible = api.get(base + "?fields=body,_artifacts")
+        assert visible["body"] == "public descendant"
+        assert "digest" not in visible.get("_artifacts", {})
+        assert (
+            api.request_raw("GET", base + "/artifacts/digest/dependencies").status_code
+            == 404
+        )
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_context_sources_honor_auth_and_row_policies(
     stateful_auth_api: AuthApi, echo_generator
 ):
