@@ -19,7 +19,28 @@
   stands in the same place from one page to the next. A workbench uses the full width of
   the content area. `EntryShell`, which has no sidebar, centers its page.
 
-### DataTable
+- `CreatePage` keeps its button pressable while the form is incomplete. Pressing it calls
+  `onIncomplete`, moves the focus to the first field marked invalid and announces how many
+  fields need a change. The button is disabled only while the request is pending or what
+  the page depends on could not load. The form no longer runs the browser's own
+  validation.
+- `WorkbenchPage` leaves Cmd+Enter and Ctrl+Enter to a link or a button with the focus,
+  to an open dialog, menu or list of options, and to a form that is not the request. The
+  key is not taken when the request cannot run, or on a workbench with no run button. The
+  second click of a double click on the run button is ignored, so a double click starts
+  one run and does not cancel it.
+- `ConsoleProvider` moves the focus to the new page's heading and announces the page when
+  the path changes. It moves nothing on the first page, when only the query string
+  changes, or when the page put the focus in its content itself. Given `product`, it sets
+  the browser's title to "{page} · {object} · {product}".
+- `SkipToContent` and `ConsoleContent` are new: a "Skip to content" link, shown when it
+  has the focus, and the region it leads to.
+
+### Alert
+
+- `Alert` has `role="alert"` only for the destructive variant. Every other variant has
+  `role="status"`. A caller's own `role` still wins.
+
 
 - The pager is shown only when there is more than one page. Its buttons are named
   "Previous page" and "Next page", and their icons are hidden from assistive technology.
