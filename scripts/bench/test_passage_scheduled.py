@@ -81,3 +81,36 @@ class ScheduledReplacementTest(unittest.TestCase):
         for name in ("scheduled_post_ack_window", "scheduled_replacement_window"):
             self.assertGreater(result[name]["failed"], 0)
             self.assertFalse(result[name]["passed"])
+
+    def test_final_hit_requires_sequence_to_advance_past_preflight(self):
+        doc = dict(id="last", tenant="a", page="page")
+        for advances in (False, True):
+            with self.subTest(advances=advances), TemporaryDirectory() as td:
+                written = threading.Event()
+
+                def lookup(present):
+                    hits = [dict(_id=doc["id"], _source=doc)] if present else []
+                    return 200, dict(status=200, hits=dict(hits=hits))
+
+                def status():
+                    sequence = 11 if written.is_set() and advances else 10
+                    return dict(
+                        dense_replay_target_sequence=sequence,
+                        dense_replay_applied_sequence=sequence,
+                    )
+
+                result = qualify(
+                    LifecycleProbes(
+                        Path(td) / "events", interval=0.005, scheduled=True
+                    ),
+                    active_row=doc,
+                    active_query=lambda: lookup(True),
+                    replacement_row=doc,
+                    replacement_targeted=lambda: lookup(written.is_set()),
+                    replacement_broad=lambda: lookup(True),
+                    index_status=status,
+                    write=written.set,
+                    timeout=0.15,
+                )
+                self.assertEqual(advances, result["freshness_passed"])
+                self.assertEqual(advances, result["first_caught_up_s"] is not None)
