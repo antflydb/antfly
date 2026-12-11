@@ -424,9 +424,17 @@ def check_opening_wave(plan, oracle, width):
     if (
         [q["ordinal"] for q in opening] != list(range(8))
         or any(type(offset) is not int for offset in offsets)
-        or offsets != sorted(offsets)
-        or offsets[0] != 0
-        or offsets[-1] <= 0
+        or offsets
+        != [
+            0,
+            507116079,
+            1077898026,
+            1632941008,
+            2248468876,
+            2866024971,
+            3379991055,
+            4010811806,
+        ]
     ):
         raise ValueError("expected frozen opening ordinals 0–7 and staggered arrivals")
 
