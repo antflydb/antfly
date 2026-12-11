@@ -161860,6 +161860,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         var released_ns: u64 = 0;
         const resources = db.owned_resource_manager orelse return error.MissingResourceManager;
         const tasks_before = resources.denseReadTaskStats();
+        var recovery_before: ?Device = null;
         const device_before = try Device.baseline();
         {
             defer {
@@ -161873,8 +161874,14 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 spawned += 1;
             }
             wave.ready.waitUncancelable(std.testing.io);
+            recovery_before = try Device.recoverySample();
             released_ns = platform_time.monotonicNs();
             wave.release_ns = released_ns;
+        }
+        if (recovery_before) |first| {
+            const last = try Device.recoverySample() orelse return error.MissingBenchmarkDevice;
+            if (last.reads < first.reads or last.bytes < first.bytes) return error.RecoveryDeviceCounterReset;
+            std.debug.print("passage_recovery_io reads={d} bytes={d} warm={}\n", .{ last.reads - first.reads, last.bytes - first.bytes, repetition != 0 });
         }
         var slowest = readers[0];
         var last_ns: u64 = 0;

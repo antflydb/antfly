@@ -252,6 +252,12 @@ def db_wave(path, plan, width, *, warm=False):
     reads, size = int(io["reads"]), int(io["bytes"])
     if (warm and (reads or size)) or (not warm and min(reads, size) <= 0):
         raise ValueError(f"{path}: invalid cold/warm device signature")
+    recovery = None
+    if records("passage_recovery_io"):
+        row = only("passage_recovery_io")
+        recovery = {key: int(row[key]) for key in ("reads", "bytes")}
+        if min(recovery.values()) < 0:
+            raise ValueError(f"{path}: invalid recovery I/O counters")
     peak = int(only("passage_wave_memory")["process_peak_rss_kib"])
     if peak <= 0:
         raise ValueError(f"{path}: missing peak RSS")
@@ -297,6 +303,7 @@ def db_wave(path, plan, width, *, warm=False):
             peak_rss_kib=peak,
             primary_pages_evicted_by_fixture=primary_pages,
             db_open_before_wave=open_receipt if not warm else None,
+            concurrent_recovery_io=recovery,
             max_dispatch_lateness_s=max_lateness,
         ),
     )

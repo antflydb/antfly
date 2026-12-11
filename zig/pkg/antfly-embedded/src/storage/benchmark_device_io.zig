@@ -38,13 +38,25 @@ pub const Device = struct {
 
     pub fn sampleWithIo(io: std.Io) !?@This() {
         const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
-        const counters = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
+        return try sampleFile(io, "/sys/fs/cgroup/io.stat", std.mem.span(dev));
+    }
+
+    /// Optional read-only mount of the competing recovery cgroup's io.stat.
+    /// Use an already-active device so a missing/wrong cgroup fails the run.
+    pub fn recoverySample() !?@This() {
+        const path = std.c.getenv("ANTFLY_BENCH_RECOVERY_IO_STAT") orelse return null;
+        const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return error.MissingBenchmarkDevice;
+        return try sampleFile(std.testing.io, std.mem.span(path), std.mem.span(dev));
+    }
+
+    fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+        const counters = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer counters.close(io);
         var buffer: [4096]u8 = undefined;
         var reader = counters.readerStreaming(io, &buffer);
         const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
         defer std.heap.page_allocator.free(raw);
-        return try parseCounters(raw, std.mem.span(dev));
+        return parseCounters(raw, dev);
     }
 
     fn parseCounters(raw: []const u8, dev: []const u8) !@This() {
@@ -65,6 +77,17 @@ pub const Device = struct {
         return error.MissingBenchmarkDevice;
     }
 };
+
+test "recovery sampler reads the selected device from the mounted peer counters" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:0 rbytes=123 rios=7\n253:16 rios=89 rbytes=4567\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "io.stat", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(Device{ .reads = 89, .bytes = 4567 }, try Device.sampleFile(io, path, "253:16"));
+    try std.testing.expectError(error.MissingBenchmarkDevice, Device.sampleFile(io, path, "253:17"));
+}
 
 test "capped device has an accounting baseline before the first I/O" {
     const empty = Device.parseCounters("253:16 \n", "253:16");
