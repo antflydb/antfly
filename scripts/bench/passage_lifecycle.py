@@ -442,7 +442,7 @@ def qualify(
             deadline=ack + timeout,
             before_write_target=before_write_target,
         )
-    skipped = overlapping = sequence_samples = 0
+    skipped = overlapping = completed_during_write = sequence_samples = 0
     replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
     scheduled_events = []
     ack_s = ack - probes.start
@@ -480,6 +480,12 @@ def qualify(
                 skipped += 1
             elif event["began_s"] <= ack_s and event["ended_s"] >= dispatch:
                 overlapping += 1
+                if (
+                    event["match"]
+                    and dispatch <= event["began_s"]
+                    and event["ended_s"] <= ack_s
+                ):
+                    completed_during_write += 1
             if (
                 probes.scheduled
                 and dispatch <= event["scheduled_s"] <= freshness["seconds"]
@@ -507,7 +513,11 @@ def qualify(
             first_caught_up_s=freshness["first_caught_up_s"],
             active_skipped=skipped,
         )
+        # A query may overlap the write interval yet remain blocked until ACK.
+        # The scheduled trial must actually serve a verified read in that window.
+        schedule["scheduled_write_window"]["passed"] &= completed_during_write > 0
     return dict(
+        active_verified_reads_during_write=completed_during_write,
         replacement_errors=replacement_errors,
         active_reads_overlapping_write=overlapping,
         active_verified=probes.active_ok > 0
