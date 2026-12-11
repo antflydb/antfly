@@ -162,15 +162,7 @@ describe("the crumbs the sidebar knows", () => {
     ]);
   });
 
-  it("names Tables and the table before a table's page", () => {
-    expect(navCrumbs("/tables/docs/evals")).toEqual([
-      { label: "Tables", href: "/" },
-      { label: "docs", href: "/tables/docs" },
-      { label: "Eval sets", href: "/tables/docs/evals" },
-    ]);
-  });
-
-  it("names Tables alone before a page that names the table and itself", () => {
+  it("names Tables alone inside a table, where the page names the table and itself", () => {
     const tables = [{ label: "Tables", href: "/" }];
     expect(navCrumbs("/tables/docs")).toEqual(tables);
     expect(navCrumbs("/tables/docs/ask")).toEqual(tables);
@@ -187,6 +179,9 @@ describe("the crumbs the sidebar knows", () => {
     expect(navCrumbs("/tables/docs/privacy")).toEqual(tables);
     expect(navCrumbs("/tables/docs/privacy/findings")).toEqual(tables);
     expect(navCrumbs("/tables/docs/privacy/settings")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/evals")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/evals/set-1/run")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/explore/chunking")).toEqual(tables);
   });
 
   it("is empty for an address no item owns", () => {

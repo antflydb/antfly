@@ -20,9 +20,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 
 - Every address is spelled in `src/lib/routes.ts`, which also holds where each old
   address leads. Pages, links and tests take addresses from it.
-- Under a table, a page built from a template publishes the table's crumb and its own.
-  `SELF_NAMED_TABLE_PAGES` in `src/lib/navigation.ts` lists those pages, and a slice
-  that rebuilds a table page adds it there.
+- Under a table, every page publishes the table's crumb and its own through its
+  template (`parents`), and the navigation names "Tables" before them.
 - The sidebar's groups and items are in `src/lib/navigation.ts`, with the pages of the
   account menu (`accountNav`). The sidebar, the breadcrumb and the command palette all
   read it.
@@ -85,10 +84,13 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   `src/lib/documents.ts` and `reprocessUnavailable` in `src/lib/artifacts.ts` give it
   for what needs the Write permission. A settings section a person may not save keeps
   its form and takes the line as `saveDeniedReason`.
-- `src/components/table-provider.tsx` holds the table and the index chosen for the
-  screens that are not rebuilt yet: Eval sets and the three explorers read them from it.
-  A page built from a template reads the table from its address with `useTablePage` and
-  never from the provider, and an `index` in its address is its own.
+- A page under a table reads the table from its address with `useTablePage`, and an
+  `index` in its address is its own. There is no "selected table" kept outside the
+  address.
+- Eval sets are kept in this browser's storage, behind query hooks, and are the noun to
+  copy from for state that belongs to the browser and for a workbench whose rows arrive
+  one request at a time: `src/lib/eval-sets.ts`, `src/hooks/use-eval-sets.ts`,
+  `src/pages/evals/`.
 - A streamed request goes through the shared client of `@antfly/sdk`
   (`streamAnswer` in `src/lib/ask.ts`), which carries the session. The page keeps what
   has arrived in state, and a hook built on a mutation starts and stops the request.

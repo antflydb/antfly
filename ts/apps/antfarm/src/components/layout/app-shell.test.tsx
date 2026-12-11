@@ -197,11 +197,6 @@ describe("the breadcrumb", () => {
     ).toHaveLength(0);
   });
 
-  it("names the table and the page inside a table", () => {
-    shell("/tables/docs/evals");
-    expect(crumbs()).toEqual(["Tables", "docs", "Eval sets"]);
-  });
-
   it("names the table by the page on a table's own pages, and the page after it", () => {
     shell("/tables/docs", <DetailPage title="docs" />);
     expect(crumbs()).toEqual(["Tables", "docs"]);

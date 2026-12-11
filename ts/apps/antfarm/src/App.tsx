@@ -1,7 +1,6 @@
-import { PageSkeleton } from "@antfly/design-system/console";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiConfigProvider } from "@/components/api-config-provider";
 import { AuthProvider } from "@/components/auth-provider";
 import { ChatGPTProvider } from "@/components/chatgpt-provider";
@@ -11,10 +10,8 @@ import { GeneratorPreferenceProvider } from "@/components/generator-preference-p
 import { AppShell } from "@/components/layout/app-shell";
 import { Console } from "@/components/layout/console";
 import { PrivateRoute } from "@/components/private-route";
-import { TableProvider } from "@/components/table-provider";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
-import { useTable } from "@/hooks/use-tables";
 import { ThemeProvider } from "@/hooks/use-theme";
 import { createQueryClient } from "@/lib/query-client";
 import {
@@ -50,8 +47,14 @@ import ConnectionsPage from "./pages/ConnectionsPage";
 import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
 import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
-import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
 import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
+import { AddEvalItemPage } from "./pages/evals/AddEvalItemPage";
+import { CreateEvalSetPage } from "./pages/evals/CreateEvalSetPage";
+import { EvalItemsPage } from "./pages/evals/EvalItemsPage";
+import { EvalSetPage } from "./pages/evals/EvalSetPage";
+import { EvalSetsPage } from "./pages/evals/EvalSetsPage";
+import { EvaluatePage } from "./pages/evals/EvaluatePage";
+import { ImportEvalSetPage } from "./pages/evals/ImportEvalSetPage";
 import { ChunkingExplorerPage } from "./pages/explorers/ChunkingExplorerPage";
 import { EmbeddingExplorerPage } from "./pages/explorers/EmbeddingExplorerPage";
 import { RerankingExplorerPage } from "./pages/explorers/RerankingExplorerPage";
@@ -82,7 +85,6 @@ import { CreateTablePage } from "./pages/tables/CreateTablePage";
 import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
-import { TableNotFound, useTableName } from "./pages/tables/use-table-page";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
@@ -98,30 +100,6 @@ function SQLWorkbenchRoute() {
       initialStatement={new URLSearchParams(location.search).get("statement") ?? undefined}
     />
   );
-}
-
-/** The pages of a table that have a screen of their own. */
-const TABLE_SCREENS: Record<string, () => ReactNode> = {
-  [TABLE_PAGES.evals]: () => <EvalsPlaygroundPage />,
-};
-
-/**
- * A page under `/tables/{table}` that a screen of its own still draws. Under
- * a table the instance does not have, it says so.
- */
-function TableRoute() {
-  const rest = (useParams()["*"] ?? "").replace(/\/+$/, "");
-  const table = useTable(useTableName());
-  const screen = TABLE_SCREENS[rest];
-  // The first screen is drawn once the table is known to be there. Moving on
-  // to another table keeps the screen, and so what was typed into it.
-  const drawn = useRef(false);
-  if (!screen) return <Navigate to={getDefaultRoute()} replace />;
-  if (table.isLoading && !drawn.current) return <PageSkeleton />;
-  const missing = !table.isLoading && !table.isError && !table.denied && table.table === null;
-  if (missing) return <TableNotFound />;
-  drawn.current = true;
-  return screen();
 }
 
 /** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
@@ -259,12 +237,32 @@ function AppContent() {
                         element={<ChunkingExplorerPage />}
                       />
                       <Route
-                        path="/tables/:tableName/*"
-                        element={
-                          <Moved>
-                            <TableRoute />
-                          </Moved>
-                        }
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}`}
+                        element={<EvalSetsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/new`}
+                        element={<CreateEvalSetPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/import`}
+                        element={<ImportEvalSetPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName`}
+                        element={<EvalSetPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/items`}
+                        element={<EvalItemsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/items/new`}
+                        element={<AddEvalItemPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/run`}
+                        element={<EvaluatePage />}
                       />
                       <Route path={SQL_PATH} element={<SQLWorkbenchRoute />} />
                       <Route path={GRAPHS_PATH} element={<GraphCatalogPage />} />
@@ -345,11 +343,9 @@ function App() {
               <QueriesOfOneAccount>
                 <ChatGPTProvider>
                   <GeneratorPreferenceProvider>
-                    <TableProvider>
-                      <CommandPaletteProvider>
-                        <AppContent />
-                      </CommandPaletteProvider>
-                    </TableProvider>
+                    <CommandPaletteProvider>
+                      <AppContent />
+                    </CommandPaletteProvider>
                   </GeneratorPreferenceProvider>
                 </ChatGPTProvider>
               </QueriesOfOneAccount>

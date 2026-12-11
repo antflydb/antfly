@@ -138,6 +138,7 @@ which links to that address. Without them the header shows "Antfarm" alone.
 | `T/evals/new` | Create | Create eval set |
 | `T/evals/import` | Create | Import eval set |
 | `T/evals/{set}` | Detail | Eval set |
+| `T/evals/{set}/items` | List (records) | Items |
 | `T/evals/{set}/items/new` | Create | Add eval item |
 | `T/evals/{set}/run` | Workbench | Evaluate |
 | `T/explore/embeddings` | Workbench | Embedding explorer |
@@ -592,31 +593,61 @@ Eval sets are kept in this browser and belong to no table, so the same sets are 
 under every table. The page says so in its description. An evaluation runs against the
 table the page is under.
 
-- **Columns:** Name, Items, Created.
-- **Create:** "Create eval set". Other action: "Import eval set".
+- **Columns:** Name, Items, Created. All three sort.
+- **Create:** "Create eval set". Menu: "Import eval set", and "Add sample eval set",
+  which adds a set of three questions and opens it.
+- **Filter:** by name, shown when the list is long enough to need it.
 - **Empty:** "No eval sets yet. An eval set is a list of questions with the answers you
   expect."
 
-### Eval set (`T/evals/{set}`, Detail; Create, Import, Add item)
+### Eval set (`T/evals/{set}`, Detail; Create, Import, Items, Add item)
 
-- **Header:** name. Primary action: "Run evaluation", which opens Evaluate. Other action:
-  "Export eval set".
-- **Facts:** Items, Created.
-- **Related, Items:** Question, Expected answer. Row action: "Remove item". "Add item"
-  opens Add eval item. When empty the section says so in one sentence.
+The set's name is its address. A name this browser has no set with shows "Eval set not
+found", with the way back to Eval sets.
+
+- **Header:** name. Primary action: "Run evaluation", which opens Evaluate, disabled with
+  its reason on a set with no items. Other action: "Export eval set", which saves the set
+  as a JSON file that Import eval set reads.
+- **Facts:** Items, Created, Kept in.
+- **Related, Items:** Question, Expected answer. Row action: "Remove item", with a
+  confirmation because the item cannot be brought back. "Add item" opens Add eval item.
+  When empty the section says so in one sentence. When a set has more than ten items,
+  "All items" opens Items.
 - **Danger:** "Delete eval set", with a confirmation.
-- **Create eval set:** Name.
-- **Import eval set:** File; a preview of the items found.
-- **Add eval item:** Question; Expected answer.
+- **Create eval set** (`T/evals/new`): Eval set name. A name in use, and the names "new"
+  and "import", are refused with the reason. Success lands on the set.
+- **Import eval set** (`T/evals/import`): 1. File: a JSON file, either a set exported from
+  Antfarm or a promptfoo test file (a list of entries with `vars.question` and
+  `vars.reference_answer`). The step says which it found and how many items, and previews
+  the first five. Entries with no question or no expected answer are left out, and the
+  step says how many. 2. Name: the name the file gives, or the file's own name.
+- **Items** (`T/evals/{set}/items`, List of records): the same columns and row action,
+  whole. Create: "Add item".
+- **Add eval item** (`T/evals/{set}/items/new`): Question; Expected answer. Cancel and
+  success both return to the set: an item has no page of its own.
 
 ### Evaluate (`T/evals/{set}/run`, Workbench)
 
-- **Request:** Index, Answer model, Judge model. The eval set is in the address.
-- **Run:** "Run evaluation". While it runs it becomes "Cancel request".
-- **Result:** the summary (Total, Passed, Failed, Errors, Average score, Duration), then
-  one row per item as it finishes: Question, Score, Result, Duration. Views: Table, JSON.
-  The JSON view holds each answer and the judge's reasoning.
-- A result is kept only while the page is open.
+- **Request:** Index (a vector index of the table, or none, and then the model plans
+  full-text searches), Answer model, Judge model. The eval set is in the address.
+- **Answer model:** the default generator of Preferences, or one chosen on the page. With
+  neither, the request names no generator and the server's own default answers.
+- **Judge model:** the default judge, or one chosen on the page.
+- **Run:** "Run evaluation", held on a set with no items. While it runs it becomes
+  "Cancel request". A canceled evaluation keeps the rows that finished.
+- **Address:** the index (`index`, or `retrieval=planned` for none), a model chosen on
+  the page (`provider` and `model`, `judge-provider` and `judge-model`) and the view
+  (`view`). An evaluation is never run from the address.
+- **Result:** the questions are asked one after another, and each row is shown as its
+  item finishes. Views: Table (the summary as one row: Total, Passed, Failed, Errors,
+  Average score, Duration; then one row per item: Question, Score, Result, Duration),
+  Answers (each question with the expected answer, the answer and the judge's
+  reasoning), JSON (the same, as data).
+- A question the server refuses is a row with the result "Error" and one sentence. A
+  failure every question would meet (no answer from the server, a session that ended)
+  stops the evaluation and is shown in place of the result.
+- Changing the index or a model takes the result away, so a result is always of the
+  options on the page. A result is kept only while the page is open.
 
 ### Embedding explorer (`T/explore/embeddings`, Workbench)
 
@@ -894,9 +925,8 @@ All of it is kept in this browser. It is reached from the account menu.
   person can cancel passes the query's abort signal to the SDK, so "Cancel request"
   aborts the request on the network.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
-  the pages built so far name the table and themselves, and the navigation names "Tables"
-  before them. For a screen that is not rebuilt yet, the navigation names the table and
-  the sidebar item.
+  every page names the table and itself, and the navigation names "Tables" before them.
+  For an instance screen that is not rebuilt yet, the navigation names the sidebar item.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
@@ -947,7 +977,7 @@ then its address lands on Tables like any unknown address.
 | 17 | Connections | Connections, Connection. |
 | 18 | Model tools and gateway | The seven tools and Inference gateway. |
 | 19 | Cluster | Cluster, Nodes, Ranges. |
-| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 12 and 13, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
+| 20 | Cleanup | The dialogs and panels that the pages replaced, and the components that only the replaced screens used, are deleted. |
 
 ## 9. What the API needs
 

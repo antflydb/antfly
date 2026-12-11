@@ -34,7 +34,7 @@ const routes = [
   ["/tools/transcribe", "Transcribe Playground"],
   ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
-  ["/tables/docs/evals", "Evaluate answers"],
+  ["/tables/docs/evals", "Eval sets"],
   ["/tables/docs/explore/embeddings", "Embedding explorer"],
   ["/tables/docs/explore/reranking", "Reranking explorer"],
   ["/tables/docs/explore/chunking", "Chunking explorer"],
@@ -255,11 +255,14 @@ test.describe("AI workflow routes", () => {
       if (await reset.count())
         await reset.first().evaluate((button: HTMLButtonElement) => button.click());
       await expect(
-        page.locator(".af-ai-workflow").or(
-          page.getByRole("button", {
-            name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents)$/,
-          })
-        )
+        page
+          .locator(".af-ai-workflow")
+          .or(
+            page.getByRole("button", {
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents)$/,
+            })
+          )
+          .or(page.getByRole("link", { name: "Create eval set" }))
       ).toBeVisible();
     });
   }
@@ -311,18 +314,25 @@ test.describe("AI workflow routes", () => {
   });
 
   test("evaluation table changes keep controls usable", async ({ page }) => {
-    await page.goto("/tables/docs/evals?index=semantic");
-    await page.getByRole("button", { name: "Load Sample" }).click();
-    await expect(page.getByText("Eval Set Items (3)")).toBeVisible();
+    await page.goto("/tables/docs/evals");
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Add sample eval set" }).click();
+    await expect(page).toHaveURL(/\/tables\/docs\/evals\/Sample%20eval%20set$/);
+    await expect(page.getByRole("table", { name: "Items" }).getByRole("row")).toHaveCount(4);
     await expect(page.getByText("What is the capital of France?")).toBeVisible();
     await expect(page.getByText("When was the Eiffel Tower built?")).toBeVisible();
     await expect(page.getByText("Who designed the Eiffel Tower?")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Run Evals" })).toBeEnabled();
+    await page.getByRole("link", { name: "Run evaluation" }).click();
+    await expect(page.getByRole("button", { name: "Run evaluation" })).toBeEnabled();
 
-    await page.getByLabel("Table").click();
+    // The table is changed in the sidebar. Eval sets belong to the browser, so the set is there too.
+    await page.locator('[data-sidebar="sidebar"]').first().getByRole("combobox").click();
     await page.getByRole("option", { name: "archive" }).click();
-    await expect(page).toHaveURL(/\/tables\/archive\/evals/);
-    await expect(page.getByRole("button", { name: "Run Evals" })).toBeEnabled();
+    await expect(page).toHaveURL(/\/tables\/archive\/evals$/);
+    await page.getByRole("link", { name: "Sample eval set" }).click();
+    await page.getByRole("link", { name: "Run evaluation" }).click();
+    await expect(page).toHaveURL(/\/tables\/archive\/evals\/Sample%20eval%20set\/run$/);
+    await expect(page.getByRole("button", { name: "Run evaluation" })).toBeEnabled();
   });
 
   test("AI workflows do not overflow a narrow viewport", async ({ page }) => {
@@ -918,18 +928,20 @@ test.describe("AI workflow routes", () => {
         });
       };
     });
-    await page.goto("/tables/docs/evals?index=semantic");
-    await page.getByRole("button", { name: "Load Sample" }).click();
-    await page.getByRole("button", { name: "Run Evals" }).click();
-    await expect(page.getByRole("button", { name: "Stop evaluation" })).toBeVisible();
-    await page.getByRole("button", { name: "Stop evaluation" }).click();
-    await expect(
-      page.getByText("Evaluation stopped. Completed results are retained below.")
-    ).toBeVisible();
+    await page.goto("/tables/docs/evals");
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Add sample eval set" }).click();
+    await page.getByRole("link", { name: "Run evaluation" }).click();
+    await page.getByRole("button", { name: "Run evaluation" }).click();
+    await expect(page.getByRole("button", { name: "Cancel request" })).toBeVisible();
+    await page.getByRole("button", { name: "Cancel request" }).click();
+    await expect(page.getByText("Stopped. The items that finished are shown.")).toBeVisible();
 
-    await page.getByLabel("Table").click();
+    await page.locator('[data-sidebar="sidebar"]').first().getByRole("combobox").click();
     await page.getByRole("option", { name: "archive" }).click();
-    await expect(page).toHaveURL(/\/tables\/archive\/evals/);
-    await expect(page.getByRole("button", { name: "Run Evals" })).toBeEnabled();
+    await expect(page).toHaveURL(/\/tables\/archive\/evals$/);
+    await page.getByRole("link", { name: "Sample eval set" }).click();
+    await page.getByRole("link", { name: "Run evaluation" }).click();
+    await expect(page.getByRole("button", { name: "Run evaluation" })).toBeEnabled();
   });
 });
