@@ -523,10 +523,12 @@ pub const Rotation = struct {
     wrapping_sha256: [32]u8,
     resume_cutover: bool = false,
     confirm_selection: bool = false,
+    previous_selected_sequence: ?u64 = null,
 
     pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover) or
-            (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection);
+            (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection) or
+            (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null);
     }
 
     pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -534,6 +536,9 @@ pub const Rotation = struct {
     }
 
     fn validate(self: Rotation, plan: Plan) !void {
+        if (self.previous_selected_sequence) |previous| {
+            if (!self.confirm_selection or previous == 0 or previous >= self.sequence) return error.StoreRootEnrollmentChanged;
+        }
         if ((self.confirm_selection and !self.resume_cutover) or plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
             std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
             std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
@@ -633,11 +638,21 @@ fn RotationProof(comptime legacy_domain: []const u8, comptime hybrid_domain: []c
     };
 }
 
-const RotationState = struct {
+pub const RotationState = struct {
     request: Rotation,
     cancelled: bool = false,
     cutover: ?RotationCutover = null,
     selected: ?RotationSelection = null,
+
+    pub fn selectionDigest(self: RotationState, a: std.mem.Allocator) ![32]u8 {
+        if (self.selected == null) return error.StoreRootEnrollmentChanged;
+        const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(encoded);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/selected-predecessor/v1\x00");
+        hash.update(encoded);
+        return hash.finalResult();
+    }
 
     pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {
         if (self.selected) |selected| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = self.cutover, .selected = selected });
@@ -657,13 +672,17 @@ pub const Command = union(enum) {
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
-            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.confirm_selection)
+            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else if (intent.rotation.confirm_selection)
                 protocol.managed_file_rotation_selection_version
             else if (intent.rotation.resume_cutover)
                 protocol.managed_file_rotation_resumable_version
             else
                 protocol.managed_file_rotation_version,
-            .commit_rotation => |commit| if (commit.intent.rotation.confirm_selection)
+            .commit_rotation => |commit| if (commit.intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else if (commit.intent.rotation.confirm_selection)
                 protocol.managed_file_rotation_selection_version
             else if (commit.intent.rotation.resume_cutover)
                 protocol.managed_file_rotation_resumable_version
@@ -671,7 +690,10 @@ pub const Command = union(enum) {
                 protocol.managed_file_rotation_cutover_pq_version
             else
                 protocol.managed_file_rotation_cutover_version,
-            .confirm_rotation_selection => protocol.managed_file_rotation_selection_version,
+            .confirm_rotation_selection => |ack| if (ack.intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else
+                protocol.managed_file_rotation_selection_version,
             else => null,
         };
     }
@@ -681,7 +703,8 @@ pub const Command = union(enum) {
     }
 
     pub fn requiresLiveInstallation(self: Command) bool {
-        return self == .authorize_rotation or (self == .commit_rotation and !self.commit_rotation.intent.rotation.resume_cutover);
+        return (self == .authorize_rotation and self.authorize_rotation.rotation.previous_selected_sequence == null) or
+            (self == .commit_rotation and !self.commit_rotation.intent.rotation.resume_cutover);
     }
 
     pub fn plan(self: Command) Plan {
@@ -724,26 +747,56 @@ pub const Entry = struct {
     plan: Plan,
     installed: ?Acknowledgment,
     rotation: ?RotationState = null,
+    previous_selection: ?RotationState = null,
 
     pub fn jsonStringify(self: Entry, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.previous_selection) |previous|
+            return stream.write(.{ .plan = self.plan, .installed = self.installed, .rotation = self.rotation, .previous_selection = previous });
         if (self.rotation) |rotation| return stream.write(.{ .plan = self.plan, .installed = self.installed, .rotation = rotation });
         return stream.write(.{ .plan = self.plan, .installed = self.installed });
     }
 
     fn validateRotation(self: Entry, a: std.mem.Allocator) !void {
-        const rotation = self.rotation orelse return;
+        const rotation = self.rotation orelse {
+            if (self.previous_selection != null) return error.StoreRootEnrollmentChanged;
+            return;
+        };
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        try self.verifyRotationState(a, rotation, null);
+        const predecessor = if (self.previous_selection) |previous| digest: {
+            try self.verifyRotationState(a, previous, null);
+            if (previous.selected == null or rotation.request.previous_selected_sequence != previous.request.sequence or
+                rotation.request.cut_index < previous.request.cut_index or rotation.request.cut_term < previous.request.cut_term or
+                (rotation.request.cut_index == previous.request.cut_index and
+                    (rotation.request.cut_term != previous.request.cut_term or
+                        !std.crypto.timing_safe.eql([32]u8, rotation.request.manifest_sha256, previous.request.manifest_sha256))))
+                return error.StoreRootEnrollmentChanged;
+            if (previous.selected.?.hybrid != null) {
+                if (rotation.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
+                if (rotation.selected) |proof| if (proof.hybrid == null) return error.Forbidden;
+            }
+            break :digest try previous.selectionDigest(a);
+        } else digest: {
+            if (rotation.request.previous_selected_sequence != null) return error.StoreRootEnrollmentChanged;
+            break :digest installed.rotationPredecessorDigest();
+        };
+        if ((!rotation.cancelled or self.previous_selection != null) and
+            !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, predecessor))
+            return error.StoreRootEnrollmentChanged;
+    }
+
+    fn verifyRotationState(self: Entry, a: std.mem.Allocator, rotation: RotationState, public: ?*const signing.PqPublicKey) !void {
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
         if (rotation.cutover) |proof| {
             if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
             const reporter = if (rotation.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, null);
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
         }
         if (rotation.selected) |proof| {
             if (!rotation.request.confirm_selection or rotation.cutover == null or
                 (rotation.cutover.?.hybrid != null and proof.hybrid == null)) return error.StoreRootEnrollmentChanged;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, null);
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
         }
     }
 
@@ -758,17 +811,25 @@ pub const Entry = struct {
         try self.validateRotation(a);
         const state = self.rotation orelse return error.StoreRootEnrollmentChanged;
         if (sequence == 0 or sequence > state.request.sequence) return error.StoreRootEnrollmentChanged;
-        // Under requireRotationTransition only cancellation permits a new
-        // sequence. A committed cutover can never be superseded here.
-        if (sequence < state.request.sequence) return .superseded;
+        if (sequence < state.request.sequence) {
+            if (self.previous_selection) |previous| {
+                if (sequence == previous.request.sequence) return .{ .committed = previous.request };
+                if (sequence < previous.request.sequence) return error.StoreRootEnrollmentChanged;
+            }
+            return .superseded;
+        }
         if (state.cancelled) return .{ .cancelled = state.request };
         if (state.cutover != null) return .{ .committed = state.request };
         return .{ .pending = state.request };
     }
 
     pub fn committedRotation(self: Entry) ?Rotation {
-        const state = self.rotation orelse return null;
-        return if (state.cutover != null) state.request else null;
+        return if (self.committedState()) |state| state.request else null;
+    }
+
+    fn committedState(self: Entry) ?RotationState {
+        if (self.rotation) |state| if (state.cutover != null) return state;
+        return self.previous_selection;
     }
 
     pub fn hasRotationCutover(self: Entry) bool {
@@ -795,6 +856,7 @@ pub const Entry = struct {
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
         const state = self.rotation orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
         if (state.request.confirm_selection) return protocol.managed_file_rotation_selection_version;
         if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
         if (state.cutover) |proof| return if (proof.hybrid != null)
@@ -804,25 +866,58 @@ pub const Entry = struct {
         return protocol.managed_file_rotation_version;
     }
 
-    pub fn verifyHybridRotationCutover(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
-        const state = self.rotation orelse return error.Forbidden;
-        const proof = state.cutover orelse return error.Forbidden;
-        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        const reporter = if (state.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
-        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, reporter, installed.root.root_generation, public);
+    pub fn hasHybridRotationProofs(self: Entry) bool {
+        if (self.hasHybridRotationCutover() or self.hasHybridRotationSelection()) return true;
+        const previous = self.previous_selection orelse return false;
+        return previous.cutover.?.hybrid != null or previous.selected.?.hybrid != null;
     }
 
-    pub fn verifyHybridRotationSelection(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
-        const state = self.rotation orelse return error.Forbidden;
-        const proof = state.selected orelse return error.Forbidden;
-        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, proof.reporter, installed.root.root_generation, public);
+    pub fn verifyHybridRotationProofs(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
+        if (self.previous_selection) |previous| try self.verifyRotationState(a, previous, public);
+        if (self.rotation) |state| try self.verifyRotationState(a, state, public);
+    }
+
+    /// Snapshots may advance past retained proof history. They must preserve
+    /// the exact current commitment or prove an authenticated forward floor.
+    pub fn requireSnapshotRetainsRotation(self: Entry, prior: Entry) !void {
+        const old = prior.committedState() orelse return;
+        const next = self.committedState() orelse return error.InvalidMetadataSnapshot;
+        if (!std.meta.eql(self.plan, prior.plan) or !std.meta.eql(self.installed, prior.installed) or
+            self.rotation.?.request.sequence < prior.rotation.?.request.sequence or
+            next.request.sequence < old.request.sequence)
+            return error.InvalidMetadataSnapshot;
+        const old_head = prior.rotation.?;
+        const new_head = self.rotation.?;
+        if (new_head.request.sequence == old_head.request.sequence and
+            (!std.meta.eql(new_head.request, old_head.request) or (old_head.cancelled and !new_head.cancelled)))
+            return error.InvalidMetadataSnapshot;
+        const retained = if (next.request.sequence == old.request.sequence) next else self.previous_selection orelse return error.InvalidMetadataSnapshot;
+        if (retained.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
+        if (retained.request.sequence == old.request.sequence) {
+            if (!std.meta.eql(retained.request, old.request) or !std.meta.eql(retained.cutover, old.cutover) or
+                (old.selected != null and !std.meta.eql(retained.selected, old.selected)))
+                return error.InvalidMetadataSnapshot;
+        } else if (retained.request.cut_index < old.request.cut_index or retained.request.cut_term < old.request.cut_term) {
+            return error.InvalidMetadataSnapshot;
+        }
+        // Fresh transitions on an enrolled root cannot downgrade either proof.
+        if (old.cutover.?.hybrid != null and (retained.cutover.?.hybrid == null or next.cutover.?.hybrid == null))
+            return error.InvalidMetadataSnapshot;
+        if (old.selected) |proof| {
+            if (proof.hybrid != null and (retained.selected == null or retained.selected.?.hybrid == null or
+                (next.request.sequence > old.request.sequence and next.cutover.?.hybrid == null)))
+                return error.InvalidMetadataSnapshot;
+        }
     }
 
     /// Only a pending reservation can be cancelled or committed. Only an
     /// unchanged committed cutover can obtain a selection acknowledgment.
     pub fn requireRotationTransition(self: Entry, previous: Entry) !void {
-        if (std.meta.eql(self.rotation, previous.rotation)) return;
+        if (std.meta.eql(self.rotation, previous.rotation)) {
+            if (!std.meta.eql(self.previous_selection, previous.previous_selection)) return error.StoreRootEnrollmentChanged;
+            return;
+        }
+        var carried = previous.previous_selection;
         const next = self.rotation orelse return error.StoreRootEnrollmentChanged;
         if (next.selected != null) {
             var committed = next;
@@ -833,11 +928,14 @@ pub const Entry = struct {
             if (prior.cancelled or prior.cutover != null or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
         } else {
             if (previous.rotation) |prior| {
-                if (!prior.cancelled or prior.request.sequence == std.math.maxInt(u64) or next.request.sequence != prior.request.sequence + 1)
+                if ((!prior.cancelled and prior.selected == null) or prior.request.sequence == std.math.maxInt(u64) or
+                    next.request.sequence != prior.request.sequence + 1)
                     return error.StoreRootEnrollmentChanged;
+                if (prior.selected != null) carried = prior;
             } else if (next.request.sequence != 1) return error.StoreRootEnrollmentChanged;
         }
-        if (!std.meta.eql(self.installed, previous.installed)) return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(self.previous_selection, carried) or !std.meta.eql(self.installed, previous.installed))
+            return error.StoreRootEnrollmentChanged;
     }
 };
 
@@ -919,6 +1017,7 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
             if (previous == null) return error.StoreRootEnrollmentChanged;
             _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
             if (std.meta.eql(next.installed, @as(?Acknowledgment, ack.installed))) return;
+            if (next.previous_selection != null) return error.StoreRootEnrollmentChanged;
             if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
             next.installed = ack.installed;
         },
@@ -935,6 +1034,11 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
             }
             if (state.cutover) |proof| {
                 if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+            }
+            if (command == .authorize_rotation) {
+                if (next.rotation) |prior| if (prior.selected != null) {
+                    next.previous_selection = prior;
+                };
             }
             next.rotation = state;
             try next.validateRotation(a);

@@ -28859,39 +28859,46 @@ pub const RaftApplyStore = struct {
         if (request.rotation_sequence) |sequence| {
             _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, entry.rotationProtocolVersion() orelse return error.StoreRootEnrollmentChanged);
             const decision = try entry.rotationDecision(a, sequence);
-            if (!request.rotation_recovery and (decision == .cancelled or decision == .superseded)) return error.StoreRootEnrollmentChanged;
+            if (!request.rotation_recovery and
+                (sequence != entry.rotation.?.request.sequence or decision == .cancelled or decision == .superseded))
+                return error.StoreRootEnrollmentChanged;
             if (request.rotation_recovery and ((decision == .pending and decision.pending.resume_cutover) or
-                (decision == .committed and decision.committed.confirm_selection and !entry.hasRotationSelection())))
+                (decision == .committed and sequence == entry.rotation.?.request.sequence and
+                    decision.committed.confirm_selection and !entry.hasRotationSelection())))
             {
                 const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
                 _ = try self.storeRootPqKeyTxn(txn, group, enrolled);
                 rotation_pq_key_id = enrolled.pq_key_id;
             } else if (decision == .pending) {
-                const report = try managedFileReportTxn(a, txn, entry.plan, store);
-                const current: managed_file.Placement = .{
-                    .identity = request.identity,
-                    .group = entry.plan.group,
-                    .replica_id = entry.plan.replica_id,
-                    .reporter_incarnation = request.reporter,
-                    .root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged,
-                };
-                const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
-                _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+                if (decision.pending.previous_selected_sequence == null) {
+                    const report = try managedFileReportTxn(a, txn, entry.plan, store);
+                    const current: managed_file.Placement = .{
+                        .identity = request.identity,
+                        .group = entry.plan.group,
+                        .replica_id = entry.plan.replica_id,
+                        .reporter_incarnation = request.reporter,
+                        .root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged,
+                    };
+                    const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+                    _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+                }
             }
             ticket_entry.rotation = entry.rotation;
+            ticket_entry.previous_selection = entry.previous_selection;
         } else if (purpose == .bootstrap) {
             if (entry.rotation) |rotation| {
                 // Keep the committed intent on every bootstrap ticket. Local
                 // selections are sealed but can be rolled back with the disk.
-                if (rotation.cutover != null or (rotation.request.confirm_selection and !rotation.cancelled))
+                if (entry.hasRotationCutover() or (rotation.request.confirm_selection and !rotation.cancelled)) {
                     ticket_entry.rotation = rotation;
+                    ticket_entry.previous_selection = entry.previous_selection;
+                }
             }
         }
-        if (ticket_entry.rotation != null and (entry.hasHybridRotationCutover() or entry.hasHybridRotationSelection())) {
+        if (ticket_entry.rotation != null and entry.hasHybridRotationProofs()) {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
-            if (entry.hasHybridRotationCutover()) try entry.verifyHybridRotationCutover(a, verifier);
-            if (entry.hasHybridRotationSelection()) try entry.verifyHybridRotationSelection(a, verifier);
+            try entry.verifyHybridRotationProofs(a, verifier);
         }
         return .{
             .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id },
@@ -29140,14 +29147,13 @@ pub const RaftApplyStore = struct {
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
         const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
         try identity.requireEnrolled(a, enrollment);
-        if (entry.hasHybridRotationCutover() or entry.hasHybridRotationSelection()) {
+        if (entry.hasHybridRotationProofs()) {
             const enrolled = try std.json.parseFromSlice(store_root_enrollment.Identity, a, enrollment, .{});
             defer enrolled.deinit();
             const id = enrolled.value.pq_key_id orelse return error.InvalidCatalogRecord;
             const raw = try relationOptional(reader, try store_root_enrollment.pqKey(&key, group, identity.store_id, identity.root_incarnation));
             const verifier = try storeRootPqVerifier(id, raw);
-            if (entry.hasHybridRotationCutover()) try entry.verifyHybridRotationCutover(a, verifier);
-            if (entry.hasHybridRotationSelection()) try entry.verifyHybridRotationSelection(a, verifier);
+            try entry.verifyHybridRotationProofs(a, verifier);
         }
         if (plan.cohort_digest != null) {
             const selected = (try requireManagedCohortFilePlan(a, reader, plan)).replica;
@@ -66588,12 +66594,9 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
             if (!std.mem.startsWith(u8, row.key, file_prefix)) return error.InvalidMetadataSnapshot;
             const old = try managed_file.validateStored(alloc, group, row.key, prior.value);
             const next = try managed_file.validateStored(alloc, group, row.key, row.value);
-            // The incoming snapshot validation has checked the new proof against
-            // the retained root enrollment. Only append selection to the exact
-            // existing cutover. Never discard or replace an admitted proof.
-            if (!std.meta.eql(old.plan, next.plan) or !next.hasRotationSelection() or old.hasRotationSelection())
-                return error.InvalidMetadataSnapshot;
-            next.requireRotationTransition(old) catch return error.InvalidMetadataSnapshot;
+            // The incoming snapshot validation has checked each hybrid proof
+            // against the retained enrollment before we compare floors.
+            try next.requireSnapshotRetainsRotation(old);
         }
     }
     if (pins.count() != 0) return error.InvalidMetadataSnapshot;
@@ -98381,7 +98384,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
                     const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
                     defer alloc.free(bytes);
                     try self.store.applyStandaloneCommand(group_id, .{ .apply_managed_table_file = bytes });
-                    if (command == .commit_rotation)
+                    if (command == .commit_rotation and self.committed_snapshot == null)
                         self.committed_snapshot = try self.store.snapshotBuilder().buildSnapshot(alloc, group_id);
                     self.submissions += 1;
                     return error.MetadataMutationOutcomeUnknown;
@@ -98509,6 +98512,74 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     var reopened = try replica.Replica.openSelectedBootstrap(a, io, fixture.node, durable_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, selection);
     defer reopened.deinit();
     try std.testing.expectEqual(selection.cut.index, reopened.wal.durableCompletedAppliedIndex());
+
+    const old_floor = committed.entry.rotation.?;
+    const successive_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_successive_rotation_version,
+        .incarnation = plan.group.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = successive_activation });
+    var successor = next;
+    successor.rotation.sequence += 1;
+    successor.rotation.previous_selected_sequence = next.rotation.sequence;
+    successor.rotation.predecessor_sha256 = try old_floor.selectionDigest(a);
+    successor.rotation.wrapping_sha256 = try managed_file.Rotation.wrappingDigest("test", "field");
+    var wrong_predecessor = successor;
+    wrong_predecessor.rotation.predecessor_sha256[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = wrong_predecessor } }));
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .authorize_rotation = successor }, .{}) });
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .cancel_rotation = successor }, .{}) });
+
+    const cancelled_sequence = successor.rotation.sequence;
+    successor.rotation.sequence += 1;
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .authorize_rotation = successor }, .{}) });
+    const pending_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
+    const pending_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, pending_bytes, .{});
+    try std.testing.expectEqual(next.rotation, pending_boot.file.entry.committedRotation().?);
+    const old_decision = try pending_boot.file.entry.rotationDecision(a, next.rotation.sequence);
+    try std.testing.expectEqual(next.rotation, old_decision.committed);
+    try std.testing.expectEqual(.superseded, try pending_boot.file.entry.rotationDecision(a, cancelled_sequence));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, pending_boot.file.entry.rotationDecision(a, next.rotation.sequence - 1));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedFileProvisionTicketJson(a, group, committed_request));
+    const pending_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(pending_snapshot);
+    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 63, pending_snapshot));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 64, snapshot));
+
+    stage.hard_state = reopened.wal.durable_hard_state;
+    const publish_successor: replica.Replica.CohortRotation = .{
+        .ticket = pending_boot.file,
+        .sequence = successor.rotation.sequence,
+        .file_key_id = "test",
+        .field_key_id = "field",
+        .catalog = catalog,
+        .context = .{},
+    };
+    const primary = try reopened.publishCohortRotation(a, io, fixture.node, keys.operator_secret, stage, publish_successor);
+    defer a.free(primary);
+    const successor_selection = try reopened.verifyCohortRotation(a, io, fixture.node, keys.operator_secret, .{
+        .cut = stage.cut,
+        .manifest_sha256 = fixture.manifest_sha256,
+    }, stage.hard_state, stage.transfer, publish_successor);
+    try fixture.node.fenceCohortRotation(a, io, plan, successor_selection, stage.hard_state);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
+    try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
+    const successor_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
+    const successor_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, successor_bytes, .{});
+    try std.testing.expect(successor_boot.file.entry.hasHybridRotationSelection());
+    try std.testing.expectEqual(successor.rotation, successor_boot.file.entry.committedRotation().?);
+    try replica.Replica.resumeFencedRotation(a, io, fixture.node, successor_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{});
+    var final_owner = try replica.Replica.openSelectedBootstrap(a, io, fixture.node, successor_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, successor_selection);
+    defer final_owner.deinit();
+    try std.testing.expectEqual(successor_selection.cut.index, final_owner.wal.durableCompletedAppliedIndex());
+    try std.testing.expectEqual(@as(usize, 4), backend.submissions);
+    const successor_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(successor_snapshot);
+    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 65, successor_snapshot));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 66, pending_snapshot));
 }
 
 fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {

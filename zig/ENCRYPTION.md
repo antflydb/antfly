@@ -3250,9 +3250,7 @@ after a committed metadata decision by opening the prepared generation
 and checking the cut and wrapping digest. A signed recovery lookup can
 also confirm cancellation and restore the exact predecessor selection. If
 the predecessor used the original local owner, recovery clears the
-selection record. A newer reservation proves cancellation of an older
-sequence because a committed cutover cannot advance to a new sequence in
-this journal. Decoder 310 gives a rotation reservation a `resume_cutover`
+selection record. Decoder 310 gives a rotation reservation a `resume_cutover`
 option to authorize startup submission of a fenced cutover. The recovering owner reopens the candidate
 at the recorded Raft cut before signing. It uses the current reporter on
 the same enrolled physical root and the enrolled ML-DSA verifier when
@@ -3280,12 +3278,24 @@ missing selection or a valid older selection recovered from a disk
 snapshot blocks the mount. The journal retains the committed decision
 across metadata snapshot installs. Rollback protection requires both a
 metadata server that includes the committed intent and a data server that
-enforces it during mount. Another successful rotation requires a successor
-transition that carries forward the committed floor. The macOS arm64
+enforces it during mount. The macOS arm64
 recovery runner at SHA-256 prefix `14fe78f9313b` rejected a missing local
 selection and a replayed selection from the same root. It reopened the
 committed generation and accepted a newer checkpoint with the same
-wrapping policy.
+wrapping policy. Decoder 312 permits another rotation after the previous
+one has a signed selection acknowledgment. The successor reservation
+binds the predecessor sequence and the digest of its exact selection
+record. A pending or cancelled successor preserves the last committed
+wrapping policy for startup. A committed successor advances that policy.
+Metadata retains the current reservation and the preceding signed
+selection. Recovery distinguishes a retained commitment from a cancelled
+attempt. A lookup below the retained floor fails without changing the
+local selection. Metadata snapshots can move the floor forward while
+preserving verification against the enrolled ML-DSA key. The macOS arm64
+recovery runner at SHA-256 prefix `968d940e9023` exercised consecutive
+successful cutovers under different wrapping policies, with a cancelled
+reservation between them. It rejected an incorrect predecessor digest
+and snapshot rollback after advancing the committed policy.
 Later checkpoint receivers carry forward the selected rotation sequence
 and wrapping digest. The storage owner reads the wrapping IDs from the authenticated local
 primary and uses them explicitly when staging the replacement. Both a
