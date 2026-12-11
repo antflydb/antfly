@@ -27,10 +27,14 @@
 //! |--------------------|--------------------------------------------|----------------------------|-----------------------------------|---------|
 //! | GEMM `x · wᵀ`      | x f32, w f32, out f32, params              | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
 //! | quantized GEMM     | x f32, w u32 (GGML blocks), out f32        | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
+//! | quantized MMV      | x f32, w u32 (GGML blocks), out f32        | m, n, k, pad               | n, m                              | `threads` |
 //! | LayerNorm          | x, gamma, beta, out                        | rows, dim, eps bits, pad   | rows                              | `threads` |
 //! | RMSNorm            | x, gamma, out                              | rows, dim, eps bits, pad   | rows                              | `threads` |
 //! | im2col             | x, (binding 1 unused), out                 | len, channels, time, kernel, stride, pad, out_time, time_major | ceil(len/threads) split over x, y | `threads` |
 //! | relative attention | q_content, q_position, k, v, pos, out      | t, heads, width, scale     | ceil(t/queries), heads            | queries * keys |
+//!
+//! The quantized schedules leave the block format to the caller, which
+//! supplies `antfly_dequant` (the inference quant recipes render it).
 //!
 //! Norm epsilons and im2col geometry are call parameters here rather than
 //! comptime constants: one browser shader serves every model, and the WGSL
@@ -47,35 +51,74 @@ const norm = @import("norm.zig");
 
 const fmt = std.fmt.comptimePrint;
 
-/// `x · wᵀ` with `w` rows stored as GGML Q8_0 blocks (an F16 scale and 32
-/// signed bytes, 34 bytes per 32 values), dequantized once per tile into
-/// workgroup memory.
+/// `x · wᵀ` with `w` rows stored as packed GGML blocks of `block_values`
+/// values in `block_bytes` bytes, dequantized once per tile into workgroup
+/// memory. The format's arithmetic is the caller's: the shader calls
+/// `fn antfly_dequant(base: u32, lane: i32) -> f32` (the block at byte
+/// `base`), which reads bytes through `antfly_qk_byte`, `antfly_qk_half` and
+/// `antfly_qk_word` declared here. The inference quant recipes render it.
 pub const QuantGemm = struct {
     name: []const u8,
-    format: Format = .q8_0,
+    block_values: u32,
+    block_bytes: u32,
     tile_m: u32 = 64,
     tile_n: u32 = 64,
     /// Each thread accumulates a `reg_m x reg_n` block.
     reg_m: u32 = 4,
     reg_n: u32 = 4,
 
-    pub const Format = enum { q8_0 };
-
     pub fn threads(comptime g: QuantGemm) u32 {
         return (g.tile_m / g.reg_m) * (g.tile_n / g.reg_n);
     }
 
-    /// Values per block and the K step of one tile.
+    /// The K step of one tile; every GGML block holds a multiple of it.
     pub const block_k = 32;
 
     fn check(comptime g: QuantGemm) void {
         if (g.tile_m % g.reg_m != 0 or g.tile_n % g.reg_n != 0) @compileError("tile must divide by the register block");
         if (g.threads() == 0 or g.threads() > 256) @compileError("WebGPU allows at most 256 threads per workgroup");
+        if (g.block_values % block_k != 0) @compileError("blocks must hold whole K steps");
         // Two f32 tiles of block_k rows.
         if ((g.tile_m + g.tile_n) * block_k * 4 > 16384) @compileError("tiles exceed 16 KiB of workgroup memory");
         if ((g.tile_n * block_k) % g.threads() != 0 or (g.tile_m * block_k) % g.threads() != 0) @compileError("tile loads must split evenly across threads");
     }
 };
+
+/// One output column per workgroup for a single activation row (`m` rows
+/// dispatch as the second grid dimension): threads stride K and reduce in
+/// workgroup memory. Same block contract as `QuantGemm`.
+pub const QuantMmv = struct {
+    name: []const u8,
+    block_values: u32,
+    block_bytes: u32,
+    threads: u32 = 128,
+
+    fn check(comptime v: QuantMmv) void {
+        if (v.threads == 0 or v.threads > 256 or v.threads & (v.threads - 1) != 0) @compileError("MMV threads must be a power of two up to 256");
+    }
+};
+
+const quant_bindings =
+    \\struct Params { m: u32, n: u32, k: u32, pad: u32 };
+    \\
+    \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+    \\@group(0) @binding(1) var<storage, read> w: array<u32>;
+    \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+    \\@group(0) @binding(3) var<uniform> p: Params;
+    \\
+    \\fn antfly_qk_byte(offset: u32) -> u32 {
+    \\    return (w[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu;
+    \\}
+    \\
+    \\fn antfly_qk_half(offset: u32) -> f32 {
+    \\    return unpack2x16float(antfly_qk_byte(offset) | (antfly_qk_byte(offset + 1u) << 8u)).x;
+    \\}
+    \\
+    \\fn antfly_qk_word(offset: u32) -> u32 {
+    \\    return antfly_qk_byte(offset) | (antfly_qk_byte(offset + 1u) << 8u) | (antfly_qk_byte(offset + 2u) << 16u) | (antfly_qk_byte(offset + 3u) << 24u);
+    \\}
+    \\
+;
 
 pub const RelativeAttention = struct {
     name: []const u8,
@@ -102,20 +145,9 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
         const cols_per = g.tile_n / g.reg_n;
         const a_per = g.tile_m * bk / g.threads();
         const b_per = g.tile_n * bk / g.threads();
-        return header("the tile QuantGemm `" ++ g.name ++ "` (lib/tile/src/wgsl.zig)") ++ fmt(
-            \\struct Params {{ m: u32, n: u32, k: u32, pad: u32 }};
-            \\
-            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
-            \\@group(0) @binding(1) var<storage, read> w: array<u32>;
-            \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
-            \\@group(0) @binding(3) var<uniform> p: Params;
-            \\
+        return quant_bindings ++ fmt(
             \\var<workgroup> xs: array<f32, {[xs]d}>;
             \\var<workgroup> ws: array<f32, {[wsz]d}>;
-            \\
-            \\fn byte_at(offset: u32) -> u32 {{
-            \\    return (w[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu;
-            \\}}
             \\
             \\@compute @workgroup_size({[threads]d})
             \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
@@ -123,11 +155,14 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
             \\    let col0 = group.x * {[tn]d}u;
             \\    let tr = tid / {[cp]d}u;
             \\    let tc = tid % {[cp]d}u;
-            \\    let blocks = p.k / {[bk]d}u;
+            \\    let blocks = p.k / {[bv]d}u;
+            \\    let steps = p.k / {[bk]d}u;
             \\    var acc: array<f32, {[regs]d}>;
             \\    for (var i = 0u; i < {[regs]d}u; i++) {{ acc[i] = 0.0; }}
-            \\    for (var kb = 0u; kb < blocks; kb++) {{
-            \\        let k0 = kb * {[bk]d}u;
+            \\    for (var step = 0u; step < steps; step++) {{
+            \\        let k0 = step * {[bk]d}u;
+            \\        let block = k0 / {[bv]d}u;
+            \\        let lane0 = i32(k0 % {[bv]d}u);
             \\        // x tile: {[tm]d} rows of {[bk]d} values, stored k-major.
             \\        for (var e = 0u; e < {[ap]d}u; e++) {{
             \\            let idx = tid * {[ap]d}u + e;
@@ -138,19 +173,14 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
             \\            if (gr < p.m) {{ value = x[gr * p.k + k0 + kk]; }}
             \\            xs[kk * {[tm]d}u + r] = value;
             \\        }}
-            \\        // w tile: one Q8_0 block per output column, dequantized here.
+            \\        // w tile: {[bk]d} values of one block per output column, dequantized here.
             \\        for (var e = 0u; e < {[bp]d}u; e++) {{
             \\            let idx = tid * {[bp]d}u + e;
             \\            let c = idx / {[bk]d}u;
             \\            let kk = idx % {[bk]d}u;
             \\            let gc = col0 + c;
             \\            var value = 0.0;
-            \\            if (gc < p.n) {{
-            \\                let base = (gc * blocks + kb) * 34u;
-            \\                let scale = unpack2x16float(byte_at(base) | (byte_at(base + 1u) << 8u)).x;
-            \\                let q = byte_at(base + 2u + kk);
-            \\                value = scale * f32(i32(q << 24u) >> 24u);
-            \\            }}
+            \\            if (gc < p.n) {{ value = antfly_dequant((gc * blocks + block) * {[bb]d}u, lane0 + i32(kk)); }}
             \\            ws[kk * {[tn]d}u + c] = value;
             \\        }}
             \\        workgroupBarrier();
@@ -186,9 +216,41 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
             .regs = g.reg_m * g.reg_n,
             .cp = cols_per,
             .bk = bk,
+            .bv = g.block_values,
+            .bb = g.block_bytes,
             .ap = a_per,
             .bp = b_per,
         });
+    }
+}
+
+pub fn renderQuantMmv(comptime v: QuantMmv) []const u8 {
+    comptime {
+        v.check();
+        return quant_bindings ++ fmt(
+            \\var<workgroup> partial: array<f32, {[threads]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let col = group.x;
+            \\    let row = group.y;
+            \\    if (col >= p.n || row >= p.m) {{ return; }}
+            \\    let blocks = p.k / {[bv]d}u;
+            \\    var acc = 0.0;
+            \\    for (var k = tid; k < p.k; k += {[threads]d}u) {{
+            \\        let base = (col * blocks + k / {[bv]d}u) * {[bb]d}u;
+            \\        acc = fma(x[row * p.k + k], antfly_dequant(base, i32(k % {[bv]d}u)), acc);
+            \\    }}
+            \\    partial[tid] = acc;
+            \\    workgroupBarrier();
+            \\    for (var stride = {[half]d}u; stride > 0u; stride >>= 1u) {{
+            \\        if (tid < stride) {{ partial[tid] += partial[tid + stride]; }}
+            \\        workgroupBarrier();
+            \\    }}
+            \\    if (tid == 0u) {{ out[row * p.n + col] = partial[0]; }}
+            \\}}
+            \\
+        , .{ .name = v.name, .threads = v.threads, .half = v.threads / 2, .bv = v.block_values, .bb = v.block_bytes });
     }
 }
 
@@ -476,9 +538,11 @@ pub fn renderIm2col(comptime name: []const u8, comptime threads: u32) []const u8
 }
 
 test "wgsl lowerings render their entry points and respect WebGPU limits" {
-    const g = comptime renderQuantGemm(.{ .name = "tile_gemm_q8_0" });
+    const g = comptime renderQuantGemm(.{ .name = "tile_gemm_q8_0", .block_values = 32, .block_bytes = 34 });
     try std.testing.expect(std.mem.indexOf(u8, g, "fn tile_gemm_q8_0(") != null);
     try std.testing.expect(std.mem.indexOf(u8, g, "@workgroup_size(256)") != null);
+    const v = comptime renderQuantMmv(.{ .name = "quant_mmv_q4_k", .block_values = 256, .block_bytes = 144 });
+    try std.testing.expect(std.mem.indexOf(u8, v, "antfly_dequant(base, i32(k % 256u))") != null);
     const a = comptime renderRelativeAttention(.{ .name = "tile_relative_attention_128", .head_dim = 128 });
     try std.testing.expect(std.mem.indexOf(u8, a, "@workgroup_size(16, 16)") != null);
     try std.testing.expect(std.mem.indexOf(u8, a, "var o: array<f32, 8>") != null);

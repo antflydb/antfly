@@ -433,6 +433,13 @@ Without `-Dwebgpu=true`, the binary has no WebGPU imports and runs pure SIMD. Wi
 
 Activations, norms, and element-wise ops stay on WASM SIMD (faster than GPU round-trip for these sizes).
 
+**Generated kernels:** a WGSL kernel with a Metal or CUDA generator is generated too, into `web/shaders/generated/` (do not edit):
+
+- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col and Parakeet's relative attention.
+- `zig build quant-kernel-codegen -- --write` wraps each quant block recipe (`src/graph/quant_recipe.zig`, the arithmetic the Metal and CUDA quant kernels lower) in the tile `QuantGemm` and `QuantMmv` schedules, giving q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k.
+
+The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU.
+
 ### Synchronous GPU Downloads
 Worker-based architecture for correct synchronous GPU buffer reads.
 
@@ -616,15 +623,15 @@ The long-term WebGPU path should not choose shaders from private size
 thresholds. It should consume the shared GGUF quant matmul selector used by
 Metal and CUDA, then choose the available WGSL pipeline for that
 `QuantMatmulKind`. For example, qLen=1 decode should prefer an MMV shader such
-as `matmul_transb_q4_0_mmv.wgsl` once available; wider prompt shapes should
+as the generated `quant_mmv_q4_0.wgsl`; wider prompt shapes should
 continue to use tiled MM/GEMM shaders.
 
 **New WGSL shaders:**
 
 | Shader | Purpose |
 |---|---|
-| `web/shaders/matmul_transb_q4_0.wgsl` | Q4_0 dequant+matmul. 18 bytes/block (f16 scale + 32 × 4-bit nibbles). |
-| `web/shaders/matmul_transb_q8_0.wgsl` | Q8_0 dequant+matmul. 34 bytes/block (f16 scale + 32 × int8). |
+| `web/shaders/generated/quant_gemm_q4_0.wgsl` | Q4_0 dequant+matmul. 18 bytes/block (f16 scale + 32 × 4-bit nibbles). Generated from the shared block recipe. |
+| `web/shaders/generated/quant_gemm_q8_0.wgsl` | Q8_0 dequant+matmul. 34 bytes/block (f16 scale + 32 × int8). Generated from the shared block recipe. |
 
 **New externs:** `gpu_matmul_transb_q4_0`, `gpu_matmul_transb_q8_0`
 
@@ -778,8 +785,8 @@ GPU-accelerated matmul for Q5_K/Q6_K quantized models (Llama 3 Q5_K_M, Mistral Q
 
 | Shader | Purpose |
 |---|---|
-| `web/shaders/matmul_transb_q5_k.wgsl` | Q5_K dequant+matmul. 16×16×32 tiling. `unpack_scale_min` for 6-bit packed scale format. |
-| `web/shaders/matmul_transb_q6_k.wgsl` | Q6_K dequant+matmul. 16×16×32 tiling. 16 sub-blocks of 16 with ql/qh/scales/d. |
+| `web/shaders/generated/quant_gemm_q5_k.wgsl` | Q5_K dequant+matmul, generated from the shared block recipe. |
+| `web/shaders/generated/quant_gemm_q6_k.wgsl` | Q6_K dequant+matmul, generated from the shared block recipe. |
 
 **New externs:** `gpu_matmul_transb_q5_k`, `gpu_matmul_transb_q6_k`
 
@@ -875,8 +882,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/shaders/attention.wgsl` | Fused attention: Q@K^T + scale + mask + softmax + @V |
 | `web/shaders/causal_attention.wgsl` | Causal self-attention: built-in future-position masking, no mask buffer |
 | `web/shaders/cross_attention.wgsl` | Cross-attention: asymmetric Q[dec_seq] x K/V[enc_seq] with encoder mask |
-| `web/shaders/matmul_transb_q4_0.wgsl` | Q4_0 tiled dequant+matmul: 16x16x32 shared memory tiling, cooperative block dequant |
-| `web/shaders/matmul_transb_q8_0.wgsl` | Q8_0 tiled dequant+matmul: 16x16x32 shared memory tiling, cooperative block dequant |
+| `web/shaders/generated/quant_{gemm,mmv}_<format>.wgsl` | Generated quantized GEMM (64x64 register tiles) and MMV for q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k |
 | `web/shaders/gqa_causal_attention.wgsl` | GQA causal attention: asymmetric Q/KV head counts, 256-thread workgroups, MAX_SEQ=512 |
 | `web/shaders/gqa_cached_attention.wgsl` | GPU-resident KV cache attention: asymmetric Q/KV lengths, MAX_KV=2048 |
 | `web/index.html` | Demo page with embedding + reranking UI |
@@ -891,8 +897,6 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/test-gemma3-vision-wasm.mjs` | E2E test: Gemma3 vision encode + multimodal forward + cached generation |
 | `web/test-mt5-wasm.mjs` | E2E test: mT5-small encoder + decoder + greedy generation |
 | `web/test-gemma3-q4-wasm.mjs` | E2E test: Gemma3-2B Q4_0 GGUF load + cached forward + greedy generation |
-| `web/shaders/matmul_transb_q5_k.wgsl` | Q5_K tiled dequant+matmul: 16x16x32, 6-bit packed scale unpacking |
-| `web/shaders/matmul_transb_q6_k.wgsl` | Q6_K tiled dequant+matmul: 16x16x32, ql/qh/scales/d sub-blocks |
 | `web/shaders/generated/tile_rms_norm.wgsl` | Generated RMSNorm: tree reduction, 256-thread workgroups, 4-binding layout |
 | `web/shaders/generated/tile_layer_norm.wgsl` | Generated two-pass LayerNorm, 256-thread workgroups, 5-binding layout |
 

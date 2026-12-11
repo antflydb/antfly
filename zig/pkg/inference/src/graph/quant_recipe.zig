@@ -805,7 +805,7 @@ pub const cuda_float_source =
     \\}
 ;
 
-pub const Target = enum { metal, cuda };
+pub const Target = enum { metal, cuda, wgsl };
 /// Emit the same expression graph into each target's existing source vocabulary.
 /// The caller owns headers and schedule selection. No runtime interpreter is used.
 pub fn render(allocator: std.mem.Allocator, raw_recipe: Recipe, target: Target, name: []const u8) ![]u8 {
@@ -813,6 +813,10 @@ pub fn render(allocator: std.mem.Allocator, raw_recipe: Recipe, target: Target, 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
+    if (target == .wgsl) {
+        try renderWgsl(w, &recipe, name);
+        return out.toOwnedSlice();
+    }
     try w.print("{s} {s} {s}({s}const {s} *block, int lane) {{\n", .{ if (target == .metal) "inline" else "__device__ __forceinline__", if (recipe.isFloat(recipe.result)) "float" else "int", name, if (target == .metal) "device " else "", if (target == .metal) "uchar" else "unsigned char" });
     for (recipe.nodes[0..recipe.count], 0..) |node, index| {
         try w.print("    {s} v{d} = ", .{ if (recipe.isFloat(@intCast(index))) "float" else "int", index });
@@ -841,6 +845,56 @@ pub fn render(allocator: std.mem.Allocator, raw_recipe: Recipe, target: Target, 
     }
     try w.print("    return v{d};\n}}", .{recipe.result});
     return out.toOwnedSlice();
+}
+
+/// WGSL has no byte pointers or implicit conversions: the block is a byte
+/// offset `base` into the schedule's `array<u32>` weight binding, read through
+/// the schedule's `antfly_qk_byte`, `antfly_qk_half` and `antfly_qk_word`, and
+/// every operand is converted to its node's C type explicitly.
+fn renderWgsl(w: *std.Io.Writer, recipe: *const Recipe, name: []const u8) !void {
+    const ty = struct {
+        fn of(r: *const Recipe, id: Id) []const u8 {
+            return if (r.isFloat(id)) "f32" else "i32";
+        }
+    }.of;
+    try w.print("fn {s}(base: u32, lane: i32) -> {s} {{\n", .{ name, ty(recipe, recipe.result) });
+    for (recipe.nodes[0..recipe.count], 0..) |node, index| {
+        const id: Id = @intCast(index);
+        const t = ty(recipe, id);
+        try w.print("    let v{d}: {s} = ", .{ index, t });
+        switch (node) {
+            .lane => try w.writeAll("lane"),
+            .integer => |v| try w.print("{d}", .{v}),
+            .byte => |p| try w.print("i32(antfly_qk_byte(base + u32(v{d})))", .{p}),
+            .signed_byte => |p| try w.print("(i32(antfly_qk_byte(base + u32(v{d}))) << 24u) >> 24u", .{p}),
+            .half => |p| try w.print("antfly_qk_half(base + u32(v{d}))", .{p}),
+            .float => |p| try w.print("bitcast<f32>(antfly_qk_word(base + u32(v{d})))", .{p}),
+            .word => |p| try w.print("bitcast<i32>(antfly_qk_word(base + u32(v{d})))", .{p}),
+            .to_float => |p| try w.print("f32(v{d})", .{p}),
+            .choose => |c| try w.print("select({s}(v{d}), {s}(v{d}), v{d} != {s})", .{ t, c.no, t, c.yes, c.condition, if (recipe.isFloat(c.condition)) "0.0" else "0" }),
+            .shift_left, .shift_right => |p| try w.print("bitcast<i32>(bitcast<u32>(v{d}) {s} u32(v{d}))", .{ p.a, if (node == .shift_left) "<<" else ">>", p.b }),
+            .bit_and, .bit_or => |p| try w.print("v{d} {s} v{d}", .{ p.a, if (node == .bit_and) "&" else "|", p.b }),
+            .less => |p| {
+                const float = recipe.isFloat(p.a) or recipe.isFloat(p.b);
+                const operand = if (float) "f32" else "i32";
+                try w.print("select(0, 1, {s}(v{d}) < {s}(v{d}))", .{ operand, p.a, operand, p.b });
+            },
+            .add, .subtract, .multiply => |p| {
+                const op = switch (node) {
+                    .add => "+",
+                    .subtract => "-",
+                    else => "*",
+                };
+                // C promotes a mixed pair to float before narrowing to the
+                // declared type.
+                const float = recipe.isFloat(p.a) or recipe.isFloat(p.b);
+                const operand = if (float) "f32" else "i32";
+                try w.print("{s}({s}(v{d}) {s} {s}(v{d}))", .{ t, operand, p.a, op, operand, p.b });
+            },
+        }
+        try w.writeAll(";\n");
+    }
+    try w.print("    return v{d};\n}}\n", .{recipe.result});
 }
 
 pub const formats = [_]quant.Format{ .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1, .q8_k, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k };
@@ -877,7 +931,7 @@ test "shared quant recipes match every lane of independent GGUF block decoding" 
                 try std.testing.expectEqualSlices(f32, expected[0..count], decoded[0..count]);
             }
         }
-        for ([_]Target{ .metal, .cuda }) |target| {
+        for ([_]Target{ .metal, .cuda, .wgsl }) |target| {
             const source = try render(std.testing.allocator, recipe, target, "recipe_test");
             defer std.testing.allocator.free(source);
             try std.testing.expect(std.mem.indexOf(u8, source, "return v") != null);

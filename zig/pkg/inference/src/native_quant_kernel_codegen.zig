@@ -24,6 +24,7 @@ const gpu_training_renderer = @import("graph/quant_kernel_gpu_training_attention
 const gpu_operator_renderer = @import("graph/quant_kernel_gpu_operator_renderer.zig");
 const metal_attention_phases = @import("graph/quant_kernel_metal_attention_phases.zig");
 const metal_param_abi = @import("graph/quant_kernel_metal_param_abi.zig");
+const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
 const cpu_activation_renderer = @import("graph/quant_kernel_cpu_activation_pipeline_renderer.zig");
 const cpu_q8_dot_renderer = @import("graph/quant_kernel_cpu_q8_dot_renderer.zig");
 const cpu_panel_dot_renderer = @import("graph/quant_kernel_cpu_panel_dot_renderer.zig");
@@ -43,12 +44,14 @@ const Mode = enum {
     inventory,
     inspect_model,
     check_model,
+    emit_wgsl_fixtures,
 };
 
 const Options = struct {
     mode: Mode,
     model_path: ?[]const u8 = null,
     inventory_path: ?[]const u8 = null,
+    fixtures_path: ?[]const u8 = null,
 };
 
 const GeneratedFile = struct {
@@ -92,6 +95,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = options.inventory_path.?, .data = data });
             return;
         },
+        .emit_wgsl_fixtures => {
+            const data = try wgsl_renderer.renderFixtures(allocator);
+            defer allocator.free(data);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = options.fixtures_path.?, .data = data });
+            return;
+        },
         .check, .write, .check_metal => {},
     }
     const files = try generatedFiles(allocator);
@@ -100,7 +109,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         switch (mode) {
             .check, .check_metal => try checkSource(allocator, io, source),
             .write => try writeSource(allocator, io, source),
-            .inspect_model, .check_model, .inventory => unreachable,
+            .inspect_model, .check_model, .inventory, .emit_wgsl_fixtures => unreachable,
         }
     }
     try processNativeOwnedSources(allocator, io, mode == .write);
@@ -390,6 +399,9 @@ fn parseOptions(args: []const []const u8) !Options {
     if (args.len == 2 and std.mem.eql(u8, args[0], "--inspect-model")) {
         return .{ .mode = .inspect_model, .model_path = args[1] };
     }
+    if (args.len == 2 and std.mem.eql(u8, args[0], "--emit-wgsl-fixtures")) {
+        return .{ .mode = .emit_wgsl_fixtures, .fixtures_path = args[1] };
+    }
     if (args.len == 2 and std.mem.eql(u8, args[0], "--check-model")) {
         return .{ .mode = .check_model, .model_path = args[1] };
     }
@@ -403,6 +415,7 @@ fn printUsage() void {
         \\       antfly inference quant-kernel-codegen --inventory <report.json>
         \\       antfly inference quant-kernel-codegen --inspect-model <model.gguf>
         \\       antfly inference quant-kernel-codegen --check-model <model.gguf>
+        \\       antfly inference quant-kernel-codegen --emit-wgsl-fixtures <fixtures.bin>
         \\  Rewrites or verifies dev-generated quant kernel sources, manifests, and Metal artifacts.
         \\  Model inspection emits normalized decode signatures and compiler catalog coverage as JSON.
         \\
@@ -412,7 +425,8 @@ fn printUsage() void {
 fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
     try quant_kernel_compiler.validateGeneratedArtifactRegistry();
     const source_count = generatedSourceFileCount();
-    const files = try allocator.alloc(GeneratedFile, source_count + 5);
+    const wgsl_count = wgsl_renderer.formats.len * 2;
+    const files = try allocator.alloc(GeneratedFile, source_count + 5 + wgsl_count);
     @memset(files, .{ .path = "", .data = "" });
     errdefer freeGeneratedFiles(allocator, files);
     var index: usize = 0;
@@ -451,6 +465,13 @@ fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
         .data = try quant_kernel_compiler.conformanceManifestJson(allocator),
         .owned = true,
     };
+    manifest_index += 1;
+    inline for (wgsl_renderer.formats) |format| {
+        inline for (.{ wgsl_renderer.Kind.gemm, .mmv }) |kind| {
+            files[manifest_index] = .{ .path = wgsl_renderer.path(format, kind), .data = try wgsl_renderer.render(allocator, format, kind), .owned = true };
+            manifest_index += 1;
+        }
+    }
     return files;
 }
 
