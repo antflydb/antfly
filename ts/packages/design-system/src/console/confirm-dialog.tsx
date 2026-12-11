@@ -1,0 +1,244 @@
+"use client";
+
+import { type MouseEvent, useEffect, useId, useRef, useState } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Spinner } from "@/components/ui/spinner";
+import { CodeValue } from "./copy-value";
+
+/**
+ * How a person proved who they are. The password is an empty string when the
+ * field was left empty, which only a dialog with `proofOptional` allows.
+ */
+export interface IdentityProof {
+  password: string;
+}
+
+interface ConfirmDialogBaseProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Names the action and the object: "Revoke key deploy?". */
+  title: string;
+  /** One sentence stating what is lost, cut off, interrupted or charged. */
+  consequence: string;
+  /**
+   * Data the consequence refers to, such as the IDs of the work that will be
+   * canceled. It is shown whole, in the mono face, under the consequence.
+   */
+  affected?: { label: string; value: string };
+  /** Names the action and the noun: "Revoke key". */
+  confirmLabel: string;
+  cancelLabel?: string;
+  pending?: boolean;
+  /** False for confirmations that cost money or interrupt service but destroy nothing. */
+  destructive?: boolean;
+}
+
+/** A confirmation asks for the object's name, or for proof of identity, never both. */
+type ConfirmDialogInput =
+  | {
+      /**
+       * The object's name. When set, the person types it before the confirm
+       * button is enabled. Required for actions that destroy data.
+       */
+      confirmName?: string;
+      onConfirm: () => void | Promise<void>;
+      proof?: never;
+      proofHelp?: never;
+      proofOptional?: never;
+      proofError?: never;
+    }
+  | {
+      /**
+       * Set for an action that changes who controls the account, such as
+       * transferring ownership. The dialog then asks for the person's
+       * password and hands it to `onConfirm`.
+       */
+      proof: "password";
+      /**
+       * One or two sentences under the field saying what is asked for and
+       * what else is accepted in its place.
+       */
+      proofHelp?: string;
+      /**
+       * True when the app accepts something else in place of the password, so
+       * the field may be left empty. `proofHelp` then says what that is.
+       */
+      proofOptional?: boolean;
+      /**
+       * Why the proof was refused, as one sentence. It is shown at the field,
+       * focus moves to the field, and the dialog stays open. It is taken away
+       * when the person changes the field.
+       */
+      proofError?: string | null;
+      onConfirm: (proof: IdentityProof) => void | Promise<void>;
+      confirmName?: never;
+    };
+
+export type ConfirmDialogProps = ConfirmDialogBaseProps & ConfirmDialogInput;
+
+/**
+ * The only dialog a page opens, apart from revealing a secret. It states the
+ * consequence, shows the data it affects, and holds no form beyond the name to
+ * type or the one proof of identity.
+ */
+export function ConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  consequence,
+  affected,
+  confirmLabel,
+  cancelLabel = "Cancel",
+  confirmName,
+  proof,
+  proofHelp = "Enter your password to confirm that it is you.",
+  proofOptional = false,
+  proofError,
+  onConfirm,
+  pending = false,
+  destructive = true,
+}: ConfirmDialogProps): React.JSX.Element {
+  const inputId = useId();
+  const affectedId = useId();
+  const proofId = useId();
+  const proofHelpId = useId();
+  const proofErrorId = useId();
+  const proofRef = useRef<HTMLInputElement>(null);
+  const [typed, setTyped] = useState("");
+  // The password is kept in this dialog's state while it is open, and cleared
+  // when it closes. It is handed to `onConfirm` and to nothing else here.
+  const [password, setPassword] = useState("");
+  const [shownProofError, setShownProofError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setTyped("");
+      setPassword("");
+      setShownProofError(null);
+    }
+  }, [open]);
+
+  // A refusal is said at the field it is about, and focus goes there. The
+  // field cannot take focus while the request is still under way.
+  useEffect(() => {
+    setShownProofError(proofError ?? null);
+  }, [proofError]);
+  useEffect(() => {
+    if (shownProofError && !pending) proofRef.current?.focus();
+  }, [shownProofError, pending]);
+
+  const confirm = () => {
+    if (proof) void onConfirm({ password });
+    else void onConfirm();
+  };
+
+  // The name is compared as it reads, without the spaces around it, and exactly
+  // otherwise. An object with no name can never be confirmed by typing nothing.
+  const expectedName = confirmName?.trim();
+  const nameMatches =
+    confirmName === undefined || (expectedName !== "" && typed.trim() === expectedName);
+
+  const proofGiven = !proof || proofOptional || password !== "";
+
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{consequence}</AlertDialogDescription>
+        </AlertDialogHeader>
+
+        {affected ? (
+          <div className="grid min-w-0 gap-2">
+            <p id={affectedId} className="text-sm font-medium">
+              {affected.label}
+            </p>
+            <CodeValue value={affected.value} label={affected.label} labelledBy={affectedId} />
+          </div>
+        ) : null}
+
+        {confirmName !== undefined ? (
+          <div className="grid gap-2">
+            <Label htmlFor={inputId}>
+              <span>
+                Type <span className="font-mono">{confirmName}</span> to confirm.
+              </span>
+            </Label>
+            <Input
+              id={inputId}
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+              disabled={pending}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+        ) : null}
+
+        {proof ? (
+          <div className="grid gap-2">
+            <Label htmlFor={proofId}>Your password</Label>
+            <Input
+              ref={proofRef}
+              id={proofId}
+              type="password"
+              value={password}
+              onChange={(event) => {
+                setPassword(event.target.value);
+                setShownProofError(null);
+              }}
+              onKeyDown={(event) => {
+                // Enter in the field confirms, as it would submit a form.
+                if (event.key !== "Enter" || pending || !proofGiven) return;
+                event.preventDefault();
+                confirm();
+              }}
+              disabled={pending}
+              autoComplete="current-password"
+              aria-invalid={!!shownProofError}
+              aria-describedby={shownProofError ? `${proofErrorId} ${proofHelpId}` : proofHelpId}
+            />
+            {shownProofError ? (
+              <p id={proofErrorId} role="alert" className="text-sm text-destructive">
+                {shownProofError}
+              </p>
+            ) : null}
+            <p id={proofHelpId} className="text-sm text-muted-foreground">
+              {proofHelp}
+            </p>
+          </div>
+        ) : null}
+
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>{cancelLabel}</AlertDialogCancel>
+          <AlertDialogAction
+            onClick={(event: MouseEvent<HTMLButtonElement>) => {
+              // The caller closes the dialog once the action succeeds.
+              event.preventDefault();
+              confirm();
+            }}
+            disabled={pending || !nameMatches || !proofGiven}
+            aria-busy={pending || undefined}
+            className={
+              destructive ? "bg-destructive hover:bg-destructive/90 focus:ring-destructive" : ""
+            }
+          >
+            {pending ? <Spinner aria-hidden="true" /> : null}
+            {confirmLabel}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}

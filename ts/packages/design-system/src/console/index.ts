@@ -1,13 +1,79 @@
 /**
- * Console page templates.
+ * Console templates.
  *
- * This entry holds what the templates share: the provider that supplies an
- * app's router, the breadcrumb a page publishes, and the helpers that read a
- * list's order and page from its address. DESIGN.md is the grammar the
- * templates follow, and it ships at the root of this package.
+ * Every page is one of ListPage, DetailPage, CreatePage, SettingsPage,
+ * CatalogPage or EntryPage, built from the template for its
+ * type. The templates own the layout and accept only their own sections, so a
+ * page cannot compose a layout DESIGN.md does not have. DESIGN.md is the
+ * grammar, and it ships at the root of this package.
  */
 
 export { type PageCrumb, usePageBreadcrumb, usePublishPageBreadcrumb } from "./breadcrumb";
+export {
+  Catalog,
+  CatalogEntry,
+  type CatalogEntryProps,
+  CatalogGroup,
+  type CatalogGroupProps,
+  CatalogPage,
+  type CatalogPageProps,
+  type CatalogProps,
+} from "./catalog";
+export {
+  CHART_EMPTY,
+  Chart,
+  type ChartProps,
+  type ChartSeries,
+  Charts,
+  type ChartsProps,
+} from "./charts";
+export { ConfirmDialog, type ConfirmDialogProps, type IdentityProof } from "./confirm-dialog";
+export { CodeValue, type CodeValueProps, CopyValue, type CopyValueProps } from "./copy-value";
+export {
+  CreatePage,
+  type CreatePageProps,
+  Operation,
+  type OperationProps,
+  type OperationValue,
+  Step,
+  StepChecklist,
+  type StepChecklistGroupedOption,
+  type StepChecklistOption,
+  type StepChecklistProps,
+  StepError,
+  type StepErrorProps,
+  StepOperation,
+  type StepOperationProps,
+  type StepProps,
+} from "./create-page";
+export { Danger, DangerAction, type DangerActionProps, type DangerProps } from "./danger";
+export {
+  Activity,
+  type ActivityEvent,
+  type ActivityProps,
+  DETAIL_ROW_LIMIT,
+  DetailAlert,
+  type DetailAlertProps,
+  DetailPage,
+  DetailPageError,
+  DetailPageNotFound,
+  type DetailPageNotFoundProps,
+  type DetailPageProps,
+  Fact,
+  type FactProps,
+  Facts,
+  type FactsNote,
+  type FactsProps,
+  type IdentityPart,
+  Log,
+  type LogProps,
+  type PageRange,
+  Related,
+  type RelatedProps,
+  type SectionState,
+  timeRangeLabel,
+} from "./detail-page";
+export { type EntryChoice, EntryPage, type EntryPageProps, type EntryRow } from "./entry-page";
 export {
   type DateInput,
   formatBytes,
@@ -22,6 +88,16 @@ export {
   humanize,
   midSentence,
 } from "./format";
+export { ListPage, type ListPageProps } from "./list-page";
+export { PageError, type PageErrorProps } from "./page-error";
+export type {
+  AllLink,
+  CreateAction,
+  CreateConfirmation,
+  MenuAction,
+  PageAction,
+} from "./page-parts";
+export { BackLabel } from "./page-parts";
 export {
   PageInRange,
   pageBeforeEnd,
@@ -39,6 +115,23 @@ export {
   type ConsoleRouter,
   useConsole,
 } from "./provider";
+export { SecretRevealDialog, type SecretRevealDialogProps } from "./secret-reveal-dialog";
+export {
+  type SettingsLeavingAction,
+  SettingsPage,
+  type SettingsPageProps,
+  SettingsSection,
+  type SettingsSectionProps,
+} from "./settings-page";
+export {
+  CatalogPageSkeleton,
+  CreatePageSkeleton,
+  DetailPageSkeleton,
+  ListPageSkeleton,
+  PageSkeleton,
+  SettingsPageSkeleton,
+  TableSkeleton,
+} from "./skeletons";
 export {
   type ListSort,
   listHref,
@@ -52,3 +145,16 @@ export {
   sortRows,
   type TableSort,
 } from "./sorting";
+export { type StatusKind, StatusLabel, type StatusValue } from "./status-label";
+export {
+  type Column,
+  LinkTable,
+  type LinkTableProps,
+  ListEmpty,
+  type ListEmptyProps,
+  ListPagination,
+  type ListPaginationProps,
+  RecordsTable,
+  type RecordsTableProps,
+} from "./tables";
+export { Unavailable, type UnavailableProps } from "./unavailable";
