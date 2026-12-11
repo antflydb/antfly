@@ -457,9 +457,18 @@ A second pinned LinuxKit ARM64 ReleaseFast package from
 `603fb52a3b6c276e101baf55f013a0e6ca7576d6` passed the same 18 cases in
 54.96 seconds. Its SHA-256 was
 `3a56de249ad072122d56cfcae276b12cf606399075daaf5a6550f802a454a653`.
-The six-process recovery drill took 37.23 seconds. The managed Raft row
-and enrollment changes after that revision have separate linked tests.
-Their packaged qualification remains open.
+The six-process recovery drill took 37.23 seconds. That run preceded the
+managed Raft row and enrollment changes.
+
+The LinuxKit ARM64 ReleaseFast CLI from `71a639af0cb5` was built with
+`-Dstrip=true` and had no ELF debug sections. Its SHA-256 was
+`16e571bdf7dd360eb849da55c6b5e46905f615933b42120fe78d2f8d73346aba`.
+With the AES-256-GCM backup write policy, it passed all five LUKS2 recovery
+cases in 77.15 seconds. The four replacement-volume cases crossed native
+and portable backups with wrapping-key and data-key rotation. The
+six-process drill restored all three shards after the original leader's
+volume was taken offline and the source volumes were removed.
+[Encrypted-volume recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
 A later macOS arm64 package with SHA-256
 `aaa566b5996dfb1ec7901d496cfb8e818b996a40335b05f7e6b59310b6725a05`
@@ -3666,6 +3675,17 @@ additional donor checkpoint copy in `snapshots/retained/` to exercise
 that layout after transport could release its pins. It matched an
 independent digest, authenticated all four wrapping-key roles for each
 checkpoint, and rejected an omitted or damaged retained copy.
+
+The stripped macOS arm64 package with SHA-256 prefix `a7123a4f1ca3`
+repeated the relational AES-256-GCM drill over strict post-quantum TLS
+in 421.85 seconds. The operator retirement audit included the donor
+checkpoint and its detached copy. It blocked retirement of the wrapping
+key used by both copies, verified the same inventory for retirement of
+an unrelated key, and marked the inventory unverified after corruption
+of the detached copy. It also marked ordinary Raft cipher retirement
+unverified. A pgwire write used the same managed write ticket throughout
+the final failover and returned the committed result.
+[Retirement runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
