@@ -1035,7 +1035,8 @@ as a draft.
 - **Transcribe.** runs: on the button / steps: one run / layout: beside / first view: Text
   (the segments, shown as each arrives) / views: Text, Raw / comparing: before and after
   inside one result: the transcript as heard beside the transcript after cleanup /
-  samples: none.
+  samples: none. The address holds the settings of a run and never the audio, which stays
+  on the page: an address loads the settings and runs nothing until audio is given.
 
 ### Connections (`/connections`, List; `/connections/{connection}`, Detail)
 

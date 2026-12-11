@@ -10,7 +10,6 @@ export default {
     "src/pages/EmbeddingPlaygroundPage.tsx",
     "src/pages/InferenceGatewayPage.tsx",
     "src/pages/ReaderPlaygroundPage.tsx",
-    "src/pages/TranscribePlaygroundPage.tsx",
     "src/components/playground/BackendInfoBar.tsx",
     "src/components/playground/NoModelsGuide.tsx",
     "src/components/playground/SamplePresets.tsx",

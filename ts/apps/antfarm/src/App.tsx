@@ -91,7 +91,6 @@ import { SecretPage } from "./pages/secrets/SecretPage";
 import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
 import { SecretsPage } from "./pages/secrets/SecretsPage";
 import { SqlPage } from "./pages/sql/SqlPage";
-import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
 import { CreateTablePage } from "./pages/tables/CreateTablePage";
 import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
@@ -100,6 +99,7 @@ import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
 import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
 import { RerankToolPage } from "./pages/tools/RerankToolPage";
+import { TranscribeToolPage } from "./pages/tools/TranscribeToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
 import { UserPage } from "./pages/users/UserPage";
@@ -335,7 +335,7 @@ function AppContent() {
                       <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
                       <Route path={TOOLS.embed} element={<EmbeddingPlaygroundPage />} />
                       <Route path={TOOLS.read} element={<ReaderPlaygroundPage />} />
-                      <Route path={TOOLS.transcribe} element={<TranscribePlaygroundPage />} />
+                      <Route path={TOOLS.transcribe} element={<TranscribeToolPage />} />
                     </>
                   )}
 

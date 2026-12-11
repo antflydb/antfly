@@ -30,7 +30,7 @@ const routes = [
   ["/tools/knowledge-graph", "Knowledge graph"],
   ["/tools/embed", "Embedding Playground"],
   ["/tools/read", "Reader Playground"],
-  ["/tools/transcribe", "Transcribe Playground"],
+  ["/tools/transcribe", "Transcribe"],
   ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
   ["/tables/docs/evals", "Eval sets"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))
@@ -540,7 +540,7 @@ test.describe("AI workflow routes", () => {
     });
 
     await page.goto("/tools/transcribe");
-    await page.getByRole("button", { name: "File" }).click();
+    await page.getByRole("radio", { name: "File" }).click();
     await page.locator('input[type="file"][accept="audio/*"]').setInputFiles({
       name: "long.wav",
       mimeType: "audio/wav",
@@ -552,11 +552,13 @@ test.describe("AI workflow routes", () => {
       Object.defineProperty(element, "duration", { configurable: true, value: 31 });
       element.dispatchEvent(new Event("loadedmetadata"));
     });
-    await page.getByLabel("VAD chunking").click();
-    await page.getByRole("button", { name: "Transcribe", exact: true }).click();
+    await page.getByLabel("Voice detection", { exact: true }).click();
+    await page.getByRole("button", { name: "Transcribe audio", exact: true }).click();
 
-    await expect(page.getByText("first segment")).toBeVisible();
-    await expect(page.getByText("second segment")).toBeVisible();
+    const segments = page.getByRole("list", { name: "Segments" }).getByRole("listitem");
+    await expect(segments.nth(0)).toContainText("first segment");
+    await expect(segments.nth(1)).toContainText("second segment");
+    await expect(segments.nth(1)).toContainText("0:01.200 to 0:02.200");
     expect(transcribedAudio).toEqual(["Y2h1bmstMQ==", "Y2h1bmstMg=="]);
   });
 
@@ -590,15 +592,15 @@ test.describe("AI workflow routes", () => {
       });
     });
     await page.goto("/tools/transcribe");
-    await expect(page.getByLabel("Audio Reader Model")).toContainText("gemma-audio");
+    await expect(page.getByLabel("Transcription model")).toContainText("gemma-audio");
     await expect(page.getByLabel("Language")).toBeDisabled();
-    await page.getByRole("button", { name: "File", exact: true }).click();
+    await page.getByRole("radio", { name: "File", exact: true }).click();
     await page.locator('input[type="file"][accept="audio/*"]').setInputFiles({
       name: "audio.wav",
       mimeType: "audio/wav",
       buffer: Buffer.from("RIFFmock-wav"),
     });
-    await page.getByRole("button", { name: "Transcribe", exact: true }).click();
+    await page.getByRole("button", { name: "Transcribe audio", exact: true }).click();
     await expect(page.getByText("Gemma audio transcript")).toBeVisible();
     expect(requests).toHaveLength(1);
     expect(requests[0].model).toBe("gemma-audio");
