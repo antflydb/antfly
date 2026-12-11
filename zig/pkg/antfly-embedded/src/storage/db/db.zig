@@ -147711,6 +147711,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
         const resources = db.owned_resource_manager orelse return error.MissingResourceManager;
         const tasks_before = resources.denseReadTaskStats();
         var recovery_before: ?Device = null;
+        // Record the same CLOCK_MONOTONIC domain used by Linux block traces.
+        // The counter interval includes thread setup and result verification.
+        const counter_start_ns = platform_time.monotonicNs();
         const device_before = try Device.baseline();
         {
             defer {
@@ -147746,6 +147749,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
         const wave_ns = last_ns -| released_ns;
         if (device_before) |first| {
             const last = try Device.sample() orelse return error.MissingBenchmarkDevice;
+            const counter_end_ns = platform_time.monotonicNs();
+            std.debug.print("passage_io_interval counter_start_ns={d} release_ns={d} last_response_ns={d} counter_end_ns={d} warm={}\n", .{
+                counter_start_ns, released_ns, last_ns, counter_end_ns, repetition != 0,
+            });
             std.debug.print("passage_page_io reads={d} bytes={d} warm={}\n", .{ last.reads - first.reads, last.bytes - first.bytes, repetition != 0 });
         }
         const tasks_after = resources.denseReadTaskStats();
