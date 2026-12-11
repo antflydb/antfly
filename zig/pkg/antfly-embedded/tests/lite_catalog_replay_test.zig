@@ -37,12 +37,20 @@ const Server = struct {
         return .{ .status = @backingInt(result.status), .body = output.buffered() };
     }
 
-    fn write(s: *Server, path: []const u8, body: []const u8) !void {
+    fn post(s: *Server, path: []const u8, body: []const u8) ![]const u8 {
         const response = try s.request(path, body, false);
         if (response.status != 200 and response.status != 201) {
             std.debug.print("write {s} returned HTTP {d}\n", .{ path, response.status });
             return error.WriteFailed;
         }
+        return response.body;
+    }
+
+    fn insertOne(s: *Server, path: []const u8, body: []const u8) !void {
+        const bytes = try s.post(path, body);
+        const ack = try std.json.parseFromSlice(struct { inserted: usize, failed: []const std.json.Value = &.{} }, a, bytes, .{ .ignore_unknown_fields = true });
+        defer ack.deinit();
+        if (ack.value.inserted != 1 or ack.value.failed.len != 0) return error.BatchNotAcknowledged;
     }
 
     const Frontier = struct { replay_applied_sequence: u64, replay_target_sequence: u64, rebuilding: bool };
@@ -57,8 +65,22 @@ const Server = struct {
     }
 };
 
+fn checkQuery(bytes: []const u8, retained: bool) !void {
+    const Response = struct {
+        status: u16,
+        @"error": ?std.json.Value = null,
+        live_read: bool = false,
+        remote_snapshot: ?[]const u8 = null,
+    };
+    const parsed = try std.json.parseFromSlice(struct { responses: []const Response }, a, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value.responses.len != 1) return error.UnexpectedQueryResponse;
+    const result = parsed.value.responses[0];
+    if (result.status != 200 or result.@"error" != null) return error.QueryFailed;
+    if (retained and (result.live_read or result.remote_snapshot == null or result.remote_snapshot.?.len == 0)) return error.ExpectedRetainedSnapshot;
+}
+
 const Writer = struct {
-    table: []const u8,
     gmail: bool,
     start: *std.Io.Event,
     failure: ?anyerror = null,
@@ -93,7 +115,7 @@ const Writer = struct {
                 }
                 const query = try std.fmt.allocPrint(a, "{{\"query\":{{\"doc_id\":{{\"ids\":[{s}]}}}},\"order_by\":[{{\"field\":\"_id\"}}],\"fields\":[\"body\"],\"limit\":9}}", .{ids.written()});
                 defer a.free(query);
-                try server.write("gmail_replay/query", query);
+                try checkQuery(try server.post("gmail_replay/query", query), false);
                 const first_id = try std.fmt.allocPrint(a, "{s}{d:0>3}", .{ prefix, batch * 9 });
                 defer a.free(first_id);
                 const envelope = try std.fmt.allocPrint(a, "{{\"scoped_merge\":{{\"key_range\":{{\"from\":\"{s}\",\"to\":\"source://job/gmail/records0\"}},\"records\":{{{s}}},\"last_merged_id\":\"{s}\",\"delete_missing\":false,\"sync_level\":\"write\"}}}}", .{ prefix, rows.written(), first_id[0 .. first_id.len - 1] });
@@ -106,7 +128,7 @@ const Writer = struct {
                 const ack = try std.json.parseFromSlice(struct { upserted: usize, failed: []const std.json.Value = &.{} }, a, result.body, .{ .ignore_unknown_fields = true });
                 defer ack.deinit();
                 if (ack.value.upserted != 9 or ack.value.failed.len != 0) return error.MergeNotAcknowledged;
-                try server.write("gmail_replay/query", query);
+                try checkQuery(try server.post("gmail_replay/query", query), false);
                 if (batch != 0) try retained.writer.writeByte(',');
                 try retained.writer.writeAll(ids.written());
             }
@@ -124,7 +146,7 @@ const Writer = struct {
         for (0..24) |batch| {
             const row = try std.fmt.allocPrint(a, "{{\"sync_level\":\"write\",\"inserts\":{{\"doc-{d}\":{{\"doc_type\":\"source_catalog\",\"source\":{{\"valid_until\":{d}}},\"body\":\"{s}\"}}}}}}", .{ batch % 4, 1000 + batch, if (batch == 20) "replayfinalsentinel" else "lease" });
             defer a.free(row);
-            try server.write("catalog_replay/batch", row);
+            try server.insertOne("catalog_replay/batch", row);
         }
     }
 };
@@ -143,7 +165,7 @@ fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event, 
     for (0..12) |iteration| {
         // Source provisioning and existing-table discovery overlap catalog
         // queries and scoped imports in the hosted worker.
-        if (iteration == 1) try s.write("new_workspace_source", "{}");
+        if (iteration == 1) _ = try s.post("new_workspace_source", "{}");
         const metadata = try s.request("gmail_replay", null, false);
         if (metadata.status != 200) return error.SourceTableMetadataUnavailable;
         _ = try s.frontier("catalog_replay");
@@ -167,6 +189,7 @@ fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event, 
             std.debug.print("catalog discovery during acquisition: HTTP {d}: {s}\n", .{ q.status, q.body[0..@min(300, q.body.len)] });
             return error.UnexpectedCatalogResponse;
         }
+        try checkQuery(q.body, true);
     }
     if (small_cut_budget) {
         std.debug.print("catalog discovery: {d} cut-budget refusals, {d} query timeouts, {d} temporary storage refusals\n", .{ budget_rejections, query_timeouts, storage_refusals });
@@ -234,14 +257,14 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
         } else |_| {}
         try io.sleep(.fromMilliseconds(50), .awake);
     } else return error.ServerStartupTimedOut;
-    try server.write("catalog_replay", "{}");
-    try server.write("gmail_replay", "{}");
-    try server.write("catalog_replay/batch", "{\"sync_level\":\"full_index\",\"inserts\":{\"doc-0\":{\"doc_type\":\"source_catalog\",\"body\":\"initial\"}}}");
+    _ = try server.post("catalog_replay", "{}");
+    _ = try server.post("gmail_replay", "{}");
+    try server.insertOne("catalog_replay/batch", "{\"sync_level\":\"full_index\",\"inserts\":{\"doc-0\":{\"doc_type\":\"source_catalog\",\"body\":\"initial\"}}}");
     const catalog_start = try server.frontier("catalog_replay");
     const gmail_start = try server.frontier("gmail_replay");
     var start: std.Io.Event = .unset;
-    var catalog = Writer{ .table = "catalog_replay", .gmail = false, .start = &start };
-    var gmail = Writer{ .table = "gmail_replay", .gmail = true, .start = &start };
+    var catalog = Writer{ .gmail = false, .start = &start };
+    var gmail = Writer{ .gmail = true, .start = &start };
     const discovery_result = exercise(&server, &catalog, &gmail, &start, small_cut_budget);
     if (catalog.failure) |err| return err;
     if (gmail.failure) |err| return err;
