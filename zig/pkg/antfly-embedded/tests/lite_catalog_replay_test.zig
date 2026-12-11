@@ -1,0 +1,174 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Run with ANTFLY_LITE_TEST_BINARY set to an absolute path to antfly. Each
+// invocation starts a fresh Lite process on loopback port 18425. Run trials
+// in separate containers with an external timeout that also bounds stuck I/O.
+const std = @import("std");
+const io = std.testing.io;
+const a = std.heap.c_allocator;
+const root = "http://127.0.0.1:18425/db/v1/tables/";
+
+const Server = struct {
+    client: std.http.Client = .{ .allocator = a, .io = io },
+    buffer: [64 * 1024]u8 = undefined,
+
+    fn request(s: *Server, path: []const u8, body: ?[]const u8, retained: bool) !struct { status: u16, body: []const u8 } {
+        const url = try std.mem.concat(a, u8, &.{ root, path });
+        defer a.free(url);
+        var output = std.Io.Writer.fixed(&s.buffer);
+        const headers = [_]std.http.Header{
+            .{ .name = "Content-Type", .value = "application/json" },
+            .{ .name = "Prefer", .value = "retained-snapshot" },
+        };
+        const result = try s.client.fetch(.{ .location = .{ .url = url }, .payload = body, .method = if (body != null) .POST else .GET, .extra_headers = headers[0..if (retained) @as(usize, 2) else 1], .response_writer = &output });
+        return .{ .status = @backingInt(result.status), .body = output.buffered() };
+    }
+
+    fn write(s: *Server, path: []const u8, body: []const u8) !void {
+        const response = try s.request(path, body, false);
+        if (response.status != 200 and response.status != 201) {
+            std.debug.print("write {s} returned HTTP {d}\n", .{ path, response.status });
+            return error.WriteFailed;
+        }
+    }
+
+    const Frontier = struct { replay_applied_sequence: u64, replay_target_sequence: u64, rebuilding: bool };
+    fn frontier(s: *Server, table: []const u8) !Frontier {
+        const path = try std.mem.concat(a, u8, &.{ table, "/indexes/full_text_index_v0" });
+        defer a.free(path);
+        const result = try s.request(path, null, false);
+        if (result.status != 200) return error.IndexStatusUnavailable;
+        const parsed = try std.json.parseFromSlice(struct { status: Frontier }, a, result.body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        return parsed.value.status;
+    }
+};
+
+const Writer = struct {
+    table: []const u8,
+    gmail: bool,
+    start: *std.Io.Event,
+    failure: ?anyerror = null,
+
+    fn run(w: *Writer) void {
+        w.writeAll() catch |err| {
+            w.failure = err;
+        };
+    }
+
+    fn writeAll(w: *Writer) !void {
+        var server = Server{};
+        defer server.client.deinit();
+        const path = try std.mem.concat(a, u8, &.{ w.table, "/batch" });
+        defer a.free(path);
+        try w.start.wait(io);
+        for (0..24) |batch| {
+            var payload: std.Io.Writer.Allocating = .init(a);
+            defer payload.deinit();
+            const out = &payload.writer;
+            try out.writeAll("{\"sync_level\":\"write\",\"inserts\":{");
+            const rows: usize = if (w.gmail) 9 else 1;
+            for (0..rows) |row| {
+                if (row != 0) try out.writeByte(',');
+                const key = if (w.gmail) batch * rows + row else batch % 4;
+                try out.print("\"doc-{d}\":{{\"doc_type\":\"{s}\",\"body\":\"revision {d}\"}}", .{ key, if (w.gmail) "source_item" else "source_catalog", batch });
+            }
+            try out.writeAll("}}");
+            try server.write(path, payload.written());
+        }
+        try server.write(path, "{\"sync_level\":\"write\",\"inserts\":{\"doc-0\":{\"doc_type\":\"publication\",\"body\":\"replayfinalsentinel\"}}}");
+    }
+};
+
+fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event) !void {
+    const catalog_thread = try std.Thread.spawn(.{}, Writer.run, .{catalog});
+    defer catalog_thread.join();
+    // Release an already-started writer even if creating the second one fails.
+    errdefer start.set(io);
+    const gmail_thread = try std.Thread.spawn(.{}, Writer.run, .{gmail});
+    defer gmail_thread.join();
+    start.set(io);
+    for (0..12) |_| {
+        _ = try s.frontier("catalog_replay");
+        const q = try s.request("catalog_replay/query",
+            \\{"query":{"equals":"source_catalog","field":"doc_type"},"execution":{"value_verification":{"allow_scan":true,"max_documents":10000,"max_bytes":33554432,"max_regex_work":1000000}},"order_by":[{"field":"_id","desc":false}],"fields":["doc_type"],"limit":64}
+        , true);
+        if (q.status == 503 and std.mem.indexOf(u8, q.body, "index_rebuilding") != null) continue;
+        if (q.status != 200) {
+            std.debug.print("catalog discovery during acquisition: HTTP {d}: {s}\n", .{ q.status, q.body[0..@min(300, q.body.len)] });
+            return error.UnexpectedCatalogResponse;
+        }
+    }
+}
+
+fn expectCaughtUp(s: *Server, table: []const u8, before: u64) !void {
+    var status = try s.frontier(table);
+    const acknowledged = status.replay_target_sequence;
+    try std.testing.expect(acknowledged > before);
+    for (0..200) |_| {
+        if (status.replay_applied_sequence >= acknowledged and !status.rebuilding) break;
+        try io.sleep(.fromMilliseconds(50), .awake);
+        status = try s.frontier(table);
+    } else {
+        std.debug.print("{s} replay stalled after writes stopped: applied={d} target={d} acknowledged={d}\n", .{ table, status.replay_applied_sequence, status.replay_target_sequence, acknowledged });
+        return error.ReplayStalled;
+    }
+    const path = try std.mem.concat(a, u8, &.{ table, "/query" });
+    defer a.free(path);
+    const result = try s.request(path,
+        \\{"query":{"match":"replayfinalsentinel","field":"body"},"limit":2,"fields":["_id"]}
+    , false);
+    try std.testing.expectEqual(@as(u16, 200), result.status);
+    const Hit = struct { _id: []const u8 };
+    const parsed = try std.json.parseFromSlice(struct { responses: []const struct { status: u16, hits: struct { hits: []const Hit } } }, a, result.body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.responses.len);
+    const response = parsed.value.responses[0];
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqual(@as(usize, 1), response.hits.hits.len);
+    try std.testing.expectEqualStrings("doc-0", response.hits.hits[0]._id);
+}
+
+test "Lite full-text replay catches up after concurrent catalog and content writes" {
+    const binary = std.testing.environ.getPosix("ANTFLY_LITE_TEST_BINARY") orelse return error.SkipZigTest;
+    if (!std.fs.path.isAbsolute(binary)) return error.ExpectedAbsoluteBinary;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server = Server{};
+    defer server.client.deinit();
+    // Reject an occupied port before sending fixture data to a server.
+    if (server.request("", null, false)) |_| return error.PortAlreadyInUse else |_| {}
+    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "standalone", "--host", "127.0.0.1", "--port", "18425", "--health", "false", "--data-dir", "runtime", "--storage-engine", "lite", "--storage-path", "replay.aflite" }, .cwd = .{ .dir = tmp.dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    for (0..200) |_| {
+        if (server.request("", null, false)) |r| {
+            if (r.status == 200) break;
+        } else |_| {}
+        try io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.ServerStartupTimedOut;
+    try server.write("catalog_replay", "{}");
+    try server.write("gmail_replay", "{}");
+    const catalog_start = try server.frontier("catalog_replay");
+    const gmail_start = try server.frontier("gmail_replay");
+    var start: std.Io.Event = .unset;
+    var catalog = Writer{ .table = "catalog_replay", .gmail = false, .start = &start };
+    var gmail = Writer{ .table = "gmail_replay", .gmail = true, .start = &start };
+    try exercise(&server, &catalog, &gmail, &start);
+    if (catalog.failure) |err| return err;
+    if (gmail.failure) |err| return err;
+    try expectCaughtUp(&server, "catalog_replay", catalog_start.replay_target_sequence);
+    try expectCaughtUp(&server, "gmail_replay", gmail_start.replay_target_sequence);
+}
