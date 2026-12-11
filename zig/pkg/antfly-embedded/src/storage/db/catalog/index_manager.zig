@@ -53093,6 +53093,76 @@ test "graph projection preserves numeric literals in configured templates" {
     }
 }
 
+test "dense split matrix reads inline primary vectors across five qualification-sized leaf splits" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-matrix", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\"}" }});
+    const entry = manager.denseIndex("v").?;
+
+    const count = 856;
+    const zeros: [766][2]u8 = @splat(",0".*);
+    var names: [count][16]u8 = undefined;
+    var metadata: [count]?[]const u8 = undefined;
+    var ids: [count]u64 = undefined;
+    var positions: [count]usize = undefined;
+    for (0..count) |i| {
+        const member = (i * 313) % count;
+        const name = try std.fmt.bufPrint(&names[i], "doc:{d:0>3}", .{member});
+        metadata[i] = name;
+        ids[i] = member + 1;
+        positions[i] = count - 1 - i;
+        const key = try internal_keys.documentKeyAlloc(alloc, name);
+        defer alloc.free(key);
+        var buf: [2048]u8 = undefined;
+        const row = try std.fmt.bufPrint(&buf, "{{\"embedding\":[{d}{s},1]}}", .{ member, std.mem.asBytes(&zeros) });
+        try store.put(key, row);
+    }
+    const Transform = struct {
+        fn copy(_: *hbc_mod.HBCIndex, input: []const f32, output: []f32) []const f32 {
+            @memcpy(output, input);
+            return output;
+        }
+    };
+    const ctx = entry.vector_loader_context.?;
+    var session: IndexManager.DenseVectorLoadSession = .{ .context = ctx };
+    defer session.deinit();
+    IndexManager.active_dense_vector_load_session = &session;
+    defer IndexManager.active_dense_vector_load_session = null;
+    const matrix = try alloc.alloc(f32, count * 768);
+    defer alloc.free(matrix);
+    @memset(matrix, -1);
+    var scratch: [768]f32 = undefined;
+    var offset: usize = 0;
+    var slowest_ns: u64 = 0;
+    const start_ns = platform_time.monotonicNs();
+    for ([_]usize{ 172, 171, 171, 171, 171 }) |members| {
+        const end = offset + members;
+        const leaf_start_ns = platform_time.monotonicNs();
+        try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, Transform.copy, true);
+        slowest_ns = @max(slowest_ns, platform_time.monotonicNs() -| leaf_start_ns);
+        offset = end;
+    }
+    const elapsed_ns = platform_time.monotonicNs() -| start_ns;
+    if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
+    try std.testing.expectEqual(@as(usize, count), offset);
+    for (ids, positions) |id, position| {
+        const row = matrix[position * 768 ..][0..768];
+        try std.testing.expectEqual(@as(f32, @floatFromInt(id - 1)), row[0]);
+        try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
+        try std.testing.expectEqual(@as(f32, 1), row[767]);
+    }
+    try std.testing.expectEqual(@as(u64, 15), session.raw_batch_reads);
+    try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
+}
+
 test "dense split matrix reads inline primary vectors before artifact fallback" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

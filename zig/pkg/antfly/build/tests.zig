@@ -4207,6 +4207,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
     b.step("antfly-filtered-passage-test", "Measure eight filtered dense page queries against a reopened database")
         .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
+    const split_matrix_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"five qualification-sized leaf splits"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-split-matrix-test", "Exercise external vector loads for five replacement leaf splits")
+        .dependOn(&addFilteredTestRunArtifact(b, split_matrix_tests).step);
     const cold_split_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "hbc external rerank completes saved locations before metadata fallback", "cold exact advice merges adjacent pages", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "cold algebraic schema reconciliation shares unchanged catalog", "idle graph directory discovery", "dense scoped snapshot keeps two tenant rankings", "DB query snapshot activates for public single-dense", "query snapshot eligibility declines residual", "idle artifact metadata maintenance admits new readers", "db apply fences wait through their borrowed runtime", "idle sparse compaction leaves shared admission", "sparse compaction discovery requires a full cohort", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "native posting initial acceleration is distinct" },

@@ -211,3 +211,39 @@ test "unrelated cold reads have one reserved slot during background inspection" 
     fg.* = null;
     try std.testing.expect(slots.first() == null);
 }
+
+test "cold serving wave completes while unrelated replacement open stays paused" {
+    for ([_]usize{ 1, 8 }) |width| {
+        const replacement = 9;
+        const serving = 1;
+        var slots: Reservations(void) = .{};
+        var gate: ColdOwnerOpen = .{};
+        slots.freeSlot().* = .{ .group = replacement, .path = "replacement", .background_inspection = true };
+        gate.begin(replacement);
+
+        // Hold replacement open for the entire wave. A global owner gate
+        // would park even the first serving request until replacement finished.
+        try std.testing.expectEqual(@as(?u64, null), slots.blocker(serving, "serving", true));
+        const serving_slot = slots.freeSlot();
+        serving_slot.* = .{ .group = serving, .path = "serving", .background_inspection = false };
+        gate.begin(serving);
+        var waiters: [7]ColdOwnerOpen.Waiter = undefined;
+        for (waiters[0 .. width - 1]) |*waiter| {
+            waiter.* = .{ .io = std.testing.io };
+            const blocker = slots.blocker(serving, "serving", true);
+            try std.testing.expectEqual(@as(?u64, serving), blocker);
+            try std.testing.expect(gate.subscribe(waiter, blocker.?));
+        }
+        gate.primaryAvailable(serving);
+        for (waiters[0 .. width - 1]) |*waiter| try std.testing.expect(!waiter.done.isSet());
+        serving_slot.* = null;
+        gate.finish(serving);
+        for (waiters[0 .. width - 1]) |*waiter| {
+            try std.testing.expect(waiter.done.isSet());
+            gate.unsubscribe(waiter);
+        }
+        try std.testing.expect(!gate.hasPendingRechecks());
+        try std.testing.expect(gate.contains(replacement));
+        gate.finish(replacement);
+    }
+}
