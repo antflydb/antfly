@@ -666,7 +666,7 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                 onRemove={(index) => graphEdgeTypes.remove(index)}
               >
                 {(_edgeType, index) => (
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="grid basis-full gap-3 border-l border-border pl-4 sm:grid-cols-2">
                     <FormField
                       control={control}
                       name={`graphEdgeTypes.${index}.name`}
@@ -765,7 +765,7 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                 onRemove={(index) => graphSources.remove(index)}
               >
                 {(_source, index) => (
-                  <div className="w-full space-y-2">
+                  <div className="basis-full space-y-2 border-l border-border pl-4">
                     <div className="grid gap-2 sm:grid-cols-2">
                       <FormField
                         control={control}

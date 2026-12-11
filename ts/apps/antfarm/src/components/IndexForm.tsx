@@ -248,7 +248,7 @@ const IndexForm: React.FC<IndexFormProps> = ({
                 onRemove={(index) => artifactSources.remove(index)}
               >
                 {(_source, index) => (
-                  <div className="w-full space-y-2">
+                  <div className="basis-full space-y-2 border-l border-border pl-4">
                     <FormField
                       control={control}
                       name={`${prefix}artifactSources.${index}.artifact`}
