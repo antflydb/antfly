@@ -159,13 +159,18 @@ function ForceGraphInner<M = Record<string, unknown>>({
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<InternalNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
-  const fitted = React.useRef(false);
+  // The nodes the view was last fitted to or kept for. A graph that shares no
+  // node with them is a new place, so the view fits it even with keepViewport.
+  const onScreen = React.useRef<Set<string> | null>(null);
 
   React.useEffect(() => {
     setNodes(rfNodes.map((node) => decorateRef.current(node)));
     setEdges(rfEdges);
-    if (rfNodes.length > 0 && !(keepViewport && fitted.current)) {
-      fitted.current = true;
+    if (rfNodes.length === 0) return;
+    const previous = onScreen.current;
+    const sharesNode = previous !== null && rfNodes.some((node) => previous.has(node.id));
+    onScreen.current = new Set(rfNodes.map((node) => node.id));
+    if (!(keepViewport && sharesNode)) {
       setTimeout(() => {
         reactFlow.fitView({ padding: 0.15, duration: 300 });
       }, 50);

@@ -75,8 +75,9 @@ export interface ForceGraphProps<M = Record<string, unknown>> {
   onNodeClick?: (node: GraphNode<M>) => void;
   onEdgeClick?: (edge: GraphEdge) => void;
   /**
-   * Fit the view to the first graph only. Later data, a resize or a selection
-   * keeps the person's pan and zoom.
+   * Keep the person's pan and zoom through later data that shares a node with
+   * the graph on screen, a resize or a selection. Data that shares no node with
+   * it is fitted, as the first graph is.
    */
   keepViewport?: boolean;
   className?: string;
