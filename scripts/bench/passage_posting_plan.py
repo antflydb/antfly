@@ -70,7 +70,7 @@ def parse_plan(lines):
             if ordinal in seen:
                 raise ValueError("duplicate query")
             seen.add(ordinal)
-        passed += int("1 passed; 0 skipped; 0 failed; 0 leaked." in line)
+        passed += int(line.strip() == "1 passed; 0 skipped; 0 failed; 0 leaked.")
     expected = set(range(8))
     if (
         passed != 1

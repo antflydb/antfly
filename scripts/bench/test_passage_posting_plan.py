@@ -61,6 +61,7 @@ class PostingPlanTest(unittest.TestCase):
 
     def test_rejects_missing_visit_bad_rank_or_conflicting_binding(self):
         for lines in (
+            self.lines[:-1] + [self.lines[-1].replace("1 passed", "11 passed")],
             self.lines[1:],
             self.lines[:-2] + self.lines[-1:],
             [self.lines[0].replace("posting=50", "posting=53")] + self.lines[1:],
