@@ -1,5 +1,10 @@
-import { Label, Textarea } from "@antfly/design-system";
-import { WorkbenchPage, WorkbenchRequest, WorkbenchResult } from "@antfly/design-system/console";
+import { Textarea } from "@antfly/design-system";
+import {
+  FormField,
+  WorkbenchPage,
+  WorkbenchRequest,
+  WorkbenchResult,
+} from "@antfly/design-system/console";
 import { useEffect, useId, useRef } from "react";
 import { useAsk } from "@/hooks/use-ask";
 import { ASK_BEFORE, ASK_DESCRIPTION, ASK_EMPTY, askOptionsKey, turnIsEmpty } from "@/lib/ask";
@@ -77,15 +82,14 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
           />
         }
       >
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={questionId}>Question</Label>
+        <FormField label="Question" htmlFor={questionId}>
           <Textarea
             id={questionId}
             rows={3}
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
           />
-        </div>
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Conversation"

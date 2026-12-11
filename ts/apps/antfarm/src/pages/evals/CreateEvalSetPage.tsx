@@ -1,5 +1,5 @@
-import { Input, Label, toast } from "@antfly/design-system";
-import { CreatePage, Step } from "@antfly/design-system/console";
+import { Input, toast } from "@antfly/design-system";
+import { CreatePage, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCreateEvalSet, useEvalSets } from "@/hooks/use-eval-sets";
@@ -32,8 +32,7 @@ export function EvalSetNameField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex max-w-md flex-col gap-1.5">
-      <Label htmlFor={id}>Eval set name</Label>
+    <FormField label="Eval set name" htmlFor={id} className="max-w-md">
       <Input
         id={id}
         autoComplete="off"
@@ -49,7 +48,7 @@ export function EvalSetNameField({
       >
         {error ?? EVAL_SET_NAME_RULE}
       </p>
-    </div>
+    </FormField>
   );
 }
 

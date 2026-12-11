@@ -1,4 +1,12 @@
-import { Button } from "@antfly/design-system";
+import {
+  Button,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@antfly/design-system";
 import { useId, useMemo, useState } from "react";
 import { BUCKETS_PER_PAGE, drawSeries, formatMeasurement, type Series } from "@/lib/time-series";
 
@@ -86,41 +94,39 @@ export function SeriesChart({ series, measurement }: { series: Series; measureme
                 tabIndex={0}
                 className="max-h-80 w-full overflow-auto"
               >
-                <table aria-label={valuesName} className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b text-left text-xs text-muted-foreground">
-                      <th scope="col" className="py-1.5 pr-4 font-medium">
-                        UTC bucket
-                      </th>
+                <Table aria-label={valuesName}>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead scope="col">UTC bucket</TableHead>
                       {["Count", "Average", "Min", "Max"].map((header) => (
-                        <th key={header} scope="col" className="py-1.5 pl-4 text-right font-medium">
+                        <TableHead key={header} scope="col" className="text-right">
                           {header}
-                        </th>
+                        </TableHead>
                       ))}
-                    </tr>
-                  </thead>
-                  <tbody>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
                     {points
                       .slice(current * BUCKETS_PER_PAGE, (current + 1) * BUCKETS_PER_PAGE)
                       .map((point) => (
-                        <tr key={point.at} className="border-b last:border-b-0">
-                          <th scope="row" className="py-1.5 pr-4 text-left font-mono font-normal">
+                        <TableRow key={point.at} className="hover:bg-transparent">
+                          <TableHead scope="row" className="font-mono font-normal text-foreground">
                             {point.at}
-                          </th>
-                          <td className="py-1.5 pl-4 text-right">{point.count}</td>
-                          <td className="py-1.5 pl-4 text-right">
+                          </TableHead>
+                          <TableCell className="text-right">{point.count}</TableCell>
+                          <TableCell className="text-right">
                             {formatMeasurement(point.measures.average)}
-                          </td>
-                          <td className="py-1.5 pl-4 text-right">
+                          </TableCell>
+                          <TableCell className="text-right">
                             {formatMeasurement(point.measures.minimum)}
-                          </td>
-                          <td className="py-1.5 pl-4 text-right">
+                          </TableCell>
+                          <TableCell className="text-right">
                             {formatMeasurement(point.measures.maximum)}
-                          </td>
-                        </tr>
+                          </TableCell>
+                        </TableRow>
                       ))}
-                  </tbody>
-                </table>
+                  </TableBody>
+                </Table>
               </div>
               {pageCount > 1 ? (
                 <div className="flex flex-wrap items-center gap-2 text-sm">

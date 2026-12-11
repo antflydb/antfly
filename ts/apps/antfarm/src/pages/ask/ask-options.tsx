@@ -9,6 +9,7 @@ import {
   SelectValue,
   Textarea,
 } from "@antfly/design-system";
+import { FormField } from "@antfly/design-system/console";
 import type { ChatToolName } from "@antfly/sdk";
 import { type ReactNode, useId } from "react";
 import {
@@ -81,8 +82,7 @@ function NumberField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex w-40 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className="w-40">
       <Input
         id={id}
         inputMode="numeric"
@@ -94,7 +94,7 @@ function NumberField({
       <p id={helpId} className="text-xs text-muted-foreground">
         From {limits.min} to {limits.max}.
       </p>
-    </div>
+    </FormField>
   );
 }
 
@@ -112,8 +112,7 @@ function TextField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Textarea
         id={id}
         rows={3}
@@ -124,7 +123,7 @@ function TextField({
       <p id={helpId} className="text-xs text-muted-foreground">
         {help}
       </p>
-    </div>
+    </FormField>
   );
 }
 
@@ -158,8 +157,7 @@ export function AskOptionsFields({
 
   return (
     <>
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={indexId}>Index</Label>
+      <FormField label="Index" htmlFor={indexId}>
         <Select
           value={options.index || PLANNED}
           onValueChange={(value) => set({ index: value === PLANNED ? "" : value })}
@@ -181,7 +179,7 @@ export function AskOptionsFields({
             ? "With a vector index, the question is searched by meaning in that index."
             : "This table has no vector index, so the model plans full-text searches."}
         </p>
-      </div>
+      </FormField>
 
       <Group title="Generator">
         <GeneratorSelector

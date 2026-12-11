@@ -12,7 +12,7 @@ import {
   Textarea,
   toast,
 } from "@antfly/design-system";
-import { SettingsPage, SettingsSection } from "@antfly/design-system/console";
+import { FormField, SettingsPage, SettingsSection } from "@antfly/design-system/console";
 import { useEffect, useId, useState } from "react";
 import { usePreviewPrivacyPolicy, usePrivacy, useSavePrivacyPolicy } from "@/hooks/use-privacy";
 import {
@@ -185,8 +185,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           title: "Scan sample",
           sentence: `What this policy finds in a few of the table's documents, before it is saved. A sample is never the whole table.`,
           fields: (
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={keysId}>Sample document keys</Label>
+            <FormField label="Sample document keys" htmlFor={keysId}>
               <Textarea
                 id={keysId}
                 rows={3}
@@ -200,7 +199,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
               <p id={keysHelpId} className="text-sm text-muted-foreground">
                 {`One key to a line, ${SAMPLE_KEYS_LIMIT} at most. Leave it empty to sample the first ${SAMPLE_LIMIT} documents by key.`}
               </p>
-            </div>
+            </FormField>
           ),
           run: {
             label: "Scan sample",
@@ -246,8 +245,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           ) : undefined,
         }}
       >
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={fieldsId}>Fields</Label>
+        <FormField label="Fields" htmlFor={fieldsId}>
           <Input
             id={fieldsId}
             className="font-mono"
@@ -260,7 +258,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           <p id={fieldsHelpId} className="text-sm text-muted-foreground">
             The document fields to inspect, separated by commas. 64 at most.
           </p>
-        </div>
+        </FormField>
 
         <fieldset className="flex flex-col gap-2">
           <legend id={groupId} className="mb-2 text-sm font-medium">
@@ -334,8 +332,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           </div>
         ) : null}
 
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={sensitivityId}>Sensitivity</Label>
+        <FormField label="Sensitivity" htmlFor={sensitivityId} className="max-w-md">
           <Select
             value={form.sensitivity}
             onValueChange={(value) => change({ sensitivity: value as PolicyForm["sensitivity"] })}
@@ -354,10 +351,9 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           <p className="text-sm text-muted-foreground">
             How sure the detector must be before it reports a finding. Thorough reports the most.
           </p>
-        </div>
+        </FormField>
 
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={replacementId}>Replacement</Label>
+        <FormField label="Replacement" htmlFor={replacementId} className="max-w-md">
           <Select
             value={form.replacement}
             onValueChange={(value) => change({ replacement: value as PolicyForm["replacement"] })}
@@ -376,10 +372,9 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
           <p className="text-sm text-muted-foreground">
             What stands in for the text that was found.
           </p>
-        </div>
+        </FormField>
 
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={categoriesId}>Custom categories (JSON)</Label>
+        <FormField label="Custom categories (JSON)" htmlFor={categoriesId}>
           <Textarea
             id={categoriesId}
             rows={Math.min(16, Math.max(4, form.categories.split("\n").length + 1))}
@@ -398,10 +393,9 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
               {'[{"name":"customer_id","description":"Customer account numbers","threshold":0.7}]'}
             </code>
           </p>
-        </div>
+        </FormField>
 
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={producerId}>Producer (JSON)</Label>
+        <FormField label="Producer (JSON)" htmlFor={producerId}>
           <Textarea
             id={producerId}
             rows={Math.min(16, Math.max(4, form.producer.split("\n").length + 1))}
@@ -425,7 +419,7 @@ function PrivacySettings({ table, loaded }: { table: string; loaded: Privacy }) 
               " A provider outside this server is sent the text of the fields. Name credentials by secret, never by value."
             }
           </p>
-        </div>
+        </FormField>
       </SettingsSection>
     </SettingsPage>
   );

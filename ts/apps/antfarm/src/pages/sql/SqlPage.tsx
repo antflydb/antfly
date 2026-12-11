@@ -1,7 +1,8 @@
-import { Alert, AlertDescription, Input, Label, Textarea } from "@antfly/design-system";
+import { Alert, AlertDescription, Input, Textarea } from "@antfly/design-system";
 import {
   CodeValue,
   CopyValue,
+  FormField,
   type MenuAction,
   RecordsTable,
   WorkbenchPage,
@@ -57,8 +58,7 @@ function Field({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Input
         id={id}
         className="font-mono"
@@ -75,7 +75,7 @@ function Field({
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -95,8 +95,7 @@ function CodeField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Textarea
         id={id}
         rows={rows}
@@ -110,7 +109,7 @@ function CodeField({
       <p id={helpId} className="text-xs text-muted-foreground">
         {help}
       </p>
-    </div>
+    </FormField>
   );
 }
 

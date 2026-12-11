@@ -1,5 +1,5 @@
-import { Button, Input, Label } from "@antfly/design-system";
-import { CodeValue, CreatePage, Operation, Step } from "@antfly/design-system/console";
+import { Button, Input } from "@antfly/design-system";
+import { CodeValue, CreatePage, FormField, Operation, Step } from "@antfly/design-system/console";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { useUploadDocuments } from "@/hooks/use-documents";
@@ -158,8 +158,7 @@ function UploadDocuments({ table }: { table: Table }) {
     >
       <Step title="File" description="The documents, one JSON object on each line.">
         <div className="flex w-full max-w-2xl flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor={fileId}>Newline-delimited JSON file</Label>
+          <FormField label="Newline-delimited JSON file" htmlFor={fileId}>
             <Input
               ref={fileRef}
               id={fileId}
@@ -178,7 +177,7 @@ function UploadDocuments({ table }: { table: Table }) {
                 {chosen.error}
               </p>
             ) : null}
-          </div>
+          </FormField>
           {documents ? (
             <div className="flex min-w-0 flex-col gap-2">
               <p id={previewId} className="text-sm font-medium">
@@ -202,8 +201,7 @@ function UploadDocuments({ table }: { table: Table }) {
         inactive={!documents}
       >
         <div className="flex w-full max-w-2xl flex-col gap-3">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor={keyId}>Key field or template</Label>
+          <FormField label="Key field or template" htmlFor={keyId}>
             <Input
               ref={keyRef}
               id={keyId}
@@ -233,7 +231,7 @@ function UploadDocuments({ table }: { table: Table }) {
                 {"."}
               </p>
             ) : null}
-          </div>
+          </FormField>
           {fields.length > 0 ? (
             <fieldset className="flex flex-col gap-2">
               <legend className="mb-2 text-sm text-muted-foreground">

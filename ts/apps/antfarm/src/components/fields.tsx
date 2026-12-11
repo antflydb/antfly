@@ -1,12 +1,12 @@
 import {
   Input,
-  Label,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@antfly/design-system";
+import { FormField } from "@antfly/design-system/console";
 import { useId } from "react";
 
 /** A labelled text field of a form, with one line of help under it. */
@@ -30,8 +30,7 @@ export function TextField({
   const helpId = useId();
   const listId = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Input
         id={id}
         autoComplete="off"
@@ -55,7 +54,7 @@ export function TextField({
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -75,8 +74,7 @@ export function ChoiceField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Select value={value} onValueChange={onChange}>
         <SelectTrigger id={id} className="w-full" aria-describedby={help ? helpId : undefined}>
           <SelectValue />
@@ -94,6 +92,6 @@ export function ChoiceField({
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }

@@ -1,4 +1,11 @@
-import { Button, Skeleton } from "@antfly/design-system";
+import {
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Skeleton,
+} from "@antfly/design-system";
+import { ChevronRight } from "lucide-react";
 import { useId } from "react";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { ReasoningChainCollapsible } from "@/components/playground/ReasoningChainCollapsible";
@@ -9,29 +16,38 @@ import { formatScore, hitPreview, type SearchHit } from "@/lib/search";
 export function AnswerSources({ hits }: { hits: SearchHit[] }) {
   if (hits.length === 0) return null;
   return (
-    <details className="flex flex-col" data-slot="answer-sources">
-      <summary className="w-fit cursor-pointer text-sm font-medium text-foreground">
-        {hits.length === 1 ? "1 source" : `${hits.length} sources`}
-      </summary>
-      <ol className="flex flex-col divide-y divide-border pt-2">
-        {hits.map((hit, at) => {
-          const preview = hitPreview(hit);
-          const score = formatScore(hit._score);
-          return (
-            // biome-ignore lint/suspicious/noArrayIndexKey: a document can be cited twice
-            <li key={`${hit._id}-${at}`} className="flex min-w-0 flex-col gap-0.5 py-2 text-sm">
-              <span className="flex flex-wrap items-baseline gap-x-3">
-                <span className="break-all font-mono text-xs">{hit._id}</span>
-                {score ? (
-                  <span className="text-xs text-muted-foreground">Score {score}</span>
-                ) : null}
-              </span>
-              {preview ? <span className="text-muted-foreground">{preview}</span> : null}
-            </li>
-          );
-        })}
-      </ol>
-    </details>
+    <Collapsible className="flex flex-col items-start" data-slot="answer-sources">
+      <CollapsibleTrigger asChild>
+        <Button type="button" variant="outline" size="sm" className="group">
+          <ChevronRight
+            aria-hidden="true"
+            className="transition-transform group-data-[state=open]:rotate-90"
+          />
+          {hits.length === 1 ? "1 source" : `${hits.length} sources`}
+        </Button>
+      </CollapsibleTrigger>
+      {/* A closed list stays in the page, as a closed disclosure's content does. */}
+      <CollapsibleContent asChild forceMount>
+        <ol className="flex w-full flex-col divide-y divide-border pt-2 data-[state=closed]:hidden">
+          {hits.map((hit, at) => {
+            const preview = hitPreview(hit);
+            const score = formatScore(hit._score);
+            return (
+              // biome-ignore lint/suspicious/noArrayIndexKey: a document can be cited twice
+              <li key={`${hit._id}-${at}`} className="flex min-w-0 flex-col gap-0.5 py-2 text-sm">
+                <span className="flex flex-wrap items-baseline gap-x-3">
+                  <span className="break-all font-mono text-xs">{hit._id}</span>
+                  {score ? (
+                    <span className="text-xs text-muted-foreground">Score {score}</span>
+                  ) : null}
+                </span>
+                {preview ? <span className="text-muted-foreground">{preview}</span> : null}
+              </li>
+            );
+          })}
+        </ol>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 

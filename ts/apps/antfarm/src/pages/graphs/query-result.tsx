@@ -1,5 +1,5 @@
-import { Button, Label, Slider } from "@antfly/design-system";
-import { CodeValue, RecordsTable } from "@antfly/design-system/console";
+import { Button, Slider } from "@antfly/design-system";
+import { CodeValue, FormField, RecordsTable } from "@antfly/design-system/console";
 import type { GraphValue } from "@antfly/sdk";
 import { useId, useMemo, useRef, useState } from "react";
 import { graphEdgeLanes } from "@/components/graph-edge-lanes";
@@ -21,9 +21,9 @@ import type { GraphDefinition } from "@/lib/graphs";
 const MOST_ROWS_SHOWN = 1000;
 
 const NODE_COLORS = {
-  selected: { label: "Opened", color: "var(--chart-3)" },
-  returned: { label: "Returned by the query", color: "var(--chart-1)" },
-  added: { label: "Added by Expand neighbors", color: "var(--chart-2)" },
+  selected: { label: "Opened", fill: "fill-chart-3", swatch: "bg-chart-3" },
+  returned: { label: "Returned by the query", fill: "fill-chart-1", swatch: "bg-chart-1" },
+  added: { label: "Added by Expand neighbors", fill: "fill-chart-2", swatch: "bg-chart-2" },
 };
 
 /** The rows of a result. A node, a relationship, a path, a map or a list opens when it is chosen. */
@@ -150,8 +150,7 @@ export function QueryDrawing({
           : ""}
       </p>
       <div className="flex flex-wrap items-end gap-3">
-        <div className="flex w-40 flex-col gap-1.5">
-          <Label htmlFor={zoomId}>Zoom</Label>
+        <FormField label="Zoom" htmlFor={zoomId} className="w-40">
           <Slider
             id={zoomId}
             aria-label="Zoom"
@@ -161,7 +160,7 @@ export function QueryDrawing({
             value={[zoom]}
             onValueChange={(value) => setZoom(value[0] ?? 1)}
           />
-        </div>
+        </FormField>
         {(
           [
             ["Move left", -80, 0],
@@ -272,7 +271,7 @@ export function QueryDrawing({
               className="cursor-pointer outline-none focus-visible:[&>circle]:stroke-ring focus-visible:[&>circle]:stroke-2"
               {...chosen(() => onOpen(node))}
             >
-              <circle cx={point.x} cy={point.y} r={16} fill={NODE_COLORS[kind].color} />
+              <circle cx={point.x} cy={point.y} r={16} className={NODE_COLORS[kind].fill} />
               <text
                 x={point.x}
                 y={point.y + 31}
@@ -292,8 +291,7 @@ export function QueryDrawing({
           <li key={entry.label} className="flex items-center gap-1.5">
             <span
               aria-hidden="true"
-              className="inline-block size-2.5 rounded-full"
-              style={{ backgroundColor: entry.color }}
+              className={`inline-block size-2.5 rounded-full ${entry.swatch}`}
             />
             {entry.label}
           </li>

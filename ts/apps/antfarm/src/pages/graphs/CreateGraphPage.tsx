@@ -1,5 +1,5 @@
-import { Input, Label, toast } from "@antfly/design-system";
-import { CreatePage, Step } from "@antfly/design-system/console";
+import { Input, toast } from "@antfly/design-system";
+import { CreatePage, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCreateGraph, useGraphs } from "@/hooks/use-graphs";
@@ -59,8 +59,7 @@ export function CreateGraphPage() {
       error={error}
     >
       <Step title="Name" description="What the graph is called in queries.">
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={nameId}>Graph name</Label>
+        <FormField label="Graph name" htmlFor={nameId} className="max-w-md">
           <Input
             id={nameId}
             autoComplete="off"
@@ -80,7 +79,7 @@ export function CreateGraphPage() {
           >
             {showErrors && nameError ? nameError : GRAPH_NAME_RULE}
           </p>
-        </div>
+        </FormField>
       </Step>
       <Step
         title="Definition"

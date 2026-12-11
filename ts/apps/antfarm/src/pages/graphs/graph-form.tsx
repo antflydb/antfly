@@ -1,6 +1,5 @@
 import {
   Input,
-  Label,
   Select,
   SelectContent,
   SelectItem,
@@ -8,7 +7,7 @@ import {
   SelectValue,
   Textarea,
 } from "@antfly/design-system";
-import { JsonEditable, RepeatingGroup } from "@antfly/design-system/console";
+import { FormField, JsonEditable, RepeatingGroup } from "@antfly/design-system/console";
 import { useQueries } from "@tanstack/react-query";
 import { type ReactNode, useId, useMemo, useState } from "react";
 import { useTables, useTablesApi } from "@/hooks/use-tables";
@@ -115,8 +114,7 @@ function Field({
   const helpId = useId();
   const listId = useId();
   return (
-    <div className="flex w-full min-w-0 flex-col gap-1.5 sm:w-52">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className="sm:w-52">
       <Input
         id={id}
         autoComplete="off"
@@ -139,7 +137,7 @@ function Field({
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -156,8 +154,7 @@ function LabelChoice({
 }) {
   const id = useId();
   return (
-    <div className="flex w-full min-w-0 flex-col gap-1.5 sm:w-52">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className="sm:w-52">
       <Select value={labels.includes(value) ? value : ""} onValueChange={onChange}>
         <SelectTrigger id={id} className="w-full">
           <SelectValue placeholder="Choose a label" />
@@ -170,7 +167,7 @@ function LabelChoice({
           ))}
         </SelectContent>
       </Select>
-    </div>
+    </FormField>
   );
 }
 
@@ -377,8 +374,7 @@ function LabelFields({
           onChange={(namespace) => set({ namespace })}
         />
       </div>
-      <div className="flex max-w-2xl flex-col gap-1.5">
-        <Label htmlFor={filterId}>Filter</Label>
+      <FormField label="Filter" htmlFor={filterId} className="max-w-2xl">
         <Textarea
           id={filterId}
           rows={2}
@@ -393,7 +389,7 @@ function LabelFields({
             'Optional. A JSON object of the property values a document must hold, such as {"kind":"person"}. Left empty, every document of the table is a node.'
           }
         </p>
-      </div>
+      </FormField>
     </div>
   );
 }

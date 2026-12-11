@@ -1,5 +1,5 @@
-import { Label, Textarea, toast } from "@antfly/design-system";
-import { CreatePage, Step } from "@antfly/design-system/console";
+import { Textarea, toast } from "@antfly/design-system";
+import { CreatePage, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAddEvalItem } from "@/hooks/use-eval-sets";
@@ -43,17 +43,15 @@ function AddEvalItem({ table, set }: { table: string; set: string }) {
       error={error}
     >
       <Step title="Item" description="The question, and what a right answer says.">
-        <div className="flex max-w-2xl flex-col gap-1.5">
-          <Label htmlFor={questionId}>Question</Label>
+        <FormField label="Question" htmlFor={questionId} className="max-w-2xl">
           <Textarea
             id={questionId}
             rows={3}
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
           />
-        </div>
-        <div className="flex max-w-2xl flex-col gap-1.5">
-          <Label htmlFor={answerId}>Expected answer</Label>
+        </FormField>
+        <FormField label="Expected answer" htmlFor={answerId} className="max-w-2xl">
           <Textarea
             id={answerId}
             rows={4}
@@ -64,7 +62,7 @@ function AddEvalItem({ table, set }: { table: string; set: string }) {
           <p id={answerHelpId} className="text-sm text-muted-foreground">
             The judge model scores an answer by how well it agrees with this one.
           </p>
-        </div>
+        </FormField>
       </Step>
     </CreatePage>
   );

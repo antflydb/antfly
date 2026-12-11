@@ -1,5 +1,6 @@
 import {
   CodeValue,
+  HighlightedText,
   RecordsTable,
   WorkbenchPage,
   WorkbenchRequest,
@@ -24,7 +25,6 @@ import {
   chunkingParams,
   chunkingRequest,
   chunkingSummary,
-  chunkSpans,
   defaultChunkingForm,
   explorerErrorMessage,
   FIXED_CHUNKER,
@@ -38,16 +38,6 @@ import { tableCrumb } from "../tables/use-table-page";
 import { ExplorerPage, IndexField } from "./explorer-parts";
 
 const RUN = "Chunk documents";
-
-/** The surfaces that tell one chunk from the next in the Text view. */
-const CHUNK_SURFACES = [
-  "af-chart-surface af-chart-surface-1",
-  "af-chart-surface af-chart-surface-2",
-  "af-chart-surface af-chart-surface-3",
-  "af-chart-surface af-chart-surface-4",
-  "af-chart-surface af-chart-surface-5",
-  "af-chart-surface af-chart-surface-6",
-];
 
 function DocumentSection({
   document,
@@ -101,27 +91,15 @@ function ChunkTable({ document }: { document: ChunkedDocument }) {
   );
 }
 
-/** A document's text with each chunk on its own surface, numbered where it starts. */
+/** A document's text with each chunk marked and numbered where it starts. */
 function ChunkText({ document }: { document: ChunkedDocument }) {
   return (
-    <div className="max-h-96 overflow-y-auto rounded-md border border-border p-3">
-      <p className="whitespace-pre-wrap break-words text-sm leading-6">
-        {chunkSpans(document).map((span, at) =>
-          span.chunk === null ? (
-            // biome-ignore lint/suspicious/noArrayIndexKey: the spans of one text never change order
-            <span key={at}>{span.text}</span>
-          ) : (
-            <mark
-              // biome-ignore lint/suspicious/noArrayIndexKey: the spans of one text never change order
-              key={at}
-              className={`rounded-sm px-0.5 text-foreground ${CHUNK_SURFACES[span.chunk % CHUNK_SURFACES.length]}`}
-            >
-              <sup className="mr-0.5 font-mono text-[10px]">{span.chunk + 1}</sup>
-              {span.text}
-            </mark>
-          )
-        )}
-      </p>
+    <div className="max-h-96 overflow-y-auto">
+      <HighlightedText
+        text={document.text}
+        spans={document.chunks.map((chunk) => ({ start: chunk.start, end: chunk.end }))}
+        noun="chunk"
+      />
     </div>
   );
 }

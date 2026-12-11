@@ -1,5 +1,4 @@
 import {
-  Label,
   Select,
   SelectContent,
   SelectItem,
@@ -8,6 +7,7 @@ import {
 } from "@antfly/design-system";
 import {
   CodeValue,
+  FormField,
   RecordsTable,
   StatusLabel,
   WorkbenchPage,
@@ -222,8 +222,7 @@ function Evaluate({
             ? `The 1 question of ${set.name} is asked.`
             : `The ${set.items.length} questions of ${set.name} are asked, one after another.`}
         </p>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={indexId}>Index</Label>
+        <FormField label="Index" htmlFor={indexId}>
           <Select
             value={index || PLANNED}
             onValueChange={(value) => change({ index: value === PLANNED ? "" : value })}
@@ -245,7 +244,7 @@ function Evaluate({
               ? "With a vector index, each question is searched by meaning in that index."
               : "This table has no vector index, so the model plans full-text searches."}
           </p>
-        </div>
+        </FormField>
         <Group
           title="Answer model"
           help="The model that answers each question from the documents it finds."

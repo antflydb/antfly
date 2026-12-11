@@ -1,5 +1,5 @@
-import { Input, Label, toast } from "@antfly/design-system";
-import { CreatePage, RecordsTable, Step } from "@antfly/design-system/console";
+import { Input, toast } from "@antfly/design-system";
+import { CreatePage, FormField, RecordsTable, Step } from "@antfly/design-system/console";
 import { useId, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCreateEvalSet, useEvalSets } from "@/hooks/use-eval-sets";
@@ -112,8 +112,7 @@ function ImportEvalSet({ table }: { table: string }) {
     >
       <Step title="File" description="The eval set, as a JSON file.">
         <div className="flex w-full max-w-2xl flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor={fileId}>JSON file</Label>
+          <FormField label="JSON file" htmlFor={fileId}>
             <Input
               id={fileId}
               type="file"
@@ -130,7 +129,7 @@ function ImportEvalSet({ table }: { table: string }) {
                 {chosen.problem}
               </p>
             ) : null}
-          </div>
+          </FormField>
           {file ? (
             <div className="flex min-w-0 flex-col gap-2">
               <p className="text-sm font-medium">

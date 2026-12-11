@@ -1,4 +1,4 @@
-import { Button } from "@antfly/design-system";
+import { Button, CodeBlock, CodeBlockContent } from "@antfly/design-system";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -167,15 +167,16 @@ export function FieldValue({
   }
   return (
     <span className="flex min-w-0 items-start gap-2">
-      <pre
-        // biome-ignore lint/a11y/noNoninteractiveTabindex: a long value scrolls, so it must be reachable by keyboard
-        tabIndex={0}
-        role="group"
-        aria-label={field}
-        className="max-h-48 min-w-0 flex-1 overflow-auto rounded-md border bg-muted/30 px-3 py-2 font-mono text-xs break-all whitespace-pre-wrap"
-      >
-        {json}
-      </pre>
+      <CodeBlock size="sm" className="min-w-0 flex-1">
+        <CodeBlockContent
+          wrap
+          role="group"
+          aria-label={field}
+          className="max-h-48 px-3 py-2 text-xs break-all"
+        >
+          {json}
+        </CodeBlockContent>
+      </CodeBlock>
       <CopyField field={field} text={json} />
     </span>
   );

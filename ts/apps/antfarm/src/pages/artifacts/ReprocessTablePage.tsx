@@ -2,6 +2,7 @@ import { Input, Label, RadioGroup, RadioGroupItem } from "@antfly/design-system"
 import {
   ConfirmDialog,
   CreatePage,
+  FormField,
   Operation,
   type OperationValue,
   type PageAction,
@@ -235,8 +236,7 @@ function ReprocessTable({ table }: { table: string }) {
         error={error}
       >
         <Step title="Artifact" description="Which artifact is built again.">
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={artifactId}>Artifact name</Label>
+          <FormField label="Artifact name" htmlFor={artifactId} className="max-w-md">
             <Input
               id={artifactId}
               className="font-mono"
@@ -246,7 +246,7 @@ function ReprocessTable({ table }: { table: string }) {
               value={artifact}
               onChange={(event) => setArtifact(event.target.value)}
             />
-          </div>
+          </FormField>
         </Step>
 
         <Step
@@ -254,8 +254,7 @@ function ReprocessTable({ table }: { table: string }) {
           description="Which documents are reprocessed, by key. Leave both keys empty for the whole table."
         >
           <div className="flex w-full max-w-md flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={fromId}>From key</Label>
+            <FormField label="From key" htmlFor={fromId}>
               <Input
                 id={fromId}
                 className="font-mono"
@@ -265,9 +264,8 @@ function ReprocessTable({ table }: { table: string }) {
                 onChange={(event) => setFromKey(event.target.value)}
               />
               <p className="text-sm text-muted-foreground">Documents after this key.</p>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={toId}>To key</Label>
+            </FormField>
+            <FormField label="To key" htmlFor={toId}>
               <Input
                 id={toId}
                 className="font-mono"
@@ -279,9 +277,8 @@ function ReprocessTable({ table }: { table: string }) {
               <p className="text-sm text-muted-foreground">
                 Documents up to and including this key.
               </p>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={limitId}>Pass limit</Label>
+            </FormField>
+            <FormField label="Pass limit" htmlFor={limitId}>
               <Input
                 id={limitId}
                 inputMode="numeric"
@@ -299,7 +296,7 @@ function ReprocessTable({ table }: { table: string }) {
                   {limit.error}
                 </p>
               ) : null}
-            </div>
+            </FormField>
           </div>
         </Step>
 

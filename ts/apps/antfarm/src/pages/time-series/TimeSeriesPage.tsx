@@ -1,6 +1,7 @@
 import { Checkbox, Input, Label } from "@antfly/design-system";
 import {
   CodeValue,
+  FormField,
   RepeatingGroup,
   WorkbenchPage,
   WorkbenchRequest,
@@ -45,8 +46,7 @@ function Field({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Input
         id={id}
         autoComplete="off"
@@ -61,7 +61,7 @@ function Field({
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 

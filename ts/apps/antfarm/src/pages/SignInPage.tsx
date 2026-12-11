@@ -1,5 +1,5 @@
-import { Anty, Input, Label } from "@antfly/design-system";
-import { EntryPage, EntryShell, HiddenValueField } from "@antfly/design-system/console";
+import { Anty, Input } from "@antfly/design-system";
+import { EntryPage, EntryShell, FormField, HiddenValueField } from "@antfly/design-system/console";
 import { useEffect, useId, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { getDefaultRoute } from "@/config/products";
@@ -64,6 +64,7 @@ export function SignInPage() {
           eyeStyle="original"
           float={false}
           showShadow={false}
+          // design-system: allow inline-style because Anty sizes itself with an inline height, which only an inline height overrides
           style={{ height: 24 }}
         />
       }
@@ -75,8 +76,7 @@ export function SignInPage() {
         form={{
           fields: (
             <>
-              <div className="flex max-w-sm flex-col gap-1.5">
-                <Label htmlFor={usernameId}>Username</Label>
+              <FormField label="Username" htmlFor={usernameId} className="max-w-sm">
                 <Input
                   ref={usernameRef}
                   id={usernameId}
@@ -87,7 +87,7 @@ export function SignInPage() {
                   value={username}
                   onChange={(event) => setUsername(event.target.value)}
                 />
-              </div>
+              </FormField>
               <HiddenValueField
                 className="max-w-sm"
                 label="Password"

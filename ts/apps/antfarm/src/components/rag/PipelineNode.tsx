@@ -60,6 +60,7 @@ export const PipelineNode: React.FC<PipelineNodeProps> = ({
   };
 
   return (
+    // design-system: allow raw-element because a node of the pipeline diagram is placed and sized by the diagram's layout, which no Button size fits
     <button
       type="button"
       onClick={onClick}

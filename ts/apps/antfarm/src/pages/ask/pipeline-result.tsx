@@ -1,9 +1,11 @@
+import { Button, Collapsible, CollapsibleContent, CollapsibleTrigger } from "@antfly/design-system";
 import {
   CodeValue,
   RecordsTable,
   type StatusKind,
   StatusLabel,
 } from "@antfly/design-system/console";
+import { ChevronRight } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { PipelineGraph } from "@/components/rag/PipelineGraph";
 import {
@@ -62,18 +64,27 @@ function stepDetail(
       return (
         <div className="flex flex-col gap-3">
           <AnswerSources hits={turn.hits} />
-          <details className="flex flex-col">
-            <summary className="w-fit cursor-pointer text-sm font-medium text-foreground">
-              Retrieved documents as JSON
-            </summary>
-            <div className="pt-2">
+          <Collapsible className="flex flex-col items-start">
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="outline" size="sm" className="group">
+                <ChevronRight
+                  aria-hidden="true"
+                  className="transition-transform group-data-[state=open]:rotate-90"
+                />
+                Retrieved documents as JSON
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent
+              forceMount
+              className="w-full min-w-0 pt-2 data-[state=closed]:hidden"
+            >
               <CodeValue
                 value={JSON.stringify(turn.hits, null, 2)}
                 label="Retrieved documents"
                 copyName="documents"
               />
-            </div>
-          </details>
+            </CollapsibleContent>
+          </Collapsible>
         </div>
       );
     case "generation":

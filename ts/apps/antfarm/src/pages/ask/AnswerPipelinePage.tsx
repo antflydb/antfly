@@ -1,5 +1,10 @@
-import { Label, Textarea } from "@antfly/design-system";
-import { WorkbenchPage, WorkbenchRequest, WorkbenchResult } from "@antfly/design-system/console";
+import { Textarea } from "@antfly/design-system";
+import {
+  FormField,
+  WorkbenchPage,
+  WorkbenchRequest,
+  WorkbenchResult,
+} from "@antfly/design-system/console";
 import { useEffect, useId, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAsk } from "@/hooks/use-ask";
@@ -113,15 +118,14 @@ function AnswerPipeline({ table, indexes }: { table: string; indexes: SearchInde
           />
         }
       >
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={questionId}>Question</Label>
+        <FormField label="Question" htmlFor={questionId}>
           <Textarea
             id={questionId}
             rows={3}
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
           />
-        </div>
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Trace"

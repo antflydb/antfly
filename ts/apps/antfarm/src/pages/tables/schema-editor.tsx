@@ -14,7 +14,7 @@ import {
   SelectValue,
   Textarea,
 } from "@antfly/design-system";
-import { JsonEditable, RepeatingGroup } from "@antfly/design-system/console";
+import { FormField, JsonEditable, RepeatingGroup } from "@antfly/design-system/console";
 import type { AntflyType, TableSchema } from "@antfly/sdk";
 import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import {
@@ -190,8 +190,7 @@ function FieldRow({
   const indexedId = useId();
   return (
     <>
-      <div className="flex w-full flex-col gap-1.5 sm:w-44">
-        <Label htmlFor={nameId}>Field name</Label>
+      <FormField label="Field name" htmlFor={nameId} className="sm:w-44">
         <Input
           id={nameId}
           value={field.name}
@@ -201,9 +200,8 @@ function FieldRow({
           disabled={disabled}
           onChange={(event) => onChange({ ...field, name: event.target.value })}
         />
-      </div>
-      <div className="flex w-full flex-col gap-1.5 sm:w-32">
-        <Label htmlFor={typeId}>Type</Label>
+      </FormField>
+      <FormField label="Type" htmlFor={typeId} className="sm:w-32">
         <Select
           value={field.type}
           disabled={disabled}
@@ -220,9 +218,8 @@ function FieldRow({
             ))}
           </SelectContent>
         </Select>
-      </div>
-      <div className="flex w-full flex-col gap-1.5 sm:w-56">
-        <Label htmlFor={indexedAsId}>Indexed as</Label>
+      </FormField>
+      <FormField label="Indexed as" htmlFor={indexedAsId} className="sm:w-56">
         <MultiSelect
           value={field.indexTypes}
           onValueChange={(indexTypes) =>
@@ -248,16 +245,19 @@ function FieldRow({
             ))}
           </MultiSelectContent>
         </MultiSelect>
-      </div>
-      <div className="flex w-full min-w-48 flex-col gap-1.5 sm:w-auto sm:flex-1">
-        <Label htmlFor={descriptionId}>Description</Label>
+      </FormField>
+      <FormField
+        label="Description"
+        htmlFor={descriptionId}
+        className="min-w-48 sm:w-auto sm:flex-1"
+      >
         <Input
           id={descriptionId}
           value={field.description}
           disabled={disabled}
           onChange={(event) => onChange({ ...field, description: event.target.value })}
         />
-      </div>
+      </FormField>
       <div className="flex h-9 items-center gap-2">
         <Checkbox
           id={indexedId}
@@ -290,8 +290,7 @@ function DocumentTypeRow({
   const named = type.name.trim() || "this document type";
   return (
     <>
-      <div className="flex w-full flex-col gap-1.5 sm:w-64">
-        <Label htmlFor={nameId}>Document type</Label>
+      <FormField label="Document type" htmlFor={nameId} className="sm:w-64">
         <Input
           id={nameId}
           value={type.name}
@@ -301,7 +300,7 @@ function DocumentTypeRow({
           disabled={disabled}
           onChange={(event) => onChange({ ...type, name: event.target.value })}
         />
-      </div>
+      </FormField>
       <div className="flex basis-full flex-col gap-4 border-l border-border pl-4">
         <RepeatingGroup
           label={`Fields of ${named}`}
@@ -329,8 +328,7 @@ function DocumentTypeRow({
           )}
         </RepeatingGroup>
         {searchable.length > 0 ? (
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={togetherId}>Fields searched together</Label>
+          <FormField label="Fields searched together" htmlFor={togetherId} className="max-w-md">
             <MultiSelect
               value={type.searchedTogether.filter((name) => searchable.includes(name))}
               onValueChange={(searchedTogether) => onChange({ ...type, searchedTogether })}
@@ -350,7 +348,7 @@ function DocumentTypeRow({
             <p className="text-sm text-muted-foreground">
               A full-text search that names no field searches these.
             </p>
-          </div>
+          </FormField>
         ) : null}
       </div>
     </>
@@ -397,8 +395,7 @@ function DetectFromJson({
 
   return (
     <div className="flex w-full max-w-2xl flex-col gap-3">
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={textId}>Detect from JSON</Label>
+      <FormField label="Detect from JSON" htmlFor={textId}>
         <Textarea
           id={textId}
           rows={4}
@@ -415,9 +412,8 @@ function DetectFromJson({
           Paste a few documents, or choose a file of them. The fields they hold are added to the
           document types above.
         </p>
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={fileId}>File of documents</Label>
+      </FormField>
+      <FormField label="File of documents" htmlFor={fileId}>
         <Input
           id={fileId}
           type="file"
@@ -433,7 +429,7 @@ function DetectFromJson({
             });
           }}
         />
-      </div>
+      </FormField>
       <div className="flex flex-wrap items-center gap-3">
         <Button
           type="button"
@@ -502,8 +498,7 @@ export function SchemaFields({ editor, disabled, detect }: SchemaFieldsProps) {
             />
           )}
         </RepeatingGroup>
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={defaultId}>Default document type</Label>
+        <FormField label="Default document type" htmlFor={defaultId} className="max-w-md">
           <Select
             value={form.defaultType || NO_DEFAULT}
             disabled={disabled}
@@ -526,7 +521,7 @@ export function SchemaFields({ editor, disabled, detect }: SchemaFieldsProps) {
           <p className="text-sm text-muted-foreground">
             The type of a document that does not name one in its _type field.
           </p>
-        </div>
+        </FormField>
         <DetectFromJson form={form} onChange={setForm} disabled={disabled} />
         {detect}
       </div>

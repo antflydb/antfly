@@ -633,27 +633,6 @@ export function textChunks(answer: ChunkResponse | undefined): Chunk[] {
   return chunks;
 }
 
-/**
- * A document's text as the Text view draws it: its chunks in order, with the
- * text between two chunks as a part of no chunk.
- */
-export function chunkSpans(
-  document: ChunkedDocument
-): Array<{ text: string; chunk: number | null }> {
-  const spans: Array<{ text: string; chunk: number | null }> = [];
-  let at = 0;
-  document.chunks.forEach((chunk, index) => {
-    if (chunk.start > at) spans.push({ text: document.text.slice(at, chunk.start), chunk: null });
-    const start = Math.max(chunk.start, at);
-    if (chunk.end > start) {
-      spans.push({ text: document.text.slice(start, chunk.end), chunk: index });
-      at = chunk.end;
-    }
-  });
-  if (at < document.text.length) spans.push({ text: document.text.slice(at), chunk: null });
-  return spans;
-}
-
 /** Finds the documents, then cuts the text of each into chunks. */
 export async function runChunking(
   api: ExplorerApi,

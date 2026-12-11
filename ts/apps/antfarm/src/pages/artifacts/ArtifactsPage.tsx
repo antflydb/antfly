@@ -1,5 +1,6 @@
-import { Input, Label } from "@antfly/design-system";
+import { Input } from "@antfly/design-system";
 import {
+  FormField,
   LinkTable,
   WorkbenchPage,
   WorkbenchRequest,
@@ -64,8 +65,7 @@ function Artifacts({ table }: { table: string }) {
       onCancel={looked.cancel}
     >
       <WorkbenchRequest>
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={keyId}>Document key</Label>
+        <FormField label="Document key" htmlFor={keyId} className="max-w-md">
           <Input
             id={keyId}
             className="font-mono"
@@ -75,7 +75,7 @@ function Artifacts({ table }: { table: string }) {
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
           />
-        </div>
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Artifacts"

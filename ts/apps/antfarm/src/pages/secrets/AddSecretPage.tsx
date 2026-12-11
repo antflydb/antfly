@@ -1,6 +1,5 @@
 import {
   Input,
-  Label,
   Select,
   SelectContent,
   SelectItem,
@@ -8,7 +7,7 @@ import {
   SelectValue,
   toast,
 } from "@antfly/design-system";
-import { CreatePage, CreatePageSkeleton, Step } from "@antfly/design-system/console";
+import { CreatePage, CreatePageSkeleton, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { usePutSecret, useSecrets } from "@/hooks/use-secrets";
@@ -115,8 +114,7 @@ export function AddSecretPage() {
       }
     >
       <Step title="Provider" description="The provider this secret is for, or a key you name.">
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={providerId}>Provider</Label>
+        <FormField label="Provider" htmlFor={providerId} className="max-w-md">
           <Select value={provider} onValueChange={setProvider}>
             <SelectTrigger id={providerId} className="w-full">
               <SelectValue placeholder="Choose a provider" />
@@ -135,10 +133,9 @@ export function AddSecretPage() {
               Stored under the key <span className="font-mono">{provider}</span>.
             </p>
           ) : null}
-        </div>
+        </FormField>
         {provider === CUSTOM ? (
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={keyId}>Key</Label>
+          <FormField label="Key" htmlFor={keyId} className="max-w-md">
             <Input
               id={keyId}
               className="font-mono"
@@ -160,7 +157,7 @@ export function AddSecretPage() {
             >
               {showErrors && keyError ? keyError : SECRET_KEY_RULE}
             </p>
-          </div>
+          </FormField>
         ) : null}
         {stored ? (
           <p className="max-w-md text-sm text-muted-foreground">

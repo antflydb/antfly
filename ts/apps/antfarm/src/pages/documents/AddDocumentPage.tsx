@@ -10,7 +10,7 @@ import {
   Textarea,
   toast,
 } from "@antfly/design-system";
-import { CreatePage, JsonEditable, Step } from "@antfly/design-system/console";
+import { CreatePage, FormField, JsonEditable, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { useAddDocument } from "@/hooks/use-documents";
@@ -73,10 +73,7 @@ function FieldInput({
     );
   }
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id} className="font-mono">
-        {field.name}
-      </Label>
+    <FormField label={<span className="font-mono">{field.name}</span>} htmlFor={id}>
       {isJsonField(field) ? (
         <Textarea
           id={id}
@@ -102,7 +99,7 @@ function FieldInput({
         />
       )}
       {help}
-    </div>
+    </FormField>
   );
 }
 
@@ -186,8 +183,7 @@ function AddDocument({ table }: { table: Table }) {
   };
 
   const keyField = (
-    <div className="flex max-w-md flex-col gap-1.5">
-      <Label htmlFor={keyId}>Document key</Label>
+    <FormField label="Document key" htmlFor={keyId} className="max-w-md">
       <Input
         id={keyId}
         className="font-mono"
@@ -197,7 +193,7 @@ function AddDocument({ table }: { table: Table }) {
         value={key}
         onChange={(event) => setKey(event.target.value)}
       />
-    </div>
+    </FormField>
   );
 
   return (
@@ -217,8 +213,7 @@ function AddDocument({ table }: { table: Table }) {
     >
       {types.length > 0 ? (
         <Step title="Document type" description="Which of the table's document types this is.">
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={typeId}>Document type</Label>
+          <FormField label="Document type" htmlFor={typeId} className="max-w-md">
             <Select value={type} onValueChange={chooseType}>
               <SelectTrigger id={typeId} className="w-full">
                 <SelectValue />
@@ -231,7 +226,7 @@ function AddDocument({ table }: { table: Table }) {
                 ))}
               </SelectContent>
             </Select>
-          </div>
+          </FormField>
         </Step>
       ) : null}
 
@@ -246,8 +241,7 @@ function AddDocument({ table }: { table: Table }) {
         <div className="flex w-full max-w-2xl flex-col gap-4">
           {keyField}
           {jsonAlone ? (
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={jsonId}>Document as JSON</Label>
+            <FormField label="Document as JSON" htmlFor={jsonId}>
               <Textarea
                 id={jsonId}
                 rows={Math.min(24, Math.max(8, json.split("\n").length + 1))}
@@ -264,7 +258,7 @@ function AddDocument({ table }: { table: Table }) {
                   {parsed.error}
                 </p>
               ) : null}
-            </div>
+            </FormField>
           ) : (
             <JsonEditable
               label="Document"

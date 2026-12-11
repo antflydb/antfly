@@ -73,7 +73,7 @@ export function PrivacySample({
                   <div className="flex min-w-0 flex-col gap-1">
                     <dt className="text-xs text-muted-foreground">As stored</dt>
                     <dd className="min-w-0">
-                      <pre className={TEXT}>
+                      <p className={TEXT}>
                         {highlighted(field).map((part) =>
                           part.categories.length > 0 ? (
                             <mark
@@ -87,13 +87,13 @@ export function PrivacySample({
                             part.text
                           )
                         )}
-                      </pre>
+                      </p>
                     </dd>
                   </div>
                   <div className="flex min-w-0 flex-col gap-1">
                     <dt className="text-xs text-muted-foreground">With findings replaced</dt>
                     <dd className="min-w-0">
-                      <pre className={TEXT}>{field.text}</pre>
+                      <p className={TEXT}>{field.text}</p>
                     </dd>
                   </div>
                 </dl>

@@ -9,7 +9,7 @@ import {
   SelectValue,
   Textarea,
 } from "@antfly/design-system";
-import { RepeatingGroup } from "@antfly/design-system/console";
+import { FormField, RepeatingGroup } from "@antfly/design-system/console";
 import { useId } from "react";
 import {
   FILTER_TYPES,
@@ -33,10 +33,9 @@ export function RowField({
 }) {
   const id = useId();
   return (
-    <div className={`flex min-w-0 flex-col gap-1.5 ${className}`}>
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className={className}>
       {children(id)}
-    </div>
+    </FormField>
   );
 }
 

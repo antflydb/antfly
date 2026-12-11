@@ -256,7 +256,9 @@ describe("Chunking explorer", () => {
       ROUTES,
       "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&target=500&overlap=50&separator=paragraph&chunks=50&view=text"
     );
-    await waitFor(() => expect(document.querySelector("mark")?.textContent).toBe("1Ants buil"));
+    await waitFor(() =>
+      expect(document.querySelector("mark")?.textContent).toBe("chunk 1Ants buil")
+    );
     fireEvent.click(screen.getByRole("radio", { name: "Configuration" }));
     await waitFor(() => expect(address()).toContain("view=configuration"));
     const copy = await screen.findByRole("button", { name: "Copy chunker configuration" });

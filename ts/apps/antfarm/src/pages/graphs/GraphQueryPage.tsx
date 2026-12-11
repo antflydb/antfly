@@ -12,6 +12,7 @@ import {
 } from "@antfly/design-system";
 import {
   CodeValue,
+  FormField,
   type MenuAction,
   WorkbenchPage,
   WorkbenchPageSkeleton,
@@ -185,8 +186,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
       <WorkbenchRequest
         options={
           <>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={parametersId}>Parameters</Label>
+            <FormField label="Parameters" htmlFor={parametersId}>
               <Textarea
                 id={parametersId}
                 rows={3}
@@ -201,7 +201,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
                   ? "One typed map value. A whole number is written as text, so it keeps every digit."
                   : 'A JSON object of the values the statement names with $, such as {"key": "a"}.'}
               </p>
-            </div>
+            </FormField>
             <div className="flex items-center gap-2">
               <Checkbox
                 id={typedId}
@@ -225,8 +225,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
             <AlertDescription>{writeRecordNotice(write)}</AlertDescription>
           </Alert>
         ) : null}
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={graphId}>Graph</Label>
+        <FormField label="Graph" htmlFor={graphId}>
           <Select
             value={graph?.name ?? ""}
             disabled={isRunning}
@@ -248,9 +247,8 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
               ))}
             </SelectContent>
           </Select>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={statementId}>Statement</Label>
+        </FormField>
+        <FormField label="Statement" htmlFor={statementId}>
           <Textarea
             ref={editor}
             id={statementId}
@@ -266,9 +264,8 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
             One Cypher statement. A statement that changes the graph is recorded before it is sent,
             so its outcome can be asked for.
           </p>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={insertId}>Insert syntax</Label>
+        </FormField>
+        <FormField label="Insert syntax" htmlFor={insertId}>
           <Select value="" onValueChange={insert}>
             <SelectTrigger id={insertId} className="w-full">
               <SelectValue placeholder="Choose what to insert" />
@@ -285,7 +282,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
             Cypher's words, and the labels, relationship types and properties of this graph. The
             choice is put where the cursor is in the statement.
           </p>
-        </div>
+        </FormField>
       </WorkbenchRequest>
       <WorkbenchResult
         before={GRAPH_QUERY_BEFORE}

@@ -14,7 +14,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@antfly/design-system";
-import { RepeatingGroup } from "@antfly/design-system/console";
+import { FormField, RepeatingGroup } from "@antfly/design-system/console";
 import { useId } from "react";
 import {
   type AggregationRow,
@@ -371,8 +371,7 @@ export function SearchFormFields({
       </div>
 
       {fullTextIndexes.length > 0 ? (
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor={fullTextId}>Full-text index</Label>
+        <FormField label="Full-text index" htmlFor={fullTextId}>
           <Select
             value={form.fullTextIndex || SCHEMA_INDEX}
             onValueChange={(value) => set({ fullTextIndex: value === SCHEMA_INDEX ? "" : value })}
@@ -395,11 +394,10 @@ export function SearchFormFields({
               ? "A full-text index is used when no vector index is chosen."
               : "The index a full-text search reads."}
           </p>
-        </div>
+        </FormField>
       ) : null}
 
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={queryId}>Query</Label>
+      <FormField label="Query" htmlFor={queryId}>
         <Input
           id={queryId}
           autoComplete="off"
@@ -410,10 +408,9 @@ export function SearchFormFields({
         <p id={queryHelpId} className="text-xs text-muted-foreground">
           {searchKindSentence(form)}
         </p>
-      </div>
+      </FormField>
 
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={fieldsId}>Fields to return</Label>
+      <FormField label="Fields to return" htmlFor={fieldsId}>
         <Input
           id={fieldsId}
           className="font-mono"
@@ -445,7 +442,7 @@ export function SearchFormFields({
             ))}
           </ul>
         ) : null}
-      </div>
+      </FormField>
 
       <Group title="Filters" help="Filters narrow the documents a search reads.">
         <FilterGroupFields
@@ -456,8 +453,7 @@ export function SearchFormFields({
       </Group>
 
       <div className="flex flex-wrap gap-4">
-        <div className="flex w-32 flex-col gap-1.5">
-          <Label htmlFor={limitId}>Limit</Label>
+        <FormField label="Limit" htmlFor={limitId} className="w-32">
           <Input
             id={limitId}
             inputMode="numeric"
@@ -465,9 +461,8 @@ export function SearchFormFields({
             value={form.limit}
             onChange={(event) => set({ limit: event.target.value })}
           />
-        </div>
-        <div className="flex w-32 flex-col gap-1.5">
-          <Label htmlFor={offsetId}>Offset</Label>
+        </FormField>
+        <FormField label="Offset" htmlFor={offsetId} className="w-32">
           <Input
             id={offsetId}
             inputMode="numeric"
@@ -477,7 +472,7 @@ export function SearchFormFields({
             onChange={(event) => set({ offset: event.target.value })}
             disabled={semantic}
           />
-        </div>
+        </FormField>
         {semantic ? (
           <p id={offsetHelpId} className="basis-full text-xs text-muted-foreground">
             A semantic search has no offset.

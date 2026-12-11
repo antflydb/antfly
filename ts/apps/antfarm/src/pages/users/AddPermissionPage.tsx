@@ -1,6 +1,5 @@
 import {
   Input,
-  Label,
   Select,
   SelectContent,
   SelectItem,
@@ -8,7 +7,7 @@ import {
   SelectValue,
   toast,
 } from "@antfly/design-system";
-import { CreatePage, Step } from "@antfly/design-system/console";
+import { CreatePage, FormField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAddUserPermission } from "@/hooks/use-users";
@@ -65,8 +64,7 @@ function AddPermission({ username }: { username: string }) {
       error={error}
     >
       <Step title="Permission" description="The resource, and what the user may do with it.">
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={resourceId}>Resource</Label>
+        <FormField label="Resource" htmlFor={resourceId} className="max-w-md">
           <Input
             id={resourceId}
             className="font-mono"
@@ -87,9 +85,8 @@ function AddPermission({ username }: { username: string }) {
           >
             {showErrors && needs ? needs : RESOURCE_HELP}
           </p>
-        </div>
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={resourceTypeId}>Resource type</Label>
+        </FormField>
+        <FormField label="Resource type" htmlFor={resourceTypeId} className="max-w-md">
           <Select
             value={resourceType}
             onValueChange={(value) => setResourceType(value as ResourceType)}
@@ -105,9 +102,8 @@ function AddPermission({ username }: { username: string }) {
               ))}
             </SelectContent>
           </Select>
-        </div>
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={permissionId}>Permission</Label>
+        </FormField>
+        <FormField label="Permission" htmlFor={permissionId} className="max-w-md">
           <Select value={type} onValueChange={(value) => setType(value as PermissionType)}>
             <SelectTrigger id={permissionId} className="w-full">
               <SelectValue />
@@ -120,7 +116,7 @@ function AddPermission({ username }: { username: string }) {
               ))}
             </SelectContent>
           </Select>
-        </div>
+        </FormField>
       </Step>
     </CreatePage>
   );

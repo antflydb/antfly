@@ -4,7 +4,6 @@ import {
   chunkerConfigurationJson,
   chunkingParams,
   chunkingRequest,
-  chunkSpans,
   defaultChunkingForm,
   defaultEmbeddingForm,
   defaultRerankingForm,
@@ -163,7 +162,7 @@ describe("the chunking explorer's request", () => {
     });
   });
 
-  it("reads the text chunks of an answer and the spans between them", () => {
+  it("reads the text chunks of an answer", () => {
     const chunks = textChunks({
       data: [
         { id: 0, text: "One.", start_char: 0, end_char: 4 },
@@ -172,12 +171,6 @@ describe("the chunking explorer's request", () => {
       ],
     } as never);
     expect(chunks.map((chunk) => chunk.id)).toEqual(["0", "2"]);
-    expect(chunkSpans({ key: "k", text: "One.  Two. End", chunks })).toEqual([
-      { text: "One.", chunk: 0 },
-      { text: "  ", chunk: null },
-      { text: "Two.", chunk: 1 },
-      { text: " End", chunk: null },
-    ]);
   });
 });
 

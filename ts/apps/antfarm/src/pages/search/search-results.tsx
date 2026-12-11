@@ -1,6 +1,8 @@
 import {
   Button,
-  Label,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
   MultiSelect,
   MultiSelectContent,
   MultiSelectItem,
@@ -16,8 +18,10 @@ import {
   CodeValue,
   type Column,
   CopyValue,
+  FormField,
   RecordsTable,
 } from "@antfly/design-system/console";
+import { ChevronRight } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { microsoftSourceResult } from "@/lib/microsoft-source-result";
 import {
@@ -159,29 +163,42 @@ function HitRow({
           {microsoft.openLabel}
         </a>
       ) : null}
-      <details open={open} onToggle={(event) => onToggle(event.currentTarget.open)}>
-        <summary className="w-fit cursor-pointer text-sm font-medium text-foreground">
-          {`Fields of ${key}`}
-        </summary>
-        {open ? (
-          shown.length === 0 ? (
-            <p className="pt-3 text-sm text-muted-foreground">
-              This result holds none of the visible fields.
-            </p>
-          ) : (
-            <dl className="grid gap-x-4 gap-y-3 pt-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
-              {shown.map((field) => (
-                <div key={field} className="contents">
-                  <dt className="font-mono text-xs break-words text-muted-foreground">{field}</dt>
-                  <dd className="min-w-0">
-                    <FieldValue field={field} value={source[field]} />
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          )
-        ) : null}
-      </details>
+      <Collapsible open={open} onOpenChange={onToggle} className="flex flex-col items-start">
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="group h-auto min-h-8 max-w-full justify-start py-1.5 text-left break-all whitespace-normal"
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className="transition-transform group-data-[state=open]:rotate-90"
+            />
+            {`Fields of ${key}`}
+          </Button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="w-full min-w-0">
+          {open ? (
+            shown.length === 0 ? (
+              <p className="pt-3 text-sm text-muted-foreground">
+                This result holds none of the visible fields.
+              </p>
+            ) : (
+              <dl className="grid gap-x-4 gap-y-3 pt-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
+                {shown.map((field) => (
+                  <div key={field} className="contents">
+                    <dt className="font-mono text-xs break-words text-muted-foreground">{field}</dt>
+                    <dd className="min-w-0">
+                      <FieldValue field={field} value={source[field]} />
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            )
+          ) : null}
+        </CollapsibleContent>
+      </Collapsible>
     </li>
   );
 }
@@ -259,8 +276,7 @@ export function SearchResultViews({
       ) : (
         <>
           <div className="flex flex-wrap items-end gap-3" data-slot="search-result-controls">
-            <div className="flex w-64 max-w-full flex-col gap-1.5">
-              <Label htmlFor={fieldsId}>Visible fields</Label>
+            <FormField label="Visible fields" htmlFor={fieldsId} className="w-64 max-w-full">
               <MultiSelect value={visible} onValueChange={setVisible}>
                 <MultiSelectTrigger id={fieldsId} placeholder="No fields">
                   {`${shownFields.length} of ${fields.length} fields`}
@@ -273,9 +289,8 @@ export function SearchResultViews({
                   ))}
                 </MultiSelectContent>
               </MultiSelect>
-            </div>
-            <div className="flex w-44 flex-col gap-1.5">
-              <Label htmlFor={orderId}>Sort results by</Label>
+            </FormField>
+            <FormField label="Sort results by" htmlFor={orderId} className="w-44">
               <Select value={order} onValueChange={(value) => setOrder(value as ResultOrder)}>
                 <SelectTrigger id={orderId} className="w-full">
                   <SelectValue />
@@ -288,7 +303,7 @@ export function SearchResultViews({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
             {view === "list" ? (
               <Button
                 type="button"

@@ -1,4 +1,5 @@
-import { Button, Label, Spinner, Textarea } from "@antfly/design-system";
+import { Button, Spinner, Textarea } from "@antfly/design-system";
+import { FormField } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
 import { useId, useState } from "react";
 import { useDescribeSearch } from "@/hooks/use-search";
@@ -42,8 +43,7 @@ export function DescribeSearch({
 
   return (
     <div className="flex flex-col gap-3" data-slot="describe-search">
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={descriptionId}>Describe a search</Label>
+      <FormField label="Describe a search" htmlFor={descriptionId}>
         <Textarea
           id={descriptionId}
           rows={2}
@@ -54,7 +54,7 @@ export function DescribeSearch({
         <p id={helpId} className="text-xs text-muted-foreground">
           A model writes the filters from what you describe. You read them before they are used.
         </p>
-      </div>
+      </FormField>
       <Button
         type="button"
         variant="outline"

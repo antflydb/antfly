@@ -1,5 +1,11 @@
 import { Input, Label, RadioGroup, RadioGroupItem, toast } from "@antfly/design-system";
-import { CodeValue, CreatePage, RepeatingGroup, Step } from "@antfly/design-system/console";
+import {
+  CodeValue,
+  CreatePage,
+  FormField,
+  RepeatingGroup,
+  Step,
+} from "@antfly/design-system/console";
 import { type CreateIndexRequest, timeSeriesTable } from "@antfly/sdk";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useId, useMemo, useState } from "react";
@@ -236,8 +242,7 @@ export function CreateTablePage() {
         </Step>
 
         <Step title="Name" description="What the table is called in searches and in the API.">
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={nameId}>Table name</Label>
+          <FormField label="Table name" htmlFor={nameId} className="max-w-md">
             <Input
               id={nameId}
               name="table-name"
@@ -261,7 +266,7 @@ export function CreateTablePage() {
             >
               {showErrors && nameError ? nameError : TABLE_NAME_RULE}
             </p>
-          </div>
+          </FormField>
         </Step>
 
         {start === "time-series" ? (
@@ -270,8 +275,7 @@ export function CreateTablePage() {
             description="The fields of a reading. Raw readings older than the retention are removed, with what they added to the totals."
             inactive={afterName}
           >
-            <div className="flex max-w-md flex-col gap-1.5">
-              <Label htmlFor={timestampId}>Timestamp field</Label>
+            <FormField label="Timestamp field" htmlFor={timestampId} className="max-w-md">
               <Input
                 id={timestampId}
                 className="font-mono"
@@ -280,9 +284,8 @@ export function CreateTablePage() {
                 value={timestamp}
                 onChange={(event) => setTimestamp(event.target.value)}
               />
-            </div>
-            <div className="flex max-w-md flex-col gap-1.5">
-              <Label htmlFor={dimensionId}>Dimension</Label>
+            </FormField>
+            <FormField label="Dimension" htmlFor={dimensionId} className="max-w-md">
               <Input
                 id={dimensionId}
                 className="font-mono"
@@ -291,9 +294,8 @@ export function CreateTablePage() {
                 value={dimension}
                 onChange={(event) => setDimension(event.target.value)}
               />
-            </div>
-            <div className="flex max-w-md flex-col gap-1.5">
-              <Label htmlFor={measurementId}>Measurement</Label>
+            </FormField>
+            <FormField label="Measurement" htmlFor={measurementId} className="max-w-md">
               <Input
                 id={measurementId}
                 className="font-mono"
@@ -302,9 +304,8 @@ export function CreateTablePage() {
                 value={measurement}
                 onChange={(event) => setMeasurement(event.target.value)}
               />
-            </div>
-            <div className="flex max-w-md flex-col gap-1.5">
-              <Label htmlFor={retentionId}>Raw retention</Label>
+            </FormField>
+            <FormField label="Raw retention" htmlFor={retentionId} className="max-w-md">
               <Input
                 id={retentionId}
                 className="font-mono"
@@ -316,7 +317,7 @@ export function CreateTablePage() {
               <p className="text-sm text-muted-foreground">
                 How long raw readings are kept, such as 7d. Leave it empty to keep them.
               </p>
-            </div>
+            </FormField>
             {preset.problem ? (
               <p role="alert" className="max-w-2xl text-sm text-destructive">
                 {preset.problem}
@@ -381,8 +382,7 @@ export function CreateTablePage() {
           description="How the table is spread over the cluster."
           inactive={afterName}
         >
-          <div className="flex max-w-md flex-col gap-1.5">
-            <Label htmlFor={shardsId}>Number of shards</Label>
+          <FormField label="Number of shards" htmlFor={shardsId} className="max-w-md">
             <Input
               id={shardsId}
               type="number"
@@ -399,7 +399,7 @@ export function CreateTablePage() {
               {shardsError ??
                 "A shard is one part of the table. One is enough until the table outgrows a node."}
             </p>
-          </div>
+          </FormField>
         </Step>
       </CreatePage>
     </FormProvider>

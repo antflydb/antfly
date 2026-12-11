@@ -1,12 +1,11 @@
 import {
-  Label,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@antfly/design-system";
-import { useConsole } from "@antfly/design-system/console";
+import { FormField, useConsole } from "@antfly/design-system/console";
 import { useId } from "react";
 
 /** The value of the choice that narrows nothing. A select cannot hold an empty value. */
@@ -37,13 +36,12 @@ export function SelectFilter({
   const { navigate } = useConsole();
   const known = options.some((option) => option.value === value);
   return (
-    <div className="flex flex-col gap-1.5" data-slot="select-filter">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className="w-56 max-w-full">
       <Select
         value={known ? value : EVERY}
         onValueChange={(next) => navigate(hrefFor(next === EVERY ? "" : next), { replace: true })}
       >
-        <SelectTrigger id={id} className="w-56 max-w-full">
+        <SelectTrigger id={id} className="w-full">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -55,6 +53,6 @@ export function SelectFilter({
           ))}
         </SelectContent>
       </Select>
-    </div>
+    </FormField>
   );
 }

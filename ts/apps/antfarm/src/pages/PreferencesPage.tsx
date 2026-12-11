@@ -1,6 +1,5 @@
 import {
   Input,
-  Label,
   Select,
   SelectContent,
   SelectItem,
@@ -8,7 +7,7 @@ import {
   SelectValue,
   toast,
 } from "@antfly/design-system";
-import { SettingsPage, SettingsSection } from "@antfly/design-system/console";
+import { FormField, SettingsPage, SettingsSection } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
 import { useId, useState } from "react";
 import {
@@ -58,8 +57,7 @@ function useAppearanceSection(): React.JSX.Element {
       onSave={save}
       saveLabel="Save appearance"
     >
-      <div className="flex max-w-xs flex-col gap-1.5">
-        <Label htmlFor={themeId}>Theme</Label>
+      <FormField label="Theme" htmlFor={themeId} className="max-w-xs">
         <Select value={chosenTheme} onValueChange={(value) => setThemeDraft(value as Theme)}>
           <SelectTrigger id={themeId} className="w-full">
             <SelectValue />
@@ -73,9 +71,8 @@ function useAppearanceSection(): React.JSX.Element {
           </SelectContent>
         </Select>
         <p className="text-sm text-muted-foreground">System follows this device's setting.</p>
-      </div>
-      <div className="flex max-w-xs flex-col gap-1.5">
-        <Label htmlFor={densityId}>Density</Label>
+      </FormField>
+      <FormField label="Density" htmlFor={densityId} className="max-w-xs">
         <Select value={chosenDensity} onValueChange={(value) => setDensityDraft(value as Density)}>
           <SelectTrigger id={densityId} className="w-full">
             <SelectValue />
@@ -89,7 +86,7 @@ function useAppearanceSection(): React.JSX.Element {
           </SelectContent>
         </Select>
         <p className="text-sm text-muted-foreground">How closely rows and controls are packed.</p>
-      </div>
+      </FormField>
     </SettingsSection>
   );
 }
@@ -217,8 +214,7 @@ function useApiSection(): React.JSX.Element {
       }
     >
       {dataFixed ? null : (
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={dataId}>Data API URL</Label>
+        <FormField label="Data API URL" htmlFor={dataId} className="max-w-md">
           <Input
             id={dataId}
             className="font-mono"
@@ -234,11 +230,10 @@ function useApiSection(): React.JSX.Element {
             A path on this server, such as /db/v1, or a full address, such as
             http://localhost:8080/db/v1.
           </p>
-        </div>
+        </FormField>
       )}
       {inferenceFixed ? null : (
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={inferenceId}>Inference API URL</Label>
+        <FormField label="Inference API URL" htmlFor={inferenceId} className="max-w-md">
           <Input
             id={inferenceId}
             className="font-mono"
@@ -254,7 +249,7 @@ function useApiSection(): React.JSX.Element {
             The address of the server that runs models, without /ai/v1. Leave it empty to use this
             server.
           </p>
-        </div>
+        </FormField>
       )}
     </SettingsSection>
   );

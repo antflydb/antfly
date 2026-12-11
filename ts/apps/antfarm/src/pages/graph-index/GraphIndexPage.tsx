@@ -11,6 +11,7 @@ import {
   Spinner,
 } from "@antfly/design-system";
 import {
+  FormField,
   WorkbenchPage,
   WorkbenchPageSkeleton,
   WorkbenchRequest,
@@ -69,15 +70,14 @@ function Field({
   const id = useId();
   const helpId = useId();
   return (
-    <div className={`flex min-w-0 flex-col gap-1.5 ${className ?? ""}`}>
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id} className={className}>
       {children({ id, describedBy: help ? helpId : undefined })}
       {help ? (
         <p id={helpId} className="text-xs text-muted-foreground">
           {help}
         </p>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 

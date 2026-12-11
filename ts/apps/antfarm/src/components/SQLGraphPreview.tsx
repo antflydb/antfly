@@ -1,4 +1,5 @@
-import { Button } from "@antfly/design-system";
+import { Button, Slider } from "@antfly/design-system";
+import { CodeValue, FormField } from "@antfly/design-system/console";
 import type { GraphValue } from "@antfly/sdk";
 import { useId, useMemo, useState } from "react";
 import { collectGraph } from "@/lib/graph-query";
@@ -9,6 +10,7 @@ export default function SQLGraphPreview({ values }: { values: GraphValue[] }) {
   const visual = useMemo(() => collectGraph(values), [values]);
   const edgeLanes = useMemo(() => graphEdgeLanes(visual.edges), [visual.edges]);
   const arrow = useId();
+  const zoomId = useId();
   const [selected, setSelected] = useState<GraphValue>();
   const [zoom, setZoom] = useState(1);
   const positions = useMemo(
@@ -34,18 +36,17 @@ export default function SQLGraphPreview({ values }: { values: GraphValue[] }) {
           The visualization shows up to 200 nodes and 400 relationships. SQL rows are unchanged.
         </p>
       )}
-      <label className="flex items-center gap-2">
-        Zoom
-        <input
+      <FormField label="Zoom" htmlFor={zoomId} className="w-40">
+        <Slider
+          id={zoomId}
           aria-label="SQL graph zoom"
-          type="range"
-          min="0.5"
-          max="4"
-          step="0.1"
-          value={zoom}
-          onChange={(event) => setZoom(Number(event.target.value))}
+          min={0.5}
+          max={4}
+          step={0.1}
+          value={[zoom]}
+          onValueChange={(value) => setZoom(value[0] ?? 1)}
         />
-      </label>
+      </FormField>
       <Button variant="outline" onClick={() => setZoom(1)}>
         Reset graph view
       </Button>
@@ -122,10 +123,10 @@ export default function SQLGraphPreview({ values }: { values: GraphValue[] }) {
                 cx={point.x}
                 cy={point.y}
                 r="16"
-                fill={
+                className={
                   selected?.type === "node" && key(selected.value.identity) === id
-                    ? "#eab308"
-                    : "#3b82f6"
+                    ? "fill-chart-3"
+                    : "fill-chart-1"
                 }
               />
               <text
@@ -143,13 +144,11 @@ export default function SQLGraphPreview({ values }: { values: GraphValue[] }) {
         })}
       </svg>
       {selected && (
-        <pre
-          role="region"
-          aria-label="SQL graph entity"
-          className="max-h-80 overflow-auto rounded border p-3 text-xs"
-        >
-          {JSON.stringify(selected, null, 2)}
-        </pre>
+        <CodeValue
+          value={JSON.stringify(selected, null, 2)}
+          label="SQL graph entity"
+          copyName="entity"
+        />
       )}
     </div>
   );

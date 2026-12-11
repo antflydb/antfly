@@ -1,5 +1,5 @@
-import { Input, Label, toast } from "@antfly/design-system";
-import { CreatePage, HiddenValueField, Step } from "@antfly/design-system/console";
+import { Input, toast } from "@antfly/design-system";
+import { CreatePage, FormField, HiddenValueField, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCreateUser } from "@/hooks/use-users";
@@ -72,8 +72,7 @@ export function CreateUserPage() {
       error={error}
     >
       <Step title="Sign-in" description="What the user types to sign in.">
-        <div className="flex max-w-md flex-col gap-1.5">
-          <Label htmlFor={usernameId}>Username</Label>
+        <FormField label="Username" htmlFor={usernameId} className="max-w-md">
           <Input
             id={usernameId}
             name="username"
@@ -94,7 +93,7 @@ export function CreateUserPage() {
           >
             {showErrors && nameError ? nameError : USERNAME_RULE}
           </p>
-        </div>
+        </FormField>
         <HiddenValueField
           className="max-w-md"
           label="Password"

@@ -16,6 +16,7 @@ import {
 } from "@antfly/design-system";
 import {
   CodeValue,
+  FormField,
   RepeatingGroup,
   WorkbenchPage,
   WorkbenchPageSkeleton,
@@ -118,8 +119,7 @@ function FieldList({
   const named = splitFields(value);
   const rest = offered.filter((field) => !named.includes(field.name));
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Input
         id={id}
         className="font-mono"
@@ -150,7 +150,7 @@ function FieldList({
           ))}
         </ul>
       ) : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -177,8 +177,7 @@ function IndexChoice({
     );
   }
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <MultiSelect value={value} onValueChange={onChange}>
         <MultiSelectTrigger id={id} placeholder="Choose an index" />
         <MultiSelectContent searchPlaceholder="Find an index">
@@ -189,7 +188,7 @@ function IndexChoice({
           ))}
         </MultiSelectContent>
       </MultiSelect>
-    </div>
+    </FormField>
   );
 }
 
@@ -216,11 +215,10 @@ function NumberField({
   const id = useId();
   const helpId = useId();
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
+    <FormField label={label} htmlFor={id}>
       <Input
         id={id}
-        className="w-32"
+        className="max-w-32"
         inputMode="numeric"
         aria-describedby={helpId}
         value={value}
@@ -229,7 +227,7 @@ function NumberField({
       <p id={helpId} className="text-xs text-muted-foreground">
         {help}
       </p>
-    </div>
+    </FormField>
   );
 }
 
@@ -270,8 +268,7 @@ function ComponentFields({
         ))}
       </datalist>
 
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={modeId}>Search mode</Label>
+      <FormField label="Search mode" htmlFor={modeId}>
         <Select
           value={form.semantic ? "semantic" : "text"}
           onValueChange={(value) => {
@@ -294,7 +291,7 @@ function ComponentFields({
             <SelectItem value="semantic">Semantic, by meaning</SelectItem>
           </SelectContent>
         </Select>
-      </div>
+      </FormField>
 
       {form.semantic ? (
         <>
@@ -329,8 +326,7 @@ function ComponentFields({
         />
         {form.autosuggest ? (
           <>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={suggestModeId}>Suggestions come from</Label>
+            <FormField label="Suggestions come from" htmlFor={suggestModeId}>
               <Select
                 value={form.autosuggestSemantic ? "semantic" : "text"}
                 onValueChange={(value) => set({ autosuggestSemantic: value === "semantic" })}
@@ -343,7 +339,7 @@ function ComponentFields({
                   <SelectItem value="semantic">Vector indexes</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
             {form.autosuggestSemantic ? (
               <IndexChoice
                 label="Vector indexes for suggestions"
@@ -409,8 +405,7 @@ function ComponentFields({
               onChange={(resultFields) => set({ resultFields })}
               offered={returnable}
             />
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={titleId}>Title field</Label>
+            <FormField label="Title field" htmlFor={titleId}>
               <Input
                 id={titleId}
                 className="max-w-xs font-mono"
@@ -424,7 +419,7 @@ function ComponentFields({
               <p className="text-xs text-muted-foreground">
                 The field shown larger, above the other fields of a result.
               </p>
-            </div>
+            </FormField>
             <Check
               label="Show thumbnails"
               checked={form.thumbnails}
@@ -432,8 +427,7 @@ function ComponentFields({
             />
             {form.thumbnails ? (
               <div className="flex flex-wrap gap-4">
-                <div className="flex w-56 flex-col gap-1.5">
-                  <Label htmlFor={thumbnailId}>Thumbnail field</Label>
+                <FormField label="Thumbnail field" htmlFor={thumbnailId} className="w-56">
                   <Input
                     id={thumbnailId}
                     className="font-mono"
@@ -447,9 +441,8 @@ function ComponentFields({
                   <p className="text-xs text-muted-foreground">
                     The field that holds the address of each result's image.
                   </p>
-                </div>
-                <div className="flex w-56 flex-col gap-1.5">
-                  <Label htmlFor={sizeId}>Thumbnail size</Label>
+                </FormField>
+                <FormField label="Thumbnail size" htmlFor={sizeId} className="w-56">
                   <Select
                     value={form.thumbnailSize}
                     onValueChange={(value) => set({ thumbnailSize: value as ThumbnailSize })}
@@ -465,7 +458,7 @@ function ComponentFields({
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
+                </FormField>
               </div>
             ) : null}
           </>
