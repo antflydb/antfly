@@ -226,6 +226,12 @@ def main(argv=None) -> int:
         default=None,
         help='JSON file overriding DEFAULT_GRID, e.g. {"onset": [0.5]}',
     )
+    parser.add_argument(
+        "--available-only",
+        action="store_true",
+        help="Use only manifest files that have saved probs (a subset run); "
+        "the output records how many files each corpus used",
+    )
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
 
@@ -238,9 +244,21 @@ def main(argv=None) -> int:
     if args.grid_json:
         grid.update(json.loads(Path(args.grid_json).read_text()))
 
+    def corpus_files(name: str) -> list[dict]:
+        files = manifest["corpora"][name]["files"]
+        if not args.available_only:
+            return files
+        return [f for f in files if (probs_root / name / f"{f['uri']}.npy").exists()]
+
+    files_used = {
+        name: {
+            "used": len(corpus_files(name)),
+            "total": len(manifest["corpora"][name]["files"]),
+        }
+        for name in dev_names + eval_names
+    }
     dev_sets = {
-        name: load_corpus(manifest["corpora"][name]["files"], probs_root / name)
-        for name in dev_names
+        name: load_corpus(corpus_files(name), probs_root / name) for name in dev_names
     }
     tuning = multi_corpus_tune(
         dev_sets, grid, args.frame_seconds, args.selection_collar
@@ -255,7 +273,7 @@ def main(argv=None) -> int:
     eval_reports = {
         name: evaluate_config_on_corpus(
             name,
-            manifest["corpora"][name]["files"],
+            corpus_files(name),
             probs_root / name,
             args.frame_seconds,
             chosen_config,
@@ -270,6 +288,7 @@ def main(argv=None) -> int:
         "dev_corpora": dev_names,
         "eval_corpora": eval_names,
         "selection_collar": args.selection_collar,
+        "files_used": files_used,
         "tuning": tuning,
         "chosen_config": pooled_config_dict,
         "eval": eval_reports,
@@ -279,6 +298,7 @@ def main(argv=None) -> int:
     summary = {
         "profile": args.profile,
         "chosen_config": pooled_config_dict,
+        "files_used": files_used,
         "tuning_summary": {
             name: {"best_config": v["best_config"], "best_der": v["best_der"]}
             for name, v in tuning["per_corpus"].items()
