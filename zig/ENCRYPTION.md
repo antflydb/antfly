@@ -1146,6 +1146,11 @@ then elect a leader and replace it after a failure over
 SecP384r1MLKEM1024 with an ML-DSA-87 identity. Set `ANTFLY_HAPROXY`,
 `ANTFLY_PQ_OPENSSL` and `ANTFLY_PSQL` to the respective binaries as needed.
 
+The integrated macOS arm64 package with SHA-256 prefix `7abef20537fa`
+passed strict ML-KEM-1024 and ML-DSA-87 qualification on HTTP and PostgreSQL
+ingress, metadata Raft and a full data-and-metadata Raft cluster. The tests
+used HAProxy 3.2.13 linked with OpenSSL 3.5.9 and PostgreSQL 18.7 `psql`.
+
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
   zig/e2e/antfly/test_post_quantum_ingress.py
