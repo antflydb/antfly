@@ -2485,6 +2485,11 @@ A packaged macOS arm64 library restored a mixed archive after source deletion
 and restored a selected managed table after its initial file and field keys
 were retired. Missing or incorrect credentials, stale authorization revisions
 and a damaged final frame left the destination empty across a cold reopen.
+On macOS arm64, the library built from `904b26fd17` with SHA-256 prefix
+`ebea826b3be3` refused a newer nested-field table and produced a flat-field
+archive. The current library restored that archive after the source
+directory was removed, authenticated the restored file identity and both
+wrapping keys, and verified redacted and decrypting reads after reopening.
 [Embedded recovery test](../py/packages/embedded/tests/test_protected_archives.py)
 
 ### Distributed managed table enrollment
@@ -3102,7 +3107,12 @@ original row and accepted writes after retry. Library SHA-256 prefix
 `386ee4d3cfc7` also cancelled after staging while KMS denied the successor
 key. Cold reopen recovered the cancellation record, and reclamation
 rejected a replacement with matching key identifiers before accepting
-the original staged file once KMS access was restored.
+the original staged file once KMS access was restored. This build refused
+selected-table archive publication during a pending rewrap and exported
+successfully after retry or cancellation. A separate process running the
+pre-reservation library with SHA-256 prefix `ae7eede7ab59` wrote before
+the reservation and after it cleared. It could not write while the staged
+successor was pending. [Mixed-version rewrap test](../py/packages/embedded/tests/test_kms_encryption.py)
 
 Retain both keys through an ambiguous publication and retry after reopening.
 The same catalog commit records the predecessor's file suffix, file ID,

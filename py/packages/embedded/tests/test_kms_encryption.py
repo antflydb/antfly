@@ -24,11 +24,13 @@ import secrets
 import shutil
 import ssl
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_file_encryption import write_ring
 from test_protected_tables import _proof
 
 import antfly_embedded as af
@@ -416,11 +418,14 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
         assert db.lookup("patient")["version"] == 2
 
 
-@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published"])
+@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published", "older-writer"])
 def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
     before_copy = failure == "before-copy"
     cancel_staged = failure == "cancel-staged"
     published = failure == "published"
+    previous = os.environ.get("ANTFLY_PRE_REWRAP_LIBRARY") if failure == "older-writer" else None
+    if failure == "older-writer" and not previous:
+        pytest.skip("set ANTFLY_PRE_REWRAP_LIBRARY to a library built before resumable file rewrap")
     ring, calls, denied, _, _, _ = kms
     file_keys = ring("writer", WRITER)
     recovery = ring("recovery", RECOVERY)
@@ -430,6 +435,8 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
     field_keys = tmp_path / "field.json"
     field_keys.write_text(json.dumps({"active": "field", "keys": [{"id": "field", "key": secrets.token_hex(32)}]}))
     field_keys.chmod(0o600)
+    archive_key = write_ring(tmp_path / "archive.keys")
+    archive = tmp_path / "selected.afe"
     secret = secrets.token_bytes(32)
     path = tmp_path / "main"
     files = path / "embedded" / "tables"
@@ -450,6 +457,46 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
             "decrypt_role": "doctor",
         },
     }
+
+    def try_previous_writer(*, fenced):
+        script = """
+import json, sys
+import antfly_embedded as af
+
+path, options, secret, write, key, value, fenced = json.load(sys.stdin)
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        db.protected_table("reports").put(write, key, value)
+except af.errors.AntflyError:
+    if not fenced:
+        raise
+else:
+    assert not fenced, "previous writer bypassed the rewrap write fence"
+"""
+        subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(
+                [
+                    str(path),
+                    options,
+                    secret.hex(),
+                    _proof(secret, policy, ["writer"], "write", relational=False).decode(),
+                    "older-writer",
+                    value,
+                    fenced,
+                ]
+            ),
+            env={
+                **os.environ,
+                "ANTFLY_LIBRARY": str(Path(previous).resolve()),
+                "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
+            },
+            text=True,
+            check=True,
+            timeout=30,
+        )
+
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         db.create_table("reports", schema)
@@ -457,6 +504,13 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
         policy = table.policy()["policy"]
         value = {"notes": "private", "v": 1}
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", value)
+
+    if previous:
+        try_previous_writer(fenced=False)
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
         rejected = []
 
         def reject_staged_open(operation, key_id):
@@ -486,10 +540,18 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
             inode = candidate.stat().st_ino
         kms_reject.clear()
 
+    if previous:
+        before = len(calls)
+        try_previous_writer(fenced=True)
+        assert len(calls) == before
+
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         assert table.policy()["file_rewrap"] == pending
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
+        assert not archive.exists()
         read = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
         assert table.get(read, "one", decrypt=True) == (value, None)
         with pytest.raises(af.errors.AntflyError):
@@ -517,6 +579,11 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
         assert "file_rewrap" not in table.policy()
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
         assert table.get(read, "two", decrypt=True) == (value, None)
+        db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
+        assert archive.is_file()
+
+    if previous:
+        try_previous_writer(fenced=False)
 
     if cancel_staged:
         with af.open(path, storage=af.Storage.DIRECTORY) as db:
