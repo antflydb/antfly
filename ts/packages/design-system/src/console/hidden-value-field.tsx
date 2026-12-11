@@ -52,6 +52,7 @@ export function HiddenValueField({
 
   return (
     <div className={cn("flex min-w-0 flex-col gap-3", className)} data-slot="hidden-value-field">
+      {/* design-system: allow field-wrapper because this is HiddenValueField, a field of the design system that shows its help or its error in the one line under the input, where FormField shows both */}
       <Field className="gap-1.5">
         <FieldLabel htmlFor={id}>{label}</FieldLabel>
         <Input
