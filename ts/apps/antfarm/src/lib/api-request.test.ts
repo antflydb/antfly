@@ -117,3 +117,14 @@ describe("query defaults", () => {
     client.clear();
   });
 });
+
+describe("a request the client of the SDK could not send", () => {
+  it("reads as a server that could not be reached", () => {
+    expect(sharedRequestError(new TypeError("Failed to fetch"))).toContain("could not be reached");
+    expect(sharedRequestError(new TypeError("NetworkError when attempting to fetch"))).toContain(
+      "could not be reached"
+    );
+    // A TypeError of another kind is the noun's own to word.
+    expect(sharedRequestError(new TypeError("edge_types[0].field is required"))).toBeNull();
+  });
+});

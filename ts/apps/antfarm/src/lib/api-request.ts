@@ -118,12 +118,20 @@ export function retryByDefault(failureCount: number, error: unknown): boolean {
 }
 
 /**
+ * True for a request that the browser could not send or got no answer to, as
+ * the client of `@antfly/sdk` reports it: `fetch` rejects with a TypeError.
+ */
+function isNetworkFailure(error: unknown): boolean {
+  return error instanceof TypeError && /fetch|network|load failed/i.test(error.message);
+}
+
+/**
  * The sentence for a failure that reads the same on every page: no answer, a
  * session that ended, a refusal, too many requests. Null for anything else,
  * which the noun's own sentences cover. Text from the server is never shown.
  */
 export function sharedRequestError(error: unknown): string | null {
-  if (error instanceof ApiRequestError && error.status === null) {
+  if ((error instanceof ApiRequestError && error.status === null) || isNetworkFailure(error)) {
     return "The server could not be reached. Check that Antfly is running, then retry.";
   }
   switch (statusOfError(error)) {
