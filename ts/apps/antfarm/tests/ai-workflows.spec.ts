@@ -257,12 +257,9 @@ test.describe("AI workflow routes", () => {
         await reset.first().evaluate((button: HTMLButtonElement) => button.click());
       await expect(
         page
-          .locator(".af-ai-workflow")
-          .or(
-            page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images|Chunk text|Embed documents)$/,
-            })
-          )
+          .getByRole("button", {
+            name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images|Chunk text|Embed documents)$/,
+          })
           .or(page.getByRole("link", { name: "Create eval set" }))
       ).toBeVisible();
     });

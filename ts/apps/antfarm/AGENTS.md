@@ -20,9 +20,6 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   control, a field built by hand, an inline color or pixel size, a color written in
   code, and a clicked `div`. An exception is a comment that names the rule and gives a
   reason: `// design-system: allow <rule> because <reason>`.
-- The model tool pages that are not yet rebuilt on the templates are listed as `legacy`
-  in `design-system-lint.config.mjs` and are not checked. A page leaves the list when it
-  is rebuilt.
 
 ## Routes and navigation
 
