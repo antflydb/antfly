@@ -121813,14 +121813,27 @@ test "passage replacement times final acknowledgement through autonomous dense c
         successes: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         err: ?anyerror = null,
+        longest_service_ns: u64 = 0,
+
+        fn finish(self: *@This(), thread: std.Thread) void {
+            self.stop.store(true, .release);
+            thread.join();
+            std.debug.print("passage_active_reader successes={d} max_service_ns={d} error={s}\n", .{
+                self.successes.load(.acquire), self.longest_service_ns, if (self.err) |err| @errorName(err) else "none",
+            });
+        }
+
         fn run(self: *@This()) void {
             defer self.ready.set(std.testing.io);
             while (!self.stop.load(.acquire)) {
                 const during_dispatch = self.dispatch_started.load(.acquire);
+                const started = monotonicTimeNs();
                 const match = Fixture.lookup(self.db, .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = self.vector }, true, null) catch |err| {
+                    self.longest_service_ns = @max(self.longest_service_ns, monotonicTimeNs() - started);
                     self.err = err;
                     return;
                 };
+                self.longest_service_ns = @max(self.longest_service_ns, monotonicTimeNs() - started);
                 if (!match) {
                     self.err = error.MissingActivePassage;
                     return;
@@ -121941,10 +121954,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
     var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     {
-        defer {
-            reader.stop.store(true, .release);
-            thread.join();
-        }
+        var joined = false;
+        defer if (!joined) reader.finish(thread);
         reader.ready.waitUncancelable(std.testing.io);
         try std.testing.expect(reader.successes.load(.acquire) > 0);
         const device_before = try bench_io.Device.baseline();
@@ -122068,6 +122079,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 if (reads < min_replay_reads) return error.ReplayDeviceReadSignatureMissing;
             } else if (min_replay_reads != 0) return error.MissingBenchmarkDevice;
         }
+        reader.finish(thread);
+        joined = true;
+        if (reader.err) |err| return err;
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         // The exact IDs and projected pages from the timed result are checked
         // against primary documents after closing the device measurement.
@@ -122083,7 +122097,6 @@ test "passage replacement times final acknowledgement through autonomous dense c
             if (broad.? > 10 * std.time.ns_per_s) return error.BroadRankOneExceededTenSeconds;
         }
     }
-    if (reader.err) |err| return err;
 }
 
 test "dense replacement publishes a vector acknowledged after its build snapshot" {
@@ -147063,7 +147076,7 @@ test "idle artifact metadata maintenance admits new readers" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("metadata-admission");
     defer dir.cleanup();
-    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var db = try DB.open(a, dir.path(), .{ .table_storage = .{ .dense_embeddings = .vector_store }, .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
     try db.runArtifactRepairMetadataMaintenanceUntilIdle();
     const Turn = struct {
@@ -147076,7 +147089,21 @@ test "idle artifact metadata maintenance admits new readers" {
             t.done.set(std.testing.io);
         }
     };
-    for ([_]bool{ false, true }) |scheduled| {
+    for (0..3) |scenario| {
+        const scheduled = scenario != 0;
+        const blocked_gc = scenario == 2;
+        if (blocked_gc) {
+            try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+            try db.runArtifactRepairMetadataMaintenanceUntilIdle();
+            const src = db.local_execution.source_vectors.load(.acquire).?;
+            src.background_gc = true;
+            src.cost_based_gc = true;
+            src.garbage_deadline_seconds = 1;
+            src.checkpoint_running = true;
+        }
+        defer if (blocked_gc) {
+            db.local_execution.source_vectors.load(.acquire).?.checkpoint_running = false;
+        };
         var turn: Turn = .{ .db = &db, .scheduled = scheduled };
         db.core.lockApplyShared();
         var held = true;
@@ -147088,7 +147115,7 @@ test "idle artifact metadata maintenance admits new readers" {
             held = false;
             return err;
         };
-        try std.testing.expect(!try turn.outcome);
+        try std.testing.expectEqual(blocked_gc, try turn.outcome);
         try std.testing.expect(db.core.tryLockApplyShared());
         db.core.unlockApplyShared();
     }
