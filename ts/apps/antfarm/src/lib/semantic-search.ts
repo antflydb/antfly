@@ -4,6 +4,7 @@
  */
 
 import { type CommandMetadata, commandIndex } from "@/data/commands";
+import { sessionFetch } from "@/lib/api-request";
 
 export interface SemanticResult {
   item: CommandMetadata;
@@ -53,7 +54,8 @@ export async function semanticSearch(
   try {
     // Get query embedding from Antfly inference.
     // Use the same model as the pre-computed embeddings
-    const request = await fetch(embedUrl, {
+    // Sent without the browser's own credentials, so a refusal never raises its password prompt.
+    const request = await sessionFetch(embedUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: commandIndex.model, input: query }),

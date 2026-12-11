@@ -96,6 +96,18 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   JSON and saved against a revision: `src/lib/graphs.ts`, `src/hooks/use-graphs.ts`,
   `src/pages/graphs/`. Graph query keeps the record of a write in this browser before
   the write is sent (`src/lib/graph-query.ts`).
+- Models are the noun to copy from for objects read out of another noun's list and for
+  a single action in a detail header with a confirmation on a related row:
+  `src/lib/models.ts`, `src/hooks/use-models.ts`, `src/pages/models/`. Runtime profile is
+  the page to copy from for a thing that exists once, is kept in this browser and is
+  shown as a chart with its values: `src/lib/runtime-profile.ts`,
+  `src/hooks/use-runtime-profile.ts`, `src/pages/runtime-profile/`. Connections are the
+  noun to copy from for a list the server configures and Antfarm only shows:
+  `src/lib/connections.ts`, `src/hooks/use-connections.ts`, `src/pages/connections/`.
+  Cluster is the page to copy from for a detail page that refreshes itself and for
+  lists of records under it: `src/lib/cluster.ts`, `src/hooks/use-cluster.ts`,
+  `src/pages/cluster/`. A list filter that chooses one of a few values is
+  `SelectFilter` in `src/components/select-filter.tsx`.
 - A streamed request goes through the shared client of `@antfly/sdk`
   (`streamAnswer` in `src/lib/ask.ts`), which carries the session. The page keeps what
   has arrived in state, and a hook built on a mutation starts and stops the request.

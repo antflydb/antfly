@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useApiConnection } from "@/hooks/use-api-connection";
+import { sessionFetch } from "@/lib/api-request";
 import { isExternalAuthMode } from "@/runtime-config";
 
 export type ServerStatus =
@@ -81,7 +82,7 @@ export function useConnectionStatus(): ConnectionStatus {
       }
 
       try {
-        const response = await fetch(`${inferenceApiUrl}/healthz`, {
+        const response = await sessionFetch(`${inferenceApiUrl}/healthz`, {
           method: "GET",
           signal: checkSignal(signal),
         });

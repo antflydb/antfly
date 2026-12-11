@@ -1,5 +1,5 @@
 import { Button, Separator, SidebarTrigger } from "@antfly/design-system";
-import { HeaderBreadcrumb } from "@antfly/design-system/console";
+import { HeaderBreadcrumb, usePageBreadcrumb } from "@antfly/design-system/console";
 import { MoonIcon, SunIcon } from "@radix-ui/react-icons";
 import { Monitor, Search } from "lucide-react";
 import { useLocation } from "react-router-dom";
@@ -9,7 +9,13 @@ import { navCrumbs } from "@/lib/navigation";
 
 /** The sidebar item, the table, the page and the object, by name. */
 function Breadcrumbs() {
-  const crumbs = navCrumbs(useLocation().pathname);
+  const { pathname } = useLocation();
+  const published = usePageBreadcrumb(pathname);
+  let crumbs = navCrumbs(pathname);
+  // A page that is its own sidebar item (Cluster, Runtime profile) names itself, so the item is not named twice.
+  if (crumbs.length > 0 && crumbs[crumbs.length - 1]?.label === published?.[0]?.label) {
+    crumbs = crumbs.slice(0, -1);
+  }
   return (
     <>
       <Separator orientation="vertical" className="mx-1 hidden h-4 md:block" />

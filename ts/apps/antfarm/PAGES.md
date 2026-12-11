@@ -1035,8 +1035,7 @@ All of it is kept in this browser. It is reached from the account menu.
 ## 8. Build order
 
 Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
-mounted at its new route inside the new shell. A page whose content is part of another
-present screen opens that screen: Runtime profile opens Models. A page with no present screen is mounted by the slice that builds it, and until
+mounted at its new route inside the new shell. A page with no present screen is mounted by the slice that builds it, and until
 then its address lands on Tables like any unknown address.
 
 | # | Slice | What lands |
