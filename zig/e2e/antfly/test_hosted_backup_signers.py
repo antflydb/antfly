@@ -168,7 +168,7 @@ class ManifestSigner:
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("coordinator", ["data", "metadata"])
 def test_hosted_native_backup_round_trips_with_two_signatures(
-    tmp_path, monkeypatch, coordinator
+    tmp_path, monkeypatch, coordinator, record_property
 ):
     library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
     if not library:
@@ -327,9 +327,11 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
             ref, _ = publish_signed("signed")
 
+            cutover_started = None
             if coordinator == "metadata":
                 enrolled = json.loads(required_policy.read_text())
                 enrolled.update(version=2, write_cipher="aes256-gcm")
+                cutover_started = time.monotonic()
                 required_policy.write_text(json.dumps(enrolled))
                 # An earlier process environment can be restored independently
                 # of the deployment-owned publication policy.
@@ -370,6 +372,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 mldsa.start(ports)
                 slhdsa.start(ports)
                 _, upgraded = publish_signed("signed-aes")
+                record_property(
+                    "cipher_cutover_to_publication_seconds",
+                    round(time.monotonic() - cutover_started, 3),
+                )
                 keyrings = {
                     "catalog": cluster.backup_catalog_keyring,
                     "encrypted_shard": cluster.backup_shard_keyring,
@@ -430,27 +436,78 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
             last_restore_response = None
 
-            def request_restore():
+            def request_restore(backup_id, name, key):
                 nonlocal last_restore_response
                 owner = metadata_url()
                 if owner is None:
                     return None
                 response = requests.post(
-                    owner + destination_name + "/restore",
+                    owner + name + "/restore",
                     auth=auth,
                     json={
-                        "backup_id": "signed",
+                        "backup_id": backup_id,
                         "location": repository.as_uri(),
                         "connection": BACKUP_CONNECTION,
-                        "destination_primary_key_policy_id": destination_key,
+                        "destination_primary_key_policy_id": key,
                     },
-                    headers={"Idempotency-Key": "restore-published-signatures"},
+                    headers={"Idempotency-Key": f"restore-{backup_id}-signatures"},
                     timeout=18,
                 )
                 last_restore_response = (response.status_code, response.text)
                 if response.status_code == 503:
                     return None
                 return response.status_code, response.json()
+
+            def recover(backup_id, name, key):
+                admitted = wait_until(
+                    lambda: request_restore(backup_id, name, key), timeout_s=65
+                )
+                assert admitted is not None, (
+                    last_restore_response,
+                    cluster.debug_logs(),
+                )
+                status, job = admitted
+                assert status == 202, (job, cluster.debug_logs())
+                last_restore = job
+
+                def observe_restore():
+                    nonlocal last_restore
+                    owner = metadata_url()
+                    if owner is None:
+                        return None
+                    response = requests.get(
+                        owner + f"/restore/jobs/{job['job_id']}", auth=auth, timeout=8
+                    )
+                    if response.status_code in (404, 503):
+                        return None
+                    response.raise_for_status()
+                    state = response.json()
+                    last_restore = state
+                    assert state["phase"] not in ("failed", "cancelled"), (
+                        state,
+                        cluster.debug_logs(),
+                    )
+                    return state if state["phase"] == "succeeded" else None
+
+                restored = wait_until(observe_restore, timeout_s=100)
+                assert restored is not None, (last_restore, cluster.debug_logs())
+                assert restored["result"] == {
+                    "restore": "committed",
+                    "durability": "durable",
+                }
+                destination = cluster.data_api_urls[0] + name
+                assert wait_until(lambda: read(destination), timeout_s=30) == {
+                    "value": 7
+                }, cluster.debug_logs()
+
+            if cutover_started is not None:
+                aes_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{aes_key}.json")
+                recover("signed-aes", destination_name + "-aes", aes_key)
+                record_property(
+                    "cipher_cutover_to_verified_restore_seconds",
+                    round(time.monotonic() - cutover_started, 3),
+                )
 
             signature_set = (
                 repository / "attestations" / "v1" / "1" / ref["manifest_sha256"]
@@ -469,7 +526,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     damaged = bytearray(original_signatures)
                     damaged[offset] ^= 1
                     signature_set.write_bytes(damaged)
-                    rejected = wait_until(request_restore, timeout_s=65)
+                    rejected = wait_until(
+                        lambda: request_restore(
+                            "signed", destination_name, destination_key
+                        ),
+                        timeout_s=65,
+                    )
                     assert rejected is not None, (
                         algorithm,
                         last_restore_response,
@@ -484,42 +546,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
             # The same destination and idempotency key remain available after
             # both rejections. Cold recovery still needs neither live signer.
-            admitted = wait_until(request_restore, timeout_s=65)
-            assert admitted is not None, (last_restore_response, cluster.debug_logs())
-            status, job = admitted
-            assert status == 202, (job, cluster.debug_logs())
-
-            last_restore = job
-
-            def observe_restore():
-                nonlocal last_restore
-                owner = metadata_url()
-                if owner is None:
-                    return None
-                response = requests.get(
-                    owner + f"/restore/jobs/{job['job_id']}", auth=auth, timeout=8
-                )
-                if response.status_code in (404, 503):
-                    return None
-                response.raise_for_status()
-                state = response.json()
-                last_restore = state
-                assert state["phase"] not in ("failed", "cancelled"), (
-                    state,
-                    cluster.debug_logs(),
-                )
-                return state if state["phase"] == "succeeded" else None
-
-            restored = wait_until(observe_restore, timeout_s=100)
-            assert restored is not None, (last_restore, cluster.debug_logs())
-            assert restored["result"] == {
-                "restore": "committed",
-                "durability": "durable",
-            }
+            recover("signed", destination_name, destination_key)
             destination = cluster.data_api_urls[0] + destination_name
-            assert wait_until(lambda: read(destination), timeout_s=30) == {
-                "value": 7
-            }, cluster.debug_logs()
 
             def restart_coordinator():
                 nonlocal endpoint

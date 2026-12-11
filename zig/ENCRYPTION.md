@@ -1551,6 +1551,11 @@ the enrolled policy refuses shard captures in the withdrawn suite. An
 absent process cipher setting uses the enrolled value, and a conflicting
 one prevents publication. Both encrypted catalog and shard writes use
 the enrolled cipher. Historical reads use their original recovery policy.
+Measure from activation to the first verified replacement restore. Record
+when the new repository ref is published and when an isolated restore
+under the new suite serves the recovered data with both signers offline.
+The packaged drill restores to a new destination with its own key and
+retains the original generation for a separate historical recovery.
 
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
 CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
