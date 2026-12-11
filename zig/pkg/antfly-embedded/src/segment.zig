@@ -181,13 +181,15 @@ const NumericRangeDirectory = struct {
         alloc.destroy(self);
     }
 
-    fn load(self: *NumericRangeDirectory, reader: *const SegmentReader) ![]const NumericRangeWitness {
+    fn load(self: *NumericRangeDirectory, reader: *const SegmentReader, validation: ?@import("coverage_validation.zig").CoverageValidation) ![]const NumericRangeWitness {
         switch (self.state.load(.acquire)) {
             .ready => return self.records,
             .invalid => return error.InvalidSegment,
             .unloaded => {},
         }
-        if (!self.lock.tryLock()) return error.StorageReadTemporarilyUnavailable;
+        if (validation) |active| {
+            try active.acquireProof(&self.lock);
+        } else if (!self.lock.tryLock()) return error.StorageReadTemporarilyUnavailable;
         defer self.lock.unlock();
         switch (self.state.load(.acquire)) {
             .ready => return self.records,
@@ -2456,12 +2458,18 @@ pub const SegmentReader = struct {
     fn numericRangeWitnesses(self: *const SegmentReader) ![]const NumericRangeWitness {
         if (self.deferred != null) return &.{};
         const directory = self.numeric_range_directory orelse return &.{};
-        return directory.load(self);
+        return directory.load(self, null);
     }
 
     /// A producer witness for an exact, source-backed numeric field.
     pub fn numericRangeCoverage(self: *const SegmentReader, field: []const u8) !?NumericRangeCoverage {
-        const witnesses = try self.numericRangeWitnesses();
+        return self.numericRangeCoverageWithValidation(field, null);
+    }
+
+    pub fn numericRangeCoverageWithValidation(self: *const SegmentReader, field: []const u8, validation: ?@import("coverage_validation.zig").CoverageValidation) !?NumericRangeCoverage {
+        if (self.deferred != null) return null;
+        const directory = self.numeric_range_directory orelse return null;
+        const witnesses = try directory.load(self, validation);
         var low: usize = 0;
         var high = witnesses.len;
         while (low < high) {
