@@ -32,6 +32,7 @@
 //! | RMSNorm            | x, gamma, out                              | rows, dim, eps bits, pad   | rows                              | `threads` |
 //! | im2col             | x, (binding 1 unused), out                 | len, channels, time, kernel, stride, pad, out_time, time_major | ceil(len/threads) split over x, y | `threads` |
 //! | relative attention | q_content, q_position, k, v, pos, out      | t, heads, width, scale     | ceil(t/queries), heads            | queries * keys |
+//! | flash attention    | q, k, v, mask u32, out                     | q_len, kv_len, heads, kv_heads, head_dim, scale, causal, window, has_mask | ceil(q_len/queries), heads, batch | queries * keys |
 //!
 //! The quantized schedules leave the block format to the caller, which
 //! supplies `antfly_dequant` (the inference quant recipes render it).
@@ -119,6 +120,25 @@ const quant_bindings =
     \\}
     \\
 ;
+
+/// Flash attention over token rows with heads side by side, the tile
+/// `Attention` schedule (online softmax over key tiles; the score matrix is
+/// never stored) with the browser's runtime options: a head size up to
+/// `max_head_dim`, grouped KV heads, a causal limit offset by
+/// `kv_len - q_len` (cached decode), a local window and a per-key mask.
+/// A workgroup is `queries` query rows of one head by `keys` keys; each
+/// thread owns a strided slice of its row's output.
+pub const FlashAttention = struct {
+    name: []const u8,
+    queries: u32 = 16,
+    keys: u32 = 16,
+    max_head_dim: u32 = 256,
+
+    fn check(comptime a: FlashAttention) void {
+        if (a.queries * a.keys > 256) @compileError("WebGPU allows at most 256 threads per workgroup");
+        if (a.max_head_dim % a.keys != 0) @compileError("max_head_dim must divide by the key tile");
+    }
+};
 
 pub const RelativeAttention = struct {
     name: []const u8,
@@ -251,6 +271,101 @@ pub fn renderQuantMmv(comptime v: QuantMmv) []const u8 {
             \\}}
             \\
         , .{ .name = v.name, .threads = v.threads, .half = v.threads / 2, .bv = v.block_values, .bb = v.block_bytes });
+    }
+}
+
+pub fn renderFlashAttention(comptime a: FlashAttention) []const u8 {
+    comptime {
+        a.check();
+        @setEvalBranchQuota(100_000);
+        return header("the tile FlashAttention `" ++ a.name ++ "` (lib/tile/src/wgsl.zig)") ++ fmt(
+            \\struct Params {{
+            \\    q_len: u32, kv_len: u32, heads: u32, kv_heads: u32,
+            \\    head_dim: u32, scale: f32, causal: u32, window: u32,
+            \\    has_mask: u32, pad0: u32, pad1: u32, pad2: u32,
+            \\}};
+            \\
+            \\@group(0) @binding(0) var<storage, read> q: array<f32>;
+            \\@group(0) @binding(1) var<storage, read> k: array<f32>;
+            \\@group(0) @binding(2) var<storage, read> v: array<f32>;
+            \\@group(0) @binding(3) var<storage, read> mask: array<u32>;
+            \\@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(5) var<uniform> p: Params;
+            \\
+            \\const NEG: f32 = -3.402823e38;
+            \\var<workgroup> scores: array<f32, {[tile]d}>;
+            \\
+            \\fn visible(i: u32, j: u32, b: u32) -> bool {{
+            \\    let at = i + p.kv_len - p.q_len;
+            \\    if (p.causal != 0u && j > at) {{ return false; }}
+            \\    if (p.window != 0u && max(at, j) - min(at, j) >= p.window) {{ return false; }}
+            \\    return p.has_mask == 0u || mask[b * p.kv_len + j] != 0u;
+            \\}}
+            \\
+            \\@compute @workgroup_size({[keys]d}, {[queries]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+            \\    let h = group.y;
+            \\    let b = group.z;
+            \\    let qi = lid.y;
+            \\    let tx = lid.x;
+            \\    let i = group.x * {[queries]d}u + qi;
+            \\    let live = i < p.q_len;
+            \\    let d = p.head_dim;
+            \\    let kvh = h / (p.heads / p.kv_heads);
+            \\    let q_row = ((b * p.q_len + i) * p.heads + h) * d;
+            \\    var o: array<f32, {[per]d}>;
+            \\    for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = 0.0; }}
+            \\    var m = NEG;
+            \\    var l = 0.0;
+            \\    for (var k0 = 0u; k0 < p.kv_len; k0 += {[keys]d}u) {{
+            \\        let j = k0 + tx;
+            \\        var s = NEG;
+            \\        if (live && j < p.kv_len && visible(i, j, b)) {{
+            \\            let k_row = ((b * p.kv_len + j) * p.kv_heads + kvh) * d;
+            \\            var dot = 0.0;
+            \\            for (var e = 0u; e < d; e++) {{ dot = fma(q[q_row + e], k[k_row + e], dot); }}
+            \\            s = dot * p.scale;
+            \\        }}
+            \\        scores[qi * {[keys]d}u + tx] = s;
+            \\        workgroupBarrier();
+            \\        var mx = m;
+            \\        for (var c = 0u; c < {[keys]d}u; c++) {{ mx = max(mx, scores[qi * {[keys]d}u + c]); }}
+            \\        if (mx > NEG) {{
+            \\            let corr = select(exp(m - mx), 0.0, m <= NEG);
+            \\            var total = 0.0;
+            \\            for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = o[e] * corr; }}
+            \\            for (var c = 0u; c < {[keys]d}u; c++) {{
+            \\                let sc = scores[qi * {[keys]d}u + c];
+            \\                if (sc <= NEG) {{ continue; }}
+            \\                let pr = exp(sc - mx);
+            \\                total += pr;
+            \\                let v_row = ((b * p.kv_len + k0 + c) * p.kv_heads + kvh) * d;
+            \\                for (var e = 0u; e < {[per]d}u; e++) {{
+            \\                    let col = tx + {[keys]d}u * e;
+            \\                    if (col < d) {{ o[e] = fma(pr, v[v_row + col], o[e]); }}
+            \\                }}
+            \\            }}
+            \\            l = l * corr + total;
+            \\            m = mx;
+            \\        }}
+            \\        workgroupBarrier();
+            \\    }}
+            \\    if (!live) {{ return; }}
+            \\    // A row with every key masked attends to nothing.
+            \\    let inv = select(0.0, 1.0 / l, l > 0.0);
+            \\    for (var e = 0u; e < {[per]d}u; e++) {{
+            \\        let col = tx + {[keys]d}u * e;
+            \\        if (col < d) {{ out[q_row + col] = o[e] * inv; }}
+            \\    }}
+            \\}}
+            \\
+        , .{
+            .name = a.name,
+            .queries = a.queries,
+            .keys = a.keys,
+            .tile = a.queries * a.keys,
+            .per = a.max_head_dim / a.keys,
+        });
     }
 }
 
@@ -546,6 +661,9 @@ test "wgsl lowerings render their entry points and respect WebGPU limits" {
     const a = comptime renderRelativeAttention(.{ .name = "tile_relative_attention_128", .head_dim = 128 });
     try std.testing.expect(std.mem.indexOf(u8, a, "@workgroup_size(16, 16)") != null);
     try std.testing.expect(std.mem.indexOf(u8, a, "var o: array<f32, 8>") != null);
+    const fa = comptime renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 });
+    try std.testing.expect(std.mem.indexOf(u8, fa, "@workgroup_size(64, 1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fa, "var o: array<f32, 4>") != null);
     const f = comptime renderGemm(.{ .name = "tile_gemm_f32" });
     try std.testing.expect(std.mem.indexOf(u8, f, "fn tile_gemm_f32(") != null);
     try std.testing.expect(std.mem.indexOf(u8, f, "@workgroup_size(256)") != null);

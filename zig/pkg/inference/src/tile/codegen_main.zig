@@ -45,6 +45,8 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_layer_norm.wgsl", .data = wgsl.renderLayerNorm(.{ .name = "tile_layer_norm", .threads = 256 }) },
     .{ .path = "web/shaders/generated/tile_rms_norm.wgsl", .data = wgsl.renderRmsNorm(.{ .name = "tile_rms_norm", .threads = 256 }) },
     .{ .path = "web/shaders/generated/tile_im2col.wgsl", .data = wgsl.renderIm2col("tile_im2col", 256) },
+    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention" }) },
+    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 }) },
     .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
     .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
 };

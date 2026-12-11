@@ -37,6 +37,8 @@ const SHADER_PATHS = {
   tileRmsNorm: './shaders/generated/tile_rms_norm.wgsl',
   tileRelativeAttention64: './shaders/generated/tile_relative_attention_64.wgsl',
   tileRelativeAttention128: './shaders/generated/tile_relative_attention_128.wgsl',
+  tileFlashAttention: './shaders/generated/tile_flash_attention.wgsl',
+  tileFlashAttentionDecode: './shaders/generated/tile_flash_attention_decode.wgsl',
   matmulTransBIQ4_NL: './shaders/matmul_transb_iq4_nl.wgsl',
   matmulTransBIQ4_XS: './shaders/matmul_transb_iq4_xs.wgsl',
   matmulTransBI2_S: './shaders/matmul_transb_i2_s.wgsl',
@@ -78,12 +80,7 @@ const SHADER_PATHS = {
   reduction: './shaders/reduce_last_dim.wgsl',
   broadcast: './shaders/broadcast_in_dim.wgsl',
   gelu: './shaders/gelu.wgsl',
-  attention: './shaders/attention.wgsl',
   debertaDisentangledAttention: './shaders/deberta_disentangled_attention.wgsl',
-  causalAttention: './shaders/causal_attention.wgsl',
-  crossAttention: './shaders/cross_attention.wgsl',
-  gqaCausalAttention: './shaders/gqa_causal_attention.wgsl',
-  gqaCachedAttention: './shaders/gqa_cached_attention.wgsl',
   gqaCachedAttentionPolar4: './shaders/gqa_cached_attention_polar4.wgsl',
   gqaCachedAttentionTurbo3: './shaders/gqa_cached_attention_turbo3.wgsl',
 };
@@ -105,6 +102,7 @@ const GQA_K_FORMAT_POLAR4 = 1;
 const GQA_K_FORMAT_TURBO3 = 2;
 const GQA_V_FORMAT_F32 = 0;
 const GQA_CACHED_ATTN_MAX_KV = 2048;
+const FLASH_ATTENTION_MAX_HEAD_DIM = 256;
 
 function toJsIndex(value, label) {
   if (typeof value === 'bigint') {
@@ -146,7 +144,6 @@ export class WebGPUOps {
     this.attnBindGroupLayout = null;
     this.debertaAttnBindGroupLayout = null;
     this.causalAttnBindGroupLayout = null;
-    this.crossAttnBindGroupLayout = null;
     this.whereSelectBindGroupLayout = null;
     this.lastInitError = null;
   }
@@ -473,13 +470,17 @@ export class WebGPUOps {
       bindGroupLayouts: [this.attnBindGroupLayout],
     });
 
-    this.pipelines.attention = this.device.createComputePipeline({
+    // Every f32 attention: a 16x16 query/key tile, and a 1x64 one for a few
+    // query rows (decode).
+    this.pipelines.flashAttention = this.device.createComputePipeline({
       layout: attnPipelineLayout,
-      compute: {
-        module: this.device.createShaderModule({ code: shaderSources.attention }),
-        entryPoint: 'attention',
-      },
+      compute: { module: this.device.createShaderModule({ code: shaderSources.tileFlashAttention }), entryPoint: 'tile_flash_attention' },
     });
+    this.pipelines.flashAttentionDecode = this.device.createComputePipeline({
+      layout: attnPipelineLayout,
+      compute: { module: this.device.createShaderModule({ code: shaderSources.tileFlashAttentionDecode }), entryPoint: 'tile_flash_attention_decode' },
+    });
+
 
     this.debertaAttnBindGroupLayout = this.device.createBindGroupLayout({
       entries: [
@@ -521,31 +522,6 @@ export class WebGPUOps {
       bindGroupLayouts: [this.causalAttnBindGroupLayout],
     });
 
-    this.pipelines.causalAttention = this.device.createComputePipeline({
-      layout: causalAttnPipelineLayout,
-      compute: {
-        module: this.device.createShaderModule({ code: shaderSources.causalAttention }),
-        entryPoint: 'causal_attention',
-      },
-    });
-
-    // GQA causal attention reuses same 5-binding layout (Q, K, V, out, params)
-    this.pipelines.gqaCausalAttention = this.device.createComputePipeline({
-      layout: causalAttnPipelineLayout,
-      compute: {
-        module: this.device.createShaderModule({ code: shaderSources.gqaCausalAttention }),
-        entryPoint: 'gqa_causal_attention',
-      },
-    });
-
-    // GQA cached attention (asymmetric Q/KV lengths) — same 5-binding layout
-    this.pipelines.gqaCachedAttention = this.device.createComputePipeline({
-      layout: causalAttnPipelineLayout,
-      compute: {
-        module: this.device.createShaderModule({ code: shaderSources.gqaCachedAttention }),
-        entryPoint: 'gqa_cached_attention',
-      },
-    });
     this.pipelines.gqaCachedAttentionPolar4 = this.device.createComputePipeline({
       layout: causalAttnPipelineLayout,
       compute: {
@@ -558,30 +534,6 @@ export class WebGPUOps {
       compute: {
         module: this.device.createShaderModule({ code: shaderSources.gqaCachedAttentionTurbo3 }),
         entryPoint: 'gqa_cached_attention_turbo3',
-      },
-    });
-
-    // --- Cross attention bind group layout (6 bindings: Q, K, V, enc_mask, out, params) ---
-    // Same layout as regular attention (reuse attnBindGroupLayout)
-    this.crossAttnBindGroupLayout = this.attnBindGroupLayout;
-
-    const crossAttnPipelineLayout = this.device.createPipelineLayout({
-      bindGroupLayouts: [this.crossAttnBindGroupLayout],
-    });
-
-    const crossAttnModule = this.device.createShaderModule({ code: shaderSources.crossAttention });
-    this.pipelines.crossAttention = this.device.createComputePipeline({
-      layout: crossAttnPipelineLayout,
-      compute: {
-        module: crossAttnModule,
-        entryPoint: 'cross_attention',
-      },
-    });
-    this.pipelines.crossAttentionTiled64 = this.device.createComputePipeline({
-      layout: crossAttnPipelineLayout,
-      compute: {
-        module: crossAttnModule,
-        entryPoint: 'cross_attention_tiled64',
       },
     });
 
@@ -1443,61 +1395,46 @@ export class WebGPUOps {
   }
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim, window = 0) {
-    // Long global attention shares the asymmetric kernel, not the 512-key
-    // local/causal/GQA shaders. Q and K/V have the same live extent here.
-    if (window === 0 && seqLen > 512) {
-      return this._dispatchCrossAttention(qId, kId, vId, maskId, outId, batch, seqLen, seqLen, numHeads, headDim);
-    }
-    if (seqLen > 512) throw new RangeError('local attention supports at most 512 keys');
-    const qBuf = this.buffers.get(qId);
-    const kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId);
-    const maskBuf = maskId === 0 ? qBuf : this.buffers.get(maskId);
-    const outBuf = this.buffers.get(outId);
-    if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
-    if (maskId !== 0 && maskBuf.size < batch * seqLen * Uint32Array.BYTES_PER_ELEMENT) {
-      throw new RangeError(`attention mask requires ${batch * seqLen} u32 entries`);
-    }
+    this._dispatchFlashAttention({ q: qId, k: kId, v: vId, mask: maskId, out: outId, batch, qLen: seqLen, kvLen: seqLen, heads: numHeads, kvHeads: numHeads, headDim, window });
+  }
 
-    // Params: seq_len, num_heads, head_dim, scale, window, has_mask, padding.
-    const scale = 1.0 / Math.sqrt(headDim);
-    const paramsAB = new ArrayBuffer(32);
+  /**
+   * Generated flash attention (lib/tile/src/wgsl.zig FlashAttention). Rows are
+   * tokens with heads side by side: q and out [batch, qLen, heads, headDim],
+   * k and v [batch, kvLen, kvHeads, headDim]. `mask` is [batch, kvLen] u32
+   * (zero masks a key), `causal` limits query i to keys <= kvLen - qLen + i,
+   * and a nonzero `window` to keys closer than `window`.
+   */
+  _dispatchFlashAttention({ q, k, v, mask = 0, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal = false, window = 0 }) {
+    if (headDim > FLASH_ATTENTION_MAX_HEAD_DIM) throw new RangeError(`attention head size ${headDim} exceeds ${FLASH_ATTENTION_MAX_HEAD_DIM}`);
+    if (heads % kvHeads !== 0) throw new RangeError('attention heads must group evenly over KV heads');
+    const qBuf = this.buffers.get(q);
+    const kBuf = this.buffers.get(k);
+    const vBuf = this.buffers.get(v);
+    const outBuf = this.buffers.get(out);
+    const maskBuf = mask === 0 ? qBuf : this.buffers.get(mask);
+    if (!qBuf || !kBuf || !vBuf || !outBuf || !maskBuf) return;
+    if (mask !== 0 && maskBuf.size < batch * kvLen * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * kvLen} u32 entries`);
+    }
+    const paramsAB = new ArrayBuffer(48);
     const paramsU32 = new Uint32Array(paramsAB);
-    const paramsF32 = new Float32Array(paramsAB);
-    paramsU32[0] = seqLen;
-    paramsU32[1] = numHeads;
-    paramsU32[2] = headDim;
-    paramsF32[3] = scale;
-    paramsU32[4] = window;
-    paramsU32[5] = maskId !== 0 ? 1 : 0;
-
-    const paramsBuffer = this.device.createBuffer({
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    paramsU32.set([qLen, kvLen, heads, kvHeads, headDim, 0, causal ? 1 : 0, window, mask === 0 ? 0 : 1]);
+    new Float32Array(paramsAB)[5] = 1.0 / Math.sqrt(headDim);
+    const paramsBuffer = this.device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-
     const bindGroup = this.device.createBindGroup({
       layout: this.attnBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: qBuf } },
-        { binding: 1, resource: { buffer: kBuf } },
-        { binding: 2, resource: { buffer: vBuf } },
-        { binding: 3, resource: { buffer: maskBuf } },
-        { binding: 4, resource: { buffer: outBuf } },
-        { binding: 5, resource: { buffer: paramsBuffer } },
-      ],
+      entries: [qBuf, kBuf, vBuf, maskBuf, outBuf, paramsBuffer].map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
-
+    const decode = qLen <= 4;
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.attention);
+    pass.setPipeline(decode ? this.pipelines.flashAttentionDecode : this.pipelines.flashAttention);
     pass.setBindGroup(0, bindGroup);
-    // Dispatch (num_heads, batch, seq_len) workgroups
-    pass.dispatchWorkgroups(numHeads, batch, seqLen);
+    pass.dispatchWorkgroups(decode ? qLen : Math.ceil(qLen / 16), heads, batch);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
-
     paramsBuffer.destroy();
   }
 
@@ -1552,147 +1489,16 @@ export class WebGPUOps {
   }
 
   _dispatchCausalAttention(qId, kId, vId, outId, batch, seqLen, numHeads, headDim) {
-    const qBuf = this.buffers.get(qId);
-    const kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId);
-    const outBuf = this.buffers.get(outId);
-    if (!qBuf || !kBuf || !vBuf || !outBuf) return;
-
-    // Params: seq_len, num_heads, head_dim, scale (16 bytes)
-    const scale = 1.0 / Math.sqrt(headDim);
-    const paramsAB = new ArrayBuffer(16);
-    const paramsU32 = new Uint32Array(paramsAB);
-    const paramsF32 = new Float32Array(paramsAB);
-    paramsU32[0] = seqLen;
-    paramsU32[1] = numHeads;
-    paramsU32[2] = headDim;
-    paramsF32[3] = scale;
-
-    const paramsBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-
-    const bindGroup = this.device.createBindGroup({
-      layout: this.causalAttnBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: qBuf } },
-        { binding: 1, resource: { buffer: kBuf } },
-        { binding: 2, resource: { buffer: vBuf } },
-        { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
-      ],
-    });
-
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.causalAttention);
-    pass.setBindGroup(0, bindGroup);
-    // Dispatch (num_heads, batch, seq_len) workgroups
-    pass.dispatchWorkgroups(numHeads, batch, seqLen);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._dispatchFlashAttention({ q: qId, k: kId, v: vId, out: outId, batch, qLen: seqLen, kvLen: seqLen, heads: numHeads, kvHeads: numHeads, headDim, causal: true });
   }
 
   _dispatchGqaCausalAttention(qId, kId, vId, outId, batch, seqLen, numHeads, numKvHeads, headDim) {
-    const qBuf = this.buffers.get(qId);
-    const kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId);
-    const outBuf = this.buffers.get(outId);
-    if (!qBuf || !kBuf || !vBuf || !outBuf) return;
-
-    // Params: seq_len, num_heads, num_kv_heads, head_dim, scale, _pad (24 bytes)
-    const scale = 1.0 / Math.sqrt(headDim);
-    const paramsAB = new ArrayBuffer(24);
-    const paramsU32 = new Uint32Array(paramsAB);
-    const paramsF32 = new Float32Array(paramsAB);
-    paramsU32[0] = seqLen;
-    paramsU32[1] = numHeads;
-    paramsU32[2] = numKvHeads;
-    paramsU32[3] = headDim;
-    paramsF32[4] = scale;
-    paramsU32[5] = 0; // padding
-
-    const paramsBuffer = this.device.createBuffer({
-      size: 24,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-
-    const bindGroup = this.device.createBindGroup({
-      layout: this.causalAttnBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: qBuf } },
-        { binding: 1, resource: { buffer: kBuf } },
-        { binding: 2, resource: { buffer: vBuf } },
-        { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
-      ],
-    });
-
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.gqaCausalAttention);
-    pass.setBindGroup(0, bindGroup);
-    // Dispatch (num_heads, batch, seq_len) workgroups
-    pass.dispatchWorkgroups(numHeads, batch, seqLen);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._dispatchFlashAttention({ q: qId, k: kId, v: vId, out: outId, batch, qLen: seqLen, kvLen: seqLen, heads: numHeads, kvHeads: numKvHeads, headDim, causal: true });
   }
 
   _dispatchGqaCachedAttention(qId, kId, vId, outId, batch, qLen, kvLen, numHeads, numKvHeads, headDim) {
-    if (!this._validateGqaCachedAttentionLength(kvLen)) return;
-
-    const qBuf = this.buffers.get(qId);
-    const kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId);
-    const outBuf = this.buffers.get(outId);
-    if (!qBuf || !kBuf || !vBuf || !outBuf) return;
-
-    // Params: q_len, kv_len, num_heads, num_kv_heads, head_dim, scale (24 bytes)
-    const scale = 1.0 / Math.sqrt(headDim);
-    const paramsAB = new ArrayBuffer(24);
-    const paramsU32 = new Uint32Array(paramsAB);
-    const paramsF32 = new Float32Array(paramsAB);
-    paramsU32[0] = qLen;
-    paramsU32[1] = kvLen;
-    paramsU32[2] = numHeads;
-    paramsU32[3] = numKvHeads;
-    paramsU32[4] = headDim;
-    paramsF32[5] = scale;
-
-    const paramsBuffer = this.device.createBuffer({
-      size: 24,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-
-    const bindGroup = this.device.createBindGroup({
-      layout: this.causalAttnBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: qBuf } },
-        { binding: 1, resource: { buffer: kBuf } },
-        { binding: 2, resource: { buffer: vBuf } },
-        { binding: 3, resource: { buffer: outBuf } },
-        { binding: 4, resource: { buffer: paramsBuffer } },
-      ],
-    });
-
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.gqaCachedAttention);
-    pass.setBindGroup(0, bindGroup);
-    // Dispatch (num_heads, batch, q_len) workgroups
-    pass.dispatchWorkgroups(numHeads, batch, qLen);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    // Query i sits at absolute position kvLen - qLen + i.
+    this._dispatchFlashAttention({ q: qId, k: kId, v: vId, out: outId, batch, qLen, kvLen, heads: numHeads, kvHeads: numKvHeads, headDim, causal: true });
   }
 
   _dispatchGqaCachedAttentionEx(qId, kMainId, kAuxId, vId, outId, batch, qLen, kvLen, numHeads, numKvHeads, headDim, kFormat, vFormat, kRowBytes, vRowBytes, flags) {
@@ -1795,58 +1601,7 @@ export class WebGPUOps {
   }
 
   _dispatchCrossAttention(qId, kId, vId, maskId, outId, batch, decSeq, encSeq, numHeads, headDim) {
-    const qBuf = this.buffers.get(qId);
-    const kBuf = this.buffers.get(kId);
-    const vBuf = this.buffers.get(vId);
-    const maskBuf = (maskId === 0 ? qBuf : this.buffers.get(maskId));
-    const outBuf = this.buffers.get(outId);
-    if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
-    if (encSeq > 2048) throw new RangeError('cross attention supports at most 2048 keys');
-    if (maskId !== 0 && maskBuf.size < batch * encSeq * Uint32Array.BYTES_PER_ELEMENT) {
-      throw new RangeError(`attention mask requires ${batch * encSeq} u32 entries`);
-    }
-    const tiled = headDim === 64 && decSeq >= 8;
-
-    // Params: dec_seq, enc_seq, num_heads, head_dim, scale, has_mask (24 bytes)
-    const scale = 1.0 / Math.sqrt(headDim);
-    const paramsAB = new ArrayBuffer(24);
-    const paramsU32 = new Uint32Array(paramsAB);
-    const paramsF32 = new Float32Array(paramsAB);
-    paramsU32[0] = decSeq;
-    paramsU32[1] = encSeq;
-    paramsU32[2] = numHeads;
-    paramsU32[3] = headDim;
-    paramsF32[4] = scale;
-    paramsU32[5] = maskId !== 0 ? 1 : 0;
-
-    const paramsBuffer = this.device.createBuffer({
-      size: 24,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(paramsBuffer, 0, paramsAB);
-
-    const bindGroup = this.device.createBindGroup({
-      layout: this.crossAttnBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: qBuf } },
-        { binding: 1, resource: { buffer: kBuf } },
-        { binding: 2, resource: { buffer: vBuf } },
-        { binding: 3, resource: { buffer: maskBuf } },
-        { binding: 4, resource: { buffer: outBuf } },
-        { binding: 5, resource: { buffer: paramsBuffer } },
-      ],
-    });
-
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(tiled ? this.pipelines.crossAttentionTiled64 : this.pipelines.crossAttention);
-    pass.setBindGroup(0, bindGroup);
-    // The tiled schedule shares each K/V tile across sixteen query rows.
-    pass.dispatchWorkgroups(numHeads, batch, tiled ? Math.ceil(decSeq / 16) : decSeq);
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-
-    paramsBuffer.destroy();
+    this._dispatchFlashAttention({ q: qId, k: kId, v: vId, mask: maskId, out: outId, batch, qLen: decSeq, kvLen: encSeq, heads: numHeads, kvHeads: numHeads, headDim });
   }
 
   _dispatchRmsNorm(inputId, weightId, outId, totalRows, dim, epsBits) {

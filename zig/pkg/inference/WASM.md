@@ -429,16 +429,16 @@ Without `-Dwebgpu=true`, the binary has no WebGPU imports and runs pure SIMD. Wi
 | `web/inference-worker.js` | Web Worker that runs WASM with sync GPU downloads via `SharedArrayBuffer` + `Atomics.wait()` |
 | `web/shaders/matmul.wgsl` | Tiled 16×16 matmul: `C[M,N] = A[M,K] @ B[K,N]` |
 | `web/shaders/generated/tile_gemm_f32.wgsl`, `tile_gemm_f32_rows4.wgsl` | Matmul with B transposed, generated from the tile `Gemm` description (64×64 register tiles; 4×256 for a few rows) |
-| `web/shaders/attention.wgsl` | Fused attention: Q@K^T, scale, mask, softmax, @V — one workgroup per (head, batch, query) |
+| `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention (online softmax over key tiles) for every f32 attention: masks, local windows, causal, grouped KV, cached decode and cross attention |
 
 Activations, norms, and element-wise ops stay on WASM SIMD (faster than GPU round-trip for these sizes).
 
 **Generated kernels:** a WGSL kernel with a Metal or CUDA generator is generated too, into `web/shaders/generated/` (do not edit):
 
-- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col and Parakeet's relative attention.
+- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col, flash attention (every f32 attention entry point) and Parakeet's relative attention.
 - `zig build quant-kernel-codegen -- --write` wraps each quant block recipe (`src/graph/quant_recipe.zig`, the arithmetic the Metal and CUDA quant kernels lower) in the tile `QuantGemm` and `QuantMmv` schedules, giving q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k.
 
-The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU.
+The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention, elementwise, softmax, reduction and broadcast shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference.
 
 ### Synchronous GPU Downloads
 Worker-based architecture for correct synchronous GPU buffer reads.
@@ -576,8 +576,8 @@ GPU shader dispatch for the bottleneck ops added in Phases 10-13.
 
 | Shader | Purpose |
 |---|---|
-| `web/shaders/causal_attention.wgsl` | Causal self-attention with built-in `if (ki > qi) → -inf` mask. No external mask buffer. Used by CLIP text encoder, Whisper/Florence decoder. |
-| `web/shaders/cross_attention.wgsl` | Asymmetric encoder-decoder attention. Q from `[batch, dec_seq, H]`, K/V from `[batch, enc_seq, H]`. Encoder padding mask as u32 array. Used by Whisper/Florence decoder. |
+| `web/shaders/generated/tile_flash_attention.wgsl` | Causal self-attention (`causal` flag). Used by CLIP text encoder, Whisper/Florence decoder. |
+| `web/shaders/generated/tile_flash_attention.wgsl` | Encoder-decoder attention: Q `[batch, dec_seq, H]`, K/V `[batch, enc_seq, H]`, encoder padding mask as a u32 array. Used by Whisper/Florence decoder. |
 
 **GPU dispatch in `wasm_compute.zig`:**
 - `causalSelfAttentionOp` → GPU when output >= threshold, seq_len <= 512, no attn_bias
@@ -879,12 +879,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/inference-worker.js` | Web Worker for WASM with sync GPU downloads via `Atomics.wait()` |
 | `web/shaders/matmul.wgsl` | Tiled 16x16 matmul: `C[M,N] = A[M,K] @ B[K,N]` |
 | `web/shaders/generated/tile_gemm_f32*.wgsl` | Generated register-tiled matmul with B transposed |
-| `web/shaders/attention.wgsl` | Fused attention: Q@K^T + scale + mask + softmax + @V |
-| `web/shaders/causal_attention.wgsl` | Causal self-attention: built-in future-position masking, no mask buffer |
-| `web/shaders/cross_attention.wgsl` | Cross-attention: asymmetric Q[dec_seq] x K/V[enc_seq] with encoder mask |
+| `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention for every f32 attention (mask, window, causal with a cached-decode offset, grouped KV, cross); no length limit, head size up to 256 |
 | `web/shaders/generated/quant_{gemm,mmv}_<format>.wgsl` | Generated quantized GEMM (64x64 register tiles) and MMV for q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k |
-| `web/shaders/gqa_causal_attention.wgsl` | GQA causal attention: asymmetric Q/KV head counts, 256-thread workgroups, MAX_SEQ=512 |
-| `web/shaders/gqa_cached_attention.wgsl` | GPU-resident KV cache attention: asymmetric Q/KV lengths, MAX_KV=2048 |
 | `web/index.html` | Demo page with embedding + reranking UI |
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |
@@ -988,8 +984,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `add`, `multiply`, `concat` | Various | — (SIMD) |
 | `scaledDotProductAttention` | BERT, CLIP vision, CLAP | attention.wgsl when output >= 50K, seq <= 512 |
 | `disentangledRelativeAttention` | DeBERTa/GLiNER | — (SIMD) |
-| `causalSelfAttention` | CLIP text, Whisper/Florence decoder | causal_attention.wgsl when output >= 50K, seq <= 512 |
-| `crossAttention` | Whisper/Florence decoder | cross_attention.wgsl when output >= 50K, enc_seq <= 512 |
+| `causalSelfAttention` | CLIP text, Whisper/Florence decoder | tile_flash_attention.wgsl when output >= 50K, seq <= 512 |
+| `crossAttention` | Whisper/Florence decoder | tile_flash_attention.wgsl when output >= 50K, enc_seq <= 512 |
 | `conv1d` | Whisper (mel frontend) | — (SIMD) |
 | `conv2d` | CLAP (HTS-AT), Florence (DaViT) | im2col on CPU + tile_gemm_f32.wgsl for groups=1 |
 | `tokenGridConv2d` | Florence (DaViT patch embed) | — (SIMD) |
@@ -997,8 +993,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `channelSelfAttention` | Florence (DaViT channel blocks) | — (SIMD) |
 | `rope`, `ropePerItem` | GPT (RoPE models) | — (SIMD) |
 | `relativePositionBias` | T5 (encoder + decoder) | — (SIMD) |
-| `gqaCausalAttention` | GPT (grouped query attention) | gqa_causal_attention.wgsl when output >= threshold, seq <= 512, no attn_bias |
-| `gqaPagedAttention` | GPT (paged attention wrapper) | gqa_cached_attention.wgsl when GPU KV cache active, kv_len <= 2048 |
+| `gqaCausalAttention` | GPT (grouped query attention) | tile_flash_attention.wgsl when output >= threshold, seq <= 512, no attn_bias |
+| `gqaPagedAttention` | GPT (paged attention wrapper) | tile_flash_attention_decode.wgsl (or the 16x16 tile for longer queries) when GPU KV cache active, kv_len <= 2048 |
 | `fromFloat32`, `fromFloat32Shape`, `toFloat32` | Weight loading | — |
 
 ## Known Issues
