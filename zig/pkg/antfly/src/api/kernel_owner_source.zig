@@ -5898,10 +5898,23 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !client.QueryResponse {
         const trace = db_types.write_stall_trace;
         const query_id = if ((req.dense != null or req.dense_queries.len > 0) and trace.enabled()) trace.nextId() else null;
-        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=read_gate at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-        errdefer if (query_id) |id| {
-            std.log.info("antfly_stall_dense query={d} group={d} phase=error at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
+        return self.executeQueryWithTrace(alloc, group_id, table_name, req, consistency, raw_search_result, query_id) catch |err| {
+            if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=error at_ns={d} err={s}", .{ id, group_id, platform_time.monotonicNs(), @errorName(err) });
+            return err;
         };
+    }
+
+    fn executeQueryWithTrace(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.SearchRequest,
+        consistency: read_gate.ReadConsistency,
+        raw_search_result: bool,
+        query_id: ?u64,
+    ) !client.QueryResponse {
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=read_gate at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
         try table_reads.checkQueryDeadline(req);
         // Routed exact-ID hydration reaches this physical boundary before
         // encoding private document authority. A coordinator may leave the

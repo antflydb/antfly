@@ -65,6 +65,9 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 path.write_text(bad + receipt)
                 with self.assertRaisesRegex(ValueError, "arrival"):
                     db_wave(path, scheduled, 1)
+            path.write_text("passage_shortlist ordinal=288 ids=[1]\n" + receipt)
+            with self.assertRaisesRegex(ValueError, "untimed diagnostic"):
+                db_wave(path, plan, 1)
             manifest = Path(temp) / "plan.json"
             manifest.write_text(json.dumps(plan))
             path.write_text("0" * 64 + "  plan.json")

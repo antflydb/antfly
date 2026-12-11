@@ -35,6 +35,9 @@ const platform = @import("antfly_platform");
 const Allocator = std.mem.Allocator;
 const AtomicU64 = platform.atomic.Value(u64);
 
+// The standalone test can export its ANN shortlist for independent source scoring.
+pub threadlocal var test_rerank_capture_ordinal: ?usize = null;
+
 fn atomicLoadU64(value: *const u64, comptime order: std.builtin.AtomicOrder) u64 {
     if (comptime builtin.cpu.arch == .wasm32) return value.*;
     return @atomicLoad(u64, value, order);
@@ -17019,6 +17022,16 @@ pub const HBCIndex = struct {
             @memset(bounds[0..rerank_positions.len], 0);
         }
         if (rerank_positions.len == 0) return true;
+        if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            var ids: [128]u64 = undefined;
+            var start: usize = 0;
+            while (start < rerank_positions.len) {
+                const count = @min(ids.len, rerank_positions.len - start);
+                for (rerank_positions[start..][0..count], ids[0..count]) |index, *id| id.* = ranked_items[index].vector_id;
+                std.debug.print("passage_shortlist ordinal={d} ids={f}\n", .{ ordinal, std.json.fmt(ids[0..count], .{}) });
+                start += count;
+            }
+        };
 
         // Probe governed decoded residency before loading vector-to-document
         // metadata. External storage only needs that metadata to construct an

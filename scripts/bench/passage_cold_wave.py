@@ -116,6 +116,8 @@ def db_wave(path, plan, width, *, warm=False):
     """Read a Zig DB receipt whose successful test checked the source digest."""
     lines = path.read_text().splitlines()
     phase = str(warm).lower()
+    if any(line.startswith("passage_shortlist ") for line in lines):
+        raise ValueError(f"{path}: shortlist capture is an untimed diagnostic")
     if sum("1 passed; 0 skipped; 0 failed; 0 leaked." in line for line in lines) != 1:
         raise ValueError(f"{path}: missing standalone test success")
     evictions = re.findall(r"passage_page_eviction pages=(\d+)", "\n".join(lines))

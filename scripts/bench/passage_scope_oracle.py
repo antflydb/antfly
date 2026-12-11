@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import struct
 from collections import defaultdict
 from pathlib import Path
@@ -45,7 +46,9 @@ def build(plan, questions, members, source_files, packed, k=100):
             if doc in seen:
                 raise ValueError("duplicate candidate document")
             seen.add(doc)
-            pending[doc].append((ordinal, row["packed_offset"]))
+            pending[doc].append(
+                (ordinal, row["packed_offset"] if packed is not None else None)
+            )
 
     for path in source_files:
         with path.open() as stream:
@@ -63,19 +66,23 @@ def build(plan, questions, members, source_files, packed, k=100):
                     for ordinal, pos in occurrences:
                         q, qv, qnorm = reference[ordinal]
                         filt = q["filter"]
-                        if (
-                            tenant != q["tenant"]
-                            or set(filt) != {"field", "equals"}
-                            or view[filt["field"]] != filt["equals"]
+                        if tenant != q["tenant"] or (
+                            tenant != "public"
+                            and (
+                                not isinstance(filt, dict)
+                                or set(filt) != {"field", "equals"}
+                                or view.get(filt["field"]) != filt["equals"]
+                            )
                         ):
                             raise ValueError(
                                 f"candidate outside source scope at ordinal {ordinal}"
                             )
-                        packed.seek(pos)
-                        if packed.read(VECTOR.size) != raw:
-                            raise ValueError(
-                                f"source vector mismatch at ordinal {ordinal}"
-                            )
+                        if packed is not None:
+                            packed.seek(pos)
+                            if packed.read(VECTOR.size) != raw:
+                                raise ValueError(
+                                    f"source vector mismatch at ordinal {ordinal}"
+                                )
                         # Evaluate independently in double precision, then use the
                         # public float32 distance to decide which scores tie.
                         distance = 1 - sum(x * y for x, y in zip(v, qv)) / (
@@ -102,11 +109,62 @@ def build(plan, questions, members, source_files, packed, k=100):
     return digests
 
 
+def captured_plan(manifest, receipt):
+    ids = {q["ordinal"]: set() for q in manifest}
+    if len(ids) != len(manifest) or not ids:
+        raise ValueError("empty or duplicate manifest ordinal")
+    with receipt.open() as stream:
+        success = False
+        for line in stream:
+            if line.startswith("passage_shortlist "):
+                match = re.fullmatch(
+                    r"passage_shortlist ordinal=(\d+) ids=(\[.*\])", line.rstrip()
+                )
+                if not match or int(match[1]) not in ids:
+                    raise ValueError("invalid shortlist record")
+                batch = json.loads(match[2])
+                if (
+                    not isinstance(batch, list)
+                    or not batch
+                    or any(type(i) is not int or not 0 <= i < 2**64 for i in batch)
+                ):
+                    raise ValueError("invalid shortlist member")
+                ids[int(match[1])].update(batch)
+            if line.strip() == "1 passed; 0 skipped; 0 failed; 0 leaked.":
+                success = True
+    if not success or any(len(ids[q["ordinal"]]) != q["candidates"] for q in manifest):
+        raise ValueError("incomplete shortlist capture")
+    return {
+        "queries": [
+            dict(
+                ordinal=q["ordinal"],
+                vector=q["vector"],
+                rows=[{"id": i} for i in sorted(ids[q["ordinal"]])],
+            )
+            for q in manifest
+        ]
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("plan", "packed", "member_docs", "questions", "source_directory"):
+    parser.add_argument("plan", type=Path)
+    parser.add_argument(
+        "packed",
+        type=Path,
+        nargs="?",
+        help="packed payload for layout-plan verification",
+    )
+    parser.add_argument(
+        "--shortlist-receipt",
+        type=Path,
+        help="untimed Zig candidate capture for a frozen serving manifest",
+    )
+    for arg in ("member_docs", "questions", "source_directory"):
         parser.add_argument(arg, type=Path)
     args = parser.parse_args()
+    if bool(args.packed) == bool(args.shortlist_receipt):
+        parser.error("select a packed layout or a Zig shortlist receipt")
     with args.member_docs.open() as f:
         members = {int(i): doc for line in f for i, doc in [line.rstrip().split("\t")]}
     questions = [
@@ -114,16 +172,13 @@ if __name__ == "__main__":
         for q in json.loads(args.questions.read_text())
         if q["phase"] == "after-schema-change"
     ]
-    with args.packed.open("rb") as packed:
-        print(
-            json.dumps(
-                build(
-                    json.loads(args.plan.read_text()),
-                    questions,
-                    members,
-                    sorted(args.source_directory.glob("*.jsonl")),
-                    packed,
-                ),
-                sort_keys=True,
-            )
+    plan = json.loads(args.plan.read_text())
+    files = sorted(args.source_directory.glob("*.jsonl"))
+    if args.shortlist_receipt:
+        result = build(
+            captured_plan(plan, args.shortlist_receipt), questions, members, files, None
         )
+    else:
+        with args.packed.open("rb") as packed:
+            result = build(plan, questions, members, files, packed)
+    print(json.dumps(result, sort_keys=True))
