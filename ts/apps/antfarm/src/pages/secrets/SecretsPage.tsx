@@ -1,16 +1,16 @@
-import { Input, Label } from "@antfly/design-system";
 import {
   type Column,
   formatDate,
   LinkTable,
+  ListFilter,
   ListPage,
   PageInRange,
+  readTextFilter,
   type Sorters,
   sortDate,
   sortList,
   wholeListPage,
 } from "@antfly/design-system/console";
-import { useId } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useSecrets } from "@/hooks/use-secrets";
 import {
@@ -46,52 +46,19 @@ const sorters: Sorters<Secret> = {
   updated: (secret) => sortDate(secret.updated_at),
 };
 
-/** Narrows the list to the keys that contain what is typed. The text is kept in the address. */
-function KeyFilter({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  const id = useId();
-  return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={id}>Key</Label>
-      <Input
-        id={id}
-        type="search"
-        className="w-64"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </div>
-  );
-}
-
 /** Secrets: the secrets this instance can use, as a list. Values are never shown. */
 export function SecretsPage() {
   const admin = useCanManageSecrets();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const secrets = useSecrets({ enabled: admin });
 
-  const query = (searchParams.get("q") ?? "").trim();
-  const filters = new URLSearchParams();
-  if (query) filters.set("q", query);
-  const matching = query
-    ? secrets.secrets.filter((secret) => secret.key.toLowerCase().includes(query.toLowerCase()))
-    : secrets.secrets;
+  // The text typed into the filter is kept in the address, beside the order and the page.
+  const filter = readTextFilter(searchParams);
+  const matching = secrets.secrets.filter((secret) => filter.matches(secret.key));
 
-  const sorted = sortList(matching, sorters, searchParams, SECRETS_PATH, filters);
+  const sorted = sortList(matching, sorters, searchParams, SECRETS_PATH, filter.params);
   const { page, pageCount, outOfRange } = wholeListPage(searchParams, matching.length, PAGE_SIZE);
   const rows = sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-
-  const setQuery = (value: string) => {
-    setSearchParams(
-      (current) => {
-        const next = new URLSearchParams(current);
-        if (value) next.set("q", value);
-        else next.delete("q");
-        next.delete("page");
-        return next;
-      },
-      { replace: true, preventScrollReset: true }
-    );
-  };
 
   return (
     <>
@@ -118,11 +85,15 @@ export function SecretsPage() {
             : null
         }
         filters={
-          secrets.secrets.length > PAGE_SIZE || query ? (
-            <KeyFilter value={searchParams.get("q") ?? ""} onChange={setQuery} />
+          secrets.secrets.length > PAGE_SIZE || filter.active ? (
+            <ListFilter
+              label="Key"
+              value={filter.text}
+              hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
+            />
           ) : undefined
         }
-        filtered={Boolean(query)}
+        filtered={filter.active}
         pagination={
           pageCount > 1 ? { page, pageCount, hrefForPage: sorted.hrefForPage } : undefined
         }

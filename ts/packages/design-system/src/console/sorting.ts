@@ -45,6 +45,8 @@ export interface SortedList<Row> {
   sort: TableSort;
   /** The address of a page of the list, in the same order and with the same filters. */
   hrefForPage: (page: number) => string;
+  /** The address of page 1 in the same order with other filters: what a filter field writes. */
+  hrefForFilters: (filters: URLSearchParams) => string;
 }
 
 /** A date as the timestamp it sorts by, or null when there is none. */
@@ -132,5 +134,7 @@ export function sortList<Row>(
       hrefFor: (sort) => listHref(path, { sort, filters }),
     },
     hrefForPage: (page) => listHref(path, { sort: current, page, filters }),
+    // Other filters leave a list of another length, so they start again at page 1.
+    hrefForFilters: (next) => listHref(path, { sort: current, filters: next }),
   };
 }

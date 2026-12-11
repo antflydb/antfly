@@ -261,6 +261,10 @@ Parts a page or a shell uses beside its template:
   hidden as it is typed, and a labelled checkbox under the field shows it. `showLabel`
   sets the checkbox's words ("Show password"), and `autoComplete` says what a browser may
   fill in. It has no icon button.
+- **`ListFilter`** is a text filter for the `filters` slot of `ListPage`: a visible label
+  and a field. `readTextFilter` reads the text from the address, and the field writes it
+  back with `sorted.hrefForFilters`, so a change of text keeps the order and starts at
+  page 1. See the example below.
 
 ### Connect your router
 
@@ -400,6 +404,28 @@ export function TablesPage({ tables, searchParams }: Props) {
     </ListPage>
   );
 }
+```
+
+A list long enough to need it takes a text filter. The text is kept in the address as
+`?q=`, beside the order and the page:
+
+```tsx
+const filter = readTextFilter(searchParams);
+const matching = tables.filter((table) => filter.matches(table.name));
+const sorted = sortList(matching, sorters, searchParams, "/tables", filter.params);
+
+<ListPage
+  title="Tables"
+  filtered={filter.active}
+  filters={
+    <ListFilter
+      label="Name"
+      value={filter.text}
+      hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
+    />
+  }
+  ...
+>
 ```
 
 Render `<PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />` beside the
