@@ -61,7 +61,9 @@ One noun, as a table.
 - No forms, switches, or settings on a list. No expanding rows.
 - Row actions are limited to an overflow menu, and only for actions that also exist on
   the detail page. The one exception is a list of things added to a parent (the members
-  of a group): each row may carry the action that undoes the adding.
+  of a group): each row may carry the action that undoes the adding. When the things added
+  have no page of their own (the permissions of a user), their rows are records and the
+  action is a plain button at the end of the row.
 - Filters sit above the table. Filters and pagination appear only when the list is long
   enough to need them.
 - A list that loads whole and can grow long is a data table: its columns sort when their

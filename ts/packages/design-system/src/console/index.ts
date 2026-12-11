@@ -174,6 +174,7 @@ export {
   type ListEmptyProps,
   ListPagination,
   type ListPaginationProps,
+  type RecordAction,
   RecordsTable,
   type RecordsTableProps,
 } from "./tables";

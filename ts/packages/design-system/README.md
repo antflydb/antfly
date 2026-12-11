@@ -273,6 +273,9 @@ Parts a page or a shell uses beside its template:
 - **`SettingsPageAbsent`** stands at the settings address of an object that has no
   settings: "No settings for this {noun}", one sentence saying why, and the way back to
   the object.
+- **`RecordsTable`'s `rowAction`** gives each row one plain button, for a list of things
+  added to a parent whose rows have no page of their own ("Remove permission"). The
+  button is named for its row with `rowName`.
 
 ### Connect your router
 

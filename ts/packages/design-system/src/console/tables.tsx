@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader } from "@/components/ui/empty";
 import { Pagination, PaginationContent, PaginationItem } from "@/components/ui/pagination";
@@ -270,12 +270,56 @@ export function LinkTable<Row>({
 }
 LinkTable.consoleSection = "table" as SectionName;
 
+/** The one action a record's row may carry. */
+export interface RecordAction {
+  /** Names the action and the noun: "Remove permission". Every row carries the same words. */
+  label: string;
+  /** What tells this row from the others when the button is read out: "read on orders". */
+  rowName: string;
+  onSelect: () => void;
+  /** Shows the button disabled with this one line under it. */
+  unavailableReason?: string;
+}
+
 export interface RecordsTableProps<Row> {
   /** Names the table for assistive technology. */
   label: string;
   rows: Row[];
   rowKey: (row: Row) => string;
   columns: Column<Row>[];
+  /**
+   * Only for a list of things added to a parent, whose rows have no page of
+   * their own (the permissions of a user): the action that undoes the adding,
+   * as a plain button at the end of each row. Return null for a row that has
+   * none.
+   */
+  rowAction?: (row: Row) => RecordAction | null;
+}
+
+function RecordActionButton({ action }: { action: RecordAction }): React.JSX.Element {
+  const reasonId = useId();
+  const unavailable = Boolean(action.unavailableReason);
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        // Every row carries the same words, so each button is named for its row.
+        aria-label={`${action.label}: ${action.rowName}`}
+        aria-describedby={unavailable ? reasonId : undefined}
+        disabled={unavailable}
+        onClick={action.onSelect}
+      >
+        {action.label}
+      </Button>
+      {unavailable ? (
+        <p id={reasonId} className="max-w-xs text-xs whitespace-normal text-muted-foreground">
+          {action.unavailableReason}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -287,6 +331,7 @@ export function RecordsTable<Row>({
   rows,
   rowKey,
   columns,
+  rowAction,
 }: RecordsTableProps<Row>): React.JSX.Element {
   // The total row is there when a column has something to add up.
   const hasTotal = columns.some((column) => column.total !== undefined);
@@ -303,18 +348,34 @@ export function RecordsTable<Row>({
               {column.header}
             </TableHead>
           ))}
+          {rowAction ? (
+            <TableHead scope="col">
+              <span className="sr-only">Actions</span>
+            </TableHead>
+          ) : null}
         </TableRow>
       </TableHeader>
       <TableBody>
-        {rows.map((row) => (
-          <TableRow key={rowKey(row)} className="hover:bg-transparent">
-            {columns.map((column) => (
-              <TableCell key={column.header} className={cn(column.align === "end" && "text-right")}>
-                {column.cell(row)}
-              </TableCell>
-            ))}
-          </TableRow>
-        ))}
+        {rows.map((row) => {
+          const action = rowAction?.(row);
+          return (
+            <TableRow key={rowKey(row)} className="hover:bg-transparent">
+              {columns.map((column) => (
+                <TableCell
+                  key={column.header}
+                  className={cn(column.align === "end" && "text-right")}
+                >
+                  {column.cell(row)}
+                </TableCell>
+              ))}
+              {rowAction ? (
+                <TableCell className="w-px text-right">
+                  {action ? <RecordActionButton action={action} /> : null}
+                </TableCell>
+              ) : null}
+            </TableRow>
+          );
+        })}
       </TableBody>
       {hasTotal ? (
         <TableFooter className="bg-transparent">
@@ -333,6 +394,7 @@ export function RecordsTable<Row>({
                 </TableCell>
               )
             )}
+            {rowAction ? <TableCell /> : null}
           </TableRow>
         </TableFooter>
       ) : null}
