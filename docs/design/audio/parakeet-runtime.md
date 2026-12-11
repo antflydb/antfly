@@ -6,6 +6,20 @@ compares with Whisper small. Measurements are from a 4-vCPU Intel Xeon
 (AVX-512) cloud container with a stripped ReleaseFast build from Nix Zig
 0.17.0, as of 2026-12-07.
 
+## Server transcription
+
+Install the checkpoint under `models/transcribers/<owner>/<name>` with its
+configuration, tokenizer, and a single safetensors or GGUF weight file. Use the
+model name in `/ai/v1/dictate`, document audio reads, or
+`/ai/v1/transcription/sessions`. Startup preload and model-instance management
+use the same native CPU, CUDA, and Metal model loader.
+
+Sessions use the existing voice activity detection and re-decode the open
+segment for partial results. Final results carry audio-window timing.
+Parakeet chooses the language during recognition and does not accept forced
+language or transcript conditioning. HTTP/2 supports incremental upload and
+events on `/stream`. With HTTP/1.1, use `/audio` appends for live partials.
+
 ## Models and layout
 
 Two Hugging Face `transformers` checkpoints are supported as downloaded:

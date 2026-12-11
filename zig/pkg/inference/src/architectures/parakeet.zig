@@ -31,6 +31,16 @@
 //! `parakeet-export` keep those names.
 
 const std = @import("std");
+const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+
+pub const TranscribeOptions = struct {
+    control: ?ExecutionControl = null,
+    max_tokens: ?usize = null,
+
+    fn checkToken(self: TranscribeOptions, count: usize) !void {
+        if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
+    }
+};
 const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
@@ -296,7 +306,7 @@ const PositionProjection = struct {
 
 /// Run the encoder over time-major log-mel features `[frames, n_mels]` and
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
-pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache) !CT {
+pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
@@ -386,6 +396,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     positions.command_frame = if (batch_commands) &frame else null;
     errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
     for (0..config.num_hidden_layers) |layer| {
+        if (control) |active| try active.check();
         if (batch_commands and layer % layers_per_frame == 0) {
             frame = try cb.decoderRuntimeBeginFrame();
             if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
@@ -944,6 +955,7 @@ const PreparedDepthwise = struct {
 /// Batch norm and its convolution weights depend only on the checkpoint.
 /// Retain their folded values on the same backend between transcriptions.
 pub const ConvolutionCache = struct {
+    owner_allocator: ?std.mem.Allocator = null,
     layers: []?PreparedDepthwise = &.{},
     padding: ?CT = null,
 
@@ -955,7 +967,7 @@ pub const ConvolutionCache = struct {
 
     fn get(self: *ConvolutionCache, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, weights: *Weights, layer: usize) !PreparedDepthwise {
         if (self.layers.len == 0) {
-            self.layers = try allocator.alloc(?PreparedDepthwise, config.num_hidden_layers);
+            self.layers = try (self.owner_allocator orelse allocator).alloc(?PreparedDepthwise, config.num_hidden_layers);
             @memset(self.layers, null);
         }
         if (self.layers[layer]) |value| return value;
@@ -971,7 +983,7 @@ pub const ConvolutionCache = struct {
 
     pub fn deinit(self: *ConvolutionCache, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
         for (self.layers) |entry| if (entry) |value| value.deinit(cb);
-        allocator.free(self.layers);
+        (self.owner_allocator orelse allocator).free(self.layers);
         if (self.padding) |value| cb.free(value);
         self.* = .{};
     }
@@ -1130,7 +1142,7 @@ pub fn frameSeconds(config: Config) f64 {
 }
 
 /// Greedy CTC: argmax per frame, collapse repeats, drop blanks.
-pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize) ![]Token {
+pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, options: TranscribeOptions) ![]Token {
     const v: usize = config.vocab_size;
     var w = Weights{ .cb = cb };
     const logits_ct = try w.linear(encoded, t, config.hidden_size, v, true, "ctc_head", .{});
@@ -1143,7 +1155,10 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var previous: u32 = config.blank_token_id;
     for (0..t) |frame| {
         const id: u32 = @intCast(argmax(logits[frame * v ..][0..v]));
-        if (id != config.blank_token_id and id != previous) try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame) });
+        if (id != config.blank_token_id and id != previous) {
+            try options.checkToken(tokens.items.len);
+            try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame) });
+        }
         previous = id;
     }
     return tokens.toOwnedSlice(allocator);
@@ -1256,7 +1271,7 @@ fn sigmoid(x: f32) f32 {
 }
 
 /// Greedy token-and-duration transducer decoding.
-pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing) ![]Token {
+pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing, options: TranscribeOptions) ![]Token {
     const now = @import("antfly_platform").time.monotonicNs;
     const h: usize = config.decoder_hidden_size;
     const v: usize = config.vocab_size;
@@ -1289,6 +1304,7 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var symbols: u32 = 0;
     var steps: usize = 0;
     while (frame < t) {
+        if (options.control) |active| try active.check();
         steps += 1;
         mark = now();
         const enc_row = projected[frame * h ..][0..h];
@@ -1304,6 +1320,7 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         var duration = config.durations[argmax(logits[v..outputs])];
         joint_ns += now() -| mark;
         if (id != config.blank_token_id) {
+            try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
             mark = now();
             try predictor.step(id);
@@ -1333,10 +1350,14 @@ pub const Transcript = struct {
 
 /// Encoder plus head decode over precomputed features.
 pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, host_decoder: ?*const ComputeBackend) !Transcript {
+    return transcribeFeaturesWithOptions(cb, allocator, config, features, frames, position_cache, convolution_cache, profile_sections, host_decoder, .{});
+}
+
+pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, host_decoder: ?*const ComputeBackend, options: TranscribeOptions) !Transcript {
     const platform = @import("antfly_platform");
     var timing = Timing{};
     const start = platform.time.monotonicNs();
-    const encoded = try encoderForward(cb, allocator, config, features, frames, if (profile_sections) &timing.sections else null, position_cache, convolution_cache);
+    const encoded = try encoderForward(cb, allocator, config, features, frames, if (profile_sections) &timing.sections else null, position_cache, convolution_cache, options.control);
     defer cb.free(encoded);
     const t = config.encoderFrames(frames);
     try cb.synchronize();
@@ -1344,17 +1365,17 @@ pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocato
     timing.encoder_ns = encoded_ns -| start;
     timing.encoder_frames = t;
     const tokens = switch (config.head) {
-        .ctc => try ctcGreedy(cb, allocator, config, encoded, t),
+        .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
         .tdt => blk: {
             // Transfer the encoder result once for the sequential Metal TDT
             // predictor. Its small GEMVs otherwise require a device round trip
             // for every token and duration decision.
-            const decoder = host_decoder orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing);
+            const decoder = host_decoder orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing, options);
             const host = try cb.toFloat32(encoded, allocator);
             defer allocator.free(host);
             const copied = try decoder.fromFloat32Shape(host, &shapeI32(.{ t, config.hidden_size }));
             defer decoder.free(copied);
-            break :blk try tdtGreedy(decoder, allocator, config, copied, t, &timing);
+            break :blk try tdtGreedy(decoder, allocator, config, copied, t, &timing, options);
         },
     };
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;

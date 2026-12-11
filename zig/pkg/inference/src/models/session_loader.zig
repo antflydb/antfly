@@ -26,6 +26,7 @@ pub const ResolvedModel = @import("../registry/model_selection.zig").ResolvedMod
 const safetensors_mod = @import("safetensors.zig");
 const manifest_mod = @import("manifest.zig");
 const session_factory = @import("../architectures/session_factory.zig");
+const parakeet_session = @import("../execution/parakeet_session.zig");
 const load_plan = @import("load_plan.zig");
 const runtime = @import("../runtime/root.zig");
 const execution_control_mod = @import("../execution_control.zig");
@@ -311,6 +312,8 @@ fn loadPreferredWithArtifactsImpl(
         }
         if (source_session_manager.kernel_jit.mode.failClosed() and
             !backend.supportsKernelJitSession()) continue;
+        const parakeet = man.native_arch_hint == .parakeet;
+        if (parakeet and (!parakeet_session.supportsBackend(backend) or source_session_manager.kernel_jit.mode.failClosed())) continue;
         const source = (try bound.forBackend(&proof, backend)) orelse continue;
         const selected_man = source.manifest orelse &man;
         // Reuse the manifest and checksum proofs already acquired by the
@@ -427,7 +430,11 @@ fn loadPreferredWithArtifactsImpl(
             return err;
         };
         defer if (close_protection) |protection| protection.release();
-        if (backend_session_manager.loadModelSource(source, null)) |loaded_session| {
+        const opened = if (parakeet)
+            parakeet_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend)
+        else
+            backend_session_manager.loadModelSource(source, null);
+        if (opened) |loaded_session| {
             var loaded = ManagedSession{ .session = loaded_session, .resource_lease = resource_lease };
             std.debug.assert(loaded.session.close_protection == null);
             loaded.session.installBorrowedCloseProtection(close_protection);

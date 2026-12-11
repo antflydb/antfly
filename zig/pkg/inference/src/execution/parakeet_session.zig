@@ -1,0 +1,200 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Managed, single-lane Parakeet inference over normalized mono PCM.
+
+const std = @import("std");
+const backends = @import("../backends/backends.zig");
+const native = @import("../native_parakeet.zig");
+const parakeet = @import("../models/parakeet.zig");
+const features = @import("../pipelines/parakeet_features.zig");
+const manifest = @import("../models/manifest.zig");
+const PublishedArtifacts = @import("../registry/published_artifacts.zig").PublishedArtifacts;
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
+const Session = backends.Session;
+const Tensor = backends.Tensor;
+const TensorInfo = backends.TensorInfo;
+const Allocator = std.mem.Allocator;
+
+pub const window_seconds = 30;
+
+pub fn supportsBackend(backend: backends.BackendType) bool {
+    return switch (backend) {
+        .native, .metal, .cuda => true,
+        .wasm, .pjrt => false,
+    };
+}
+
+pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *const manifest.ModelManifest, backend_type: backends.BackendType) !Session {
+    const backend: native.Backend = switch (backend_type) {
+        .native => .native,
+        .metal => .metal,
+        .cuda => .cuda,
+        .wasm, .pjrt => return error.UnsupportedBackend,
+    };
+    const format: native.CheckpointFormat = switch (man.nativeWeightArtifactKind() orelse return error.NoModelFileFound) {
+        .gguf => .gguf,
+        .safetensors => .safetensors,
+        .sharded_safetensors => return error.UnsupportedParakeetCheckpoint,
+    };
+    const path = switch (format) {
+        .gguf => man.gguf_path.?,
+        .safetensors => man.safetensors_path.?,
+    };
+    const config_bytes = try artifacts.readPath(man.config_path orelse return error.InvalidParakeetConfig, 1 << 20);
+    defer artifacts.allocator.free(config_bytes);
+    const processor_bytes = if (man.preprocessor_config_path orelse man.processor_config_path) |processor|
+        try artifacts.readPath(processor, 1 << 20)
+    else
+        null;
+    defer if (processor_bytes) |bytes| artifacts.allocator.free(bytes);
+    const config = try parakeet.parseConfig(a, config_bytes, processor_bytes);
+    // Match the highest rate accepted by the streaming transport. Keep
+    // request resampling and the load-time probe inside that audio envelope.
+    if (config.sampling_rate > 192_000) return error.InvalidParakeetConfig;
+    const vocab = try artifacts.readPath(man.tokenizer_json_path orelse return error.MissingTokenizer, 64 << 20);
+    defer artifacts.allocator.free(vocab);
+    const self = try a.create(Owner);
+    errdefer a.destroy(self);
+    self.* = .{
+        .model = try native.Model.loadCheckpoint(a, io, config, vocab, path, format, backend, false),
+        .backend_type = backend_type,
+    };
+    for (self.model.vocab.pieces) |piece| self.max_piece_bytes = @max(self.max_piece_bytes, piece.len);
+    return .{ .ptr = self, .vtable = &vtable };
+}
+
+pub fn sampleRate(session: Session) ?u32 {
+    if (session.vtable != &vtable) return null;
+    return owner(session.ptr).model.config.sampling_rate;
+}
+
+const Owner = struct {
+    model: native.Model,
+    backend_type: backends.BackendType,
+    max_piece_bytes: usize = 0,
+    gate: std.atomic.Mutex = .unlocked,
+};
+
+fn owner(ptr: *anyopaque) *Owner {
+    return @ptrCast(@alignCast(ptr));
+}
+
+const vtable: Session.VTable = .{
+    .inputInfo = inputInfo,
+    .outputInfo = outputInfo,
+    .run = run,
+    .runWithControl = runWithControl,
+    .runGeometry = runGeometry,
+    .backend = sessionBackend,
+    .close = close,
+};
+
+fn sessionBackend(ptr: *anyopaque) backends.BackendType {
+    return owner(ptr).backend_type;
+}
+
+fn close(ptr: *anyopaque) void {
+    const self = owner(ptr);
+    const allocator = self.model.allocator;
+    self.model.deinit();
+    allocator.destroy(self);
+}
+
+fn inputInfo(_: *anyopaque) []const TensorInfo {
+    return &.{
+        .{ .name = "pcm", .dtype = .f32, .shape = &.{ 1, -1 } },
+        .{ .name = "output_token_limit", .dtype = .i64, .shape = &.{1} },
+    };
+}
+
+fn outputInfo(_: *anyopaque) []const TensorInfo {
+    return &.{
+        .{ .name = "transcript", .dtype = .u8, .shape = &.{ 1, -1 } },
+        .{ .name = "decode_stats", .dtype = .i64, .shape = &.{5} },
+    };
+}
+
+fn runGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").ShapeInputs, batch: usize) !?@import("../backends/session.zig").RunGeometry {
+    if (inputs != .tensors or inputs.tensors.len != 2 or batch != 1) return error.InvalidInputShape;
+    const pcm = inputs.tensors[0];
+    if (pcm.dtype != .f32 or pcm.shape.len != 2 or pcm.shape[0] != 1 or pcm.shape[1] < 0) return error.InvalidInputShape;
+    const self = owner(ptr);
+    const config = self.model.config;
+    const samples = std.math.cast(usize, pcm.shape[1]) orelse return error.AudioTooLarge;
+    if (samples > window_seconds * @as(usize, config.sampling_rate)) return error.AudioTooLong;
+    const frames = features.validFrames(config, samples);
+    const rows = config.encoderFrames(frames);
+    // The stride-2 subsampling bank dominates short windows. Account for
+    // coexisting input/output activations and the attention score banks.
+    const stride: usize = config.subsampling_conv_stride;
+    const conv_values = try std.math.mul(usize, std.math.divCeil(usize, frames, stride) catch unreachable, std.math.divCeil(usize, config.num_mel_bins, stride) catch unreachable);
+    const conv_bytes = try std.math.mul(usize, conv_values, 3 * @as(usize, config.subsampling_conv_channels) * @sizeOf(f32));
+    const attention_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, rows), 4 * @as(usize, config.num_attention_heads) * @sizeOf(f32));
+    const decode_bytes = switch (config.head) {
+        .ctc => try std.math.mul(usize, rows, 2 * @as(usize, config.vocab_size) * @sizeOf(f32)),
+        .tdt => try std.math.mul(usize, rows, 2 * @as(usize, config.decoder_hidden_size) * @sizeOf(f32)),
+    };
+    const max_tokens = try std.math.mul(usize, rows, if (config.head == .ctc) 1 else config.max_symbols_per_step);
+    // Byte fallback and UTF-8 replacement can expand a decoded byte into a
+    // three-byte replacement character, even for a one-byte vocabulary piece.
+    const max_text = try std.math.mul(usize, max_tokens, @max(self.max_piece_bytes, 3));
+    return .{
+        .sequence = @max(rows, 1),
+        .output_bytes = try std.math.add(usize, 5 * @sizeOf(i64), max_text),
+        .workspace_bytes = @max(conv_bytes, attention_bytes, decode_bytes),
+    };
+}
+
+fn run(ptr: *anyopaque, inputs: []const Tensor, a: Allocator) ![]Tensor {
+    return runWithControl(ptr, inputs, a, .{ .native_call_policy = .in_process });
+}
+
+fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control: Control) ![]Tensor {
+    _ = try runGeometry(ptr, .{ .tensors = inputs }, 1);
+    const pcm = inputs[0].asFloat32IfAligned() orelse return error.InvalidInputShape;
+    if (pcm.len != @as(usize, @intCast(inputs[0].shape[1]))) return error.InvalidInputShape;
+    const limit = &inputs[1];
+    if (limit.dtype != .i64 or limit.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(limit.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
+    const max_tokens = if (limit.asInt64()[0] == -1) null else std.math.cast(usize, limit.asInt64()[0]) orelse return error.InvalidInputShape;
+    const self = owner(ptr);
+    try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
+    defer self.gate.unlock();
+    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens });
+    errdefer result.deinit(a);
+    try control.check();
+
+    const output = try a.alloc(Tensor, 2);
+    errdefer a.free(output);
+    const text_shape = try a.dupe(i64, &.{ 1, @intCast(result.text.len) });
+    errdefer a.free(text_shape);
+    output[0] = .{
+        .data = result.text,
+        .dtype = .u8,
+        .shape = text_shape,
+        .name = "transcript",
+        .allocator = a,
+        .owns_data = true,
+        .owns_shape = true,
+    };
+    output[1] = try Tensor.initInt64(a, "decode_stats", &.{5}, &.{
+        @intCast(result.tokens),
+        @intCast(result.timing.features_ns),
+        @intCast(result.timing.encoder_ns),
+        @intCast(result.timing.decode_ns),
+        @intCast(result.timing.decode_steps),
+    });
+    return output;
+}
