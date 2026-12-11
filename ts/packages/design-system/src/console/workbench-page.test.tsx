@@ -312,6 +312,35 @@ describe("WorkbenchPage", () => {
     expect(screen.getByRole("table")).toBe(first);
   });
 
+  it("keeps the copy of the previous result while it stands in under a failure", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const copy = { label: "Copy documents", value: "old" };
+    const { rerender } = render(page({}, { content: hits(["old"]), copy }));
+    rerender(page({ run: { label: "Run search", running: true } }, {}));
+    expect(screen.getByRole("button", { name: "Copy documents" })).toBeVisible();
+    rerender(page({}, { error: { title: "The search failed" } }));
+    await user.click(screen.getByRole("button", { name: "Copy documents" }));
+    expect(writeText).toHaveBeenCalledWith("old");
+  });
+
+  it("shows what ran on a request that returned nothing", () => {
+    render(
+      page(
+        {},
+        {
+          empty: "No documents match this query.",
+          ran: { count: { label: "Documents", value: "0" }, time: "3 ms" },
+        }
+      )
+    );
+    const facts = document.querySelector('[data-slot="workbench-facts"]');
+    expect(facts).toHaveTextContent("Documents0");
+    expect(facts).toHaveTextContent("Time3 ms");
+    expect(screen.getByText("No documents match this query.")).toBeVisible();
+  });
+
   it("shows a result that arrives in parts as it arrives", () => {
     render(
       page(

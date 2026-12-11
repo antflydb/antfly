@@ -576,6 +576,8 @@ The frame's own parts:
 - **`ran`** is the start of the result bar: `count`, `model`, `time`, then at most three
   facts of the page's own in `more`. A fact carries a `value`, or a `status` that is drawn
   as every status is. `summary` is still what is announced when the result arrives.
+  With `empty` set, the facts given are still shown, so a page gives a count of zero and
+  the time.
 - **`raw`** takes the request as it is sent and, after a run, the response. Give the
   request whenever the form holds one, so "Raw" can be chosen before the first run. A page
   with `views` reads `raw` from the address as it reads its own views. Without `views`
@@ -588,7 +590,8 @@ The frame's own parts:
   run. A skeleton stands only where no result does. A page that takes its result away
   while nothing runs is shown the sentence for before the first run: at once after a
   reset or "Clear conversation", and after a moment otherwise, since a page often clears
-  its result one render before it says the next request is running.
+  its result one render before it says the next request is running. The `copy` given
+  with that result stays with it, so "Copy {noun}" copies what is on screen.
 - **`run.status`** is one line beside the run button saying what running does with the
   request as it is filled in now ("This runs a semantic search."). What is needed, or why
   the person may not run, takes its place.

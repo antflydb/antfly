@@ -363,6 +363,8 @@ interface Shown {
   children: ReactNode;
   summary?: string;
   ran?: WorkbenchRan;
+  /** The copy of that result, so it can still be copied while it stands in. */
+  copy?: { label: string; value: string };
 }
 
 function Fact({ fact }: { fact: WorkbenchFact }): React.JSX.Element {
@@ -606,8 +608,6 @@ export function WorkbenchResult({
   const responseId = useId();
   // A result with no views of its own keeps the choice between it and "Raw" on the page.
   const [ownView, setOwnView] = useState(RESULT_VIEW);
-  const { copied, copy: copyResult } = useCopy(copy?.value ?? "");
-
   const failed = !!error;
   const hasResult = children !== null && children !== undefined && children !== false;
   // The parts that have arrived, and the turns of an exchange, belong to the run on the page.
@@ -629,7 +629,7 @@ export function WorkbenchResult({
     takenAway.current = true;
     last.current = null;
   }
-  const given: Shown | null = hasResult ? { children, summary, ran } : null;
+  const given: Shown | null = hasResult ? { children, summary, ran, copy } : null;
   const idle = !running && !failed;
   const previous = takenAway.current && idle ? null : last.current;
   const shown: Shown | null = nothing ? (conversation ? given : null) : (given ?? previous);
@@ -651,6 +651,9 @@ export function WorkbenchResult({
     return () => clearTimeout(timer);
   }, [letsGo]);
   const stale = shown !== null && (running || failed) && !ofThisRun;
+  // The result on screen is what is copied, the previous one while it stands in.
+  const shownCopy = hasResult ? copy : shown?.copy;
+  const { copied, copy: copyResult } = useCopy(shownCopy?.value ?? "");
 
   const rawRequest = raw?.request || null;
   const rawResponse = raw?.response || null;
@@ -667,12 +670,13 @@ export function WorkbenchResult({
   const showsViews = viewOptions.length > 0 && (shown !== null || rawRequest !== null);
   const showsBody = shown !== null && !showsRaw;
 
-  const facts = factsOf(shown?.ran);
+  // A request that returned nothing still shows what ran: a count of zero and the time.
+  const facts = factsOf(shown?.ran ?? (nothing ? ran : undefined));
   const line = shown?.summary;
 
   const controls =
     showsViews ||
-    (showsBody && (copy || keep || actions.length > 0)) ||
+    (showsBody && (shownCopy || keep || actions.length > 0)) ||
     (conversation && hasResult) ? (
       <div className="flex flex-wrap items-center gap-2" data-slot="workbench-result-controls">
         {showsViews ? (
@@ -687,9 +691,9 @@ export function WorkbenchResult({
             }}
           />
         ) : null}
-        {showsBody && copy ? (
+        {showsBody && shownCopy ? (
           <Button type="button" variant="outline" size="sm" onClick={copyResult}>
-            {copied ? "Copied" : copy.label}
+            {copied ? "Copied" : shownCopy.label}
           </Button>
         ) : null}
         {showsBody && keep ? (
