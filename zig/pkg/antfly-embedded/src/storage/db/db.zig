@@ -135487,7 +135487,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
     const replacement_text_index = if (frozen_shard != null) "full_text_index_v0" else "text";
     var replacement = try DB.open(a, replacement_dir.path(), replacement_options);
     var replacement_open = true;
-    defer if (replacement_open) replacement.close();
+    defer if (replacement_open) {
+        const closing = monotonicTimeNs();
+        if (timing) std.debug.print("passage_replacement_close begin\n", .{});
+        replacement.close();
+        if (timing) std.debug.print("passage_replacement_close elapsed_ns={d}\n", .{monotonicTimeNs() - closing});
+    };
     const dimensions = 768;
     const Fixture = struct {
         // The retained trial supplies normalized uniform vectors, including a
@@ -135931,8 +135936,13 @@ test "passage replacement times final acknowledgement through autonomous dense c
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         // The exact IDs and projected pages from the timed result are checked
         // against primary documents after closing the device measurement.
+        const verify_start = monotonicTimeNs();
         try projection.verify(&replacement);
+        const projection_end = monotonicTimeNs();
         try Fixture.verifyActiveTenantScopes(&active, &marker_vector);
+        if (timing) std.debug.print("passage_replacement_verified projected_hits={d} projection_verify_ns={d} tenant_verify_ns={d}\n", .{
+            projection.hits.len, projection_end - verify_start, monotonicTimeNs() - projection_end,
+        });
         if (require_write_latency) {
             if (sorted_ack_ns[30] > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
             if (sorted_ack_ns[31] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;
