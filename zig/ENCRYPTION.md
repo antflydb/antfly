@@ -347,8 +347,11 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 
 The packaged standalone server ran an aggregate through HTTP and pgwire
 using the configured spill directory. Both requests failed when the
-directory was moved away and succeeded when it was restored. Both paths
-removed their spill files after use.
+directory was moved away and succeeded when it was restored. The same
+check passed when the configured path was on a disposable encrypted APFS
+volume that was detached and reattached while the server stayed online.
+Both routes removed their spill files after use, and the detached
+mountpoint stayed empty.
 [SQL spill regression](e2e/antfly/test_encrypted_volume_recovery.py)
 
 ### Exercise failover with an encrypted data volume offline

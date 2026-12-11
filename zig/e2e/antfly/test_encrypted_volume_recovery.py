@@ -85,12 +85,32 @@ def keyring(path, key_id):
     return path
 
 
+@pytest.fixture(params=("directory", "encrypted-volume"))
+def sql_spill_storage(tmp_path, request):
+    if request.param == "encrypted-volume":
+        with encrypted_disk("sql-spill-volume") as storage:
+            yield storage
+        return
+
+    @contextmanager
+    def offline():
+        spill = tmp_path / "sql-spill"
+        moved = spill.rename(tmp_path / "offline-spill")
+        try:
+            yield
+        finally:
+            moved.rename(spill)
+
+    yield tmp_path, offline
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_native_sql_spill_uses_configured_volume_for_http_and_pgwire(
-    tmp_path, monkeypatch
+    sql_spill_storage, monkeypatch
 ):
     psycopg = pytest.importorskip("psycopg")
-    spill = tmp_path / "sql-spill"
+    storage, offline = sql_spill_storage
+    spill = storage / "sql-spill"
     spill.mkdir()
     monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -125,13 +145,12 @@ def test_native_sql_spill_uses_configured_volume_for_http_and_pgwire(
             pg.execute("CREATE TABLE spill_events (id BIGINT PRIMARY KEY)")
             pg.execute("INSERT INTO spill_events (id) VALUES (1)")
             check_count(pg)
-            offline = spill.rename(tmp_path / "offline-spill")
-            response = http_count()
-            assert response.status_code >= 400, response.text
-            with pytest.raises(psycopg.Error):
-                pg.execute(statement).fetchone()
-            assert not spill.exists()
-            offline.rename(spill)
+            with offline():
+                response = http_count()
+                assert response.status_code >= 400, response.text
+                with pytest.raises(psycopg.Error):
+                    pg.execute(statement).fetchone()
+                assert not spill.exists()
             check_count(pg)
     except BaseException as exc:
         exc.add_note(_bounded_failure_log_tail(server.debug_logs()))
