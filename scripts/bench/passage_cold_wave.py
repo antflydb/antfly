@@ -200,6 +200,49 @@ def db_wave(path, plan, width, *, warm=False):
             raise ValueError(f"{path}: expected one {phase=} {tag}")
         return rows[0]
 
+    preparation = None
+    redirects = None
+    builds = [line for line in lines if line.startswith("passage_alias_build ")]
+    build_io = [line for line in lines if line.startswith("passage_alias_build_io ")]
+    if builds or build_io or records("passage_alias_reads"):
+        if len(builds) != 1 or len(build_io) > 1:
+            raise ValueError(f"{path}: invalid payload alias preparation receipt")
+        build = re.fullmatch(
+            r"passage_alias_build enabled=(true|false) duplicate_rows=(\d+) files=(\d+) ns=(\d+)",
+            builds[0],
+        )
+        if not build or min(map(int, build.groups()[1:])) <= 0:
+            raise ValueError(f"{path}: invalid payload alias preparation")
+        enabled = build[1] == "true"
+        redirects = int(only("passage_alias_reads")["redirects"])
+        if (
+            redirects < 0
+            or (redirects and not enabled)
+            or (enabled and not warm and not redirects)
+        ):
+            raise ValueError(f"{path}: unexpected payload alias redirects")
+        preparation = dict(
+            enabled=enabled,
+            duplicate_rows=int(build[2]),
+            files=int(build[3]),
+            seconds=int(build[4]) / 1e9,
+            physical_reads=None,
+            physical_bytes=None,
+            process_peak_rss_kib=None,
+        )
+        if build_io:
+            counters = re.fullmatch(
+                r"passage_alias_build_io reads=(\d+) bytes=(\d+) peak_rss_kib=(\d+)",
+                build_io[0],
+            )
+            if not counters or int(counters[3]) == 0:
+                raise ValueError(f"{path}: invalid payload alias preparation counters")
+            preparation.update(
+                physical_reads=int(counters[1]),
+                physical_bytes=int(counters[2]),
+                process_peak_rss_kib=int(counters[3]),
+            )
+
     summaries = records("PASSAGE_PAGE", "PASSAGE_PAGE_UNPROFILED")
     if len(summaries) != 1:
         raise ValueError(f"{path}: expected one wave summary")
@@ -302,6 +345,8 @@ def db_wave(path, plan, width, *, warm=False):
             physical_bytes=size,
             peak_rss_kib=peak,
             primary_pages_evicted_by_fixture=primary_pages,
+            alias_preparation=preparation if not warm else None,
+            alias_redirects=redirects,
             db_open_before_wave=open_receipt if not warm else None,
             concurrent_recovery_io=recovery,
             max_dispatch_lateness_s=max_lateness,

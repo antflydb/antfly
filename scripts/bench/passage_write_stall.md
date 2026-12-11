@@ -1670,3 +1670,11 @@ shared 300-read-IOPS parent cap after recovery's child cap was released.
 Across the paused, unrestricted and 60-IOPS starts all 96 cold and warm
 answers matched the scoped oracle. These durations cover the tested cap
 schedule. Sustained throttling through convergence requires another trial.
+
+The DB wave scorer records `alias_preparation` on the cold wave for trials
+using `ANTFLY_BENCH_PASSAGE_PAYLOAD_ALIAS`. Both arms build the same mapping
+before cache eviction. Compare their query I/O using `physical_reads` and
+report the absolute preparation time, I/O, and process peak RSS separately.
+Earlier receipts without preparation counters report those values as null.
+The control must have zero redirects. A shared cold wave must redirect at
+least one exact read.

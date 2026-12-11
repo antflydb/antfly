@@ -55,6 +55,39 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             _, _, stats = db_wave(path, plan, 1)
             self.assertEqual(stats["physical_reads"], 4)
             self.assertIsNone(stats["concurrent_recovery_io"])
+            build = "passage_alias_build enabled=true duplicate_rows=7 files=2 ns=3000000000\n"
+            counters = "passage_alias_build_io reads=13 bytes=53248 peak_rss_kib=91\n"
+            redirect = "passage_alias_reads redirects=2 warm=false\n"
+            path.write_text(counters + build + redirect + receipt)
+            sample = db_wave(path, plan, 1)[2]
+            self.assertEqual(sample["alias_redirects"], 2)
+            self.assertEqual(
+                sample["alias_preparation"],
+                dict(
+                    enabled=True,
+                    duplicate_rows=7,
+                    files=2,
+                    seconds=3,
+                    physical_reads=13,
+                    physical_bytes=53248,
+                    process_peak_rss_kib=91,
+                ),
+            )
+            self.assertEqual(sample["physical_reads"], 4)
+            path.write_text(build + redirect + receipt)
+            self.assertIsNone(
+                db_wave(path, plan, 1)[2]["alias_preparation"]["physical_reads"]
+            )
+            for invalid in (
+                counters * 2 + build + redirect,
+                counters + redirect,
+                build + redirect.replace("redirects=2", "redirects=0"),
+                build.replace("enabled=true", "enabled=false") + redirect,
+            ):
+                path.write_text(invalid + receipt)
+                with self.assertRaises(ValueError):
+                    db_wave(path, plan, 1)
+
             path.write_text(
                 "passage_recovery_io reads=77 bytes=9000 warm=false\n" + receipt
             )
