@@ -32,6 +32,15 @@ rekeyed the retained AFB2 fixture from XChaCha20-Poly1305 to AES-256-GCM
 and verified the same inspection result with no writable staging directory.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+passed scratchless portable recovery with AES-256-GCM and
+XChaCha20-Poly1305 in 6.26 seconds. Each case deleted the source table
+and repository before restoring a document that spanned several archive
+frames. A missing key, a wrong key, damaged ciphertext in the archive
+body or terminator, and a truncated terminator all left the destination
+unpublished. The test recovered the full document after deleting the
+transport archive and key and cold-restarting the destination.
+
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
 format produced the following results. File sizes include companion files.

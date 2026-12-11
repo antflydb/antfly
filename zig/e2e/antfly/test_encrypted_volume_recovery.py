@@ -985,26 +985,31 @@ def test_native_unlogged_export_only_packs_the_definition(tmp_path):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("cipher", ("aes256-gcm", "xchacha20-poly1305"))
 def test_server_recovers_encrypted_portable_table_without_scratch(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, cipher
 ):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server_binary = recovery_server_binary(binary)
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
     cli = recovery_cli(binary)
     key = keyring(tmp_path / "recovery.json", "recovery")
     archive = tmp_path / "retained.afe"
     scratch = tmp_path / "scratch-unavailable"
     scratch.write_bytes(b"reserved")
     marker = secrets.token_hex(24)
+    document = {"value": marker, "payload": secrets.token_hex(300 * 1024)}
     with node_on_volume(tmp_path, server_binary, monkeypatch) as (node, repo):
         source = node.api_url + "/tables/patients"
         requests.post(source, json={"indexes": {}}, timeout=30).raise_for_status()
         requests.post(
             source + "/batch",
-            json={"inserts": {"r1": {"value": marker}}, "sync_level": "full_index"},
+            json={"inserts": {"r1": document}, "sync_level": "full_index"},
             timeout=30,
         ).raise_for_status()
         common = ["--connection", "recovery", "--url", node.url]
+        source_repo = repo / "source"
+        source_repo.mkdir()
         cli(
             tmp_path,
             "backup",
@@ -1015,13 +1020,23 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
             "--backup-id",
             "source",
             "--location",
-            repo.as_uri(),
+            source_repo.as_uri(),
             "--out",
             archive,
             "--keyring",
             key,
             *common,
         )
+        verified = json.loads(
+            cli(
+                tmp_path, "backup", "verify", "--input", archive, "--keyring", key
+            ).stdout
+        )
+        assert verified["cipher"] == cipher
+        requests.delete(source, timeout=10).raise_for_status()
+        assert requests.get(source, timeout=10).status_code == 404
+        shutil.rmtree(source_repo)
+
         target_repo = repo / "recovered"
         restore = [
             "restore",
@@ -1037,20 +1052,30 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
             *common,
         ]
         wrong = keyring(tmp_path / "wrong.json", "recovery")
-        assert cli(tmp_path, *restore, "--keyring", wrong, check=False).returncode
         target = node.api_url + "/tables/recovered"
-        assert requests.get(target, timeout=10).status_code == 404
-        assert not target_repo.exists()
 
-        original = archive.read_bytes()
-        damaged_terminator = original[:-1] + bytes([original[-1] ^ 1])
-        for invalid in (damaged_terminator, original[:-1]):
-            archive.write_bytes(invalid)
-            assert cli(tmp_path, *restore, "--keyring", key, check=False).returncode
+        def assert_unpublished(*key_args):
+            assert cli(tmp_path, *restore, *key_args, check=False).returncode
             assert requests.get(target, timeout=10).status_code == 404
             assert not target_repo.exists()
             assert scratch.read_bytes() == b"reserved"
 
+        assert_unpublished()
+        assert_unpublished("--keyring", wrong)
+
+        original = archive.read_bytes()
+        assert marker.encode() not in original
+        assert len(original) > 256 * 1024
+        middle = len(original) // 2
+        damaged_body = (
+            original[:middle] + bytes([original[middle] ^ 1]) + original[middle + 1 :]
+        )
+        damaged_terminator = original[:-1] + bytes([original[-1] ^ 1])
+        for invalid in (damaged_body, damaged_terminator, original[:-1]):
+            archive.write_bytes(invalid)
+            assert_unpublished("--keyring", key)
+
+        assert not source_repo.exists()
         archive.write_bytes(original)
         cli(tmp_path, *restore, "--keyring", key)
         # The running table and its catalog must survive a cold server open
@@ -1060,7 +1085,7 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
         node.restart()
         row = requests.get(target + "/documents/r1", timeout=10)
         row.raise_for_status()
-        assert marker in row.text
+        assert row.json() == document
         assert scratch.read_bytes() == b"reserved"
 
 
