@@ -27570,9 +27570,8 @@ pub const Node = struct {
         }
 
         if (samples) |chunk| {
-            const chunk_ms: u64 = (@as(u64, chunk.len) * 1000) / @max(sample_rate, 1);
-            if (!self.transcription_sessions.canBuffer(entry, chunk_ms)) return transcriptionSessionCapacity(ctx);
-            entry.session.append(chunk, sample_rate) catch |err| switch (err) {
+            self.transcription_sessions.append(entry, chunk, sample_rate) catch |err| switch (err) {
+                error.SessionCapacity => return transcriptionSessionCapacity(ctx),
                 error.SessionBufferFull => return ctx.status(413).json(.{
                     .@"error" = "SESSION_BUFFER_FULL",
                     .message = "session audio buffer is full; send commit: true or wait for an endpoint before appending more",
@@ -27590,8 +27589,8 @@ pub const Node = struct {
 
         var events = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
         defer {
-            for (events.items) |*event| event.deinit(ctx.allocator);
-            events.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
+            events.deinit(entry.session.allocator);
         }
         entry.session.process(&pipeline, &events, commit) catch |err| switch (err) {
             error.AudioTooLarge => return audioTooLargeResponse(ctx),
@@ -27604,6 +27603,7 @@ pub const Node = struct {
             else
                 return ctx.status(500).json(.{ .@"error" = "INFERENCE_FAILED", .message = internalErrorMessage("INFERENCE_FAILED", err) }),
         };
+        defer self.publishSessionEvents(ctx, entry, &events);
 
         var api_events = try transcriptionEventsToApi(ctx.allocator, events.items);
         defer api_events.deinit(ctx.allocator);
@@ -27616,9 +27616,6 @@ pub const Node = struct {
             .buffered_ms = @intCast(stats.buffered_ms),
             .total_ms = @intCast(stats.total_ms),
         });
-        // The response is serialized; hand the events to any event stream on
-        // this session. publish takes ownership, so the deferred free skips them.
-        self.publishSessionEvents(ctx, entry, &events);
         return response;
     }
 
@@ -27641,7 +27638,7 @@ pub const Node = struct {
     fn publishSessionEvents(self: *Node, ctx: *httpx.Context, entry: *transcription_sessions.Entry, events: *std.ArrayListUnmanaged(streaming_transcription.Event)) void {
         if (events.items.len == 0) return;
         self.transcription_sessions.publish(entry, events.items, ctx.io) catch {
-            for (events.items) |*event| event.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
         };
         events.clearRetainingCapacity();
     }
@@ -27756,9 +27753,10 @@ pub const Node = struct {
         var payload: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer payload.deinit();
         var batch = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
+        const event_allocator = self.transcription_sessions.allocator;
         defer {
-            for (batch.items) |*event| event.deinit(ctx.allocator);
-            batch.deinit(ctx.allocator);
+            for (batch.items) |*event| event.deinit(event_allocator);
+            batch.deinit(event_allocator);
         }
         writeSessionStreamMessage(&writer, &payload, .{ .type = "session.open", .session_id = session_id }) catch |err| {
             writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
@@ -27770,20 +27768,23 @@ pub const Node = struct {
             .clock = .awake,
         } };
         while (true) {
-            const alive = self.transcription_sessions.drain(entry, &batch) catch |err| {
+            const drained = self.transcription_sessions.drain(entry, &batch) catch |err| {
                 writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
                 break;
             };
+            if (drained.missed_finals) {
+                writeSessionStreamError(&writer, &payload, session_id, "SESSION_EVENT_BACKLOG_OVERFLOW", "the event feed missed finals; consult the audio upload response");
+            }
             if (batch.items.len > 0) {
                 const wrote = writeSessionEvents(ctx.allocator, &writer, &payload, session_id, batch.items);
-                for (batch.items) |*event| event.deinit(ctx.allocator);
+                for (batch.items) |*event| event.deinit(event_allocator);
                 batch.clearRetainingCapacity();
                 wrote catch |err| {
                     writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
                     break;
                 };
             }
-            if (!alive) {
+            if (!drained.alive) {
                 writeSessionStreamMessage(&writer, &payload, .{ .type = "session.closed", .session_id = session_id }) catch {};
                 break;
             }
@@ -27868,8 +27869,8 @@ pub const Node = struct {
 
         var events = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
         defer {
-            for (events.items) |*event| event.deinit(ctx.allocator);
-            events.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
+            events.deinit(entry.session.allocator);
         }
         var chunk = std.ArrayListUnmanaged(u8).empty;
         defer chunk.deinit(ctx.allocator);
@@ -27934,8 +27935,14 @@ pub const Node = struct {
                 return false;
             };
             defer ctx.allocator.free(samples);
-            entry.session.append(samples, sample_rate) catch |err| {
-                writeSessionStreamError(writer, payload, session_id, if (err == error.SessionBufferFull) "SESSION_BUFFER_FULL" else "UNSUPPORTED_AUDIO", @errorName(err));
+            self.transcription_sessions.append(entry, samples, sample_rate) catch |err| {
+                const code = switch (err) {
+                    error.SessionCapacity => "SESSION_CAPACITY",
+                    error.SessionBufferFull => "SESSION_BUFFER_FULL",
+                    error.OutOfMemory => "OUT_OF_MEMORY",
+                    error.UnsupportedAudioFormat => "UNSUPPORTED_AUDIO",
+                };
+                writeSessionStreamError(writer, payload, session_id, code, @errorName(err));
                 return false;
             };
         } else if (!commit) return true;
@@ -27948,12 +27955,13 @@ pub const Node = struct {
             writeSessionStreamError(writer, payload, session_id, code, @errorName(err));
             return false;
         };
+        self.transcription_sessions.refresh(entry);
         if (events.items.len == 0) return !ctx.isCancellationRequested();
+        defer self.publishSessionEvents(ctx, entry, events);
         writeSessionEvents(ctx.allocator, writer, payload, session_id, events.items) catch |err| {
             if (!generationStreamWriteIsPeerDisconnect(err)) writeInternalStreamError(writer, "STREAM_WRITE_FAILED", err);
             return false;
         };
-        self.publishSessionEvents(ctx, entry, events);
         return !ctx.isCancellationRequested();
     }
 
@@ -63235,10 +63243,13 @@ test "Parakeet serves dictation and streaming partials and finals through one ma
     defer a.free(append_body);
 
     for ([_][]const u8{ append_body, "{\"commit\":true}" }, [_][]const u8{ "partial", "final" }) |body, kind| {
-        var request = try httpx.Request.init(a, .POST, "/ai/v1/transcription/sessions/x/audio");
+        var request_arena = std.heap.ArenaAllocator.init(a);
+        defer request_arena.deinit();
+        const request_allocator = request_arena.allocator();
+        var request = try httpx.Request.init(request_allocator, .POST, "/ai/v1/transcription/sessions/x/audio");
         defer request.deinit();
         try request.setJson(body);
-        var ctx = httpx.Context.init(a, io, &request);
+        var ctx = httpx.Context.init(request_allocator, io, &request);
         defer ctx.deinit();
         var response = try node.appendTranscriptionAudio(&ctx, id);
         defer response.deinit();

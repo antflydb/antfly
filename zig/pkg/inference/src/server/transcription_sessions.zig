@@ -83,6 +83,7 @@ pub const Entry = struct {
     prompt: ?[]u8 = null,
     /// Events not yet delivered to the events stream, oldest first.
     pending: std.ArrayListUnmanaged(streaming.Event) = .empty,
+    missed_finals: bool = false,
     /// Set when `pending` grows or the entry closes; event streams wait on it.
     wake: std.Io.Event = .unset,
     /// Number of event streams holding a reference. A closed entry is
@@ -238,7 +239,7 @@ pub const Registry = struct {
     /// session appending concurrently sees it at once rather than at the
     /// next `release`. A failed append leaves the reservation in place
     /// until `release` publishes the real size, which only errs safe.
-    pub fn canBuffer(self: *Registry, entry: *Entry, add_ms: u64) bool {
+    fn canBuffer(self: *Registry, entry: *Entry, add_ms: u64) bool {
         const own_ms = entry.session.stats().buffered_ms;
         self.lock();
         defer self.mutex.unlock();
@@ -251,6 +252,21 @@ pub const Registry = struct {
         if (total > self.max_total_buffered_ms) return false;
         entry.published_stats.buffered_ms = own_ms + add_ms;
         return true;
+    }
+
+    pub fn append(self: *Registry, entry: *Entry, samples: []const f32, rate: u32) !void {
+        if (rate == 0) return error.UnsupportedAudioFormat;
+        const duration_ms = (@as(u128, samples.len) * 1000 + rate - 1) / rate;
+        const add_ms = std.math.cast(u64, duration_ms) orelse return error.SessionCapacity;
+        if (!self.canBuffer(entry, add_ms)) return error.SessionCapacity;
+        try entry.session.append(samples, rate);
+    }
+
+    pub fn refresh(self: *Registry, entry: *Entry) void {
+        const stats = entry.session.stats();
+        self.lock();
+        defer self.mutex.unlock();
+        entry.published_stats = stats;
     }
 
     pub fn release(self: *Registry, entry: *Entry, now_mono_ns: u64) void {
@@ -312,36 +328,51 @@ pub const Registry = struct {
 
     /// Queue events for the entry's event stream and wake it. Events are
     /// moved; the caller must not deinit them afterwards. On error nothing
-    /// was moved and the caller still owns every event. Beyond the pending
-    /// cap the oldest partials are dropped first, finals are kept.
+    /// was moved and the caller still owns every event. Keep the event feed
+    /// bounded by dropping partials first and recording any missed finals.
     pub fn publish(self: *Registry, entry: *Entry, events: []streaming.Event, io: std.Io) !void {
         self.lock();
         defer self.mutex.unlock();
-        // All or nothing: room for the whole batch is made before any event
-        // changes hands, so a failure cannot leave part of it queued.
-        try entry.pending.ensureUnusedCapacity(self.allocator, events.len);
-        entry.pending.appendSliceAssumeCapacity(events);
-        var index: usize = 0;
-        while (entry.pending.items.len > max_pending_events and index < entry.pending.items.len) {
-            if (entry.pending.items[index].kind == .partial) {
-                var dropped = entry.pending.orderedRemove(index);
+        entry.pending.ensureTotalCapacity(self.allocator, @min(max_pending_events, entry.pending.items.len +| events.len)) catch |err| {
+            for (events) |event| if (event.kind == .final) {
+                entry.missed_finals = true;
+                entry.wake.set(io);
+                break;
+            };
+            return err;
+        };
+        for (events) |event| {
+            if (entry.pending.items.len == max_pending_events) {
+                const partial: ?usize = for (entry.pending.items, 0..) |pending, i| {
+                    if (pending.kind == .partial) break i;
+                } else null;
+                if (partial == null and event.kind == .partial) {
+                    var dropped = event;
+                    dropped.deinit(self.allocator);
+                    continue;
+                }
+                var dropped = entry.pending.orderedRemove(partial orelse 0);
+                entry.missed_finals = entry.missed_finals or dropped.kind == .final;
                 dropped.deinit(self.allocator);
-            } else index += 1;
+            }
+            entry.pending.appendAssumeCapacity(event);
         }
         entry.wake.set(io);
     }
 
     /// Move undelivered events into `out` and reset the wake signal under
     /// the lock, so a publish racing with the drain re-triggers the waiter.
-    /// Returns false once the entry is closed and drained.
-    pub fn drain(self: *Registry, entry: *Entry, out: *std.ArrayListUnmanaged(streaming.Event)) !bool {
+    /// The output list and events use the registry allocator.
+    pub fn drain(self: *Registry, entry: *Entry, out: *std.ArrayListUnmanaged(streaming.Event)) !struct { alive: bool, missed_finals: bool } {
         self.lock();
         defer self.mutex.unlock();
         const before = out.items.len;
         try out.appendSlice(self.allocator, entry.pending.items);
         entry.pending.clearRetainingCapacity();
+        const missed_finals = entry.missed_finals;
+        entry.missed_finals = false;
         entry.wake.reset();
-        return !entry.closed or out.items.len > before;
+        return .{ .alive = !entry.closed or out.items.len > before, .missed_finals = missed_finals };
     }
 
     pub fn sweepExpired(self: *Registry, now_mono_ns: u64, io: std.Io) usize {
@@ -563,9 +594,70 @@ test "registry publishes a batch of events all or nothing" {
         for (out.items) |*event| event.deinit(allocator);
         out.deinit(allocator);
     }
-    try std.testing.expect(try registry.drain(entry, &out));
+    try std.testing.expect((try registry.drain(entry, &out)).alive);
     try std.testing.expectEqual(@as(usize, 2), out.items.len);
     try std.testing.expectEqual(@as(u64, 10), out.items[0].sequence);
+}
+
+test "transcription session event backlog stays bounded and reports lost finals once" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var registry = Registry.init(allocator);
+    defer registry.deinit();
+    var snapshot = try registry.create(allocator, .{ .id = testId(1), .model = "m", .now_wall_s = 0, .now_mono_ns = 0, .io = io });
+    defer snapshot.deinit(allocator);
+    const entry = try registry.watch(&snapshot.id);
+    defer registry.unwatch(entry);
+
+    var events: [max_pending_events + 2]streaming.Event = undefined;
+    for (&events, 0..) |*event, sequence| {
+        event.* = .{
+            .kind = if (sequence == max_pending_events) .partial else .final,
+            .sequence = sequence,
+            .text = &.{},
+            .stable_text = &.{},
+            .start_ms = 0,
+            .end_ms = 1,
+            .language = null,
+        };
+    }
+    try registry.publish(entry, &events, io);
+    var out = std.ArrayListUnmanaged(streaming.Event).empty;
+    defer {
+        for (out.items) |*event| event.deinit(allocator);
+        out.deinit(allocator);
+    }
+    const first = try registry.drain(entry, &out);
+    try std.testing.expect(first.alive);
+    try std.testing.expect(first.missed_finals);
+    try std.testing.expectEqual(max_pending_events, out.items.len);
+    try std.testing.expectEqual(@as(u64, 1), out.items[0].sequence);
+    try std.testing.expectEqual(@as(u64, max_pending_events + 1), out.items[out.items.len - 1].sequence);
+    try std.testing.expect(!(try registry.drain(entry, &out)).missed_finals);
+}
+
+test "transcription session append reserves node audio capacity before buffering" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var registry = Registry.init(allocator);
+    defer registry.deinit();
+    registry.max_total_buffered_ms = 10;
+    var a = try registry.create(allocator, .{ .id = testId(1), .model = "m", .now_wall_s = 0, .now_mono_ns = 0, .io = io });
+    defer a.deinit(allocator);
+    var b = try registry.create(allocator, .{ .id = testId(2), .model = "m", .now_wall_s = 0, .now_mono_ns = 0, .io = io });
+    defer b.deinit(allocator);
+    const entry_a = try registry.acquire(&a.id, 1, io);
+    defer registry.release(entry_a, 2);
+    const entry_b = try registry.acquire(&b.id, 1, io);
+    defer registry.release(entry_b, 2);
+
+    const samples: [160]f32 = @splat(0);
+    try registry.append(entry_a, &samples, 16_000);
+    try std.testing.expectError(error.SessionCapacity, registry.append(entry_b, samples[0..1], 16_000));
+    try std.testing.expectEqual(@as(usize, 0), entry_b.session.buffer.items.len);
+    entry_a.session.buffer.clearRetainingCapacity();
+    registry.refresh(entry_a);
+    try registry.append(entry_b, &samples, 16_000);
 }
 
 test "registry expires idle sessions and enforces the cap" {
@@ -625,14 +717,14 @@ test "registry keeps a watched entry alive until the last watcher leaves" {
         for (drained.items) |*event| event.deinit(allocator);
         drained.deinit(allocator);
     }
-    try std.testing.expect(try registry.drain(watched, &drained));
+    try std.testing.expect((try registry.drain(watched, &drained)).alive);
     try std.testing.expectEqual(@as(usize, 1), drained.items.len);
 
     // Delete while watched: the entry is retired, not destroyed.
     try registry.remove(&created.id, std.testing.io);
     try std.testing.expectEqual(@as(usize, 0), registry.count());
     try std.testing.expect(watched.closed);
-    try std.testing.expect(!(try registry.drain(watched, &drained)));
+    try std.testing.expect(!(try registry.drain(watched, &drained)).alive);
     registry.unwatch(watched);
     try std.testing.expectEqual(@as(usize, 0), registry.closed.items.len);
 }

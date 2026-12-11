@@ -133,7 +133,7 @@ fn runGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").Shape
     if (batch != 1) return error.InvalidInputShape;
     const self = owner(ptr);
     const samples = try inputSamples(self.model.config, inputs);
-    return estimateRun(self.model.config, self.backend_type, samples, self.max_piece_bytes);
+    return try estimateRun(self.model.config, self.backend_type, samples, self.max_piece_bytes);
 }
 
 fn inputSamples(config: parakeet.Config, inputs: @import("../backends/session.zig").ShapeInputs) !usize {
