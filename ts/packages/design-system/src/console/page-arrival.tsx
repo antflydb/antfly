@@ -64,7 +64,7 @@ export function PageArrival({
     const observer = new MutationObserver(update);
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
-  }, [product, object, pathname]);
+  }, [product, object]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
