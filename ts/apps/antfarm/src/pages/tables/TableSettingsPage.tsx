@@ -3,18 +3,30 @@ import {
   ConfirmDialog,
   Danger,
   DangerAction,
+  DetailPageError,
   SettingsPage,
   SettingsSection,
 } from "@antfly/design-system/console";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useDropTable, useReplaceTableSchema, useSampleTableDocuments } from "@/hooks/use-tables";
+import {
+  useDropTable,
+  useRecheckTable,
+  useReplaceTableSchema,
+  useSampleTableDocuments,
+} from "@/hooks/use-tables";
+import { isOutcomeUnknown } from "@/lib/api-request";
 import { addDetectedFields } from "@/lib/table-schema";
 import {
   DROP_TABLE_CONSEQUENCE,
+  DROP_TABLE_OUTCOME_UNKNOWN,
   SAMPLE_SIZE,
+  SAVE_SCHEMA_OUTCOME_UNKNOWN,
+  SCHEMA_CHECKED_CHANGED,
+  SCHEMA_CHECKED_UNCHANGED,
   TABLES_PATH,
   type Table,
+  type TableSchema,
   tableErrorMessage,
   tablePath,
 } from "@/lib/tables";
@@ -35,10 +47,17 @@ function TableSettings({
   const replaceSchema = useReplaceTableSchema(table.name);
   const sample = useSampleTableDocuments(table.name);
   const dropTable = useDropTable();
+  const recheck = useRecheckTable(table.name);
   const editor = useSchemaEditor(table.schema);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [detected, setDetected] = useState<{ ok: boolean; sentence: string } | null>(null);
   const [confirmingDrop, setConfirmingDrop] = useState(false);
+  // When it is not known whether a change was applied, nothing is sent again
+  // until the table has been read again. `before` is the schema the table
+  // held when the save was sent.
+  const [unknownSave, setUnknownSave] = useState<{ before: TableSchema | undefined } | null>(null);
+  const [unknownDrop, setUnknownDrop] = useState(false);
+  const [checking, setChecking] = useState(false);
 
   // A schema the server holds a newer version of is taken up, unless it is being edited.
   const version = table.schema?.version;
@@ -53,12 +72,49 @@ function TableSettings({
   const save = async () => {
     if (!editor.schema) return;
     setSaveError(null);
+    const before = table.schema;
     try {
       await replaceSchema.mutateAsync(editor.schema);
       editor.reset(editor.schema);
       toast.success("Schema saved");
     } catch (cause) {
-      setSaveError(tableErrorMessage("save-schema", cause));
+      if (isOutcomeUnknown(cause)) setUnknownSave({ before });
+      else setSaveError(tableErrorMessage("save-schema", cause));
+    }
+  };
+
+  // Reads the table again after a save whose outcome is not known. A table
+  // that holds another schema than before shows it in the form.
+  const checkSave = async () => {
+    if (!unknownSave) return;
+    setChecking(true);
+    try {
+      const now = await recheck();
+      // A table that could not be read is shown as a failed load by the page,
+      // and one that is gone as not found.
+      if (now === undefined) return;
+      setUnknownSave(null);
+      if (now === null) return;
+      if (JSON.stringify(now.schema ?? null) !== JSON.stringify(unknownSave.before ?? null)) {
+        shownVersion.current = now.schema?.version;
+        editor.reset(now.schema);
+        toast.info(SCHEMA_CHECKED_CHANGED);
+      } else {
+        toast.info(SCHEMA_CHECKED_UNCHANGED);
+      }
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  // Reads the table again after a drop whose outcome is not known. A table
+  // that is gone is shown as not found by the page.
+  const checkDrop = async () => {
+    setChecking(true);
+    try {
+      if ((await recheck()) !== undefined) setUnknownDrop(false);
+    } finally {
+      setChecking(false);
     }
   };
 
@@ -93,9 +149,27 @@ function TableSettings({
       toast.success("Table dropped");
       navigate(TABLES_PATH);
     } catch (cause) {
-      toast.error(tableErrorMessage("drop", cause));
+      if (isOutcomeUnknown(cause)) {
+        setConfirmingDrop(false);
+        setUnknownDrop(true);
+      } else {
+        toast.error(tableErrorMessage("drop", cause));
+      }
     }
   };
+
+  // The drop is not offered again until the table has been read again.
+  if (unknownDrop) {
+    return (
+      <DetailPageError
+        title={DROP_TABLE_OUTCOME_UNKNOWN.title}
+        message={DROP_TABLE_OUTCOME_UNKNOWN.message}
+        onRetry={() => void checkDrop()}
+        retrying={checking}
+        back={{ label: "Back to tables", href: TABLES_PATH }}
+      />
+    );
+  }
 
   return (
     <>
@@ -109,6 +183,15 @@ function TableSettings({
           saveLabel="Save schema"
           saveUnavailableReason={editor.problem}
           error={saveError}
+          checkError={
+            unknownSave
+              ? {
+                  message: SAVE_SCHEMA_OUTCOME_UNKNOWN,
+                  onRetry: () => void checkSave(),
+                  retrying: checking,
+                }
+              : null
+          }
           saveDeniedReason={changeUnavailable}
         >
           <SchemaFields

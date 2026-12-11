@@ -128,6 +128,11 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 - Query defaults are in `src/lib/query-client.ts`. An answer with a 4xx status is not
   asked again, and a mutation is never sent twice. A mutation invalidates every query
   that shows what it changed.
+- When `@antfly/sdk` says it is not known whether a change was applied
+  (`isOutcomeUnknown` in `src/lib/api-request.ts`), the page sends nothing again. It says
+  so in a sentence from the noun's `lib/{noun}.ts`, and its Retry reads the object again
+  so the person sees whether the change happened. Table settings and Index are the pages
+  to copy from.
 
 ## Tests
 

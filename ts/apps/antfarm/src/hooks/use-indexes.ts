@@ -4,9 +4,10 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
 import type { LoadedList } from "@/hooks/use-secrets";
 import { useTablesApi } from "@/hooks/use-tables";
-import { isDenied } from "@/lib/api-request";
+import { isDenied, isOutcomeUnknown } from "@/lib/api-request";
 import {
   type CreateIndexRequest,
   createIndex,
@@ -125,5 +126,24 @@ export function useDropIndex(table: string) {
     mutationFn: (index: string) => dropIndex(api, table, index),
     // The lists are asked for again. The dropped index's own page would answer "not found".
     onSuccess: invalidate,
+    // An index that may have been dropped may be gone from the lists. The
+    // index itself is read again when the person asks.
+    onError: (error) => (isOutcomeUnknown(error) ? invalidate() : undefined),
   });
+}
+
+/**
+ * Reads one index again, for a change whose outcome is not known. Resolves
+ * once the answer is in, and the page shows the index or that it is gone.
+ */
+export function useRecheckIndex(table: string, index: string): () => Promise<void> {
+  const api = useTablesApi();
+  const queryClient = useQueryClient();
+  const apiUrl = api.connection.apiUrl;
+  return useCallback(async () => {
+    await queryClient.refetchQueries({
+      queryKey: indexQueryKey(apiUrl, table, index),
+      exact: true,
+    });
+  }, [apiUrl, queryClient, table, index]);
 }

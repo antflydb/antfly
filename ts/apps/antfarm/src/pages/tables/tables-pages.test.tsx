@@ -26,7 +26,7 @@ vi.mock("@/hooks/use-connections", () => ({
   liveModelSuggestions: () => ({}),
 }));
 
-const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("@antfly/design-system", async (original) => ({
   ...(await original<typeof import("@antfly/design-system")>()),
   toast,
@@ -49,6 +49,7 @@ beforeEach(() => {
   client.current = new AntflyClient({ baseUrl: "http://antfly.test/db/v1" });
   toast.success.mockClear();
   toast.error.mockClear();
+  toast.info.mockClear();
 });
 
 afterEach(() => {
@@ -537,6 +538,114 @@ describe("Table settings", () => {
     expect(server.sent("DELETE", "/db/v1/tables/orders")).toHaveLength(1);
     expect(server.tables.has("orders")).toBe(false);
     expect(toast.success).toHaveBeenCalledWith("Table dropped");
+  });
+
+  describe("when it is not known whether a change was applied", () => {
+    const UNKNOWN = {
+      status: 503,
+      body: { error: "outcome unknown" },
+      headers: { "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+    };
+
+    async function confirmDrop() {
+      fireEvent.click(await screen.findByRole("button", { name: "Drop table" }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "orders" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Drop table" }));
+    }
+
+    it("says so after a drop, offers no drop, and shows the table gone after Retry", async () => {
+      const server = fakeTablesServer({ orders: { schema: ARTICLE_SCHEMA } });
+      // The server dropped the table and could not say so.
+      server.override(({ method }) => {
+        if (method !== "DELETE") return undefined;
+        server.tables.delete("orders");
+        return UNKNOWN;
+      });
+      renderConsole(ROUTES, "/tables/orders/settings");
+      await confirmDrop();
+
+      expect(await screen.findByText("Unable to tell whether the table was dropped")).toBeTruthy();
+      expect(
+        screen.getByText(
+          "It is not known whether this table was dropped. Retry to read the table again and see whether it is still here."
+        )
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Drop table" })).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(address()).toBe("/tables/orders/settings");
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("Table not found")).toBeTruthy();
+      expect(server.sent("DELETE", "/db/v1/tables/orders")).toHaveLength(1);
+    });
+
+    it("shows the table's settings again after Retry when the table is still there", async () => {
+      const server = fakeTablesServer({ orders: { schema: ARTICLE_SCHEMA } });
+      server.override(({ method }) => (method === "DELETE" ? UNKNOWN : undefined));
+      renderConsole(ROUTES, "/tables/orders/settings");
+      await confirmDrop();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("button", { name: "Drop table" })).toBeTruthy();
+      expect(screen.queryByText("Unable to tell whether the table was dropped")).toBeNull();
+      expect(server.sent("DELETE", "/db/v1/tables/orders")).toHaveLength(1);
+    });
+
+    async function saveChangedSchema() {
+      await screen.findByRole("button", { name: "Save schema" });
+      fireEvent.click(screen.getByRole("button", { name: "Add field" }));
+      const names = screen.getAllByLabelText("Field name");
+      fireEvent.change(names[names.length - 1] as HTMLElement, { target: { value: "summary" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save schema" }));
+    }
+
+    it("holds Save after a save, and keeps the form when Retry finds the schema unchanged", async () => {
+      const server = fakeTablesServer({ orders: { schema: ARTICLE_SCHEMA } });
+      server.override(({ method }) => (method === "PUT" ? UNKNOWN : undefined));
+      renderConsole(ROUTES, "/tables/orders/settings");
+      await saveChangedSchema();
+
+      expect(
+        await screen.findByText(
+          "It is not known whether the schema was saved. Retry to read the table again and see the schema it holds."
+        )
+      ).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save schema" })).toHaveProperty("disabled", true);
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith(
+          "The schema was not saved. Your changes are still in the form."
+        )
+      );
+      expect(screen.getAllByLabelText("Field name")).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "Save schema" })).toHaveProperty("disabled", false);
+      expect(server.sent("PUT", "/db/v1/tables/orders/schema")).toHaveLength(1);
+    });
+
+    it("shows the schema the table holds when Retry finds it changed", async () => {
+      const server = fakeTablesServer({ orders: { schema: ARTICLE_SCHEMA } });
+      // The server saved the schema and could not say so.
+      server.override(({ method, body }) => {
+        if (method !== "PUT") return undefined;
+        const table = server.tables.get("orders");
+        if (table) table.schema = { ...(body as Record<string, unknown>), version: 3 };
+        return UNKNOWN;
+      });
+      renderConsole(ROUTES, "/tables/orders/settings");
+      await saveChangedSchema();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(toast.info).toHaveBeenCalledWith("The form shows the schema the table holds now.")
+      );
+      expect(
+        screen.getAllByLabelText("Field name").map((input) => (input as HTMLInputElement).value)
+      ).toEqual(["title", "summary"]);
+      expect(screen.getByRole("button", { name: "Save schema" })).toHaveProperty("disabled", true);
+      expect(server.sent("PUT", "/db/v1/tables/orders/schema")).toHaveLength(1);
+    });
   });
 
   it("shows its controls disabled, with who can use them, to a person who may not change the table", async () => {

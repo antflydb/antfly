@@ -4,6 +4,7 @@ import {
   ApiRequestError,
   apiRequest,
   isDenied,
+  isOutcomeUnknown,
   retryByDefault,
   sessionFetch,
   sharedRequestError,
@@ -81,6 +82,19 @@ describe("the sentences every page shares", () => {
     expect(sharedRequestError(new ApiRequestError("x", 403))).toContain("not allowed");
     expect(sharedRequestError(new ApiRequestError("x", 429))).toContain("Too many requests");
     expect(sharedRequestError(new ApiRequestError("x", 500))).toBeNull();
+  });
+});
+
+describe("isOutcomeUnknown", () => {
+  it("is true only for an error the SDK marks as of unknown outcome", () => {
+    expect(isOutcomeUnknown(Object.assign(new Error("x"), { mutationOutcome: "unknown" }))).toBe(
+      true
+    );
+    expect(isOutcomeUnknown(new ApiRequestError("x", 503))).toBe(false);
+    expect(isOutcomeUnknown(Object.assign(new Error("x"), { mutationOutcome: undefined }))).toBe(
+      false
+    );
+    expect(isOutcomeUnknown(null)).toBe(false);
   });
 });
 

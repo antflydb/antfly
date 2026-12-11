@@ -15,9 +15,11 @@ import {
 } from "@antfly/design-system/console";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { useDropIndex, useIndex } from "@/hooks/use-indexes";
+import { useDropIndex, useIndex, useRecheckIndex } from "@/hooks/use-indexes";
+import { isOutcomeUnknown } from "@/lib/api-request";
 import {
   DROP_INDEX_CONSEQUENCE,
+  DROP_INDEX_OUTCOME_UNKNOWN,
   type Index,
   indexConfigurationJson,
   indexDimension,
@@ -53,7 +55,12 @@ function IndexDetail({
   const navigate = useNavigate();
   const dropIndex = useDropIndex(table);
   const [confirmingDrop, setConfirmingDrop] = useState(false);
+  // When it is not known whether the drop was applied, it is not offered
+  // again until the index has been read again.
+  const [unknownDrop, setUnknownDrop] = useState(false);
+  const [checking, setChecking] = useState(false);
   const name = indexName(index);
+  const recheck = useRecheckIndex(table, name);
   const indexed = indexedCount(index);
   const size = indexSize(index);
   const dimension = indexDimension(index);
@@ -66,9 +73,37 @@ function IndexDetail({
       toast.success("Index dropped");
       navigate(indexesPath(table));
     } catch (cause) {
-      toast.error(indexErrorMessage("drop", cause));
+      if (isOutcomeUnknown(cause)) {
+        setConfirmingDrop(false);
+        setUnknownDrop(true);
+      } else {
+        toast.error(indexErrorMessage("drop", cause));
+      }
     }
   };
+
+  // An index that is gone is shown as not found by the page.
+  const checkDrop = async () => {
+    setChecking(true);
+    try {
+      await recheck();
+      setUnknownDrop(false);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  if (unknownDrop) {
+    return (
+      <DetailPageError
+        title={DROP_INDEX_OUTCOME_UNKNOWN.title}
+        message={DROP_INDEX_OUTCOME_UNKNOWN.message}
+        onRetry={() => void checkDrop()}
+        retrying={checking}
+        back={{ label: "Back to indexes", href: indexesPath(table) }}
+      />
+    );
+  }
 
   return (
     <>

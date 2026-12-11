@@ -55,6 +55,8 @@ export function renderConsole(
 export interface FakeAnswer {
   status: number;
   body?: unknown;
+  /** Headers of the answer, beside the content type of a body. */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -83,7 +85,10 @@ export function stubApi(
     const empty = answer.body === undefined || answer.status === 204;
     return new Response(empty ? null : JSON.stringify(answer.body), {
       status: answer.status,
-      headers: empty ? undefined : { "Content-Type": "application/json" },
+      headers: {
+        ...(empty ? {} : { "Content-Type": "application/json" }),
+        ...answer.headers,
+      },
     });
   });
   vi.stubGlobal("fetch", fetch);

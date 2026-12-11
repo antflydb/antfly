@@ -316,9 +316,15 @@ Button: "Create table". The table, its schema and its indexes are created by one
   form has no field for is kept when the form is saved, and a schema the form cannot show
   opens as JSON. For a person who may not change the table, the section keeps its form,
   with the values shown and the controls disabled, and says who can change it beside
-  "Save schema".
+  "Save schema". When it is not known whether a save was applied, the section says so
+  and holds "Save schema" until the person presses Retry, which reads the table again.
+  A table that holds another schema than before shows it in the form; otherwise the
+  form keeps the changes.
 - **Danger.** "Drop table". The dialog names the table, states that its documents and
-  indexes are deleted, and requires typing the table's name.
+  indexes are deleted, and requires typing the table's name. When it is not known
+  whether the drop was applied, the page says so in place of its sections, with no way
+  to drop again, and Retry reads the table again: a table that is gone shows "Table not
+  found".
 
 ### Upload documents (`T/documents/upload`, Create)
 
@@ -434,7 +440,9 @@ them.
 - An index has nothing to change, so it has no Settings page.
 - **Danger:** "Drop index". The dialog names the index, states that search using it
   stops, and requires typing the index's name. The table's built-in full-text index
-  cannot be dropped, and its page has no danger section.
+  cannot be dropped, and its page has no danger section. When it is not known whether
+  the drop was applied, the page says so in place of the index, with no way to drop
+  again, and Retry reads the index again: an index that is gone shows "Index not found".
 
 ### Privacy (`T/privacy`, Detail)
 

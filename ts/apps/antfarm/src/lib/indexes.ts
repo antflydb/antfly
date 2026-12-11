@@ -7,7 +7,7 @@
 
 import type { StatusValue } from "@antfly/design-system/console";
 import type { CreateIndexRequest, IndexConfig, IndexStatus } from "@antfly/sdk";
-import { sharedRequestError, statusOfError } from "@/lib/api-request";
+import { isOutcomeUnknown, sharedRequestError, statusOfError } from "@/lib/api-request";
 import { tablePagePath } from "@/lib/routes";
 import { type TablesApi, tableQueryKey } from "@/lib/tables";
 
@@ -242,6 +242,13 @@ export function indexNameError(value: string): string | null {
 export const DROP_INDEX_CONSEQUENCE =
   "Search that uses this index stops working. The table's documents stay. This cannot be undone.";
 
+/** Shown in place of the index when it is not known whether it was dropped. */
+export const DROP_INDEX_OUTCOME_UNKNOWN = {
+  title: "Unable to tell whether the index was dropped",
+  message:
+    "It is not known whether this index was dropped. Retry to read the index again and see whether it is still here.",
+};
+
 export type IndexAction = "load" | "create" | "drop";
 
 const FALLBACK: Record<IndexAction, string> = {
@@ -252,6 +259,7 @@ const FALLBACK: Record<IndexAction, string> = {
 
 /** What to say when a request about indexes fails. Text from the server is never shown. */
 export function indexErrorMessage(action: IndexAction, error: unknown): string {
+  if (action === "drop" && isOutcomeUnknown(error)) return DROP_INDEX_OUTCOME_UNKNOWN.message;
   const shared = sharedRequestError(error);
   if (shared) return shared;
   const name = error instanceof Error ? error.name : "";

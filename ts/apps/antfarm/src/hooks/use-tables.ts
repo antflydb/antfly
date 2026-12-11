@@ -5,11 +5,11 @@
  */
 
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { useApi } from "@/hooks/use-api-config";
 import { useApiConnection } from "@/hooks/use-api-connection";
 import type { LoadedList } from "@/hooks/use-secrets";
-import { isDenied } from "@/lib/api-request";
+import { isDenied, isOutcomeUnknown } from "@/lib/api-request";
 import {
   type CreateTableRequest,
   countTableDocuments,
@@ -127,7 +127,33 @@ export function useReplaceTableSchema(table: string) {
     // The list shows the table's status, which a new schema changes.
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: tablesQueryKey(api.connection.apiUrl) }),
+    // A schema that may have been saved changes the list's status too. The
+    // table itself is read again when the person asks.
+    onError: (error) => {
+      if (!isOutcomeUnknown(error)) return;
+      return queryClient.invalidateQueries({
+        queryKey: tablesQueryKey(api.connection.apiUrl),
+        exact: true,
+      });
+    },
   });
+}
+
+/**
+ * Reads one table again, for a change whose outcome is not known. Resolves
+ * with the table as the server now holds it, null when there is no such
+ * table, or undefined when it could not be read.
+ */
+export function useRecheckTable(table: string): () => Promise<Table | null | undefined> {
+  const api = useTablesApi();
+  const queryClient = useQueryClient();
+  const apiUrl = api.connection.apiUrl;
+  return useCallback(async () => {
+    const queryKey = tableQueryKey(apiUrl, table);
+    await queryClient.refetchQueries({ queryKey, exact: true });
+    if (queryClient.getQueryState(queryKey)?.status !== "success") return undefined;
+    return queryClient.getQueryData<Table | null>(queryKey);
+  }, [apiUrl, queryClient, table]);
 }
 
 /** Reads a few of a table's documents, when "Detect from data" is pressed. */
@@ -147,5 +173,14 @@ export function useDropTable() {
         queryKey: tablesQueryKey(api.connection.apiUrl),
         exact: true,
       }),
+    // A table that may have been dropped may be gone from the list. The
+    // table itself is read again when the person asks.
+    onError: (error) => {
+      if (!isOutcomeUnknown(error)) return;
+      return queryClient.invalidateQueries({
+        queryKey: tablesQueryKey(api.connection.apiUrl),
+        exact: true,
+      });
+    },
   });
 }

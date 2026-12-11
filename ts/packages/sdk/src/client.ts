@@ -510,6 +510,8 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
 /**
  * The error for a request the server refused, with its HTTP status, or
  * undefined for a request it accepted. A refusal without a body is still one.
+ * The response headers give the error its retry delay and, for a mutation,
+ * whether it is unknown if the change was applied.
  */
 function refusal(
   prefix: string,
@@ -520,7 +522,8 @@ function refusal(
   return new AntflyHTTPError(
     `${prefix}: ${apiErrorMessage(error, `HTTP ${response?.status ?? "unknown"}`)}`,
     response?.status ?? 0,
-    error
+    error,
+    response?.headers
   );
 }
 
@@ -542,7 +545,7 @@ function indexMutationError(prefix: string, error: unknown, response: Response |
       Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined
     );
   }
-  return new AntflyHTTPError(message, response?.status ?? 0, error);
+  return new AntflyHTTPError(message, response?.status ?? 0, error, response?.headers);
 }
 
 function normalizedWriteOptions(

@@ -139,6 +139,13 @@ describe("what a failed request says", () => {
     expect(indexErrorMessage("load", new ApiRequestError("x", 403))).toContain("not allowed");
   });
 
+  it("says it is not known whether a drop was applied", () => {
+    const unknown = Object.assign(new ApiRequestError("x", 503), { mutationOutcome: "unknown" });
+    expect(indexErrorMessage("drop", unknown)).toBe(
+      "It is not known whether this index was dropped. Retry to read the index again and see whether it is still here."
+    );
+  });
+
   it("names what the client refused before sending, without its text", () => {
     expect(indexErrorMessage("create", new TypeError("edge_types[0].field is required"))).toBe(
       "This index configuration cannot be used. Check its sources and fields."

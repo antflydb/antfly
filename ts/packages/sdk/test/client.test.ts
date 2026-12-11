@@ -1231,6 +1231,66 @@ describe("AntflyClient", () => {
           await expect(call()).rejects.toMatchObject({ name: "AntflyHTTPError", status });
         });
       }
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} keeps the retry delay and an unknown mutation outcome`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: { error: "refused" },
+            response: new Response(null, {
+              status,
+              headers: { "Retry-After": "5", "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+            }),
+          });
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status,
+            retryAfterSeconds: 5,
+            mutationOutcome: "unknown",
+          });
+          expect(mock).toHaveBeenCalledTimes(1);
+        });
+      }
+
+      const mutations: Array<{
+        name: string;
+        mock: typeof mockGet;
+        call: () => Promise<unknown>;
+      }> = [
+        {
+          name: "tables.create",
+          mock: mockPost,
+          call: () => client.tables.create("t"),
+        },
+        {
+          name: "tables.restore",
+          mock: mockPost,
+          call: () => client.tables.restore("t", { location: "s3://b/k" } as never),
+        },
+        {
+          name: "indexes.create",
+          mock: mockPost,
+          call: () => client.indexes.create("t", "i", { type: "embeddings", dimension: 512 }),
+        },
+      ];
+      for (const { name, mock, call } of mutations) {
+        it(`${name} keeps the retry delay and an unknown mutation outcome`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: { error: "refused" },
+            response: new Response(null, {
+              status: 409,
+              headers: { "Retry-After": "5", "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+            }),
+          });
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status: 409,
+            retryAfterSeconds: 5,
+            mutationOutcome: "unknown",
+          });
+        });
+      }
     });
 
     describe("a refused query keeps its HTTP status", () => {

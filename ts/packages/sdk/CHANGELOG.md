@@ -14,6 +14,13 @@
   the request and no more specific error applies. `InferenceCapacityError`,
   `HierarchyCursorStaleError` and `QueryTemporarilyUnavailableError` are thrown as
   before, and the error messages are unchanged.
+- The `AntflyHTTPError` thrown by `tables.list`, `tables.drop`,
+  `tables.replaceSchema`, `indexes.list`, `indexes.drop`, every
+  `tables.artifacts` method, `tables.create`, `tables.restore` and
+  `indexes.create` sets `retryAfterSeconds` from the `Retry-After` header and
+  `mutationOutcome` to `"unknown"` when the server reports that it does not know
+  whether the mutation was applied. Read the object again before retrying such
+  a mutation.
 
 ### Abort signals
 

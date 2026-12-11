@@ -180,6 +180,17 @@ export function statusOfError(error: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+/**
+ * True when it is not known whether a failed change was applied: the server
+ * admitted it and could not say how it ended. `@antfly/sdk` sets
+ * `mutationOutcome` to "unknown" on such an error. The change is never sent
+ * again blindly: the page reads the object again first.
+ */
+export function isOutcomeUnknown(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  return (error as { mutationOutcome?: unknown }).mutationOutcome === "unknown";
+}
+
 /** True when the server refused the request because of who is asking. */
 export function isDenied(error: unknown): boolean {
   return statusOfError(error) === 403;

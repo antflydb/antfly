@@ -13,7 +13,12 @@ import {
   type TableSchema,
   type TableStatus,
 } from "@antfly/sdk";
-import { type ApiConnection, sharedRequestError, statusOfError } from "@/lib/api-request";
+import {
+  type ApiConnection,
+  isOutcomeUnknown,
+  sharedRequestError,
+  statusOfError,
+} from "@/lib/api-request";
 import { CREATE_TABLE_PATH, TABLES_PATH, tablePagePath, tablePath } from "@/lib/routes";
 
 export type Table = TableStatus;
@@ -275,6 +280,24 @@ export const TABLE_READ_NOTICE =
 export const DROP_TABLE_CONSEQUENCE =
   "The table's documents and indexes are deleted. This cannot be undone.";
 
+/** Shown in place of Settings when it is not known whether the table was dropped. */
+export const DROP_TABLE_OUTCOME_UNKNOWN = {
+  title: "Unable to tell whether the table was dropped",
+  message:
+    "It is not known whether this table was dropped. Retry to read the table again and see whether it is still here.",
+};
+
+/** Shown with the schema when it is not known whether it was saved. Save waits for the check. */
+export const SAVE_SCHEMA_OUTCOME_UNKNOWN =
+  "It is not known whether the schema was saved. Retry to read the table again and see the schema it holds.";
+
+/** After the check, when the table holds another schema than before the save. */
+export const SCHEMA_CHECKED_CHANGED = "The form shows the schema the table holds now.";
+
+/** After the check, when the table holds the schema it held before the save. */
+export const SCHEMA_CHECKED_UNCHANGED =
+  "The schema was not saved. Your changes are still in the form.";
+
 export type TableAction = "load" | "create" | "save-schema" | "drop" | "sample";
 
 const FALLBACK: Record<TableAction, string> = {
@@ -287,6 +310,10 @@ const FALLBACK: Record<TableAction, string> = {
 
 /** What to say when a request about tables fails. Text from the server is never shown. */
 export function tableErrorMessage(action: TableAction, error: unknown): string {
+  if (isOutcomeUnknown(error)) {
+    if (action === "drop") return DROP_TABLE_OUTCOME_UNKNOWN.message;
+    if (action === "save-schema") return SAVE_SCHEMA_OUTCOME_UNKNOWN;
+  }
   const shared = sharedRequestError(error);
   if (shared) return shared;
   // The client refuses a request it can tell is wrong before sending it.

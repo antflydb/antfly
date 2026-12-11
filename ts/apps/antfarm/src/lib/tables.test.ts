@@ -178,6 +178,17 @@ describe("what a failed request says", () => {
     );
   });
 
+  it("says it is not known whether a drop or a schema was applied", () => {
+    const unknown = Object.assign(new ApiRequestError("x", 503), { mutationOutcome: "unknown" });
+    expect(tableErrorMessage("drop", unknown)).toBe(
+      "It is not known whether this table was dropped. Retry to read the table again and see whether it is still here."
+    );
+    expect(tableErrorMessage("save-schema", unknown)).toBe(
+      "It is not known whether the schema was saved. Retry to read the table again and see the schema it holds."
+    );
+    expect(tableErrorMessage("drop", new ApiRequestError("x", 503))).toContain("busy");
+  });
+
   it("never shows the text an error carries", () => {
     const sentence = tableErrorMessage("create", new Error("raft: leader lost at 10.0.0.4"));
     expect(sentence).toBe("The table could not be created. Try again in a moment.");

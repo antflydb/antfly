@@ -25,7 +25,7 @@ vi.mock("@/hooks/use-connections", () => ({
   liveModelSuggestions: () => ({}),
 }));
 
-const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("@antfly/design-system", async (original) => ({
   ...(await original<typeof import("@antfly/design-system")>()),
   toast,
@@ -48,6 +48,7 @@ beforeEach(() => {
   client.current = new AntflyClient({ baseUrl: "http://antfly.test/db/v1" });
   toast.success.mockClear();
   toast.error.mockClear();
+  toast.info.mockClear();
 });
 
 afterEach(() => {
@@ -178,6 +179,62 @@ describe("Index", () => {
     expect(server.sent("DELETE", "/db/v1/tables/orders/indexes/by_meaning")).toHaveLength(1);
     expect(toast.success).toHaveBeenCalledWith("Index dropped");
     await waitFor(() => expect(screen.queryByRole("link", { name: "by_meaning" })).toBeNull());
+  });
+
+  describe("when it is not known whether the drop was applied", () => {
+    const UNKNOWN = {
+      status: 503,
+      body: { error: "outcome unknown" },
+      headers: { "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+    };
+
+    async function confirmDrop() {
+      fireEvent.click(await screen.findByRole("button", { name: "Drop index" }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "by_meaning" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Drop index" }));
+    }
+
+    it("says so, offers no drop, and shows the index gone after Retry", async () => {
+      const server = fakeTablesServer({ orders: ORDERS });
+      // The server dropped the index and could not say so.
+      server.override(({ method }) => {
+        if (method !== "DELETE") return undefined;
+        const table = server.tables.get("orders");
+        if (table?.indexes) {
+          const { by_meaning: _dropped, ...kept } = table.indexes;
+          table.indexes = kept;
+        }
+        return UNKNOWN;
+      });
+      renderConsole(ROUTES, "/tables/orders/indexes/by_meaning");
+      await confirmDrop();
+
+      expect(await screen.findByText("Unable to tell whether the index was dropped")).toBeTruthy();
+      expect(
+        screen.getByText(
+          "It is not known whether this index was dropped. Retry to read the index again and see whether it is still here."
+        )
+      ).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Drop index" })).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("Index not found")).toBeTruthy();
+      expect(server.sent("DELETE", "/db/v1/tables/orders/indexes/by_meaning")).toHaveLength(1);
+    });
+
+    it("shows the index again after Retry when it is still there", async () => {
+      const server = fakeTablesServer({ orders: ORDERS });
+      server.override(({ method }) => (method === "DELETE" ? UNKNOWN : undefined));
+      renderConsole(ROUTES, "/tables/orders/indexes/by_meaning");
+      await confirmDrop();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("button", { name: "Drop index" })).toBeTruthy();
+      expect(screen.queryByText("Unable to tell whether the index was dropped")).toBeNull();
+      expect(server.sent("DELETE", "/db/v1/tables/orders/indexes/by_meaning")).toHaveLength(1);
+    });
   });
 
   it("has no danger section on the full-text index the table built", async () => {
