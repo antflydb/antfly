@@ -483,6 +483,16 @@ test "query joins cold owner recovery without waiting for an unrelated shard's s
     const Fixture = struct {
         entered: std.Io.Event = .unset,
         resume_open: std.Io.Event = .unset,
+        closing: std.Io.Event = .unset,
+        resume_close: std.Io.Event = .unset,
+        fn pauseClose(ptr: *anyopaque) void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            f.closing.set(std.testing.io);
+            f.resume_close.waitUncancelable(std.testing.io);
+        }
+        fn release(lease: *Source.Lease) void {
+            lease.deinit();
+        }
         fn pause(ptr: *anyopaque, group: u64) void {
             if (group != 2) return;
             const f: *@This() = @ptrCast(@alignCast(ptr));
@@ -497,17 +507,32 @@ test "query joins cold owner recovery without waiting for an unrelated shard's s
             defer lease.deinit();
         }
     };
+    var transient = try source.acquireDescriptorOnce(1, "docs", fg_path, Fixture.descriptor(1), .shared, .transient, .{});
+    defer transient.deinit();
+    transient.requestTransientRetirement();
     var gate: Fixture = .{};
-    source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
+    source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause, .before_close = Fixture.pauseClose };
     defer source.test_apply_control_hooks = null;
     var bg = try io.concurrent(Fixture.inspect, .{ &source, bg_path });
     defer {
+        gate.resume_close.set(io);
         gate.resume_open.set(io);
         bg.await(io) catch {};
     }
     try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try std.testing.expectError(error.StorageKernelColdSlotBusy, source.acquireDescriptorOnce(2, "docs", bg_path, Fixture.descriptor(2), .shared, .resident, .forQuery(.{})));
     try std.testing.expectError(error.StorageKernelColdSlotBusy, source.acquireDescriptorOnce(3, "docs", bg_path, Fixture.descriptor(3), .shared, .resident, .forQuery(.{})));
+    // A transient serving owner starts closing while a different root is opening.
+    // Completing the close must let the serving root reopen before inspection ends.
+    {
+        var closing = try io.concurrent(Fixture.release, .{&transient});
+        defer {
+            gate.resume_close.set(io);
+            closing.await(io);
+        }
+        try gate.closing.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", fg_path, Fixture.descriptor(1), .shared, .resident, .forQuery(.{})));
+    }
     var fg = try source.acquireDescriptorOnce(1, "docs", fg_path, Fixture.descriptor(1), .shared, .resident, .forQuery(.{}));
     defer fg.deinit();
     var response = try fg.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
@@ -5461,15 +5486,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (entry.group_id != group_id) continue;
             if (controls.startup_shared_open and (!std.mem.eql(u8, entry.table_name, table_name) or entry.retired or entry.closing or
                 entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor))) return error.StartupOwnerNeedsExclusiveReconcile;
-            if (!std.mem.eql(u8, entry.table_name, table_name)) {
-                // A new binding must wait until teardown releases the group directory.
-                if (entry.closing) return error.StorageKernelOwnerTransitionRequired;
-                continue;
-            }
+            // Teardown retains this group's entry until physical close completes.
+            // Retry its removal even when an unrelated cold open stays paused.
+            if (entry.closing) return error.StorageKernelOwnerTransitionRequired;
+            if (!std.mem.eql(u8, entry.table_name, table_name)) continue;
             // During another group's recovery, only an exact warm lease may
             // bypass lifecycle serialization. Never initiate retirement or
             // reconfiguration through this path. All normal fences below apply.
-            if (self.mutex.reservations.first() != null and (entry.retired or entry.closing or
+            if (self.mutex.reservations.first() != null and (entry.retired or
                 controls.historical_raft_apply or
                 entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
                 !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls, self.mutex.reservations.first().?.group);
@@ -5489,7 +5513,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             {
                 return error.StorageKernelOwnerStaleDescriptor;
             }
-            if (entry.closing) return error.StorageKernelOwnerTransitionRequired;
             if (entry.retired or entry.generation != descriptor.lsm_root_generation or !entry.identity.eql(descriptor.identity) or !restore_matches) {
                 if (!entry.retired and self.applyHandoffProtectedLocked(entry, controls))
                     return error.StorageReadTemporarilyUnavailable;
