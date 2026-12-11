@@ -333,6 +333,7 @@ pub const ManifestAuthentication = struct {
 
 fn manifestAttestationPathAlloc(alloc: std.mem.Allocator, digest: []const u8, generation: u64) ![]u8 {
     try bundle.validateSha256(digest);
+    if (generation == 0) return error.InvalidBackupAttestationPolicy;
     return try std.fmt.allocPrint(alloc, "attestations/v1/{x}/{s}", .{ generation, digest });
 }
 
@@ -532,11 +533,14 @@ fn validateManifestEncodedSize(encoded_len: usize) !void {
         return error.BackupManifestTooLarge;
 }
 
+fn manifestDigestHex(encoded: []const u8) [Sha256.digest_length * 2]u8 {
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(encoded, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 pub fn manifestDigestHexAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return try alloc.dupe(u8, &hex);
+    return try alloc.dupe(u8, &manifestDigestHex(encoded));
 }
 
 /// Activates a durable, repository-epoch-fenced publication lease and then
@@ -1280,6 +1284,8 @@ pub fn buildReachability(
         defer alloc.free(path);
         const encoded = try backend.read_alloc(backend.context, alloc, path, max_manifest_bytes);
         defer alloc.free(encoded);
+        if (!std.mem.eql(u8, &manifestDigestHex(encoded), owned_digest))
+            return error.BackupArtifactIntegrityMismatch;
         var parsed = try parseManifestCanonical(alloc, encoded);
         defer parsed.deinit();
         try result.markSnapshot(alloc, owned_digest, parsed.value);
@@ -1298,7 +1304,12 @@ pub fn buildReachability(
 }
 
 pub const GarbageCandidate = struct {
-    kind: enum { manifest, seal, blob },
+    kind: union(enum) {
+        manifest,
+        seal,
+        blob,
+        attestation: u64,
+    },
     sha256: []const u8,
 };
 
@@ -1321,7 +1332,9 @@ pub fn sweepUnreachable(
     for (candidates) |candidate| {
         try bundle.validateSha256(candidate.sha256);
         const retained = switch (candidate.kind) {
-            .manifest => reachable.manifests.contains(candidate.sha256),
+            // A live ref or lease protects all attestations of the exact
+            // manifest, including historical signer generations.
+            .manifest, .attestation => reachable.manifests.contains(candidate.sha256),
             .seal => reachable.seals.contains(candidate.sha256),
             .blob => reachable.blobs.contains(candidate.sha256),
         };
@@ -1330,6 +1343,7 @@ pub fn sweepUnreachable(
             .manifest => try manifestPathAlloc(alloc, candidate.sha256),
             .seal => try completionSealPathAlloc(alloc, candidate.sha256),
             .blob => try blobPathAlloc(alloc, candidate.sha256),
+            .attestation => |generation| try manifestAttestationPathAlloc(alloc, candidate.sha256, generation),
         };
         defer alloc.free(path);
         if (try collector.delete_unreachable(
@@ -2388,6 +2402,29 @@ test "repository epoch fences GC and active publication leases retain candidates
         sweepUnreachable(alloc, backend, &in_progress_reachability, &.{}, 100),
     );
     try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
+    _ = try sweepUnreachable(alloc, backend, &lineage_reachability, &.{
+        .{ .kind = .{ .attestation = 3 }, .sha256 = child_digest },
+        .{ .kind = .{ .attestation = 9 }, .sha256 = child_digest },
+    }, 100);
+    try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
+
+    const child_absolute_path = try filesystem.pathAlloc(child_path);
+    defer alloc.free(child_absolute_path);
+    try writeTestFile(io, child_absolute_path, parent_encoded);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, buildReachability(
+        alloc,
+        backend,
+        &.{.{
+            .backup_id = "gc-race",
+            .manifest_sha256 = child_digest,
+            .generation = 1,
+            .updated_at_unix_ns = 2,
+        }},
+        &.{},
+        2,
+        old_epoch,
+    ));
+    try writeTestFile(io, child_absolute_path, child_encoded);
 
     const plan: SnapshotPlan = .{ .manifest = manifest };
     var session = try beginPublication(alloc, backend, plan, "gc-publication", 31, 0, 100);
@@ -2410,13 +2447,13 @@ test "repository epoch fences GC and active publication leases retain candidates
     defer current_reachability.deinit(alloc);
     try std.testing.expect(current_reachability.manifests.contains(session.manifest_sha256));
     try std.testing.expect(current_reachability.blobs.contains(digest));
+    const candidate: GarbageCandidate = .{ .kind = .{ .attestation = 7 }, .sha256 = session.manifest_sha256 };
+    _ = try sweepUnreachable(alloc, backend, &current_reachability, &.{candidate}, 100);
+    try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
 
     try std.testing.expectError(
         error.BackupRepositoryEpochChanged,
-        sweepUnreachable(alloc, backend, &stale_reachability, &.{.{
-            .kind = .blob,
-            .sha256 = digest,
-        }}, 100),
+        sweepUnreachable(alloc, backend, &stale_reachability, &.{candidate}, 100),
     );
     var append_only_backend = backend;
     append_only_backend.garbage_collector = null;
@@ -2429,7 +2466,21 @@ test "repository epoch fences GC and active publication leases retain candidates
         }}, 100),
     );
     try std.testing.expectEqual(delete_calls_before_unsupported_sweep, filesystem.delete_calls);
-    _ = try abortPublication(alloc, backend, session);
+    const released_epoch = try abortPublication(alloc, backend, session);
+    var released = try buildReachability(alloc, backend, &.{}, &.{}, 2, released_epoch);
+    defer released.deinit(alloc);
+    const RecordingCollector = struct {
+        fn delete(context: *anyopaque, path: []const u8, cutoff: i128, epoch: u64) !bool {
+            try std.testing.expect(std.mem.startsWith(u8, path, "attestations/v1/7/"));
+            try bundle.validateSha256(path["attestations/v1/7/".len..]);
+            _ = try TestFilesystemBackend.deleteIfOlderThan(context, path, cutoff, epoch);
+            return true;
+        }
+    };
+    var recording_backend = backend;
+    recording_backend.garbage_collector = .{ .delete_unreachable = RecordingCollector.delete };
+    try std.testing.expectEqual(@as(usize, 1), try sweepUnreachable(alloc, recording_backend, &released, &.{candidate}, 100));
+    try std.testing.expectEqual(delete_calls_before_unsupported_sweep + 1, filesystem.delete_calls);
 }
 
 test "repository reachability fails closed while an active lease manifest is missing" {

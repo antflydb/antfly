@@ -608,9 +608,13 @@ fingerprints of both raw public keys and the SHA-512 digest of the
 canonical manifest bytes. The manifest commits to the complete
 inventory, so signature verification runs once per manifest. The
 SLH-DSA verifier can use OpenSSL 3.5 or later from an absolute library
-path in the recovery host's trusted configuration. Hosted policy
-enrollment, automated signer operation, attestation retention and
-packaged recovery qualification are pending.
+path in the recovery host's trusted configuration. Local repository
+garbage collection retains all signature generations while the exact
+manifest is covered by a published ref or an active lease. Eligible
+unreferenced signatures are swept under the repository epoch fence.
+Remote non-collecting adapters retain their records. Hosted policy
+enrollment, automated signer operation and packaged recovery
+qualification are pending.
 
 For offline qualification, provision a policy JSON file through a
 trusted channel independent of the repository. Set `version` to 1,
