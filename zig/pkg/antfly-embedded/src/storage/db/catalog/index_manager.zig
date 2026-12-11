@@ -28360,7 +28360,16 @@ pub const IndexManager = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const max_candidate_ids = candidate_count * 3;
+        const max_candidate_ids = candidate_count * 2;
+        const Candidate = struct {
+            id: u64,
+            needs_reverse: bool,
+
+            fn less(_: void, lhs: @This(), rhs: @This()) bool {
+                return lhs.id < rhs.id;
+            }
+        };
+        const candidates = try arena.alloc(Candidate, max_candidate_ids);
         const vector_ids_storage = try arena.alloc(u64, max_candidate_ids);
         const out_metadata = try arena.alloc(?[]const u8, max_candidate_ids);
         const lookups = try arena.alloc(hbc_mod.FixedKeyLookup, max_candidate_ids);
@@ -28375,11 +28384,12 @@ pub const IndexManager = struct {
             const member_key = if (entry.embedding_names.len > 0) write.artifact_key.? else write.doc_key;
             if (prefetched_mappings) |mappings| {
                 if (mappings[write_index]) |mapping| {
-                    vector_ids_storage[filled] = mapping.vector_id;
+                    candidates[filled] = .{ .id = mapping.vector_id, .needs_reverse = true };
                     filled += 1;
+                    continue;
                 }
             }
-            vector_ids_storage[filled] = deterministicDenseVectorId(member_key);
+            candidates[filled] = .{ .id = deterministicDenseVectorId(member_key), .needs_reverse = true };
             filled += 1;
             if (entry.embedding_names.len == 0 and write.parent_doc_key == null) {
                 const ordinal = if (prefetched_ordinals) |ordinals|
@@ -28387,24 +28397,27 @@ pub const IndexManager = struct {
                 else
                     null;
                 if (ordinal) |legacy_ordinal| {
-                    vector_ids_storage[filled] = legacy_ordinal;
+                    candidates[filled] = .{ .id = legacy_ordinal, .needs_reverse = false };
                     filled += 1;
                 }
             }
         }
 
-        const candidate_vector_ids = vector_ids_storage[0..filled];
-        ordinal_core.sort(u64, candidate_vector_ids);
+        std.mem.sort(Candidate, candidates[0..filled], {}, Candidate.less);
         var unique_count: usize = 0;
-        var previous: ?u64 = null;
-        for (candidate_vector_ids) |vector_id| {
-            if (previous != null and previous.? == vector_id) continue;
-            vector_ids_storage[unique_count] = vector_id;
+        for (candidates[0..filled]) |candidate| {
+            if (unique_count != 0 and candidates[unique_count - 1].id == candidate.id) {
+                candidates[unique_count - 1].needs_reverse = candidates[unique_count - 1].needs_reverse or candidate.needs_reverse;
+                continue;
+            }
+            candidates[unique_count] = candidate;
+            vector_ids_storage[unique_count] = candidate.id;
             unique_count += 1;
-            previous = vector_id;
         }
         const vector_ids = vector_ids_storage[0..unique_count];
 
+        const timed = benchMetricsEnabled();
+        const metadata_start = if (timed) platform_time.monotonicNs() else 0;
         if (comptime @hasDecl(@TypeOf(index_txn.*), "getManySorted")) {
             try entry.index.getMetadataManySortedInTxnWithScratch(
                 index_txn,
@@ -28426,7 +28439,18 @@ pub const IndexManager = struct {
                 try memo.noteAbsent(self.alloc, vector_id);
             }
         }
-        try self.prefetchDenseReverseMappingsTxn(store_txn, entry.config.name, vector_ids, memo);
+        // A legacy ordinal is eligible only when its HBC vector exists.
+        // Preserve reverse checks for mapped and preferred IDs even on misses:
+        // a reverse-only reservation must still prevent collisions.
+        var reverse_count: usize = 0;
+        for (candidates[0..unique_count], out_metadata[0..unique_count]) |candidate, metadata| {
+            if (!candidate.needs_reverse and metadata == null) continue;
+            vector_ids_storage[reverse_count] = candidate.id;
+            reverse_count += 1;
+        }
+        const reverse_start = if (timed) platform_time.monotonicNs() else 0;
+        try self.prefetchDenseReverseMappingsTxn(store_txn, entry.config.name, vector_ids_storage[0..reverse_count], memo);
+        if (timed) logDenseBenchmark("antfly_bench_dense_presence index={s} metadata_ids={d} reverse_ids={d} metadata_and_memo_ns={d} reverse_ns={d}", .{ entry.config.name, unique_count, reverse_count, reverse_start -| metadata_start, platform_time.monotonicNs() -| reverse_start });
     }
 
     fn prefetchDenseReverseMappingsTxn(
@@ -28629,7 +28653,8 @@ pub const IndexManager = struct {
             );
         }
         if (parent_doc_key == null) {
-            if (ordinal) |legacy_ordinal| {
+            if (ordinal) |legacy_ordinal| legacy: {
+                if (metadata_presence_memo.get(legacy_ordinal) == false) break :legacy;
                 const legacy_vector_id: u64 = legacy_ordinal;
                 const occupancy = try self.denseVectorIdOccupancyTxn(
                     txn,
@@ -43846,6 +43871,21 @@ test "dense metadata prefetch includes legacy ordinal vector ids" {
     try std.testing.expectEqual(@as(?bool, false), memo.get(stable_vector_id));
     try std.testing.expectEqual(@as(?bool, false), memo.getReverse(1));
     try std.testing.expectEqual(@as(?bool, false), memo.getReverse(stable_vector_id));
+
+    var fresh: IndexManager.DenseVectorMetadataPresenceMemo = .{};
+    defer fresh.deinit(alloc);
+    try manager.prefetchDenseExistingMetadataTxn(entry, &index_txn, identity_txn.asTxn(), &writes, &keep_write, &.{999}, null, &fresh);
+    try std.testing.expectEqual(@as(?bool, false), fresh.get(999));
+    try std.testing.expectEqual(@as(?bool, null), fresh.getReverse(999));
+    try std.testing.expectEqual(@as(?bool, false), fresh.getReverse(stable_vector_id));
+
+    var mapped: IndexManager.DenseVectorMetadataPresenceMemo = .{};
+    defer mapped.deinit(alloc);
+    try manager.prefetchDenseExistingMetadataTxn(entry, &index_txn, identity_txn.asTxn(), &writes, &keep_write, &.{999}, &.{.{ .vector_id = 1 }}, &mapped);
+    try std.testing.expectEqualStrings("doc:legacy", mapped.getMetadata(1).?);
+    try std.testing.expectEqual(@as(?bool, false), mapped.getReverse(1));
+    try std.testing.expectEqual(@as(?bool, null), mapped.get(stable_vector_id));
+    try std.testing.expectEqual(@as(?bool, null), mapped.get(999));
 }
 
 test "dense vector metadata presence memo stores present and absent ids" {
