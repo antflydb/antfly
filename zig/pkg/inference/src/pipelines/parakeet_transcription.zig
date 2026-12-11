@@ -27,6 +27,7 @@ pub const Pipeline = struct {
     session: backends.Session,
     control: Control,
     tokens_remaining: ?usize,
+    max_decode_working_bytes: usize,
 
     pub fn encodePromptText(_: *Pipeline, allocator: std.mem.Allocator, prompt: []const u8) ![]i32 {
         if (std.mem.trim(u8, prompt, " \t\r\n").len > 0) return error.UnsupportedTranscriptPrompt;
@@ -42,7 +43,18 @@ pub const Pipeline = struct {
         try self.control.check();
         const scratch = std.heap.smp_allocator;
         const rate = parakeet_session.sampleRate(self.session) orelse return error.UnsupportedTranscriberProvider;
-        const resampled = if (rate != sample_rate) try audio.copyOrResample(scratch, samples, sample_rate, rate) else null;
+        if (sample_rate == 0) return error.UnsupportedAudioFormat;
+        if (samples.len > @as(u64, sample_rate) * parakeet_session.window_seconds) return error.AudioTooLong;
+        var preprocess: ?@import("../backends/session.zig").RunPermit = null;
+        defer if (preprocess) |*permit| permit.deinit();
+        const resampled = if (rate != sample_rate) blk: {
+            const output_samples = try std.math.divCeil(u64, @as(u64, samples.len) * rate, sample_rate);
+            const bytes = std.math.cast(usize, output_samples * @sizeOf(f32)) orelse return error.AudioTooLarge;
+            if (bytes > self.max_decode_working_bytes) return error.AudioTooLarge;
+            preprocess = try self.session.withAdmissionControl(self.control).admitHostPreprocess(bytes);
+            try self.control.check();
+            break :blk try audio.copyOrResample(scratch, samples, sample_rate, rate);
+        } else null;
         defer if (resampled) |pcm| scratch.free(pcm);
         const pcm = resampled orelse samples;
         const limit: i64 = if (self.tokens_remaining) |value| @intCast(@min(value, std.math.maxInt(i64))) else -1;

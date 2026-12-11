@@ -431,7 +431,7 @@ fn loadPreferredWithArtifactsImpl(
         };
         defer if (close_protection) |protection| protection.release();
         const opened = if (parakeet)
-            parakeet_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend)
+            parakeet_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend, control orelse .{})
         else
             backend_session_manager.loadModelSource(source, null);
         if (opened) |loaded_session| {

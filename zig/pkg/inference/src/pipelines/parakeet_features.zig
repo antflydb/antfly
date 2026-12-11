@@ -26,6 +26,7 @@
 //! identical rows without it.
 
 const std = @import("std");
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const generic = @import("inference_audio");
 const parakeet = @import("../models/parakeet.zig");
 
@@ -64,6 +65,11 @@ pub fn minChunkSamples(config: parakeet.Config) usize {
 }
 
 pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32) !Features {
+    return computeWithControl(allocator, config, samples, null);
+}
+
+pub fn computeWithControl(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32, control: ?Control) !Features {
+    if (control) |active| try active.check();
     const n_fft: usize = config.n_fft;
     const hop: usize = config.hop_length;
     const n_mels: usize = config.num_mel_bins;
@@ -115,6 +121,7 @@ pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: [
     const out = try allocator.alloc(f32, frames * n_mels);
     errdefer allocator.free(out);
     for (0..frames) |frame| {
+        if (frame % 32 == 0) if (control) |active| try active.check();
         try plan.powerSpectrumWindowed(padded[frame * hop ..][0..n_fft], window, power);
         const row = out[frame * n_mels ..][0..n_mels];
         for (row, spans, 0..) |*value, span, m| {
@@ -171,4 +178,20 @@ test "chunks split long audio into equal pieces" {
     // 70 s with a 30 s limit is three 23.3 s chunks.
     try std.testing.expectEqual(@as(usize, (16000 * 70 + 2) / 3), chunkLength(config, 16000 * 70, 30));
     try std.testing.expectEqual(@as(usize, 16000), chunkLength(config, 16000 * 3, 0));
+}
+
+test "Parakeet feature extraction checks cancellation during frame processing" {
+    const Check = struct {
+        fn run(raw: ?*anyopaque) !void {
+            const count: *usize = @ptrCast(@alignCast(raw.?));
+            count.* += 1;
+            if (count.* == 3) return error.Cancelled;
+        }
+    };
+    var checks: usize = 0;
+    const samples: [8000]f32 = @splat(0);
+    try std.testing.expectError(error.Cancelled, computeWithControl(std.testing.allocator, .{}, &samples, .{
+        .ptr = &checks,
+        .check_fn = Check.run,
+    }));
 }

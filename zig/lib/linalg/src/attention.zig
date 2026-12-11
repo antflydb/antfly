@@ -2266,33 +2266,52 @@ pub fn relativeShiftAttentionHost(
     const positions = 2 * seq_len - 1;
     if (q_content.len != count or q_position.len != count or k.len != count or v.len != count or output.len != count or pos.len != positions * width) return error.InvalidAttentionShape;
 
-    const block = @min(RelativeShift.block_rows, seq_len);
-    const blocks = std.math.divCeil(usize, seq_len, block) catch unreachable;
-    const items = num_heads * blocks;
-    const work = @as(u64, 4) * seq_len * seq_len * width;
-    const workers = pickAttentionWorkers(items, work);
-
-    // Head-major copies `[heads][rows][head_dim]` so every GEMM operand is
-    // contiguous, then per-worker score scratch.
-    const head_major = (4 * seq_len + positions) * width;
-    const scratch_len = block * seq_len + block * (seq_len + block - 1) + block * head_dim;
-    const buffer = try allocator.alloc(f32, head_major + workers * scratch_len);
+    const layout = try relativeShiftScratchLayout(seq_len, num_heads, head_dim);
+    const buffer = try allocator.alloc(f32, layout.elements);
     defer allocator.free(buffer);
     const job: RelativeShift = .{
         .sources = .{ q_content, q_position, k, v, pos },
-        .packed_data = buffer[0..head_major],
-        .scratch = buffer[head_major..],
-        .scratch_len = scratch_len,
+        .packed_data = buffer[0..layout.head_major],
+        .scratch = buffer[layout.head_major..],
+        .scratch_len = layout.worker_scratch,
         .output = output,
         .seq_len = seq_len,
         .heads = num_heads,
         .head_dim = head_dim,
-        .block = block,
-        .blocks = blocks,
+        .block = layout.block,
+        .blocks = layout.blocks,
         .scale = scale,
     };
-    try job.dispatch(io, workers, .pack);
-    try job.dispatch(io, workers, .attend);
+    try job.dispatch(io, layout.workers, .pack);
+    try job.dispatch(io, layout.workers, .attend);
+}
+
+pub fn relativeShiftAttentionScratchBytes(rows: usize, heads: usize, head_dim: usize) !usize {
+    if (rows == 0) return 0;
+    return std.math.mul(usize, (try relativeShiftScratchLayout(rows, heads, head_dim)).elements, @sizeOf(f32));
+}
+
+fn relativeShiftScratchLayout(rows: usize, heads: usize, head_dim: usize) !struct {
+    block: usize,
+    blocks: usize,
+    workers: usize,
+    head_major: usize,
+    worker_scratch: usize,
+    elements: usize,
+} {
+    const block = @min(RelativeShift.block_rows, rows);
+    const blocks = try std.math.divCeil(usize, rows, block);
+    const items = try std.math.mul(usize, heads, blocks);
+    const width = try std.math.mul(usize, heads, head_dim);
+    const work = @as(u64, 4) *| rows *| rows *| width;
+    const workers = pickAttentionWorkers(items, work);
+
+    // Pack full head-major operands and reuse each worker's score block.
+    const head_major = try std.math.mul(usize, (try std.math.mul(usize, 6, rows)) - 1, width);
+    const worker_width = try std.math.add(usize, try std.math.add(usize, try std.math.mul(usize, 2, rows), block - 1), head_dim);
+    const worker_scratch = try std.math.mul(usize, block, worker_width);
+    const elements = try std.math.add(usize, head_major, try std.math.mul(usize, workers, worker_scratch));
+    return .{ .block = block, .blocks = blocks, .workers = workers, .head_major = head_major, .worker_scratch = worker_scratch, .elements = elements };
 }
 
 const RelativeShift = struct {

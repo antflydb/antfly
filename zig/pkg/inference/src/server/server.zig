@@ -26451,7 +26451,13 @@ pub const Node = struct {
                 try self.validateLanguage(language);
                 var limit = (try resolvedInferenceExecutorContract(self.node, "transcribe", &self.manifest.?)).batch.max_output_tokens_per_item;
                 if (control.audio_output_token_limit) |request_limit| limit = @min(limit orelse request_limit, request_limit);
-                return .{ .parakeet = .{ .allocator = self.allocator, .session = session, .control = control, .tokens_remaining = limit } };
+                return .{ .parakeet = .{
+                    .allocator = self.allocator,
+                    .session = session,
+                    .control = control,
+                    .tokens_remaining = limit,
+                    .max_decode_working_bytes = max_decode_working_bytes,
+                } };
             }
             const cache = self.prompt_cache orelse return error.WhisperPromptCacheUnavailable;
             const forced_ids = try cache.resolveWithTimestamps(&self.prompt_scratch, language, timestamps);
@@ -26879,13 +26885,6 @@ pub const Node = struct {
             else => return unsupportedAudioResponse(ctx, "unsupported or corrupt audio input"),
         };
         defer decoded.deinit();
-        // Whisper consumes 16 kHz mono; resample once rather than per window.
-        const pcm = audio_mod.copyOrResample(ctx.allocator, decoded.samples, decoded.sample_rate, audio_mod.WHISPER_SAMPLE_RATE) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
-        };
-        defer ctx.allocator.free(pcm);
-
         var transcript: long_transcription.Result = blk: {
             var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
             defer transcriber.deinit();
@@ -26902,13 +26901,23 @@ pub const Node = struct {
             transcriber.validatePrompt(transcript_prompt) catch |err| return transcriberRuntimeFailureResponse(ctx, .language, err);
             var pipeline = transcriber.pipeline(body.language, audio_admission.max_decode_working_bytes, execution_control, body.timestamps orelse true, audioContextFromRequest(body.audio_context, .full)) catch |err|
                 return transcriberRuntimeFailureResponse(ctx, .language, err);
+            // Whisper always uses 16 kHz. Parakeet resamples each window
+            // directly from the input rate to the checkpoint's rate.
+            const resample_whisper = pipeline == .whisper and decoded.sample_rate != audio_mod.WHISPER_SAMPLE_RATE;
+            const pcm = if (resample_whisper) audio_mod.copyOrResample(ctx.allocator, decoded.samples, decoded.sample_rate, audio_mod.WHISPER_SAMPLE_RATE) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
+            } else decoded.samples;
+            defer if (resample_whisper) ctx.allocator.free(pcm);
             break :blk long_transcription.transcribeLong(
                 ctx.allocator,
                 &pipeline,
                 pcm,
-                audio_mod.WHISPER_SAMPLE_RATE,
+                if (resample_whisper) audio_mod.WHISPER_SAMPLE_RATE else decoded.sample_rate,
                 .{ .initial_prompt = transcript_prompt, .vad = vad_config, .control = execution_control },
             ) catch |err| switch (err) {
+                error.AudioTooLarge => return audioTooLargeResponse(ctx),
+                error.ResourceLimitExceeded => return modelResourceLimitResponse(ctx),
                 error.UnsupportedAudioFormat => return unsupportedAudioResponse(ctx, "unsupported audio input"),
                 error.OutOfMemory => return err,
                 error.Timeout, error.Cancelled, error.Canceled => return inferenceFailureResponse(ctx, err),
@@ -27585,6 +27594,8 @@ pub const Node = struct {
             events.deinit(ctx.allocator);
         }
         entry.session.process(&pipeline, &events, commit) catch |err| switch (err) {
+            error.AudioTooLarge => return audioTooLargeResponse(ctx),
+            error.ResourceLimitExceeded => return modelResourceLimitResponse(ctx),
             error.OutOfMemory => return err,
             error.Timeout, error.Cancelled, error.Canceled => return inferenceFailureResponse(ctx, err),
             error.InferenceOutputTokensExceeded => return inferenceExecutorContractFailureResponse(ctx, err),
@@ -27929,7 +27940,12 @@ pub const Node = struct {
             };
         } else if (!commit) return true;
         entry.session.process(pipeline, events, commit) catch |err| {
-            writeSessionStreamError(writer, payload, session_id, if (isInferenceExecutorContractError(err)) generateExecutorContractError(err).batch.code else if (isTransientInferenceCapacityError(err)) "MODEL_RESOURCE_BUSY" else "INFERENCE_FAILED", @errorName(err));
+            const code = switch (err) {
+                error.AudioTooLarge => "AUDIO_TOO_LARGE",
+                error.ResourceLimitExceeded => "MODEL_RESOURCE_LIMIT",
+                else => if (isInferenceExecutorContractError(err)) generateExecutorContractError(err).batch.code else if (isTransientInferenceCapacityError(err)) "MODEL_RESOURCE_BUSY" else "INFERENCE_FAILED",
+            };
+            writeSessionStreamError(writer, payload, session_id, code, @errorName(err));
             return false;
         };
         if (events.items.len == 0) return !ctx.isCancellationRequested();
@@ -63189,6 +63205,16 @@ test "Parakeet serves dictation and streaming partials and finals through one ma
     defer dictation.deinit();
     try std.testing.expectEqualStrings("hello", dictation.value.text);
 
+    const model_path = try std.fs.path.join(a, &.{ models_dir, model });
+    defer a.free(model_path);
+    var audio_run = document_contract.Run{ .limits = .{} };
+    defer audio_run.deinit();
+    const read = try node.documentReadAudio(a, model_path, wav, null, null, .{ .timestamps = true }, .{ .io = io }, &audio_run);
+    defer a.free(read.text);
+    defer if (read.audio_json) |json| a.free(json);
+    try std.testing.expectEqualStrings("hello", read.text);
+    try std.testing.expect(read.audio_json != null);
+
     var unsupported = try voiceTestPost(a, &node, "/ai/v1/transcription/sessions", "{\"model\":\"test/parakeet\",\"transcript_prompt\":\"hello\"}");
     defer unsupported.deinit();
     try std.testing.expectEqual(@as(u16, 400), unsupported.status.code);
@@ -63228,4 +63254,24 @@ test "Parakeet serves dictation and streaming partials and finals through one ma
     defer runtimes.deinit();
     try std.testing.expectEqual(@as(usize, 1), runtimes.entries.len);
     try std.testing.expectEqual(backends_mod.BackendType.native, runtimes.entries[0].backend.?);
+
+    // Unmanaged directories stay resident until explicitly unloaded. Reload
+    // the checkpoint after changing its preprocessing revision.
+    try std.testing.expectEqual(.unloaded, node.model_manager.unloadRuntime(runtimes.entries[0].runtime_id));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = model ++ "/preprocessor_config.json",
+        .data = "{\"sampling_rate\":16000,\"preemphasis\":0.95}",
+    });
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/transcription/sessions/x/audio");
+    defer request.deinit();
+    try request.setJson(append_body);
+    var ctx = httpx.Context.init(a, io, &request);
+    defer ctx.deinit();
+    var stale = try node.appendTranscriptionAudio(&ctx, id);
+    defer stale.deinit();
+    try std.testing.expectEqual(@as(u16, 409), stale.status.code);
+    const entry = try node.transcription_sessions.acquire(id, platform.time.monotonicNs(), io);
+    defer node.transcription_sessions.release(entry, platform.time.monotonicNs());
+    try std.testing.expectEqual(@as(u64, 500), entry.session.stats().total_ms);
+    try std.testing.expectEqual(@as(u64, 0), entry.session.stats().buffered_ms);
 }

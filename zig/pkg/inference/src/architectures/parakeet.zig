@@ -386,7 +386,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // Keep several layers in flight on Metal without retaining the scratch for
     // the full encoder. The first run fills the immutable convolution cache
     // outside a frame because folding needs host readback.
-    const layers_per_frame: usize = if (t <= relative_attention_key_tile) 4 else 1;
+    const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
     const batch_commands = cb.kind() == .metal and sections == null and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
@@ -566,6 +566,10 @@ fn headMajor(cb: *const ComputeBackend, tensor: CT, rows: usize, heads: usize, h
 
 const relative_attention_key_tile = 512;
 
+pub fn metalLayersPerFrame(rows: usize, layers: usize) usize {
+    return if (rows <= relative_attention_key_tile) @min(layers, 4) else 1;
+}
+
 /// Small inputs use one vendor batch. With longer sequences, bound both
 /// score dimensions and combine key tiles with an online softmax.
 fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
@@ -573,7 +577,7 @@ fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Alloca
     return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, tile.queries, tile.keys, span, command_frame);
 }
 
-fn relativeAttentionTile(t: usize, heads: usize) struct { queries: usize, keys: usize } {
+pub fn relativeAttentionTile(t: usize, heads: usize) struct { queries: usize, keys: usize } {
     // The dense path has two square F32 score banks and one relative bank
     // with fewer than twice as many columns. Bound those three live banks.
     const score_budget = 80 << 20;
@@ -1154,6 +1158,7 @@ pub fn ctcGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     errdefer tokens.deinit(allocator);
     var previous: u32 = config.blank_token_id;
     for (0..t) |frame| {
+        if (frame % 32 == 0) if (options.control) |active| try active.check();
         const id: u32 = @intCast(argmax(logits[frame * v ..][0..v]));
         if (id != config.blank_token_id and id != previous) {
             try options.checkToken(tokens.items.len);
@@ -1361,6 +1366,7 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     defer cb.free(encoded);
     const t = config.encoderFrames(frames);
     try cb.synchronize();
+    if (options.control) |active| try active.check();
     const encoded_ns = platform.time.monotonicNs();
     timing.encoder_ns = encoded_ns -| start;
     timing.encoder_frames = t;
