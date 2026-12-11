@@ -3306,8 +3306,9 @@ and exact Raft state before taking a durable fence. The sweep then closes
 that owner and uses the normal startup decision lookup to reopen the
 successor or the predecessor. A lost decision reply leaves the fence in
 place for retry. Metadata allows one unresolved live rotation per cohort.
-A cancellation retains that slot until the same voter completes another
-cutover because the local recovery has no separate cancellation receipt.
+An outstanding cancellation retains that slot until the voter confirms
+that it reopened its predecessor. Historical cancellations can request
+this confirmation through the same administrative action.
 The runtime pauses a single-voter leader or a follower with a known leader
 in a cohort of at least three voters. It defers during joint consensus.
 Decoder 314 lets a live reservation carry fingerprints of the successor
@@ -3342,8 +3343,22 @@ already recorded in metadata. The managed-file worker can stage the successor fr
 published capture after a process restart. A fresh local capture requires
 an applied index beyond the current selected checkpoint. Cutover still
 requires the exact Raft state. If the replica advances beyond the reserved cut,
-cancellation and a new sequence are needed. Cancellation receipts,
-quorum readiness checks and fleet-wide qualification remain open.
+cancellation and a new sequence are needed.
+
+Decoder 316 adds
+`POST /admin/v1/raft/groups/{group_id}/replica-rotation/cancel`.
+Send the same target `store_id` and exact `sequence`. The request returns
+`202` with `rotation_cancelled` while recovery is pending. A retry returns
+`200` with `rotation_cancel_recovered` once the mounted owner has observed
+Raft leadership and signed the predecessor's recovery. Metadata verifies
+the enrolled ML-DSA-87 signature when required and then releases the
+cohort's rotation slot. Cancellation cannot reverse a committed cutover.
+The macOS arm64 runner at SHA-256 prefix `2ca7ee2d806a` exercised a
+fenced cancellation, a lost receipt reply and later admission of a
+sibling rotation. It rejected a damaged ML-DSA-87 receipt and a snapshot
+that would drop the recovery proof. The HTTP test checked admin
+authorization and both cancellation responses.
+Quorum readiness checks and fleet-wide qualification remain open.
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation

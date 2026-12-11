@@ -403,7 +403,7 @@ pub const Node = struct {
         return parsed;
     }
 
-    fn submitRotationProof(self: Node, comptime phase: enum { cutover, selected }, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
+    fn submitRotationProof(self: Node, comptime phase: enum { cutover, selected, cancellation }, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
         try context.ensureActive();
         const signing = local.storage_db_root_signing_identity;
         var root = try self.matchingRoot(a, io, authorized);
@@ -412,6 +412,7 @@ pub const Node = struct {
         const Proof = switch (phase) {
             .cutover => managed_file.RotationCutover,
             .selected => managed_file.RotationSelection,
+            .cancellation => managed_file.RotationCancellation,
         };
         const proof = if (authorized.rotation_pq_key_id) |id| proof: {
             var pq = (try signing.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
@@ -424,6 +425,7 @@ pub const Node = struct {
         const command: managed_file.Command = switch (phase) {
             .cutover => .{ .commit_rotation = .{ .intent = intent, .proof = proof } },
             .selected => .{ .confirm_rotation_selection = .{ .intent = intent, .proof = proof } },
+            .cancellation => .{ .confirm_rotation_cancel_recovery = .{ .intent = intent, .proof = proof } },
         };
         const response = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = command });
         a.free(response);
@@ -3276,6 +3278,36 @@ pub const Replica = struct {
         const observed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer observed.deinit();
         if (!observed.value.entry.hasRotationSelection()) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    /// The range owner holds a lease on the reopened predecessor and has
+    /// observed it rejoin Raft. A staged or fenced generation cannot attest.
+    pub fn confirmMountedCancellation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        const cancellation = ticket.entry.pendingCancellationRecovery() orelse return;
+        const plan = ticket.entry.plan;
+        const fresh = try node.fencedRotationTicket(a, io, ticket, catalog, context, cancellation.sequence);
+        defer fresh.deinit();
+        const entry = fresh.value.entry;
+        const state = entry.rotation orelse return error.StoreRootEnrollmentChanged;
+        if (!state.cancel_recovery_requested or !std.meta.eql(state.request, cancellation))
+            return error.StoreRootEnrollmentChanged;
+        _ = try entry.rotationDecision(a, cancellation.sequence);
+        if (state.completion == .cancel_recovered) return;
+
+        const selected = try node.readCohortSelection(a, io, plan);
+        try requireCommittedRotation(entry, selected);
+        const primary = self.row_owner orelse return error.ReadUnavailable;
+        if (selected) |selection| try node.syncSelectedRotation(a, io, plan, selection);
+        if (entry.committedRotation()) |floor| {
+            if (self.wal.durableCompletedAppliedIndex() < floor.cut_index) return error.ReadUnavailable;
+            try primary.requireWrappingDigest(secret, floor.wrapping_sha256);
+        }
+        try node.submitRotationProof(.cancellation, a, io, fresh.value, cancellation, catalog, context);
+        const observed = try node.fencedRotationTicket(a, io, ticket, catalog, context, cancellation.sequence);
+        defer observed.deinit();
+        const recovered = observed.value.entry.rotation orelse return error.MetadataMutationOutcomeUnknown;
+        if (!std.meta.eql(recovered.request, cancellation) or recovered.completion != .cancel_recovered)
+            return error.MetadataMutationOutcomeUnknown;
     }
 
     /// Open an unpublished owner for the exact prepared cut. The caller

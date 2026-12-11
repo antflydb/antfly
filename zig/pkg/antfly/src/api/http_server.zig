@@ -2087,6 +2087,7 @@ pub const ManagedRotationAdminSource = struct {
 
     ptr: *anyopaque,
     begin_fn: *const fn (*anyopaque, std.mem.Allocator, u64, wire.LocalRotationRequest, api_operation.RequestContext) anyerror!wire.Status,
+    cancel_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64, wire.LocalRotationCancellation, api_operation.RequestContext) anyerror!wire.Status = null,
 };
 
 pub const RaftQuarantineAdminSource = struct {

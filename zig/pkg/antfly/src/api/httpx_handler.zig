@@ -2191,6 +2191,7 @@ pub const AntflyApiHandler = struct {
         try server.get(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_suffix, httpx.Handler.bind(self, getRaftQuarantine));
         try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_resume_suffix, httpx.Handler.bind(self, resumeRaftQuarantine));
         try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_replica_rotation_suffix, httpx.Handler.bind(self, beginManagedReplicaRotation));
+        try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_replica_rotation_cancel_suffix, httpx.Handler.bind(self, cancelManagedReplicaRotation));
     }
 
     fn registerProbes(self: *AntflyApiHandler, server: anytype) !void {
@@ -3131,6 +3132,14 @@ pub const AntflyApiHandler = struct {
     }
 
     fn beginManagedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.managedReplicaRotation(ctx, .begin);
+    }
+
+    fn cancelManagedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.managedReplicaRotation(ctx, .cancel);
+    }
+
+    fn managedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context, comptime action: enum { begin, cancel }) !httpx.Response {
         const wire = @import("../metadata/managed_table_file.zig");
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
@@ -3142,20 +3151,28 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 503, "replica rotation unavailable on this node");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing replica rotation request");
         if (body.len > wire.LocalRotationRequest.max_bytes) return textResponse(ctx, 413, "replica rotation request too large");
-        const parsed = std.json.parseFromSlice(wire.LocalRotationRequest, ctx.allocator, body, .{}) catch
+        const Input = switch (action) {
+            .begin => wire.LocalRotationRequest,
+            .cancel => wire.LocalRotationCancellation,
+        };
+        const callback = switch (action) {
+            .begin => source.begin_fn,
+            .cancel => source.cancel_fn orelse return textResponse(ctx, 503, "replica rotation cancellation unavailable on this node"),
+        };
+        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid replica rotation request");
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid replica rotation request");
         var context = operationContext(ctx, identity);
         context.setting_admin = true;
-        const result = source.begin_fn(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
+        const result = callback(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
             return textResponse(ctx, switch (err) {
                 error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
                 error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain => 503,
                 else => system_catalog.httpStatus(err),
             }, @errorName(err));
         };
-        _ = ctx.status(if (result.phase == .rotation_selected) 200 else 202);
+        _ = ctx.status(if (result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
         return ctx.json(result);
     }
 
@@ -18365,6 +18382,15 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     const wire = @import("../metadata/managed_table_file.zig");
     const Fake = struct {
         calls: usize = 0,
+        cancels: usize = 0,
+
+        fn cancel(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationCancellation, context: operation_contract.RequestContext) !wire.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!context.setting_admin) return error.Forbidden;
+            if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
+            self.cancels += 1;
+            return .{ .file_id = @splat(7), .phase = if (self.cancels == 1) .rotation_cancelled else .rotation_cancel_recovered };
+        }
 
         fn begin(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationRequest, context: operation_contract.RequestContext) !wire.Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18380,7 +18406,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     var status_source = AuthStatusSource{};
     var fake: Fake = .{};
     var api_server = ApiHttpServer.init(alloc, .{
-        .managed_rotation_admin = .{ .ptr = &fake, .begin_fn = Fake.begin },
+        .managed_rotation_admin = .{ .ptr = &fake, .begin_fn = Fake.begin, .cancel_fn = Fake.cancel },
         .admin_bearer_token = "raft-admin-secret",
     }, status_source.iface(), null, null);
     defer api_server.deinit();
@@ -18421,6 +18447,21 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     try std.testing.expectEqual(@as(u16, 200), completed.status.code);
     try std.testing.expect(std.mem.indexOf(u8, completed.body.?, "rotation_selected") != null);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    const cancel_url = try std.fmt.allocPrint(alloc, "{s}{s}/41{s}", .{ base, admin_routes.raft_groups, admin_routes.raft_group_replica_rotation_cancel_suffix });
+    defer alloc.free(cancel_url);
+    const cancellation = "{\"store_id\":42,\"sequence\":1}";
+    var cancel_denied = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, null, 20);
+    defer cancel_denied.deinit();
+    try std.testing.expectEqual(@as(u16, 401), cancel_denied.status.code);
+    var cancelled = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, &headers, 20);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(@as(u16, 202), cancelled.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, cancelled.body.?, "rotation_cancelled") != null);
+    var recovered = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, &headers, 20);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u16, 200), recovered.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, recovered.body.?, "rotation_cancel_recovered") != null);
+    try std.testing.expectEqual(@as(usize, 2), fake.cancels);
 }
 
 test "httpx owned response preserves retryable JSON metadata" {

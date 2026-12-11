@@ -500,7 +500,9 @@ pub const managed_file_live_rotation_version: u16 = 313;
 pub const managed_file_received_rotation_version: u16 = 314;
 /// The operator can reserve a checkpoint durably captured on the target.
 pub const managed_file_local_rotation_version: u16 = 315;
-pub const current_version: u16 = managed_file_local_rotation_version;
+/// A cancelled rotation can release its slot after authenticated recovery.
+pub const managed_file_rotation_cancel_recovery_version: u16 = 316;
+pub const current_version: u16 = managed_file_rotation_cancel_recovery_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});
