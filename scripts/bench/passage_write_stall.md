@@ -1602,3 +1602,29 @@ cost on these candidates. A full DB comparison must retain each key's artifact
 identity and test the same ordered results, including sparse and warm controls.
 Even eliminating all source-vector I/O in the traced wave leaves 2,451 issued
 reads across the other files, above a five-second budget at 300 read IOPS.
+
+Within each source block, verify the entry-directory CRC and translate the
+issued sector range back to logical file offsets. All 3,841 source-block reads
+fell entirely within float32 vector bytes. None crossed a key or directory
+region. Source-vector metadata misses cannot explain this portion of the wave.
+
+| Recovery during opening | Cold wave (s) | Serving reads | Recovery reads | First observed catch-up from dispatch (s) |
+|---|---:|---:|---:|---:|
+| Paused | 21.42 | 6,433 | 0 | 191.24 |
+| Active | 34.18 | 6,406 | 3,844 | 184.94 |
+| Active | 38.70 | 6,393 | 5,217 | 181.95 |
+| Paused | 21.80 | 6,528 | 0 | 218.10 |
+
+These four eligible starts each verified eight cold and eight warm scoped
+rankings. Pausing covered DB open and both waves. After the warm repeat,
+recovery resumed on the same capped device. Each run reached 8560/8560 from
+8485/8560. Catch-up times include opening and status sampling. The separate
+traced run above is outside this counterbalanced series. In a separate startup
+attempt the acknowledged document returned ten HTTP 503 responses before
+timing. The historical log provided no underlying error code for those probes.
+
+For cold DB optimization trials, score repeated independent starts with
+`passage_cold_wave.py --require-fewer-reads` and the frozen plan, input receipt
+and scoped oracle. The highest candidate serving read count must fall below
+the lowest successful control count. The qualification-opening mode also
+enforces this comparison alongside its correctness and latency checks.
