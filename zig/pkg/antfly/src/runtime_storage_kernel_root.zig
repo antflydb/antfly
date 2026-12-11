@@ -158,6 +158,7 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFileCopyArchive, "antfly_managed_file_copy_archive");
     exportInternal(&storage_kernel_exports.managedFileExportCheckpoint, "antfly_managed_file_export_checkpoint");
     exportInternal(&storage_kernel_exports.managedFileStageCheckpoint, "antfly_managed_file_stage_checkpoint");
+    exportInternal(&storage_kernel_exports.managedFileStageRotation, "antfly_managed_file_stage_rotation");
     exportInternal(&storage_kernel_exports.managedFileVerifyCheckpoint, "antfly_managed_file_verify_checkpoint");
     exportInternal(&storage_kernel_exports.managedFileRead, "antfly_managed_file_read");
     exportInternal(&storage_kernel_exports.managedFileReadVersioned, "antfly_managed_file_read_versioned");

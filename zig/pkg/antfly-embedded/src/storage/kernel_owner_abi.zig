@@ -591,6 +591,16 @@ pub const ManagedFileStageCheckpointRequest = extern struct {
     receipt_proof: ManagedFileApplyResult = .{},
 };
 
+pub const ManagedFileStageRotationRequest = extern struct {
+    checkpoint: ManagedFileCheckpointRequest,
+    sequence: u64,
+    ticket: BorrowedBytes,
+    sealed_manifest: BorrowedBytes,
+    primary_path: BorrowedBytes,
+    file_key_id: BorrowedBytes,
+    field_key_id: BorrowedBytes,
+};
+
 pub const ManagedFileVerifyCheckpointRequest = extern struct {
     version: u32 = abi_version,
     path: BorrowedBytes,
@@ -2643,6 +2653,11 @@ pub extern fn antfly_managed_file_export_checkpoint(
 pub extern fn antfly_managed_file_stage_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileStageCheckpointRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_stage_rotation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageRotationRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_verify_checkpoint(

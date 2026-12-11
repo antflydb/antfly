@@ -4418,6 +4418,34 @@ pub fn managedFileStageCheckpoint(owner: ?*anyopaque, request: *const kernel_own
     return .ok;
 }
 
+pub fn managedFileStageRotation(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageRotationRequest) callconv(.c) kernel_owner_abi.Status {
+    const checkpoint = request.checkpoint;
+    if (checkpointRequestError(checkpoint)) |status| return status;
+    const archive = checkpoint.archive;
+    // The sealed manifest supplies the primary receipt.
+    if (archive.term != 0 or archive.index != 0 or request.sequence == 0 or
+        !validCheckpointPath(request.primary_path) or request.ticket.ptr == null or request.sealed_manifest.ptr == null or
+        request.file_key_id.ptr == null or request.field_key_id.ptr == null) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.stageAuthorizedRotation(archive.operator_secret.slice(), request.ticket.slice(), .{
+        .sequence = request.sequence,
+        .cut = .{
+            .group = checkpoint.group_id,
+            .term = checkpoint.cut_term,
+            .index = checkpoint.cut_index,
+            .donor = checkpoint.donor,
+            .cohort = checkpoint.cohort,
+        },
+        .sealed_manifest = request.sealed_manifest.slice(),
+        .primary_path = request.primary_path.slice(),
+        .destination = archive.destination.slice(),
+        .transfer_keys = .{ .scope = checkpoint.snapshot_scope, .keyring_path = checkpoint.snapshot_keyring.slice() },
+        .file_key_id = request.file_key_id.slice(),
+        .field_key_id = request.field_key_id.slice(),
+    }) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn managedFileVerifyCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
     out_receipt.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;

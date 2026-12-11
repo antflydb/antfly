@@ -3205,13 +3205,21 @@ signature from its enrolled store root. Metadata rechecks the live reporter
 and installation before returning the exact pending authorization. The
 owner checks the reserved manifest digest and both named wrapping keys
 before importing the authenticated checkpoint into a private candidate.
-Ordinary provisioning and bootstrap requests retain their original wire
-format. The macOS arm64 Raft recovery test runner with SHA-256 prefix
+The split runtime passes the reservation and sealed manifest through a
+dedicated internal storage-kernel call. The kernel checks them against
+its mounted replica, opens the manifest and chooses the successor keys
+from the locally enrolled keyrings. Ordinary provisioning, bootstrap and
+checkpoint staging retain their original calling formats. The macOS arm64 Raft recovery test runner with SHA-256 prefix
 `591ea31c569b` staged from the authorized checkpoint, cold-opened the
 candidate with both successor wrappers and checked its committed receipt.
 A changed key, manifest, signed sequence or cancelled reservation prevented
-staging. Fleet-wide rotation still requires fencing the retiring owner and
-publishing the matching Raft projection with the successor. The macOS arm64
+staging. The split-kernel call was qualified on macOS arm64 with the
+Raft recovery runner at SHA-256 prefix `adbf9c4c6448`. It used a context
+created by the exported kernel ABI, rejected a provisioning-only ticket
+and altered manifest, then staged a candidate that reopened with the
+exact successor wrappers and committed receipt. Fleet-wide rotation
+still requires fencing the retiring owner and publishing the matching
+Raft projection with the successor. The macOS arm64
 native test runner with SHA-256 prefix `11ab5b1a7f5d` reopened the staged
 relational primary using only the successor wrappers. It verified fresh file and field data keys,
 the original enrollment, row version and committed operation result.
