@@ -32524,6 +32524,8 @@ test "coalesced batch insert keeps routed child nodes stable across cache evicti
     });
 
     const profile = idx.getWriteProfile();
+    try std.testing.expect(profile.batch_route_child_handle_loads > 0);
+    try std.testing.expect(profile.batch_route_child_handle_loads <= profile.batch_route_exact_child_scores);
     try std.testing.expectEqual(@as(u64, base_count + insert_count), idx.stats().active_count);
     try std.testing.expectEqual(@as(u64, 1), profile.batch_route_calls);
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
@@ -32593,9 +32595,12 @@ test "coalesced batch insert routes writes with quantized child scores" {
     const path = tp.init();
     defer tp.cleanup();
 
-    const dims = 16;
-    const base_count = 32;
-    const insert_count = 8;
+    const scaled = platform.env.getenvBool("ANTFLY_BENCH_HBC_INSERT_ROUTE");
+    const dims: usize = if (scaled) 768 else 16;
+    const base_count: usize = if (scaled) 8192 else 32;
+    const insert_count: usize = if (scaled) 1024 else 8;
+    var prng = std.Random.DefaultPrng.init(2077);
+    const random = prng.random();
     var vectors = try alloc.alloc(f32, (base_count + insert_count) * dims);
     defer alloc.free(vectors);
     var base_items = try alloc.alloc(BatchInsertItem, base_count);
@@ -32606,7 +32611,7 @@ test "coalesced batch insert routes writes with quantized child scores" {
     for (0..base_count + insert_count) |i| {
         const vector = vectors[i * dims ..][0..dims];
         for (vector, 0..) |*value, d| {
-            value.* = @as(f32, @floatFromInt(((i + 1) * 17 + (d + 3) * 11) % 97)) / 97.0;
+            value.* = if (scaled) random.float(f32) * 2 - 1 else @as(f32, @floatFromInt(((i + 1) * 17 + (d + 3) * 11) % 97)) / 97.0;
         }
         if (i < base_count) {
             base_items[i] = .{
@@ -32624,9 +32629,9 @@ test "coalesced batch insert routes writes with quantized child scores" {
     }
 
     var idx = try HBCIndex.open(alloc, path, .{
-        .dims = dims,
-        .leaf_size = 4,
-        .branching_factor = 2,
+        .dims = @intCast(dims),
+        .leaf_size = if (scaled) 32 else 4,
+        .branching_factor = if (scaled) 16 else 2,
         .search_width = 8,
         .use_quantization = true,
     });
@@ -32643,6 +32648,32 @@ test "coalesced batch insert routes writes with quantized child scores" {
     });
 
     const profile = idx.getWriteProfile();
+
+    if (scaled) {
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        {
+            var txn = try idx.beginReadTxn();
+            defer txn.abort();
+            for (insert_items) |item| {
+                var leaf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &leaf, try idx.getVecLeaf(&txn, item.vector_id), .little);
+                digest.update(&leaf);
+            }
+        }
+        for (0..8) |q| {
+            var result = try idx.search(insert_items[q * 127].vector, 20);
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 20), result.getHits().len);
+            for (result.getHits()) |hit| {
+                var id: [8]u8 = undefined;
+                std.mem.writeInt(u64, &id, hit.vector_id, .little);
+                digest.update(&id);
+            }
+        }
+        std.debug.print("hbc_insert_route base={d} inserted={d} dims={d} find_leaf_ns={d} quantized={d} exact={d} child_handles={d} placement_and_ranking={x}\n", .{ base_count, insert_count, dims, profile.insert_find_leaf_ns, profile.batch_route_quantized_nodes, profile.batch_route_exact_child_scores, profile.batch_route_child_handle_loads, &digest.finalResult() });
+    }
+    try std.testing.expectEqual(@as(u64, 0), profile.batch_route_exact_child_scores);
+    try std.testing.expectEqual(@as(u64, 0), profile.batch_route_child_handle_loads);
     try std.testing.expectEqual(@as(u64, 1), profile.batch_route_calls);
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
     try std.testing.expect(profile.batch_route_quantized_nodes > 0);

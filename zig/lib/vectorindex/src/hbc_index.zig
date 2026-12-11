@@ -9981,6 +9981,7 @@ const BatchRouteProfile = struct {
     leaf_groups: u64 = 0,
     routed_items: u64 = 0,
     quantized_nodes: u64 = 0,
+    child_handle_loads: u64 = 0,
     exact_child_scores: u64 = 0,
     fallback_nodes: u64 = 0,
 };
@@ -10058,7 +10059,7 @@ fn queryMeasureForMetric(metric: vec.DistanceMetric, query: []const f32) f32 {
 fn chooseInsertChildForVector(
     self: anytype,
     child_ids: []const u64,
-    child_nodes: []const *const types.Node,
+    child_handles: []const CachedNodeReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     profile: *BatchRouteProfile,
@@ -10066,7 +10067,7 @@ fn chooseInsertChildForVector(
     var best_child: u64 = 0;
     var best_dist: f32 = std.math.inf(f32);
     for (child_ids, 0..) |child_id, child_index| {
-        const child = child_nodes[child_index];
+        const child = child_handles[child_index].ptr();
         if (child.centroid.len != query.len) continue;
         profile.exact_child_scores += 1;
         const dist = vec.distanceToQuery(query, query_measure, child.centroid, self.config.metric);
@@ -10164,46 +10165,44 @@ fn routeBatchNodeToLeaves(
     const child_ids = try self.alloc.dupe(u64, node.children);
     defer self.alloc.free(child_ids);
 
-    const NodeReadHandle = CachedNodeReadHandle(@TypeOf(self));
-    const child_handles = try self.alloc.alloc(NodeReadHandle, child_ids.len);
-    defer self.alloc.free(child_handles);
-    var child_handle_count: usize = 0;
-    defer {
-        for (child_handles[0..child_handle_count]) |*handle| {
-            handle.deinit(self.alloc);
+    {
+        // Quantized routing uses the parent's child scores. Fetch child
+        // centroids only when exact routing is required at this node.
+        var child_handles: std.ArrayList(CachedNodeReadHandle(@TypeOf(self))) = .empty;
+        defer {
+            for (child_handles.items) |*handle| handle.deinit(self.alloc);
+            child_handles.deinit(self.alloc);
         }
-    }
-
-    const child_nodes = try self.alloc.alloc(*const types.Node, child_ids.len);
-    defer self.alloc.free(child_nodes);
-    for (child_ids, 0..) |child_id, child_index| {
-        child_handles[child_index] = try loadMutationNodeReadHandle(self, txn, child_id);
-        child_handle_count += 1;
-        child_nodes[child_index] = child_handles[child_index].ptr();
-    }
-
-    const dims: usize = @intCast(self.config.dims);
-    for (current_item_indexes, 0..) |item_index, local_index| {
-        const transformed = transformed_data[item_index * dims ..][0..dims];
-        const child_id = (try chooseInsertChildForVectorQuantized(
-            self,
-            txn,
-            node,
-            child_ids,
-            transformed,
-            query_measures[item_index],
-            allow_quantized,
-            scratch,
-            profile,
-        )) orelse try chooseInsertChildForVector(
-            self,
-            child_ids,
-            child_nodes,
-            transformed,
-            query_measures[item_index],
-            profile,
-        );
-        choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        const dims: usize = @intCast(self.config.dims);
+        for (current_item_indexes, 0..) |item_index, local_index| {
+            const transformed = transformed_data[item_index * dims ..][0..dims];
+            const child_id = (try chooseInsertChildForVectorQuantized(
+                self,
+                txn,
+                node,
+                child_ids,
+                transformed,
+                query_measures[item_index],
+                allow_quantized,
+                scratch,
+                profile,
+            )) orelse exact: {
+                if (child_handles.items.len == 0) {
+                    try child_handles.ensureTotalCapacityPrecise(self.alloc, child_ids.len);
+                    for (child_ids) |id| child_handles.appendAssumeCapacity(try loadMutationNodeReadHandle(self, txn, id));
+                    profile.child_handle_loads += @intCast(child_ids.len);
+                }
+                break :exact try chooseInsertChildForVector(
+                    self,
+                    child_ids,
+                    child_handles.items,
+                    transformed,
+                    query_measures[item_index],
+                    profile,
+                );
+            };
+            choices[local_index] = std.mem.indexOfScalar(u64, child_ids, child_id) orelse return error.Corrupted;
+        }
     }
 
     const starts = try self.alloc.alloc(usize, child_ids.len);
@@ -10618,6 +10617,7 @@ fn batchInsertAssumeAbsentGroupedTxnOptions(
     self.write_profile.batch_route_leaf_groups += route_profile.leaf_groups;
     self.write_profile.batch_route_items += route_profile.routed_items;
     self.write_profile.batch_route_quantized_nodes += route_profile.quantized_nodes;
+    self.write_profile.batch_route_child_handle_loads += route_profile.child_handle_loads;
     self.write_profile.batch_route_exact_child_scores += route_profile.exact_child_scores;
     self.write_profile.batch_route_fallback_nodes += route_profile.fallback_nodes;
     self.write_profile.grouped_leaf_groups += @intCast(grouped_leaf_groups);
