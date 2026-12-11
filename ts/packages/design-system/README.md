@@ -284,6 +284,12 @@ Parts a page or a shell uses beside its template:
   The form stays readable: its values are shown, its controls are disabled, and the one
   line saying who can save is beside Save without the form having changed. `unavailable`
   is for a section nobody can change right now.
+- **`SettingsSection`'s preview** may be worked out only when asked. `preview.run` is the
+  plain button that works it out ("Scan sample"), and `preview.fields` holds what it is
+  worked out on, such as a field for a few document keys.
+- **`SettingsPage`'s `parents`** names what the object in the back link sits under, for
+  an object the sidebar does not name by itself (a table's privacy). The breadcrumb then
+  reads parent, object, page.
 - **`Sidebar`** is a sheet over the page at phone width. It closes when a link in it is
   followed and when the path `ConsoleProvider` gives changes, so every console gets it.
 - **`EntryShell`** is the plain shell around an entry page shown before the person is

@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { usePageBreadcrumb } from "./breadcrumb";
 import { Danger, DangerAction, SettingsPage, SettingsSection } from "./index";
 
 function NameSection({ onSave }: { onSave: (name: string) => void }) {
@@ -151,6 +152,33 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "The provider's page could not be opened. Try again."
     );
+  });
+
+  it("names what the object sits under before the object in the breadcrumb", () => {
+    function Trail() {
+      return (
+        <output data-testid="trail">
+          {JSON.stringify(usePageBreadcrumb(window.location.pathname))}
+        </output>
+      );
+    }
+    render(
+      <>
+        <SettingsPage
+          title="Privacy settings"
+          back={{ label: "Privacy", href: "/tables/orders/privacy" }}
+          parents={[{ label: "orders", href: "/tables/orders" }]}
+        >
+          <NameSection onSave={() => {}} />
+        </SettingsPage>
+        <Trail />
+      </>
+    );
+    expect(JSON.parse(screen.getByTestId("trail").textContent ?? "null")).toEqual([
+      { label: "orders", href: "/tables/orders" },
+      { label: "Privacy", href: "/tables/orders/privacy" },
+      { label: "Privacy settings" },
+    ]);
   });
 
   it("puts the danger section last whatever order the page lists it in", () => {
@@ -385,6 +413,61 @@ describe("SettingsSection", () => {
     // Enter in a field submits the form, which is held all the same.
     fireEvent.submit(screen.getByRole("form"));
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("runs a preview that is worked out only when asked, on what its own fields hold", () => {
+    const onRun = vi.fn();
+    const onSave = vi.fn();
+    render(
+      page(
+        <SettingsSection
+          title="Policy"
+          dirty
+          onSave={onSave}
+          preview={{
+            title: "Scan sample",
+            sentence: "What this policy finds in a few documents.",
+            fields: <input aria-label="Document keys" />,
+            run: { label: "Scan sample", onSelect: onRun },
+          }}
+        >
+          <input aria-label="Fields" />
+        </SettingsSection>
+      )
+    );
+    const preview = screen.getByRole("region", { name: "Scan sample" });
+    expect(within(preview).getByLabelText("Document keys")).toBeInTheDocument();
+    const run = within(preview).getByRole("button", { name: "Scan sample" });
+    expect(run).toHaveAttribute("data-variant", "outline");
+    // The button works the preview out, and never saves the section.
+    expect(run).toHaveAttribute("type", "button");
+    fireEvent.click(run);
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("holds the preview's button with its reason", () => {
+    render(
+      page(
+        <SettingsSection
+          title="Policy"
+          dirty={false}
+          onSave={() => {}}
+          preview={{
+            title: "Scan sample",
+            run: {
+              label: "Scan sample",
+              onSelect: () => {},
+              unavailableReason: "Enter the fields to inspect.",
+            },
+          }}
+        >
+          <input aria-label="Fields" />
+        </SettingsSection>
+      )
+    );
+    expect(screen.getByRole("button", { name: "Scan sample" })).toBeDisabled();
+    expect(screen.getByText("Enter the fields to inspect.")).toBeInTheDocument();
   });
 
   it("keeps the form readable for a person who may not save it, with the reason beside Save", () => {

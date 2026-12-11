@@ -5,7 +5,7 @@ import { DashboardPageHeader, DashboardPageTitle } from "@/components/compound/d
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { usePublishPageBreadcrumb } from "./breadcrumb";
+import { type PageCrumb, usePublishPageBreadcrumb } from "./breadcrumb";
 import {
   ActionButton,
   BackLabel,
@@ -105,6 +105,24 @@ export interface SettingsPreview {
   title: string;
   /** One sentence saying what the preview shows. */
   sentence?: string;
+  /**
+   * What the preview is worked out on, when the person chooses it: a field for
+   * a few document keys. Shown under the sentence, before the button.
+   */
+  fields?: ReactNode;
+  /**
+   * For a preview that is worked out only when asked, because it costs time
+   * or money: the plain button that works it out. It names the action and the
+   * noun ("Scan sample"). Without it the page works the preview out itself.
+   */
+  run?: {
+    label: string;
+    onSelect: () => void;
+    /** Shows a spinner and blocks a second press while the preview is worked out. */
+    pending?: boolean;
+    /** Shows the button disabled with this one line beside it. */
+    unavailableReason?: string;
+  };
   /** True while the preview is being worked out. */
   loading?: boolean;
   /** Set when the preview could not be worked out. Saving does not depend on it. */
@@ -311,6 +329,22 @@ export function SettingsSection({
             {preview.sentence ? (
               <p className="max-w-2xl text-sm text-muted-foreground">{preview.sentence}</p>
             ) : null}
+            {preview.fields ? (
+              <div className="flex w-full min-w-0 max-w-2xl flex-col gap-4">{preview.fields}</div>
+            ) : null}
+            {preview.run ? (
+              <ActionButton
+                // Only what an action in place has is passed on, so it is always a button.
+                action={{
+                  label: preview.run.label,
+                  onSelect: preview.run.onSelect,
+                  pending: preview.run.pending,
+                  unavailableReason: preview.run.unavailableReason,
+                }}
+                variant="outline"
+                align="start"
+              />
+            ) : null}
             {preview.error ? (
               <div className="flex flex-col items-start gap-3">
                 <Alert variant="destructive">
@@ -408,6 +442,12 @@ export interface SettingsPageProps {
    */
   back?: { label: string; href: string };
   /**
+   * What the object in the back link sits under, outermost first, when the
+   * sidebar does not name it: the table a table's privacy belongs to. It comes
+   * before the object in the breadcrumb.
+   */
+  parents?: PageCrumb[];
+  /**
    * Set when the person may not read this object. The one sentence is shown in
    * place of the sections.
    */
@@ -420,12 +460,13 @@ export interface SettingsPageProps {
 export function SettingsPage({
   title,
   back,
+  parents,
   notice,
   children,
 }: SettingsPageProps): React.JSX.Element {
   // The breadcrumb names the object by its name, then this page. A settings
   // page that is a sidebar item is named by the sidebar.
-  usePublishPageBreadcrumb(back ? title : "", back);
+  usePublishPageBreadcrumb(back ? title : "", back ? [...(parents ?? []), back] : undefined);
   const sections = readSections(children, "SettingsPage", ["settings-section", "danger"]);
   return (
     <PageColumn>
