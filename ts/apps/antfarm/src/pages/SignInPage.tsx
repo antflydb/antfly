@@ -4,15 +4,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { getDefaultRoute } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
-import { SIGN_IN_HINT, SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
+import { returnAddress, SIGN_IN_HINT, SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
 
 /** The address a person asked for before they were sent to sign in. */
 function useReturnAddress(): string {
   const state = useLocation().state as {
     from?: { pathname?: string; search?: string };
   } | null;
-  const from = state?.from;
-  return from?.pathname ? `${from.pathname}${from.search ?? ""}` : getDefaultRoute();
+  return returnAddress(state?.from, getDefaultRoute());
 }
 
 /** Sign in: the way into an instance that asks for a username and a password. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError, apiRoot } from "./api-request";
-import { basicAuthorization, signInErrorMessage } from "./sign-in";
+import { basicAuthorization, returnAddress, signInErrorMessage } from "./sign-in";
 
 describe("the server an API address belongs to", () => {
   it("is the address without the name of the API", () => {
@@ -35,5 +35,25 @@ describe("signing in", () => {
     expect(signInErrorMessage(error)).toBe("Signing in failed. Try again in a moment.");
     expect(signInErrorMessage(new Error("boom"))).toBe("Signing in failed. Try again in a moment.");
     expect(signInErrorMessage(new ApiRequestError("HTTP 429", 429))).toContain("Too many attempts");
+  });
+});
+
+describe("the address to return to after signing in", () => {
+  it.each([
+    [{ pathname: "/tables/books", search: "?q=1" }, "/tables/books?q=1"],
+    [{ pathname: "/models" }, "/models"],
+    [{ pathname: "//evil.example" }, "/tables"],
+    [{ pathname: "//evil.example/path", search: "?a" }, "/tables"],
+    [{ pathname: "/\\evil.example" }, "/tables"],
+    [{ pathname: "\\\\evil.example" }, "/tables"],
+    [{ pathname: "https://evil.example" }, "/tables"],
+    [{ pathname: "https:evil.example" }, "/tables"],
+    [{ pathname: "/\t/evil.example" }, "/tables"],
+    [{ pathname: " //evil.example" }, "/tables"],
+    [{ pathname: "/models", search: "x//evil" }, "/models"],
+    [{ pathname: "" }, "/tables"],
+    [undefined, "/tables"],
+  ])("%j returns to %s", (from, expected) => {
+    expect(returnAddress(from, "/tables")).toBe(expected);
   });
 });

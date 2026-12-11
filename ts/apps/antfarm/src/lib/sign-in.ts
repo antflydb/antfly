@@ -64,6 +64,32 @@ export async function readSignedInUser(
   return { username: user?.username || username, permissions: user?.permissions ?? [] };
 }
 
+/**
+ * The address to return to after signing in: the page a person asked for, as
+ * a path on this console. Anything a browser would read as another site (a
+ * path that starts with two slashes or a backslash, a scheme, a host) gives
+ * `fallback` instead.
+ */
+export function returnAddress(
+  from: { pathname?: string; search?: string } | null | undefined,
+  fallback: string
+): string {
+  const pathname = from?.pathname ?? "";
+  const search = from?.search ?? "";
+  if (!pathname.startsWith("/") || /^\/[\\/]/.test(pathname)) return fallback;
+  const address = `${pathname}${search.startsWith("?") ? search : ""}`;
+  // Control characters and backslashes change how a browser reads an address.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+  if (/[\u0000-\u001f\u007f\\]/.test(address)) return fallback;
+  const base = "http://console.invalid";
+  try {
+    const url = new URL(address, base);
+    return url.origin === base ? address : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 /** What Sign in says when the username or the password was left empty. */
 export const SIGN_IN_NEEDS = "Enter your username and your password.";
 
