@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Score repeated eight-reader cold waves from the matched VM."""
+"""Score repeated one- or eight-reader cold waves from the matched VM."""
 
 import argparse
 import json
@@ -21,12 +21,14 @@ import math
 from pathlib import Path
 
 
-def wave(path, oracle=None):
+def wave(path, oracle=None, width=8):
     with path.open() as f:
         rows = [r for r in map(json.loads, f) if r["warm"] is False]
     ids = [r["ordinal"] for r in rows]
-    if len(ids) != 8 or len(set(ids)) != 8:
-        raise ValueError(f"{path.name} requires eight distinct cold ordinals")
+    if width not in (1, 8):
+        raise ValueError("expected one or eight callers")
+    if len(ids) != width or len(set(ids)) != width:
+        raise ValueError(f"{path.name} requires {width} distinct cold ordinals")
     if oracle is not None and set(oracle) != {str(i) for i in ids}:
         raise ValueError("oracle and cold wave ordinals differ")
     if oracle is not None and any(
@@ -90,7 +92,7 @@ def wave(path, oracle=None):
     )
 
 
-def compare(control, candidate, oracle=None):
+def compare(control, candidate, oracle=None, width=8):
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
@@ -99,7 +101,7 @@ def compare(control, candidate, oracle=None):
         timings = []
         waves = []
         for path in paths:
-            ids, elapsed, metrics = wave(path, oracle)
+            ids, elapsed, metrics = wave(path, oracle, width)
             if canonical is None:
                 canonical = ids
             elif ids != canonical:
@@ -109,7 +111,7 @@ def compare(control, candidate, oracle=None):
         p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
         groups.append(dict(waves=waves, p95_s=p95))
     old, new = groups
-    correct = all(w["correct"] == 8 for w in new["waves"])
+    correct = all(w["correct"] == width for w in new["waves"])
     limits = (
         correct
         and new["p95_s"] <= 2
@@ -117,7 +119,7 @@ def compare(control, candidate, oracle=None):
     )
     # Failed controls may terminate early. Compare durations only when every
     # control completed the same work, and report the individual repetitions.
-    comparable = all(w["correct"] == 8 for w in old["waves"]) and correct
+    comparable = all(w["correct"] == width for w in old["waves"]) and correct
     improved = comparable and all(
         max(w[k] for w in new["waves"]) < min(w[k] for w in old["waves"])
         for k in ("slowest_s", "wave_s")
@@ -138,6 +140,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--oracle", type=Path, help="source-derived ordinal to ordered digest map"
     )
+    parser.add_argument("--width", type=int, choices=(1, 8), default=8)
     args = parser.parse_args()
     paths = [p.resolve() for p in args.control + args.candidate]
     if len(set(paths)) != len(paths):
@@ -146,6 +149,7 @@ if __name__ == "__main__":
         args.control,
         args.candidate,
         json.loads(args.oracle.read_text()) if args.oracle else None,
+        args.width,
     )
     print(json.dumps(result, indent=2))
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
