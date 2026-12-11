@@ -943,3 +943,14 @@ In the matched control, all posting pages were nonresident at the eviction marke
 The repeated singleton profile resolves the caller behind most demand faults on the baseline. Linux perf recorded user major faults with DWARF call chains on the benchmark process and its threads. Inside the query interval (excluding 30 ms at either boundary), 2,093 of 2,237 samples included `pinUpperTreeCache`. Its eager node reads triggered 1,632 base-record checksum faults, 412 quantized-record checksum faults and 49 state/other posting faults. Each verified immutable row was correct. The wasted work came from traversing the tree to populate a cache after flat routing had selected its own posting frontier. These are process faults; device operation counts also include positional I/O and read-ahead.
 
 The routing regression runs as `filtered-passage-bench --suite-filter 'flat routed search leaves the unrelated upper tree cold' --require-no-skips`. It builds a multi-level tree with 16 vectors, searches the same point through each route, verifies the nearest ID, and checks the contents of the upper-tree caches. Flat routing can still use its selected posting caches. Hierarchical routing must pin its root.
+
+The direct DB benchmark verified the routing change on the matched 4-vCPU, 8-GiB guest with a 1,500-read-IOPS limit. Each cell used four independently evicted waves, followed by an immediate warm repeat. The same frozen requests returned the expected ordered, tenant-scoped top 100 in every arm. Cold p95 uses nearest rank over requests measured from wave release. The single-caller p95 therefore equals the slowest of four observations.
+
+| Callers | Cold request p95, control → fixed | Slowest fixed wave | Physical reads per cold wave, control → fixed |
+|---|---|---|---|
+| 1 | 4.23 → 1.54 s | 1.54 s | 6,070–6,083 → 2,116–2,130 |
+| 8 | 7.40 → 5.46 s | 5.46 s | 10,456–10,540 → 7,506–7,589 |
+
+All warm repeats issued zero device reads. At eight callers the fixed process peaked at 489–491 MiB, down from 570–573 MiB. The eight-caller fixture still exceeds the 2 s cold p95 and 5 s maximum gates. It provides a failing control for the remaining concurrent tail. The public synthetic fixture above isolates storage contention. The direct DB fixture additionally exercises routing, filtering, scoring and document projection. HTTP errors, time before DB entry, and replacement progress require their own serving probes.
+
+For each frozen query, join `passage_frozen_phases` and `passage_frozen_query` by ordinal and warm flag within the same wave. The numeric profile includes DB-access wait, HBC admission and leaf scoring, rerank read time and document lookup. Some intervals nest and workers overlap. Use the release-to-completion clock for the request latency gate. Keep instrumented fault traces separate from the unprofiled timing receipts.
