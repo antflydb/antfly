@@ -56,6 +56,32 @@ pub const Device = struct {
     }
 };
 
+/// Matched-VM negative control for the 834-vector replacement split.
+/// Qualification is about amplification and its latency consequence together.
+pub const SplitWave = struct {
+    ns: u64,
+    io: Device,
+
+    pub fn verifyControl(cold: SplitWave, warm: SplitWave, payload_bytes: usize) !void {
+        if (warm.io.reads != 0 or warm.io.bytes != 0) return error.WarmControlReadFromDevice;
+        if (payload_bytes == 0 or cold.io.bytes / payload_bytes < 16 or cold.io.reads < 10_000)
+            return error.ColdControlMissingReadAmplification;
+        if (warm.ns == 0 or cold.ns < 500 * std.time.ns_per_ms or cold.ns / warm.ns < 10)
+            return error.ColdControlMissingLatencyTail;
+    }
+};
+
+test "retained split signature rejects warm, compacted and delay-only controls" {
+    const cold: SplitWave = .{ .ns = 732020290, .io = .{ .reads = 24159, .bytes = 98955264 } };
+    const warm: SplitWave = .{ .ns = 4688516, .io = .{ .reads = 0, .bytes = 0 } };
+    const bytes = 834 * 768 * @sizeOf(f32);
+    try SplitWave.verifyControl(cold, warm, bytes);
+    try std.testing.expectError(error.ColdControlMissingReadAmplification, SplitWave.verifyControl(warm, warm, bytes));
+    try std.testing.expectError(error.ColdControlMissingReadAmplification, SplitWave.verifyControl(.{ .ns = cold.ns, .io = .{ .reads = 500, .bytes = bytes } }, warm, bytes));
+    try std.testing.expectError(error.ColdControlMissingLatencyTail, SplitWave.verifyControl(.{ .ns = warm.ns, .io = cold.io }, warm, bytes));
+    try std.testing.expectError(error.WarmControlReadFromDevice, SplitWave.verifyControl(cold, cold, bytes));
+}
+
 /// Only for private benchmark fixtures. Reject an unverified cold sample.
 pub fn evictMappedFile(alloc: std.mem.Allocator, file: std.Io.File, mapping: []align(std.heap.page_size_min) u8) !usize {
     if (@import("builtin").os.tag != .linux) return error.RequiresLinux;
