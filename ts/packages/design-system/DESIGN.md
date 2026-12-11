@@ -116,7 +116,8 @@ Making a new object is always a full page with its own URL.
   be created (uploading the file it is made from) is shown inside the step it belongs to.
 - A step may hold a repeating group: each item is a row of inputs, with "Add {noun}"
   after the last row and "Remove {noun}" on each. The group is created with the rest of
-  the form, by the page's create button.
+  the form, by the page's create button. A group with a fewest or a most number of items
+  says so where "Remove" or "Add" is disabled.
 - A form that has an API representation may carry one switch, "Edit as JSON", which shows
   the same values in a code editor. Switching back with JSON the form cannot show is
   refused in place, with the reason.
@@ -128,15 +129,20 @@ Making a new object is always a full page with its own URL.
 Changing how an existing object behaves.
 
 - A single column of titled sections. Each section is one form with its own Save button,
-  enabled only when something changed. A section holds its form and nothing else: no
-  links to other pages.
+  enabled only when something changed. A section holds its form and no links to other
+  pages.
+- A section may carry one other action after Save, as a plain button, that takes back what
+  the section's form sets ("Clear target"). It acts on this page.
 - A section may hold a repeating group, as a create step may. The group is saved with
   the rest of the form, by the section's one Save button.
 - A section may carry the "Edit as JSON" switch, as a create page may.
 - A section may carry one preview, after its fields and before Save, that shows what
   saving would do to a few existing objects. The preview changes nothing.
 - A section that cannot be changed right now says why, in place, and shows its current
-  values. A property that can never be changed has no section; it is a fact on the detail
+  values. When the step that would make it changeable is taken on another site (finishing
+  a step at a provider), the section offers that step as a plain button under the values,
+  one for each place it can be taken. The button leaves the console and returns to this
+  section. A property that can never be changed has no section; it is a fact on the detail
   page.
 - Settings live on the object's Settings page and nowhere else. Every noun with
   changeable properties has one, at `{detail}/settings`, reached by a "Settings" button
@@ -193,8 +199,9 @@ answering an invitation, or when they are asked to sign in another way.
 - An entry page shown before the person is inside a scope stands outside the sidebar, in
   a plain shell with the product name, the signed-in account and "Sign out". One shown in
   place of a scope's pages keeps the sidebar, so the person can switch to another scope.
-- An entry page always has a way on. When there is nowhere to go, the way on is
-  "Sign out".
+- An entry page has a way on. When there is nowhere to go, the way on is "Sign out", as
+  the page's button or in the shell around it. The one page without a way on is a state
+  that is already taking the person on ("Opening Acme.").
 
 ### Workbench
 
@@ -228,7 +235,7 @@ workbench creates nothing and is run many times.
   as it was filled in after a failure or a cancellation.
 - When something the workbench needs is missing or turned off (a table with no index of
   the kind being queried), the page shows one sentence and the action that fixes it, in
-  place of the request.
+  place of the request and the result.
 - The parts of the request that identify what is being asked (the table, the index, the
   model, the statement) are kept in the address, so a workbench can be linked to.
 - A workbench saves nothing. Anything a person keeps is a noun with its own pages.
@@ -278,8 +285,15 @@ inline editing on detail pages.
 - One content column with a fixed maximum width. Nothing sits beside it.
 - Flat. A border earns its place only around a form field, a code block, a chart, or the
   danger section. No card inside a card, and no grids of tiles outside a catalog.
-- One primary (solid) button per page, top right. On a workbench it is the run button,
-  after the request. Everything else is outline or text.
+- At most one primary (solid) button per page. Everything else is outline or text. Where
+  it sits depends on the page type:
+  - List: top right in the header, the create button. On an empty list it moves into the
+    body, after the sentence.
+  - Detail: top right in the header.
+  - Create: after the last step, the button that creates.
+  - Entry: in the body, after the sentence and anything listed.
+  - Workbench: the run button, after the request.
+  - Settings and Catalog have none: Save is an outline button, and each tile creates.
 - There are no tabs. A page shows one thing, and moving to another thing is navigation.
   The one exception is the view control of a workbench result.
 
@@ -303,7 +317,8 @@ carries the rest of the path, naming objects by name and never by ID.
   control.
 - **Sentence case** for every heading, label and button.
 - **Buttons name the action and the noun** ("Create key", "Delete table"). Icon-only
-  buttons are not used for actions.
+  buttons are not used for actions, with two exceptions: the three-dot button that opens a
+  menu, and the copy control beside a value.
 - **Loading** is a skeleton in the shape of the content. **Errors** are an alert with a
   retry, in place of the content that failed.
 - **Limits are stated at the control**, before the person hits them.
