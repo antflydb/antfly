@@ -934,9 +934,14 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
                 stream.truncate(stream.seek(-1, os.SEEK_END))
             assert_unpublished("--keyring", recovery_key, archive=damaged)
             restore("--keyring", recovery_key)
+            # Prove that the recovered table is durable independently of the
+            # retained transport and the recovery key that opened it.
+            retained.unlink()
+            recovery_key.unlink()
+            node.restart()
             row = requests.get(url + "/documents/row1", timeout=10)
             row.raise_for_status()
-            assert marker in row.text
+            assert row.json()["value"] == marker
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -415,6 +415,12 @@ damaged and truncated archives rejected before publication. The
 six-process offline-leader drill passed in 76.07 seconds using the
 same package.
 
+The macOS arm64 package with SHA-256 prefix `8c66f9f8754f` passed the
+four replacement-volume cases with an additional cold restart. Each case
+removed the rotated archive and its recovery key after restoration,
+restarted Antfly on the replacement volume, and read the exact restored
+value. [Replacement-volume recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
 ### Using an AWS KMS wrapping key
 
 The Lite file and portable archive keyring parameters accept a symmetric AWS
