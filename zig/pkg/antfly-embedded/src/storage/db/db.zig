@@ -135565,6 +135565,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
         }
         std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
+        if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
+            if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
+            if (caught_up.? > 10 * std.time.ns_per_s) return error.ReplacementCatchUpExceededTenSeconds;
+            if (broad.? > 10 * std.time.ns_per_s) return error.BroadRankOneExceededTenSeconds;
+        }
     }
     if (reader.err) |err| return err;
 }
