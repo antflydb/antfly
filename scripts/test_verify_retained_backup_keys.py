@@ -25,6 +25,183 @@ import pytest
 import verify_retained_backup_keys as retention
 
 
+@pytest.fixture
+def native_inventory(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "manifests").mkdir(parents=True)
+    (root / "blobs" / "sha256").mkdir(parents=True)
+    (tmp_path / "active-policy").write_text("{}")
+    (tmp_path / "manifest.sigset").write_bytes(b"signed")
+    objects, blobs, reports = [], [], {}
+    for logical_path, role, key in (
+        ("catalog.afe", "catalog", "catalog-recovery"),
+        ("shard-4.afe", "encrypted_shard", "archive-recovery"),
+    ):
+        wire = logical_path.encode()
+        digest = hashlib.sha256(wire).hexdigest()
+        path = root / "blobs" / "sha256" / digest
+        path.write_bytes(wire)
+        objects.append(
+            dict(
+                logical_path=logical_path,
+                role=role,
+                content_sha256=digest,
+                logical_size_bytes=len(wire),
+            )
+        )
+        blobs.append(
+            dict(
+                content_sha256=digest,
+                storage_sha256=digest,
+                stored_size_bytes=len(wire),
+                compression="none",
+            )
+        )
+        reports[path] = dict(
+            format="afe",
+            sha256=digest,
+            size_bytes=len(wire),
+            wrapping_key_id=key,
+            stream_id="ab" * 16,
+        )
+    manifest = json.dumps(
+        {
+            "backup_id": "daily",
+            "representation": "portable",
+            "mode": "full",
+            "compatibility": {"storage_engine": "native-encrypted-portable"},
+            "compression": "none",
+            "catalog_sha256": objects[0]["content_sha256"],
+            "shards": [{"group_id": 4, "object_paths": ["shard-4.afe"]}],
+            "objects": objects,
+            "blobs": blobs,
+        }
+    ).encode()
+    digest = hashlib.sha256(manifest).hexdigest()
+    (root / "manifests" / digest).write_bytes(manifest)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "daily:1",
+                        "format": "native_repository",
+                        "path": root.name,
+                        "sha256": digest,
+                        "policy": "active-policy",
+                        "signature_set": "manifest.sigset",
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def native_scan(command, **kwargs):
+        calls.append(command)
+        if command[3] == "verify-manifest":
+            assert command[command.index("--manifest-sha256") + 1] == digest
+            assert (
+                command[command.index("--signature-set") + 1]
+                == tmp_path / "manifest.sigset"
+            )
+            report = dict(
+                manifest_sha256=digest, backup_id="daily", policy_generation=1
+            )
+        else:
+            report = reports[command[command.index("--input") + 1]]
+            expected = (
+                "catalog"
+                if report["wrapping_key_id"] == "catalog-recovery"
+                else "shards"
+            )
+            assert command[command.index("--keyring") + 1] == expected
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    return inventory, reports, calls, native_scan
+
+
+@pytest.mark.parametrize(
+    ("retiring", "exit_code"),
+    [("catalog-recovery", 1), ("archive-recovery", 1), ("other", 0)],
+)
+def test_native_backup_audit_checks_signed_manifest_and_every_afe(
+    native_inventory, capsys, retiring, exit_code
+):
+    inventory, _, calls, _ = native_inventory
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                retiring,
+                "--archive-keyring",
+                "shards",
+                "--native-catalog-keyring",
+                "catalog",
+                "--manifest-openssl-library",
+                "/lib/libcrypto.so.3",
+            ]
+        )
+        == exit_code
+    )
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert [command[3] for command in calls] == ["verify-manifest", "verify", "verify"]
+    assert [(item["path"], item["wrapping_key_id"]) for item in copy["wrappers"]] == [
+        ("catalog.afe", "catalog-recovery"),
+        ("shard-4.afe", "archive-recovery"),
+    ]
+    assert copy["manifest_sha256"] == copy["expected_sha256"]
+
+
+@pytest.mark.parametrize("failure", ["signature", "digest", "replacement"])
+def test_native_backup_audit_rejects_incomplete_or_changed_evidence(
+    native_inventory, monkeypatch, capsys, failure
+):
+    inventory, reports, calls, native_scan = native_inventory
+    catalog, shard = reports
+    if failure == "digest":
+        reports[shard]["sha256"] = "0" * 64
+
+    def intervene(command, **kwargs):
+        if failure == "signature" and command[3] == "verify-manifest":
+            raise subprocess.CalledProcessError(1, command)
+        result = native_scan(command, **kwargs)
+        if (
+            failure == "replacement"
+            and command[3] == "verify"
+            and command[command.index("--input") + 1] == shard
+        ):
+            with catalog.open("ab") as file:
+                file.write(b"changed")
+        return result
+
+    monkeypatch.setattr(retention.subprocess, "run", intervene)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                "archive-recovery",
+                "--archive-keyring",
+                "shards",
+                "--native-catalog-keyring",
+                "catalog",
+                "--manifest-openssl-library",
+                "/lib/libcrypto.so.3",
+            ]
+        )
+        == 2
+    )
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert copy["status"] == "unverified"
+    assert "wrappers" not in copy
+    assert len(calls) == (0 if failure == "signature" else 3)
+
+
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
 def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt):
     source = tmp_path / "copy"

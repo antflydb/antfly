@@ -118,8 +118,9 @@ Export the list of surviving versions from your retention catalog, including
 off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
-inventory or absolute), `format` (`aflite`, `afe` or `directory_key`), and the lowercase
-ciphertext `sha256` recorded when the copy entered retention. Keep the catalog
+inventory or absolute), `format` (`aflite`, `afe`, `directory_key` or
+`native_repository`), and the lowercase `sha256` recorded when the copy
+entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
 catalog. Record each independently wrapped directory, including shard owners.
@@ -128,6 +129,17 @@ A single directory envelope can be checked directly with
 `antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
 The JSON report includes the authenticated store ID, wrapping key ID, index
 format and digest of the exact envelope bytes.
+
+For a signed `native_repository` copy, set `path` to the local repository
+directory and `sha256` to the retained manifest digest. Set `policy` and
+`signature_set` to the paths of the independently trusted verifier policy
+and retained signature set. Supply `--manifest-openssl-library`,
+`--native-catalog-keyring` and `--archive-keyring`. The audit opens the
+manifest by digest and verifies both signatures. It authenticates the
+catalog and every named shard object using the repository's immutable
+blob paths. The per-copy `wrappers` array lists the key ID and stream ID
+for each object. This checks archive wrappers. Use an actual restore to
+qualify the table data and any field keys inside the archive.
 
 ```sh
 python3 scripts/verify_retained_backup_keys.py retention.json \

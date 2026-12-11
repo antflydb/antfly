@@ -23,7 +23,11 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+
+MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 
 
 def inventory(raw):
@@ -50,14 +54,21 @@ def inventory(raw):
             for k in ("ref", "format", "path", "sha256")
         ):
             raise ValueError(f"invalid copy at index {i}")
-        if copy["format"] not in ("aflite", "afe", "directory_key") or not re.fullmatch(
-            "[0-9a-f]{64}", copy["sha256"]
-        ):
+        fmt = copy["format"]
+        if fmt not in (
+            "aflite",
+            "afe",
+            "directory_key",
+            "native_repository",
+        ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
-        if copy["format"] == "directory_key" and (
-            not isinstance(copy.get("owner"), str) or not copy["owner"].strip()
-        ):
-            raise ValueError(f"directory envelope requires an owner at index {i}")
+        required = {
+            "directory_key": ("owner",),
+            "native_repository": ("policy", "signature_set"),
+        }
+        for field in required.get(fmt, ()):
+            if not isinstance(copy.get(field), str) or not copy[field].strip():
+                raise ValueError(f"{fmt} requires {field} at index {i}")
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -69,9 +80,188 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def native_report(command, timeout):
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    run = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=True,
+    )
+    return json.loads(run.stdout)
+
+
+def append_limits(command, args):
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    if args.max_expanded_bytes is not None:
+        command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
+
+
+def current_generations(sources):
+    return all(file_generation(path.stat()) == observed for path, observed in sources)
+
+
+def native_objects(manifest):
+    if (
+        manifest["representation"] != "portable"
+        or manifest["mode"] != "full"
+        or manifest["compatibility"]["storage_engine"] != "native-encrypted-portable"
+        or manifest["compression"] != "none"
+        or manifest.get("encryption") is not None
+    ):
+        raise ValueError("unsupported native backup manifest")
+
+    roles = {"catalog.afe": "catalog"}
+    if not manifest["shards"]:
+        raise ValueError("native backup must contain a shard")
+    for shard in manifest["shards"]:
+        path = f"shard-{shard['group_id']}.afe"
+        if shard["object_paths"] != [path] or path in roles:
+            raise ValueError("unexpected native shard inventory")
+        roles[path] = "encrypted_shard"
+
+    blobs = {blob["content_sha256"]: blob for blob in manifest["blobs"]}
+    for obj in manifest["objects"]:
+        path = obj["logical_path"]
+        digest = obj["content_sha256"]
+        blob = blobs.pop(digest)
+        if (
+            obj["role"] != roles.pop(path)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or blob["storage_sha256"] != digest
+            or blob["compression"] != "none"
+            or blob.get("encryption_key_id") is not None
+            or obj["logical_size_bytes"] != blob["stored_size_bytes"]
+            or (path == "catalog.afe" and digest != manifest["catalog_sha256"])
+        ):
+            raise ValueError("unexpected native backup object")
+    if roles or blobs:
+        raise ValueError("incomplete native backup inventory")
+    return manifest["objects"]
+
+
+def verify_native_repository(copy, args, root, verified_sources):
+    if not (
+        args.archive_keyring
+        and args.native_catalog_keyring
+        and args.manifest_openssl_library
+    ):
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    expected = copy["sha256"]
+    manifest_path = root / "manifests" / expected
+    policy_path = args.inventory.parent / copy["policy"]
+    signature_path = args.inventory.parent / copy["signature_set"]
+    deadline = time.monotonic() + args.timeout
+    sources = []
+    try:
+        for path in (manifest_path, policy_path, signature_path):
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            sources.append((path, file_generation(info)))
+        with manifest_path.open("rb") as reader:
+            encoded = reader.read(MAX_REPOSITORY_MANIFEST_BYTES + 1)
+        if len(encoded) > MAX_REPOSITORY_MANIFEST_BYTES:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        if hashlib.sha256(encoded).hexdigest() != expected:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        verified = native_report(
+            [
+                args.antfly,
+                "--no-agent",
+                "backup",
+                "verify-manifest",
+                "--manifest",
+                manifest_path,
+                "--manifest-sha256",
+                expected,
+                "--policy",
+                policy_path,
+                "--signature-set",
+                signature_path,
+                "--openssl-library",
+                args.manifest_openssl_library,
+            ],
+            deadline - time.monotonic(),
+        )
+        manifest = json.loads(encoded)
+        if (
+            verified["manifest_sha256"] != expected
+            or verified["backup_id"] != manifest["backup_id"]
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        wrappers = []
+        for obj in native_objects(manifest):
+            digest = obj["content_sha256"]
+            path = root / "blobs" / "sha256" / digest
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            if args.max_input_bytes is not None and info.st_size > args.max_input_bytes:
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            if info.st_size != obj["logical_size_bytes"]:
+                return {"status": "unverified", "reason": "digest_mismatch"}
+            sources.append((path, file_generation(info)))
+            keyring = (
+                args.native_catalog_keyring
+                if obj["role"] == "catalog"
+                else args.archive_keyring
+            )
+            command = [
+                args.antfly,
+                "--no-agent",
+                "backup",
+                "verify",
+                "--input",
+                path,
+                "--keyring",
+                keyring,
+            ]
+            append_limits(command, args)
+            archive = native_report(command, deadline - time.monotonic())
+            if (
+                archive["format"] != "afe"
+                or archive["sha256"] != digest
+                or archive["size_bytes"] != info.st_size
+            ):
+                return {"status": "unverified", "reason": "digest_mismatch"}
+            key, stream = archive["wrapping_key_id"], archive["stream_id"]
+            if (
+                not isinstance(key, str)
+                or not key
+                or not re.fullmatch("[0-9a-f]{32}", stream)
+            ):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            wrappers.append(
+                {
+                    "path": obj["logical_path"],
+                    "wrapping_key_id": key,
+                    "stream_id": stream,
+                }
+            )
+        if not current_generations(sources):
+            return {"status": "unverified", "reason": "source_changed"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = sources
+    return {
+        "status": "requires_key"
+        if any(item["wrapping_key_id"] in args.retiring_keys for item in wrappers)
+        else "verified_other_key",
+        "manifest_sha256": expected,
+        "wrappers": wrappers,
+    }
+
+
 def verify(copy, args, verified_sources):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
+    if fmt == "native_repository":
+        return verify_native_repository(copy, args, source_path, verified_sources)
     command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -105,27 +295,16 @@ def verify(copy, args, verified_sources):
             )
         else:
             command.extend(("--keyring", keyring))
-        if args.max_input_bytes is not None:
-            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-        if args.max_expanded_bytes is not None:
-            command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
+        append_limits(command, args)
     try:
         initial = source_path.stat()
         if not stat.S_ISREG(initial.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
         if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
-        run = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=args.timeout,
-            check=True,
-        )
+        report = native_report(command, args.timeout)
         if file_generation(source_path.stat()) != file_generation(initial):
             return {"status": "unverified", "reason": "source_changed"}
-        report = json.loads(run.stdout)
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
@@ -156,7 +335,7 @@ def verify(copy, args, verified_sources):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
-    verified_sources[copy["ref"]] = (source_path, file_generation(initial))
+    verified_sources[copy["ref"]] = [(source_path, file_generation(initial))]
     return {
         "status": "requires_key" if key in args.retiring_keys else "verified_other_key",
         "wrapping_key_id": key,
@@ -177,6 +356,14 @@ def main(argv=None):
         help="exact wrapping key ID or KMS key ARN (repeat for each retiring ID)",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
+    parser.add_argument(
+        "--native-catalog-keyring",
+        help="authorized native backup catalog recovery keyring",
+    )
+    parser.add_argument(
+        "--manifest-openssl-library",
+        help="trusted OpenSSL 3.5+ library for native backup attestations",
+    )
     parser.add_argument(
         "--directory-keyring", help="authorized directory envelope recovery keyring"
     )
@@ -225,14 +412,14 @@ def main(argv=None):
         source = verified_sources.get(result["ref"])
         if source is None:
             continue
-        path, observed = source
         try:
-            if file_generation(path.stat()) == observed:
+            if current_generations(source):
                 continue
         except OSError:
             pass
         result.update(status="unverified", reason="source_changed")
-        del result["wrapping_key_id"], result["object_id"]
+        for field in ("wrapping_key_id", "object_id", "manifest_sha256", "wrappers"):
+            result.pop(field, None)
 
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
