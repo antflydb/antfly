@@ -37,6 +37,8 @@ import statistics
 import sys
 import time
 
+import numpy as np
+
 from score import Segment, score_corpus, write_rttm
 from systems import SYSTEMS, RunResult
 
@@ -116,6 +118,50 @@ def run_corpus(system, files: list[dict], rttm_dir: Path) -> tuple[dict, dict]:
             "num_hyp_speakers": len({s.speaker for s in result.segments}),
         }
     return hyp_by_uri, per_file
+
+
+def dump_probs(system, files: list[dict], probs_dir: Path) -> dict:
+    """Write one `<uri>.npy` `[frames, 8]` float32 probs array per file.
+
+    This is the `--format probs` path of the CLI contract in README.md: the
+    model's own offline (non-streaming) per-frame speaker-slot sigmoid
+    activity at 10 ms frames, with no post-processing applied, so tune.py's
+    grid search never re-runs the model. Works with any system exposing
+    `frame_probabilities()` (currently `transformers`); `antfly`'s
+    `run_probs()` writes the .npy itself via the CLI, so is called directly
+    instead.
+    """
+    probs_dir.mkdir(parents=True, exist_ok=True)
+    timings: dict[str, dict] = {}
+    for entry in files:
+        uri = entry["uri"]
+        audio_path = entry["audio_path"]
+        out_path = probs_dir / f"{uri}.npy"
+        LOG.info("dumping probs for %s on %s", system.name, uri)
+        start = time.perf_counter()
+        try:
+            if hasattr(system, "frame_probabilities"):
+                probs, audio_seconds = system.frame_probabilities(audio_path)
+                np.save(out_path, np.asarray(probs, dtype=np.float32))
+            elif hasattr(system, "run_probs"):
+                system.run_probs(audio_path, out_path)
+                audio_seconds = entry.get("audio_seconds")
+            else:
+                raise ValueError(f"{system.name} does not support probability dumping")
+        except Exception as error:  # noqa: BLE001 - one failing file must not kill the run
+            LOG.error("probs dump failed on %s: %s", uri, error)
+            timings[uri] = {"error": str(error)}
+            continue
+        wall = time.perf_counter() - start
+        timings[uri] = {
+            "audio_seconds": audio_seconds,
+            "wall_seconds": wall,
+            "real_time_factor": audio_seconds / wall
+            if audio_seconds and wall > 0
+            else None,
+            "probs_path": str(out_path),
+        }
+    return timings
 
 
 def _mean(values: list[float]) -> float | None:
@@ -215,7 +261,9 @@ def main(argv=None) -> int:
         "--corpus", required=True, help="Manifest corpus key, e.g. voxconverse_test"
     )
     parser.add_argument("--system", required=True, choices=sorted(SYSTEMS))
-    parser.add_argument("--out-dir", required=True)
+    parser.add_argument(
+        "--out-dir", default=None, help="Required unless --format probs"
+    )
     parser.add_argument(
         "--model", required=True, help="Model name/dir/reference for the system"
     )
@@ -253,6 +301,16 @@ def main(argv=None) -> int:
         default=None,
         help="Only run the first N files (smoke/subset runs)",
     )
+    parser.add_argument(
+        "--format",
+        default="segments",
+        choices=["segments", "probs"],
+        help="'segments' scores the usual way; 'probs' dumps --probs-dir "
+        "<uri>.npy frame probabilities instead (no scoring), for tune.py",
+    )
+    parser.add_argument(
+        "--probs-dir", default=None, help="Output dir for --format probs"
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -265,6 +323,21 @@ def main(argv=None) -> int:
         files = files[: args.limit]
 
     system = build_system(args)
+
+    if args.format == "probs":
+        if not args.probs_dir:
+            raise SystemExit("--format probs requires --probs-dir")
+        timings = dump_probs(system, files, Path(args.probs_dir))
+        print(
+            json.dumps(
+                {"corpus": args.corpus, "system": args.system, "files": timings},
+                indent=2,
+            )
+        )
+        return 0
+
+    if not args.out_dir:
+        raise SystemExit("--out-dir is required for --format segments")
     out_dir = Path(args.out_dir)
     hyp_by_uri, per_file = run_corpus(system, files, out_dir / "rttm")
 

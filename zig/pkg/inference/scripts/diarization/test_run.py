@@ -21,6 +21,7 @@ import json
 import stat
 import wave
 
+import numpy as np
 import pytest
 
 import run as run_module
@@ -253,3 +254,153 @@ def test_run_records_system_failure_without_aborting(tmp_path, fake_antfly_infer
     assert code == 0
     report = json.loads((out_dir / "report.json").read_text())
     assert "a" in report["errors"]
+
+
+class _FakeFrameProbsSystem:
+    """Stands in for TransformersSystem.frame_probabilities()."""
+
+    name = "fake_transformers"
+
+    def __init__(self, probs_by_uri):
+        self._probs_by_uri = probs_by_uri
+
+    def frame_probabilities(self, audio_path):
+        for uri, probs in self._probs_by_uri.items():
+            if uri in str(audio_path):
+                return probs, probs.shape[0] * 0.01
+        raise KeyError(audio_path)
+
+
+class _FakeRunProbsSystem:
+    """Stands in for AntflySystem.run_probs() writing its own .npy."""
+
+    name = "fake_antfly"
+
+    def __init__(self):
+        self.calls = []
+
+    def run_probs(self, audio_path, output_npy_path):
+        self.calls.append((str(audio_path), str(output_npy_path)))
+        np.save(output_npy_path, np.zeros((10, 8), dtype=np.float32))
+
+
+def test_dump_probs_writes_one_npy_per_file_via_frame_probabilities(tmp_path):
+    probs_a = np.random.rand(50, 8).astype(np.float32)
+    probs_b = np.random.rand(30, 8).astype(np.float32)
+    system = _FakeFrameProbsSystem({"a.wav": probs_a, "b.wav": probs_b})
+
+    files = [
+        {"uri": "a", "audio_path": str(tmp_path / "a.wav")},
+        {"uri": "b", "audio_path": str(tmp_path / "b.wav")},
+    ]
+    probs_dir = tmp_path / "probs"
+    timings = run_module.dump_probs(system, files, probs_dir)
+
+    loaded_a = np.load(probs_dir / "a.npy")
+    loaded_b = np.load(probs_dir / "b.npy")
+    assert loaded_a.dtype == np.float32
+    np.testing.assert_allclose(loaded_a, probs_a)
+    np.testing.assert_allclose(loaded_b, probs_b)
+    assert timings["a"]["audio_seconds"] == pytest.approx(0.5)
+    assert timings["a"]["real_time_factor"] > 0
+    assert "error" not in timings["a"]
+
+
+def test_dump_probs_delegates_to_run_probs_when_no_frame_probabilities(tmp_path):
+    system = _FakeRunProbsSystem()
+    files = [{"uri": "a", "audio_path": str(tmp_path / "a.wav"), "audio_seconds": 0.1}]
+    probs_dir = tmp_path / "probs"
+    timings = run_module.dump_probs(system, files, probs_dir)
+
+    assert system.calls == [(str(tmp_path / "a.wav"), str(probs_dir / "a.npy"))]
+    assert (probs_dir / "a.npy").exists()
+    assert timings["a"]["audio_seconds"] == 0.1
+
+
+def test_dump_probs_records_error_without_aborting(tmp_path):
+    system = _FakeFrameProbsSystem({})  # every lookup raises KeyError
+    files = [
+        {"uri": "a", "audio_path": str(tmp_path / "a.wav")},
+        {"uri": "b", "audio_path": str(tmp_path / "b.wav")},
+    ]
+    timings = run_module.dump_probs(system, files, tmp_path / "probs")
+    assert "error" in timings["a"]
+    assert "error" in timings["b"]
+
+
+def test_main_format_probs_cli(tmp_path, monkeypatch):
+    probs = np.random.rand(20, 8).astype(np.float32)
+    fake_system = _FakeFrameProbsSystem({"a.wav": probs})
+    monkeypatch.setattr(run_module, "build_system", lambda args: fake_system)
+
+    manifest = {
+        "corpora": {
+            "tiny": {"files": [{"uri": "a", "audio_path": str(tmp_path / "a.wav")}]}
+        }
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    probs_dir = tmp_path / "out_probs"
+
+    code = run_module.main(
+        [
+            "--manifest",
+            str(manifest_path),
+            "--corpus",
+            "tiny",
+            "--system",
+            "transformers",
+            "--model",
+            "m",
+            "--format",
+            "probs",
+            "--probs-dir",
+            str(probs_dir),
+        ]
+    )
+    assert code == 0
+    np.testing.assert_allclose(np.load(probs_dir / "a.npy"), probs)
+
+
+def test_main_format_probs_requires_probs_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        run_module, "build_system", lambda args: _FakeFrameProbsSystem({})
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"corpora": {"tiny": {"files": []}}}))
+    with pytest.raises(SystemExit):
+        run_module.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--corpus",
+                "tiny",
+                "--system",
+                "transformers",
+                "--model",
+                "m",
+                "--format",
+                "probs",
+            ]
+        )
+
+
+def test_main_segments_requires_out_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        run_module, "build_system", lambda args: _FakeFrameProbsSystem({})
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"corpora": {"tiny": {"files": []}}}))
+    with pytest.raises(SystemExit):
+        run_module.main(
+            [
+                "--manifest",
+                str(manifest_path),
+                "--corpus",
+                "tiny",
+                "--system",
+                "transformers",
+                "--model",
+                "m",
+            ]
+        )
