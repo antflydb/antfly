@@ -255,10 +255,19 @@ These routes have no redirect. Like any unknown address, they land on Tables.
 
 ## 4. Table pages
 
+The server asks for the Admin permission on a table to change it: to save its schema, to
+drop it, and to create or drop its indexes. Creating a table needs Admin on all tables. A
+control a person may not use is shown disabled, with that reason. A person who may not
+read a table sees one notice in place of each of its pages. Under a table the instance
+does not have, every page says "Table not found", with the way back to Tables.
+
 ### Tables (`/`, List)
 
-- **Columns:** Name, Status (Ready, Setup needed, Rebuilding, Empty), Documents, Indexes
-  ("2 vector, 1 full-text"), Size. Name, Status, Documents and Size sort.
+- **Columns:** Name (the description beneath), Status (Ready, Setup needed, Rebuilding,
+  Empty), Documents, Indexes ("2 vector, 1 full-text"), Size. Name, Status, Documents and
+  Size sort.
+- **Status:** Rebuilding while a schema change is applied. Empty with no documents. Setup
+  needed with documents and no index. Ready otherwise.
 - **Create:** "Create table".
 - **Filter:** by name, shown when the list is long enough to need it.
 - **Empty:** "No tables yet. A table holds your documents and the indexes that search
@@ -270,22 +279,24 @@ These routes have no redirect. Like any unknown address, they land on Tables.
 Cancel returns to Tables. Success lands on the table's Overview.
 
 1. **Start from.** "An empty table" or "A time-series table".
-2. **Name.** Table name.
+2. **Name.** Table name, of letters, numbers, dots, dashes and underscores.
 3. **Time series** (time-series path only). Timestamp field, Dimension, Measurement, Raw
    retention. The generated schema and indexes are shown as a code block.
-4. **Schema** (empty path). Document types and their fields, as a repeating group, or
-   "Detect from JSON" with a pasted or chosen file. Default document type.
-5. **Indexes** (empty path, optional). A repeating group with the same fields as Create
-   index.
+4. **Schema** (empty path). Document types, as a repeating group. Each holds its fields,
+   as a repeating group (Field name, Type, Indexed as, Description, "Index this field"),
+   and the fields searched together. Default document type. "Detect from JSON" adds the
+   fields found in pasted documents or a chosen file. The step carries "Edit as JSON".
+5. **Indexes** (empty path, optional). A repeating group of vector indexes: name, source,
+   provider and model. Other kinds of index are created on Create index.
 6. **Advanced.** Number of shards.
 
-Button: "Create table". The form carries "Edit as JSON".
+Button: "Create table". The table, its schema and its indexes are created by one request.
 
 ### Overview (`T`, Detail)
 
-- **Header:** table name; status; identity line: the table name, copyable. Primary
-  action: "Upload documents". Menu: "Add document", "Create index", "Reprocess table",
-  "Settings".
+- **Header:** table name, with the copy control beside it; status. Primary action: "Upload
+  documents". Action: "Settings". Menu: "Add document", "Create index", "Reprocess
+  table".
 - **Alert:** "Rebuilding from version {a} to {b}" while a migration runs.
 - **Facts:** Description, Documents, Size, Shards, Schema (document types and version),
   Retrieval ("Ready", or what is missing: "Needs documents", "Needs an index").
@@ -293,9 +304,12 @@ Button: "Create table". The form carries "Edit as JSON".
 
 ### Table settings (`T/settings`, Settings)
 
-- **Schema.** Document types, their fields as a repeating group, the default document
-  type, and "Detect from data". Save replaces the schema. The section carries "Edit as
-  JSON".
+- **Schema.** The same fields as the Schema step of Create table, and "Detect from data",
+  which reads up to 50 of the table's documents and adds the fields they hold. Save
+  replaces the schema. The section carries "Edit as JSON". What a schema holds that the
+  form has no field for is kept when the form is saved, and a schema the form cannot show
+  opens as JSON. For a person who may not change the table, the section shows the
+  document types, the default document type and the schema in place of its controls.
 - **Danger.** "Drop table". The dialog names the table, states that its documents and
   indexes are deleted, and requires typing the table's name.
 
@@ -354,8 +368,11 @@ job"; cancelling confirms.
 
 ### Indexes (`T/indexes`, List)
 
-- **Columns:** Name, Status, Type (Vector, Full-text, Graph), Model, Indexed, Size.
+- **Columns:** Name, Status (Ready, Building, Partial, Failed), Type (Vector, Full-text,
+  Graph, Algebraic, Relational), Model, Indexed, Size. Name, Status, Type, Indexed and
+  Size sort.
 - **Create:** "Create index".
+- **Filter:** by name, shown when the list is long enough to need it.
 - **Empty:** "No indexes yet. An index makes this table searchable."
 
 ### Create index (`T/indexes/new`, Create)
@@ -363,19 +380,27 @@ job"; cancelling confirms.
 Cancel returns to Indexes. Success lands on the index.
 
 1. **Type.** Vector, Full-text or Graph.
-2. **Source** (vector). Field, Template or Artifacts.
-3. **Model** (vector). Provider and model, from the instance's connections. Dimension.
+2. **Name.** Index name, of letters, numbers, dashes and underscores.
+3. **Source** (vector, full-text). Vector: Field, Template or Artifacts. Full-text:
+   Document field, Whole document or Artifact streams.
+4. **Model** (vector). Provider and model, from the instance's connections. Dimension.
    Chunking: on or off, model, target and overlap.
-4. **Graph** (graph). Graph source, Edge type, Topology; for artifacts: JSON path, Node
+5. **Graph** (graph). Graph source, Edge type, Topology; for artifacts: JSON path, Node
    model, Edge metadata.
 
-Button: "Create index". The form carries "Edit as JSON".
+Button: "Create index". The form carries "Edit as JSON", on its first step. The JSON holds
+the index as the API takes it, so it can make an index the form has no fields for, such
+as a relational index. Switching back to the form is refused once the JSON was changed.
+Artifacts are offered as a source unless the server says it does not build indexes from
+them.
 
 ### Index (`T/indexes/{index}`, Detail)
 
-- **Header:** index name; status; identity line: type.
-- **Facts:** Type, Provider, Model, Dimension, Indexed, Size, Version; the configuration
-  as a code block.
+- **Header:** index name, with the copy control beside it; status; identity line: type.
+- **Facts:** Type, Provider, Model, Dimension, Indexed, Size, Version.
+- **Logs:** "Error log", what the server reported when the index failed, and
+  "Configuration", the index as the API holds it.
+- An index has nothing to change, so it has no Settings page.
 - **Danger:** "Drop index". The dialog names the index, states that search using it
   stops, and requires typing the index's name. The table's built-in full-text index
   cannot be dropped, and its page has no danger section.
@@ -718,7 +743,13 @@ All of it is kept in this browser. It is reached from the account menu.
   template; mutations invalidate the queries they change. Each noun has a data module,
   `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
   file, `src/hooks/use-{noun}.ts`. Where the SDK has no method for an endpoint (secrets),
-  the data module sends the request itself with `apiRequest`.
+  or its method does not keep the HTTP status of a refusal (listing and dropping tables
+  and indexes, replacing a schema), the data module sends the request itself with
+  `apiRequest`, since a page chooses its sentence by that status.
+- **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
+  the pages built so far name the table and themselves, and the navigation names "Tables"
+  before them. For a screen that is not rebuilt yet, the navigation names the table and
+  the sidebar item.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
@@ -742,10 +773,9 @@ All of it is kept in this browser. It is reached from the account menu.
 
 Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
 mounted at its new route inside the new shell. A page whose content is part of another
-present screen opens that screen: Graph query opens Graphs, Runtime profile opens Models,
-and Create index opens Indexes. A page with no present screen (Preferences, an index's own
-page) is mounted by the slice that builds it, and until then its address lands on Tables
-like any unknown address.
+present screen opens that screen: Graph query opens Graphs, and Runtime profile opens
+Models. A page with no present screen is mounted by the slice that builds it, and until
+then its address lands on Tables like any unknown address.
 
 | # | Slice | What lands |
 |---|---|---|
@@ -768,7 +798,7 @@ like any unknown address.
 | 17 | Connections | Connections, Connection. |
 | 18 | Model tools and gateway | The seven tools and Inference gateway. |
 | 19 | Cluster | Cluster, Nodes, Ranges. |
-| 20 | Cleanup | The "selected table" provider, the section switch in `TableDetailsPage`, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
+| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 10, 12 and 13, the section switch in `TableDetailsPage`, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
 
 ## 9. What the API needs
 
@@ -781,6 +811,7 @@ Until each exists, the page works as described in the right-hand column.
 | Read one connection by ID (`GET /db/v1/connections` is the only read) | Connection loads the list and picks one |
 | Read one model by name (`GET /ai/v1/models` is the only read) | Model loads the list and picks one |
 | Read one secret by key (`GET /db/v1/secrets` is the only read) | Secret loads the list and picks one |
+| Change one part of an index (an index can be created and dropped) | An index has no Settings page |
 | Permissions in the user list (`GET /auth/v1/users` returns usernames alone) | Users asks for the permissions of each user on the page shown |
 | Remove one permission (`DELETE /auth/v1/users/{user}/permissions` removes by resource and resource type) | Removing a permission removes every permission the user has on that resource, and the confirmation says so |
 | Usernames decoded from the address (the server keeps the username as the address spells it) | Create user accepts letters, numbers, dots, dashes and underscores |

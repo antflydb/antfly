@@ -20,6 +20,9 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 
 - Every address is spelled in `src/lib/routes.ts`, which also holds where each old
   address leads. Pages, links and tests take addresses from it.
+- Under a table, a page built from a template publishes the table's crumb and its own.
+  `SELF_NAMED_TABLE_PAGES` in `src/lib/navigation.ts` lists those pages, and a slice
+  that rebuilds a table page adds it there.
 - The sidebar's groups and items are in `src/lib/navigation.ts`, with the pages of the
   account menu (`accountNav`). The sidebar, the breadcrumb and the command palette all
   read it.
@@ -36,9 +39,13 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   noun to copy from: `src/lib/secrets.ts`, `src/hooks/use-secrets.ts`,
   `src/pages/secrets/`. Users is the noun to copy from for a child noun and for a request
   for one object: `src/lib/users.ts`, `src/hooks/use-users.ts`, `src/pages/users/`.
+  Tables and Indexes are the nouns to copy from for requests sent through `@antfly/sdk`,
+  for a noun under another's route, and for a form with repeating groups and "Edit as
+  JSON": `src/lib/tables.ts`, `src/lib/indexes.ts`, `src/lib/table-schema.ts`,
+  `src/pages/tables/`, `src/pages/indexes/`.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
-  `src/lib/api-request.ts` where the SDK has no method. A refusal carries its HTTP
-  status. `useApiConnection` supplies the API address and the signed-in person's
+  `src/lib/api-request.ts` where the SDK has no method or its method throws a refusal
+  without its HTTP status. A refusal carries its HTTP status. `useApiConnection` supplies the API address and the signed-in person's
   credentials, and a query key starts with the API address.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
@@ -49,6 +56,12 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 - A page that only some people may read shows one notice in place of its content: the
   page checks the signed-in person's permissions, and takes a 403 from the server the same
   way. Sidebar items are never hidden by role.
+- A control a person may not use is shown disabled, with one line saying who can use
+  it. `createTableUnavailable` and `changeTableUnavailable` in `src/lib/tables.ts` give
+  that line for tables and indexes.
+- `src/components/table-provider.tsx` holds the table and the index chosen for the
+  screens that are not rebuilt yet. A page built from a template reads the table from
+  its address with `useTablePage` and never from the provider.
 - Preferences are kept in this browser by the providers that apply them: `use-theme`,
   `use-density`, `use-generator-preference` and `use-api-config`.
 - Text from the server is never shown to a person. Each noun's `*ErrorMessage` function
@@ -61,7 +74,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 
 - Unit tests are Vitest with Testing Library, beside the code. `src/test-support/console.tsx`
   renders pages under the router, the console provider and a query client
-  (`renderConsole`), and stands in for the API (`stubApi`).
+  (`renderConsole`), and stands in for the API (`stubApi`). `src/test-support/fake-tables.ts`
+  is a server of tables and indexes kept in memory.
 - End-to-end tests are Playwright, in `tests/`, with the API mocked by `page.route`. CI
   runs them in Chromium against `pnpm preview` of the built bundle:
   `BASE_URL=http://localhost:4173 pnpm exec playwright test --project=chromium`.
