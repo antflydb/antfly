@@ -45650,10 +45650,7 @@ pub fn runFromIterator(
         } else null,
         .api_server_cfg = .{
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
-            .native_restore_manifest_authentication = if (native_restore_verifier) |*verifier|
-                .{ .policy = &verifier.policy, .verifier = verifier.provider.verifier() }
-            else
-                null,
+            .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,

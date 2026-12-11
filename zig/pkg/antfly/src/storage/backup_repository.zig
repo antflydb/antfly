@@ -2472,8 +2472,8 @@ test "repository publishes resolves and materializes one complete deduplicated s
             _: *const [64]u8,
             _: *const [manifest_attestation.statement_bytes]u8,
             signature: *const [manifest_attestation.slhdsa_signature_bytes]u8,
-        ) !void {
-            if (signature[0] != 7) return error.InvalidBackupAttestation;
+        ) callconv(.c) manifest_attestation.SlhDsaSha2_256sVerifier.Outcome {
+            return if (signature[0] == 7) .valid else .invalid;
         }
     };
     const pair = try std.crypto.sign.mldsa.MLDSA87.KeyPair.generateDeterministic(@splat(6));

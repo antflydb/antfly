@@ -79,28 +79,123 @@ pub const Policy = struct {
 /// environment before handling any requests. An incomplete configuration is
 /// a startup error.
 pub const RecoveryPolicy = struct {
-    policy: Policy,
+    const max_retained_policies = 32;
+    const max_retained_config_bytes = 64 * 1024;
+    const RetainedEntry = struct {
+        policy: Policy,
+        pin: PolicyPin,
+    };
+    const RetainedDocument = struct {
+        version: u32,
+        policy_files: []const []const u8,
+    };
+
+    alloc: std.mem.Allocator,
+    active: RetainedEntry,
+    retained: []const RetainedEntry = &.{},
     provider: OpenSslVerifier,
 
     pub fn fromEnvironment(alloc: std.mem.Allocator, io: std.Io, environment: *const std.process.Environ.Map) !?RecoveryPolicy {
         const policy_file = environment.get("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY");
         const library_path = environment.get("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY");
-        if (policy_file == null and library_path == null) return null;
+        const retained_file = environment.get("ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES");
+        if (policy_file == null and library_path == null and retained_file == null) return null;
         const path = policy_file orelse return error.InvalidBackupAttestationPolicy;
         const library = library_path orelse return error.InvalidBackupAttestationPolicy;
         if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupAttestationPolicy;
         const policy = try loadPolicy(alloc, io, path);
-        _ = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch return error.InvalidBackupAttestationPolicy;
         var provider = try OpenSslVerifier.open(library);
         errdefer provider.close();
-        try provider.requirePublicKey(&policy.slhdsa_public_key);
-        return .{ .policy = policy, .provider = provider };
+        const active = try verifiedEntry(&provider, policy);
+        const retained = if (retained_file) |file|
+            try loadRetained(alloc, io, &provider, file, active)
+        else
+            &.{};
+        return .{ .alloc = alloc, .active = active, .retained = retained, .provider = provider };
     }
 
     pub fn deinit(self: *RecoveryPolicy) void {
+        if (self.retained.len != 0) self.alloc.free(self.retained);
         self.provider.close();
     }
+
+    /// New jobs select the active policy. An existing signed job can resume
+    /// after rotation only with the exact trusted policy pinned at admission.
+    pub fn select(self: *const RecoveryPolicy, pinned: ?PolicyPin) !*const Policy {
+        return selectPolicy(&self.active, self.retained, pinned);
+    }
+
+    fn selectPolicy(active: *const RetainedEntry, retained: []const RetainedEntry, pinned: ?PolicyPin) !*const Policy {
+        const required = pinned orelse return &active.policy;
+        if (std.meta.eql(required, active.pin)) return &active.policy;
+        for (retained) |*entry| {
+            if (std.meta.eql(required, entry.pin)) return &entry.policy;
+        }
+        return error.BackupAttestationPolicyChanged;
+    }
+
+    fn verifiedEntry(provider: *OpenSslVerifier, policy: Policy) !RetainedEntry {
+        _ = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch return error.InvalidBackupAttestationPolicy;
+        try provider.requirePublicKey(&policy.slhdsa_public_key);
+        return .{ .policy = policy, .pin = policy.pin() };
+    }
+
+    fn loadRetained(alloc: std.mem.Allocator, io: std.Io, provider: *OpenSslVerifier, manifest_path: []const u8, active: RetainedEntry) ![]const RetainedEntry {
+        if (!std.fs.path.isAbsolute(manifest_path)) return error.InvalidBackupAttestationPolicy;
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, alloc, .limited(max_retained_config_bytes));
+        defer alloc.free(encoded);
+        const document = std.json.parseFromSlice(RetainedDocument, alloc, encoded, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidBackupAttestationPolicy,
+        };
+        defer document.deinit();
+        if (document.value.version != 1 or document.value.policy_files.len > max_retained_policies)
+            return error.InvalidBackupAttestationPolicy;
+        if (document.value.policy_files.len == 0) return &.{};
+        const entries = try alloc.alloc(RetainedEntry, document.value.policy_files.len);
+        errdefer alloc.free(entries);
+        for (document.value.policy_files, 0..) |path, index| {
+            if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupAttestationPolicy;
+            const entry = try verifiedEntry(provider, try loadPolicy(alloc, io, path));
+            try validateRetained(active.pin, entries[0..index], entry.pin);
+            entries[index] = entry;
+        }
+        return entries;
+    }
+
+    fn validateRetained(active: PolicyPin, existing: []const RetainedEntry, candidate: PolicyPin) !void {
+        if (!std.mem.eql(u8, &candidate.repository_id, &active.repository_id) or candidate.generation >= active.generation)
+            return error.InvalidBackupAttestationPolicy;
+        for (existing) |entry| {
+            if (candidate.generation == entry.pin.generation) return error.InvalidBackupAttestationPolicy;
+        }
+    }
 };
+
+test "backup recovery requires exact retained verifier enrollment" {
+    var old: Policy = .{
+        .repository_id = @splat(11),
+        .generation = 2,
+        .mldsa_public_key = @splat(12),
+        .slhdsa_public_key = @splat(13),
+    };
+    var current = old;
+    current.generation = 3;
+    current.mldsa_public_key[0] ^= 1;
+    current.slhdsa_public_key[0] ^= 1;
+    const active: RecoveryPolicy.RetainedEntry = .{ .policy = current, .pin = current.pin() };
+    const retained = [_]RecoveryPolicy.RetainedEntry{.{ .policy = old, .pin = old.pin() }};
+    try RecoveryPolicy.validateRetained(active.pin, &.{}, retained[0].pin);
+    try std.testing.expectEqual(@as(u64, 3), (try RecoveryPolicy.selectPolicy(&active, &retained, null)).generation);
+    try std.testing.expectEqual(&retained[0].policy, try RecoveryPolicy.selectPolicy(&active, &retained, old.pin()));
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, RecoveryPolicy.selectPolicy(&active, &.{}, old.pin()));
+    old.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, RecoveryPolicy.selectPolicy(&active, &retained, old.pin()));
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, RecoveryPolicy.validateRetained(active.pin, &retained, old.pin()));
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, RecoveryPolicy.validateRetained(active.pin, &.{}, current.pin()));
+    old.repository_id[0] ^= 1;
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, RecoveryPolicy.validateRetained(active.pin, &.{}, old.pin()));
+}
 
 pub const max_policy_bytes = 16 * 1024;
 
@@ -150,13 +245,16 @@ fn decodePolicyHex(comptime size: usize, hex: []const u8) ![size]u8 {
 /// The caller supplies the recovery host's trusted FIPS 205 implementation.
 /// Returning an error from either verifier prevents attestation acceptance.
 pub const SlhDsaSha2_256sVerifier = struct {
+    // The provider can live in a different native owner archive.
+    pub const Outcome = enum(u8) { valid, invalid, unavailable };
+
     context: *anyopaque,
     verify: *const fn (
         *anyopaque,
         *const [64]u8,
         *const [statement_bytes]u8,
         *const [slhdsa_signature_bytes]u8,
-    ) anyerror!void,
+    ) callconv(.c) Outcome,
 };
 
 /// Optional provider loaded from the recovery host's trusted configuration.
@@ -221,12 +319,12 @@ pub const OpenSslVerifier = struct {
         public_key: *const [64]u8,
         statement: *const [statement_bytes]u8,
         signature: *const [slhdsa_signature_bytes]u8,
-    ) !void {
+    ) callconv(.c) SlhDsaSha2_256sVerifier.Outcome {
         const self: *OpenSslVerifier = @ptrCast(@alignCast(context));
         const key = self.new_key(null, algorithm, null, public_key, public_key.len) orelse
-            return error.BackupAttestationProviderUnavailable;
+            return .unavailable;
         defer self.free_key(key);
-        const digest_context = self.new_context() orelse return error.BackupAttestationProviderUnavailable;
+        const digest_context = self.new_context() orelse return .unavailable;
         defer self.free_context(digest_context);
         var domain = signature_context.*;
         const params = [_]Param{
@@ -234,9 +332,8 @@ pub const OpenSslVerifier = struct {
             std.mem.zeroes(Param),
         };
         if (self.verify_init(digest_context, null, null, null, null, key, &params) != 1)
-            return error.BackupAttestationProviderUnavailable;
-        if (self.digest_verify(digest_context, signature, signature.len, statement, statement.len) != 1)
-            return error.InvalidBackupAttestation;
+            return .unavailable;
+        return if (self.digest_verify(digest_context, signature, signature.len, statement, statement.len) == 1) .valid else .invalid;
     }
 };
 
@@ -274,28 +371,35 @@ pub fn verifyStatement(
         return error.InvalidBackupAttestation;
     mldsa.verifyWithContext(statement, mldsa_public_key, signature_context) catch
         return error.InvalidBackupAttestation;
-    try slhdsa.verify(
+    switch (slhdsa.verify(
         slhdsa.context,
         &policy.slhdsa_public_key,
         statement,
         encoded[format.len + mldsa_signature_bytes ..][0..slhdsa_signature_bytes],
-    );
+    )) {
+        .valid => {},
+        .invalid => return error.InvalidBackupAttestation,
+        .unavailable => return error.BackupAttestationProviderUnavailable,
+    }
 }
 
 test "backup attestation binds both signers to the repository, policy and manifest" {
     const Stub = struct {
         calls: usize = 0,
+        available: bool = true,
 
         fn verifySlh(
             context: *anyopaque,
             key: *const [64]u8,
             statement: *const [statement_bytes]u8,
             signature: *const [slhdsa_signature_bytes]u8,
-        ) !void {
+        ) callconv(.c) SlhDsaSha2_256sVerifier.Outcome {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.calls += 1;
+            if (!self.available) return .unavailable;
             if (key[0] != 2 or statement[format.len] != 1 or signature[0] != 3)
-                return error.InvalidBackupAttestation;
+                return .invalid;
+            return .valid;
         }
     };
     const pair = try MLDSA87.KeyPair.generateDeterministic(@splat(7));
@@ -364,4 +468,6 @@ test "backup attestation binds both signers to the repository, policy and manife
     encoded[format.len + mldsa_signature_bytes] ^= 1;
     try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, manifest, &encoded, verifier));
     try std.testing.expectEqual(2, stub.calls);
+    stub.available = false;
+    try std.testing.expectError(error.BackupAttestationProviderUnavailable, verify(&policy, manifest, &encoded, verifier));
 }

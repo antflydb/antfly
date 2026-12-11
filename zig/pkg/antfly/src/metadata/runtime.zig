@@ -1306,10 +1306,7 @@ pub fn runFromIterator(
             .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
             .native_restore_keyring_file = cli.native_restore_keyring_file,
-            .native_restore_manifest_authentication = if (native_restore_verifier) |*verifier|
-                .{ .policy = &verifier.policy, .verifier = verifier.provider.verifier() }
-            else
-                null,
+            .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
                 if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig

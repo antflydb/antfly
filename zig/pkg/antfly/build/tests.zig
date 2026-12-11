@@ -1893,6 +1893,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "repository incremental upload streams only blobs absent from exact parent",
             "repository publishes resolves and materializes one complete deduplicated snapshot",
             "backup attestation binds both signers to the repository, policy and manifest",
+            "backup recovery requires exact retained verifier enrollment",
             "backup signer endpoint rejects redirection, malformed credentials and invalid response lengths",
             "backup signer configuration rejects a relative host configuration path",
             "backup signer requires a live deadline before opening its credential",

@@ -1217,7 +1217,9 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             cluster.stop(test_failed=bool(report and report.failed))
 
 
-def _install_native_archive_signatures(cluster, repository, backup_id, library):
+def _install_native_archive_signatures(
+    cluster, repository, backup_id, library, *, repository_id=None, generation=1
+):
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
     manifest_tool = os.environ.get("ANTFLY_PQ_MANIFEST_BIN", cluster.binary)
     ref = json.loads((repository / "refs" / backup_id).read_bytes())
@@ -1238,11 +1240,15 @@ def _install_native_archive_signatures(cluster, repository, backup_id, library):
             timeout=30,
         )
 
-    trust_root = cluster.root / "manifest-trust"
+    trust_root = cluster.root / f"manifest-trust-{generation}"
     trust_root.mkdir(mode=0o700)
     policy_path = trust_root / "policy.json"
     statement = trust_root / "statement"
-    policy = {"version": 1, "repository_id": secrets.token_hex(32), "generation": 1}
+    policy = {
+        "version": 1,
+        "repository_id": repository_id or secrets.token_hex(32),
+        "generation": generation,
+    }
     schemes = (("mldsa", "ML-DSA-87", 2592), ("slhdsa", "SLH-DSA-SHA2-256s", 64))
     for name, algorithm, size in schemes:
         private = trust_root / f"{name}.pem"
@@ -1897,6 +1903,7 @@ def test_native_encrypted_document_lifecycle(
         backup_ref = repository / "refs" / "metadata"
         source_digest = json.loads(backup_ref.read_bytes())["manifest_sha256"]
         manifest_policy = None
+        rotated_policy = None
         if signed_manifest:
             library = os.environ["ANTFLY_PQ_OPENSSL_LIBRARY"]
             manifest_policy = _install_native_archive_signatures(
@@ -1924,6 +1931,16 @@ def test_native_encrypted_document_lifecycle(
                 assert not list((repository / "leases").glob("restore-*"))
             finally:
                 signatures.write_bytes(original_set)
+
+            pinned_policy = json.loads(manifest_policy.read_text())
+            rotated_policy = _install_native_archive_signatures(
+                cluster,
+                repository,
+                "metadata",
+                library,
+                repository_id=pinned_policy["repository_id"],
+                generation=pinned_policy["generation"] + 1,
+            )
 
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
         assert accepted_job is not None, cluster.debug_logs()
@@ -2002,23 +2019,23 @@ def test_native_encrypted_document_lifecycle(
                 missing_policy_attempt = assert_blocked_after_restart(
                     before_restart["attempt_id"]
                 )
-                wrong_policy = manifest_policy.with_name("wrong-generation.json")
-                policy_data = json.loads(manifest_policy.read_text())
-                policy_data["generation"] += 1
-                wrong_policy.write_text(json.dumps(policy_data))
+                assert rotated_policy is not None
                 monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(wrong_policy)
+                    "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(rotated_policy)
                 )
                 monkeypatch.setenv(
                     "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library
                 )
                 cluster.cold_restart_metadata_voters()
                 assert_blocked_after_restart(missing_policy_attempt)
-                monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(manifest_policy)
+
+                retained_policies = manifest_policy.with_name("retained-policies.json")
+                retained_policies.write_text(
+                    json.dumps({"version": 1, "policy_files": [str(manifest_policy)]})
                 )
                 monkeypatch.setenv(
-                    "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library
+                    "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES",
+                    str(retained_policies),
                 )
                 cluster.cold_restart_metadata_voters()
             completed_job = wait_until(observe_public_restore, timeout_s=100)
@@ -2079,6 +2096,71 @@ def test_native_encrypted_document_lifecycle(
         assert old_reservation["table"]["name"] == cancelled_name
         assert old_reservation.get("admitted_plan") is None
         original_destination_id = int(old_reservation["table"]["table_id"])
+        active_recovery_environment = {}
+        admitted_cancel_route = None
+        if signed_manifest:
+            # Hold the public worker at verification while the privileged
+            # catalog API mounts the exact same job's admitted reservation.
+            for setting in (
+                "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY",
+                "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY",
+                "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES",
+            ):
+                if setting in os.environ:
+                    active_recovery_environment[setting] = os.environ[setting]
+                    monkeypatch.delenv(setting)
+            cluster.cold_restart_metadata_voters()
+            _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
+            admitted_source = {
+                "table_id": int(original["table_id"]),
+                "manifest_sha256": list(bytes.fromhex(source_digest)),
+                "job_id": int(pending_id),
+            }
+
+            def mount_cancelled_destination():
+                reservation = cluster.catalog_read(
+                    {
+                        "prepare_native_primary_create": {
+                            "name": cancelled_name,
+                            "definition": {
+                                "storage": {"primary_key_policy_id": cancelled_policy},
+                                "num_shards": 1,
+                            },
+                            "protect_public_name": True,
+                            "restore_source": admitted_source,
+                        }
+                    }
+                )
+                if (
+                    reservation is None
+                    or reservation["pending_groups"]
+                    or reservation["plan"] is None
+                ):
+                    return None
+                assert int(reservation["table_id"]) == original_destination_id
+                cluster.catalog_read(
+                    {"prepare_native_primary_mounts": original_destination_id}
+                )
+                return cluster.catalog_read(
+                    {
+                        "native_primary_restore_route": {
+                            "table_id": original_destination_id,
+                            "ordinal": 0,
+                            "source": admitted_source,
+                        }
+                    }
+                )
+
+            admitted_cancel_route = wait_until(
+                mount_cancelled_destination, timeout_s=60
+            )
+            assert admitted_cancel_route is not None, cluster.debug_logs()
+            assert int(admitted_cancel_route["range"]["group_id"]) == cancelled_group
+            assert admitted_cancel_route["request"]["source"] == admitted_source
+            assert all(
+                (path / "native-primary").is_dir()
+                for path in replica_dirs(cancelled_group)
+            )
         offline_cancel_voter = 2
         offline_cancel_store = 4 + offline_cancel_voter
         cluster.data_procs[offline_cancel_voter].kill()
@@ -2108,7 +2190,8 @@ def test_native_encrypted_document_lifecycle(
         assert wait_until(lambda: not cancelled_lease.exists(), timeout_s=15), (
             cluster.debug_logs()
         )
-        _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
+        if admitted_cancel_route is None:
+            _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
         cancelled_document = (
             table.removesuffix(name) + cancelled_name + "/documents/account"
         )
@@ -2151,7 +2234,21 @@ def test_native_encrypted_document_lifecycle(
         drained = wait_until(cancelled_owners_drained, timeout_s=65)
         assert drained is not None, cluster.debug_logs()
         assert int(drained["cancellation"]["table_id"]) == original_destination_id
-        assert drained["admitted_plan"] is None
+        if admitted_cancel_route is None:
+            assert drained["admitted_plan"] is None
+        else:
+            assert drained["admitted_plan"] == admitted_cancel_route["range"]["plan"]
+            fence = drained["fenced"]["fence"]
+            assert int(fence["index"]) > int(admitted_cancel_route["mounted"]["index"])
+            assert wait_until(
+                lambda: (
+                    not any(path.exists() for path in replica_dirs(cancelled_group))
+                ),
+                timeout_s=45,
+            ), cluster.debug_logs()
+            for setting, value in active_recovery_environment.items():
+                monkeypatch.setenv(setting, value)
+            cluster.cold_restart_metadata_voters()
         replacement_job = wait_until(
             lambda: admit_public_restore(
                 cancelled_name, cancelled_request, "retry-cancelled-document-restore"

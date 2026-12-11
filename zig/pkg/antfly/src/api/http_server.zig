@@ -1948,7 +1948,7 @@ pub const ApiHttpServerConfig = struct {
     native_backup_manifest_signing: ?@import("native_backup_repository.zig").ManifestSigning = null,
     native_backup_manifest_signer_endpoints: ?*@import("native_backup_repository.zig").HostedSignerConfiguration = null,
     /// Trusted recovery configuration. Its owner outlives the API server.
-    native_restore_manifest_authentication: ?@import("../storage/backup_repository.zig").ManifestAuthentication = null,
+    native_restore_manifest_verifier: ?*@import("../storage/backup_manifest_attestation.zig").RecoveryPolicy = null,
     native_restore_keyring_file: ?[]const u8 = null,
     session_ttl_ns: ?u64 = null,
     session_cleanup_interval_ns: ?u64 = null,
@@ -6018,6 +6018,12 @@ pub const ApiHttpServer = struct {
         return self.prepareNativeBackupSource(location, backup_id, null, keyrings, request);
     }
 
+    fn nativeRestoreManifestAuthentication(self: *ApiHttpServer, pinned: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin) !?@import("../storage/backup_repository.zig").ManifestAuthentication {
+        const recovery = self.cfg.native_restore_manifest_verifier orelse
+            return if (pinned == null) null else error.BackupAttestationPolicyUnavailable;
+        return .{ .policy = try recovery.select(pinned), .verifier = recovery.provider.verifier() };
+    }
+
     fn prepareNativeBackupSource(self: *ApiHttpServer, location: *backups_api.BackupLocation, backup_id: []const u8, pinned: ?@import("native_backup_recovery.zig").SourcePin, keyrings: @import("native_backup_recovery.zig").Keyrings, request: api_operation.RequestContext) !@import("native_backup_recovery.zig").Prepared {
         const recovery = @import("native_backup_recovery.zig");
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
@@ -6026,9 +6032,8 @@ pub const ApiHttpServer = struct {
         const context = try self.boundedBackupRequest(request);
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
         var backend = adapter.backend();
-        backend.attestation = self.cfg.native_restore_manifest_authentication;
+        backend.attestation = try self.nativeRestoreManifestAuthentication(if (pinned) |source| source.manifest_policy else null);
         if (pinned) |source| {
-            if (source.manifest_policy != null and backend.attestation == null) return error.BackupAttestationPolicyUnavailable;
             return recovery.preparePinned(self.alloc, io, backend, staging_root, backup_id, source, keyrings, context);
         }
         return recovery.prepare(self.alloc, io, backend, staging_root, backup_id, keyrings, context);
@@ -30741,7 +30746,7 @@ pub const ApiHttpServer = struct {
         const backup_repository = @import("../storage/backup_repository.zig");
         const recovery = @import("native_backup_recovery.zig");
         var backend = repository.backend();
-        backend.attestation = self.cfg.native_restore_manifest_authentication;
+        backend.attestation = try self.nativeRestoreManifestAuthentication(null);
         var owner: ?backup_repository.SnapshotRetentionOwner = null;
         var retained_digest: ?[64]u8 = null;
         var may_be_admitted = false;
@@ -72673,8 +72678,8 @@ test "native backup repository publishes only complete current encrypted capture
             out.* = @splat(3);
         }
 
-        fn verifySlh(_: *anyopaque, key: *const [64]u8, _: *const [Attestation.statement_bytes]u8, signature: *const [Attestation.slhdsa_signature_bytes]u8) !void {
-            if (key[0] != 7 or signature[0] != 3) return error.InvalidBackupAttestation;
+        fn verifySlh(_: *anyopaque, key: *const [64]u8, _: *const [Attestation.statement_bytes]u8, signature: *const [Attestation.slhdsa_signature_bytes]u8) callconv(.c) Attestation.SlhDsaSha2_256sVerifier.Outcome {
+            return if (key[0] == 7 and signature[0] == 3) .valid else .invalid;
         }
     };
     var signers: Signers = .{ .pair = try Dsa.KeyPair.generateDeterministic(@splat(8)) };

@@ -669,7 +669,18 @@ generation and both key fingerprints with the manifest digest. The
 worker pauses while the matching policy is unavailable and can resume
 from its retained manifest after the mutable repository ref is removed.
 Keep the matching policy available until its admitted jobs finish.
-Packaged signed recovery qualification is in progress.
+When rotating the active recovery policy, set
+`ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES` to an absolute path
+for the trusted JSON file containing `version: 1` and `policy_files`, an
+array of up to 32 absolute paths to prior policy files for that
+repository. Each entry must use a distinct earlier generation. New
+admissions use the active policy. A resumed job selects a retained
+policy only by its exact stored repository, generation and key
+fingerprints. Packaged tests restored signed backups published through
+both the data and metadata coordinators. A repository probe verified
+two signing generations and reopened an admitted archive after the
+mutable ref was removed. Packaged recovery across a verifier rotation
+and cancellation after mount still require qualification.
 
 For offline qualification, provision a policy JSON file through a
 trusted channel independent of the repository. Set `version` to 1,
