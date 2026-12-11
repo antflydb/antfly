@@ -121715,6 +121715,10 @@ test "passage replacement times final acknowledgement through autonomous dense c
     try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true, &marker_vector));
     const writes = try arena.allocator().alloc(types.BatchWrite, 1024);
     for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(arena.allocator(), id, id == writes.len, &marker_vector);
+    const accumulate = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_BACKLOG");
+    var paused = if (accumulate) try replacement.executor.pauseWorker("vec") else false;
+    defer if (paused) replacement.executor.resumeWorker("vec");
+    if (accumulate and !paused) return error.MissingReplacementWorker;
     const before = replacement.executor.appliedSequence("vec") orelse 0;
     var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
@@ -121731,10 +121735,17 @@ test "passage replacement times final acknowledgement through autonomous dense c
             try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
         }
         const ack = monotonicTimeNs();
+        const applied_at_ack = replacement.executor.appliedSequence("vec") orelse 0;
+        if (paused) {
+            replacement.executor.resumeWorker("vec");
+            paused = false;
+            try std.testing.expectEqual(before, applied_at_ack);
+        }
         const overlapping = reader.successes.load(.acquire) - initial_reads;
         try std.testing.expect(overlapping != 0);
         const target = replacement.core.nextDerivedSequence();
         try std.testing.expect(target > before);
+        if (accumulate) try std.testing.expect(applied_at_ack < target);
         const Probe = struct {
             db: *DB,
             ack_ns: u64,
@@ -121784,7 +121795,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
-        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
