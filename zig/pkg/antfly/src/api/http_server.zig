@@ -5987,7 +5987,7 @@ pub const ApiHttpServer = struct {
     /// Internal repository coordinator for a catalog-authorized native table.
     pub fn publishNativeBackupToRepository(self: *ApiHttpServer, table: []const u8, backup_id: []const u8, location: *backups_api.BackupLocation, keyring_path: []const u8, request: api_operation.RequestContext) ![64]u8 {
         if (self.cfg.require_native_backup_manifest_signing and self.cfg.native_backup_manifest_signing == null and self.cfg.native_backup_manifest_signer_endpoints == null)
-            return error.BackupAttestationSignerUnavailable;
+            return error.NativeBackupManifestSigningRequired;
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
@@ -20190,6 +20190,7 @@ pub const ApiHttpServer = struct {
             error.Canceled, error.Cancelled => error.Canceled,
             error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
             error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
+            error.NativeBackupManifestSigningRequired => error.NativeBackupManifestSigningRequired,
             error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.BackupAttestationSignerUnavailable, error.InvalidBackupSignerCredential, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
             else => if (metadata_authority.isRetryableError(err)) error.NotLeader else blk: {
                 std.log.warn("encrypted table backup failed class={s}", .{@errorName(err)});

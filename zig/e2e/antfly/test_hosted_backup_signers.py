@@ -210,6 +210,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             )
         )
         monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
+        monkeypatch.setenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1")
         monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(policy))
         monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library)
         cluster = ManagedEnrollmentCluster(
@@ -224,10 +225,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             cluster._enroll_store_roots(prepare_pq=True)
             primary_key = secrets.token_hex(16)
             _write_keyring(cluster.primary_keyrings / f"{primary_key}.json")
-            table = (
-                cluster.data_api_urls[0]
-                + "/databases/default/namespaces/public/tables/signed"
-            )
+            table_path = "/databases/default/namespaces/public/tables/signed"
+            table = cluster.data_api_urls[0] + table_path
             auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
             def create():
@@ -267,9 +266,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             endpoint = table
             if coordinator == "metadata":
                 leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + (
-                    "/databases/default/namespaces/public/tables/signed"
-                )
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
 
             def publish(backup_id):
                 return requests.post(
@@ -409,6 +406,25 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             assert wait_until(lambda: read(destination), timeout_s=30) == {
                 "value": 7
             }, cluster.debug_logs()
+
+            # Lose the signer configuration while retaining the trusted
+            # launch requirement. Reads and completed backups remain usable.
+            monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
+            if coordinator == "metadata":
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+            else:
+                cluster.data_procs[0].kill()
+                cluster.data_procs[0].wait(timeout=10)
+                cluster.restart_crashed_node(metadata=False, index=0)
+            assert wait_until(read, timeout_s=30) == {"value": 7}, cluster.debug_logs()
+            denied = publish("missing-signer-config")
+            assert denied.status_code == 503, (denied.text, cluster.debug_logs())
+            assert (
+                "encrypted backup requires configured manifest signers" in denied.text
+            )
+            assert not (repository / "refs" / "missing-signer-config").exists()
             failed = False
         finally:
             cluster.stop(test_failed=failed)
