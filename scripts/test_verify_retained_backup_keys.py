@@ -493,6 +493,99 @@ def test_directory_primary_checkpoint_audits_manifest_and_runs(
 @pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
+        ("mixed", 1, "uses_retiring_archive_cipher"),
+        ("aes_only", 0, "verified"),
+        ("wrong_envelope", 2, "unverified"),
+        ("changed_segment", 2, "unverified"),
+        ("wrong_position", 2, "unverified"),
+    ],
+)
+def test_directory_wal_retirement_requires_exact_envelope_and_segment(
+    tmp_path, monkeypatch, capsys, mode, exit_code, status
+):
+    segment = tmp_path / "segment.log"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (segment, envelope, keyring):
+        path.write_bytes(b"retained")
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "frozen-wal",
+                        "path": segment.name,
+                        "format": "directory_wal_segment",
+                        "envelope": envelope.name,
+                        "sha256": "aa" * 32,
+                        "envelope_sha256": "bb" * 32,
+                        "owner": "primary",
+                        "lane": "changefeed",
+                        "segment": 4,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-wal-segment",
+            segment,
+            envelope,
+            "primary",
+            str(keyring),
+            "changefeed",
+            "4",
+            "--max-input-bytes",
+            "100",
+        ]
+        if mode == "changed_segment":
+            segment.write_bytes(b"different contents")
+        report = dict(
+            format="directory_wal_segment",
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            lane="changefeed",
+            segment=5 if mode == "wrong_position" else 4,
+            sha256="aa" * 32,
+            envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
+            aes256_gcm_records=1,
+            xchacha20_poly1305_records=int(mode != "aes_only"),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "xchacha20-poly1305",
+                "--max-input-bytes",
+                "100",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode in ("mixed", "aes_only"):
+        assert result["envelope_sha256"] == "bb" * 32
+        assert result["wal_cipher_counts"]["xchacha20-poly1305"] == int(mode == "mixed")
+    else:
+        assert "wal_cipher_counts" not in result
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_code", "status"),
+    [
         ("complete", 1, "requires_key"),
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),

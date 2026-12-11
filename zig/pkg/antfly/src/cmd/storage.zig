@@ -35,18 +35,30 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         return;
     }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
-    if (verify_checkpoint or std.mem.eql(u8, kind, "verify-directory-key")) {
+    const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
+    if (verify_checkpoint or verify_wal or std.mem.eql(u8, kind, "verify-directory-key")) {
         const path = iterator.next() orelse return error.InvalidArguments;
+        const envelope_path = if (verify_wal) iterator.next() orelse return error.InvalidArguments else null;
         const owner = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
         if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
         const local = @import("antfly_local_sources");
-        const json = if (verify_checkpoint) checkpoint: {
-            const limit = if (iterator.next()) |arg| limit: {
-                if (!std.mem.eql(u8, arg, "--max-input-bytes")) return error.InvalidArguments;
-                break :limit std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-            } else local.common_backup_files.default_input_limit;
-            if (iterator.next() != null or limit == 0) return error.InvalidArguments;
+        const json = if (envelope_path) |envelope| wal: {
+            const lane_name = iterator.next() orelse return error.InvalidArguments;
+            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, lane_name) orelse return error.InvalidArguments;
+            const segment = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            if (envelope.len == 0 or segment == 0) return error.InvalidArguments;
+            const limit = try parseInputLimit(iterator);
+            break :wal try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
+                .path = path,
+                .envelope = envelope,
+                .owner = owner,
+                .keyring = keyring,
+                .lane = lane,
+                .segment = segment,
+            }, limit);
+        } else if (verify_checkpoint) checkpoint: {
+            const limit = try parseInputLimit(iterator);
             var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
             break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, .{
                 .io = init.io,
@@ -244,9 +256,18 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
     std.debug.print("{s}\n", .{raw});
 }
 
+fn parseInputLimit(iterator: *std.process.Args.Iterator) !u64 {
+    const flag = iterator.next() orelse return @import("antfly_local_sources").common_backup_files.default_input_limit;
+    if (!std.mem.eql(u8, flag, "--max-input-bytes")) return error.InvalidArguments;
+    const limit = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+    if (iterator.next() != null or limit == 0) return error.InvalidArguments;
+    return limit;
+}
+
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

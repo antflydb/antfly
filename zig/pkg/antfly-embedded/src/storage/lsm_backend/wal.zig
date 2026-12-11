@@ -27,6 +27,7 @@ const storage_io = @import("storage_io.zig");
 
 const cipher = @import("wal_cipher.zig");
 pub const Protection = cipher.Protection;
+pub const Lane = cipher.Lane;
 const State = state_mod.State;
 
 const legacy_wal_file_name = "wal.log";
@@ -1283,6 +1284,50 @@ const RecordView = struct {
         if (self.crc == null) std.crypto.secureZero(u8, self.payload);
     }
 };
+
+pub const SegmentCipherVerification = struct {
+    sha256: [32]u8,
+    aes256_gcm_records: u64,
+    xchacha20_poly1305_records: u64,
+};
+
+/// Audit a selected physical segment, including retained records skipped by
+/// normal recovery. A torn tail cannot furnish complete retirement evidence.
+pub fn verifyRetainedSegment(allocator: Allocator, input: *std.Io.Reader, size: u64, protection: *const Protection, lane: Lane, segment: u64) !SegmentCipherVerification {
+    if (segment == 0) return error.InvalidArgument;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(allocator);
+    var result: SegmentCipherVerification = .{ .sha256 = undefined, .aes256_gcm_records = 0, .xchacha20_poly1305_records = 0 };
+    var offset: u64 = 0;
+    while (offset < size) {
+        if (size - offset < cipher.overhead) return error.CorruptLsmWal;
+        var bytes: [cipher.header_len]u8 = undefined;
+        try input.readSliceAll(&bytes);
+        const magic = std.mem.readInt(u32, bytes[0..4], .little);
+        if (magic != replay_record_magic and (lane != .main or magic != record_magic)) return error.CorruptLsmWal;
+        var header = (try cipher.openHeader(protection, .{ .lane = lane, .segment = segment, .offset = offset }, &bytes)) orelse return error.CorruptLsmWal;
+        defer header.deinit();
+        if ((magic == record_magic) != (header.sequence == 0)) return error.CorruptLsmWal;
+        const total = try std.math.add(usize, cipher.overhead, header.len);
+        if (total > size - offset) return error.CorruptLsmWal;
+        try scratch.resize(allocator, total);
+        @memcpy(scratch.items[0..bytes.len], &bytes);
+        try input.readSliceAll(scratch.items[bytes.len..]);
+        hash.update(scratch.items);
+        const frame = (try header.openBody(scratch.items)) orelse return error.CorruptLsmWal;
+        std.crypto.secureZero(u8, frame.payload);
+        switch (header.suite()) {
+            .aes256_gcm => result.aes256_gcm_records += 1,
+            .xchacha20_poly1305 => result.xchacha20_poly1305_records += 1,
+        }
+        offset += total;
+    }
+    var trailing: [1]u8 = undefined;
+    if (try input.readSliceShort(&trailing) != 0) return error.SourceFileChanged;
+    result.sha256 = hash.finalResult();
+    return result;
+}
 
 fn readRecord(bytes: []u8, comptime magic: u32, protection: ?*const Protection, base: cipher.Position, pos: usize) !?RecordView {
     if (protection) |key| {
@@ -3350,6 +3395,81 @@ test "lsm wal protected changefeed publishes exactly the authenticated byte exte
     try std.testing.expectError(error.CorruptLsmWal, appendReplay(storage, a, root, 4, "x", true, options));
     try storage.deleteFileAbsolute(root ++ "/wal/replay.index");
     try std.testing.expectError(error.LsmWalProtectionMissing, forEachReplayWithProtection(storage, a, root, 1, 0, &key, &seen, Visitor.visit));
+}
+
+test "lsm retained WAL audit verifies mixed suites in both lanes and rejects damaged records" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const directory = @import("../../common/directory_key.zig");
+    const backup_files = @import("../../common/backup_files.zig");
+    const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"retained","keys":[{"id":"retained","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try temp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const managed: directory.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-wal-owner" };
+    var material = try directory.Material.create(io);
+    defer material.deinit();
+    const wrapped = try material.wrap(a, io, managed);
+    defer a.free(wrapped);
+    try temp.dir.writeFile(io, .{ .sub_path = directory.basename, .data = wrapped });
+    const envelope = try temp.dir.realPathFileAlloc(io, directory.basename, a);
+    defer a.free(envelope);
+    const output = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(output);
+    const retained = try std.fs.path.join(a, &.{ output, "segment.log" });
+    defer a.free(retained);
+    var key = Protection.initForManaged(io, &material);
+    defer key.deinit();
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/retained-wal";
+    try storage.createDirPath(root);
+    var state: State = .{};
+    defer state.deinit(a);
+    try state.upsert(a, .{}, "record", "value", false);
+    for ([_]cipher.Suite{ .xchacha20_poly1305, .aes256_gcm }, 1..) |suite, sequence| {
+        key.setWriteSuite(suite);
+        _ = try appendStateWithOptions(storage, a, root, &state, true, .{ .protection = &key });
+        _ = try appendReplay(storage, a, root, sequence, "value", true, .{ .protection = &key });
+    }
+    for ([_]Lane{ .main, .changefeed }) |lane| {
+        const path = if (lane == .main) try segmentPathAlloc(a, root, 1) else try replaySegmentPathAlloc(a, root, 1);
+        defer a.free(path);
+        const wire = try storage.readFileAlloc(a, path, 4096);
+        defer a.free(wire);
+        try temp.dir.writeFile(io, .{ .sub_path = "segment.log", .data = wire });
+        var request: backup_files.DirectoryWalSegment = .{
+            .path = retained,
+            .envelope = envelope,
+            .owner = managed.owner,
+            .keyring = key_path,
+            .lane = lane,
+            .segment = 1,
+        };
+        const report = try backup_files.verifyDirectoryWalSegment(a, io, request, 4096);
+        defer a.free(report);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_records").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
+        request.segment = 2;
+        try std.testing.expectError(error.AuthenticationFailed, backup_files.verifyDirectoryWalSegment(a, io, request, 4096));
+        request.segment = 1;
+        try temp.dir.writeFile(io, .{ .sub_path = "segment.log", .data = wire[0 .. wire.len - 1] });
+        try std.testing.expectError(error.CorruptLsmWal, backup_files.verifyDirectoryWalSegment(a, io, request, 4096));
+        wire[wire.len - 1] ^= 1;
+        try temp.dir.writeFile(io, .{ .sub_path = "segment.log", .data = wire });
+        try std.testing.expectError(error.AuthenticationFailed, backup_files.verifyDirectoryWalSegment(a, io, request, 4096));
+    }
 }
 
 test "lsm wal protected retirement checkpoint gates recovery retention and sync" {

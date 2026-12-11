@@ -35,6 +35,10 @@ RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
     "chacha20_poly1305_runs": "chacha20-poly1305",
 }
+WAL_CIPHERS = {
+    "aes256_gcm_records": "aes256-gcm",
+    "xchacha20_poly1305_records": "xchacha20-poly1305",
+}
 
 
 def unique_fields(pairs):
@@ -68,6 +72,7 @@ def inventory(raw):
             "afe",
             "directory_key",
             "directory_primary_checkpoint",
+            "directory_wal_segment",
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -87,6 +92,7 @@ def inventory(raw):
         required = {
             "directory_key": ("owner",),
             "directory_primary_checkpoint": ("owner",),
+            "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -94,6 +100,15 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "directory_wal_segment" and (
+            copy.get("lane") not in ("main", "changefeed")
+            or type(copy.get("segment")) is not int
+            or not 0 < copy["segment"] < 2**64
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid WAL segment identity or envelope digest at index {i}"
+            )
         if fmt == "managed_afe":
             tables = copy.get("tables")
             if (
@@ -620,6 +635,84 @@ def verify_directory_checkpoint(
     }
 
 
+def verify_directory_wal_segment(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    envelope = args.inventory.parent / copy["envelope"]
+    try:
+        observed = [recovery_generation(Path(keyring))]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        initial, key_stat = source.lstat(), envelope.lstat()
+        if not stat.S_ISREG(initial.st_mode) or not stat.S_ISREG(key_stat.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        if (
+            args.max_input_bytes is not None
+            and initial.st_size + key_stat.st_size > args.max_input_bytes
+        ):
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        observed.extend(
+            ((source, file_generation(initial)), (envelope, file_generation(key_stat)))
+        )
+        command = [
+            args.antfly,
+            "storage",
+            "verify-directory-wal-segment",
+            source,
+            envelope,
+            copy["owner"],
+            keyring,
+            copy["lane"],
+            str(copy["segment"]),
+        ]
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != "directory_wal_segment":
+            return {"status": "unverified", "reason": "unexpected_format"}
+        if (
+            report["sha256"] != copy["sha256"]
+            or report["envelope_sha256"] != copy["envelope_sha256"]
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        object_id, key = report["store_id"], report["wrapping_key_id"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(object_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", object_id)
+            or report["lane"] != copy["lane"]
+            or type(report["segment"]) is not int
+            or report["segment"] != copy["segment"]
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        counts = {suite: report[name] for name, suite in WAL_CIPHERS.items()}
+        if any(type(count) is not int or count < 0 for count in counts.values()):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
+        if (
+            type(report["size_bytes"]) is not int
+            or report["size_bytes"] != initial.st_size
+            or bool(sum(counts.values())) != bool(initial.st_size)
+        ):
+            return {"status": "unverified", "reason": "incomplete_scan"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args, [key], [suite for suite, count in counts.items() if count]
+        ),
+        "wrapping_key_id": key,
+        "object_id": object_id,
+        "lane": report["lane"],
+        "segment": report["segment"],
+        "envelope_sha256": report["envelope_sha256"],
+        "wal_cipher_counts": counts,
+    }
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -658,6 +751,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "aflite": args.file_keyring,
             "directory_key": args.directory_keyring,
             "directory_primary_checkpoint": args.directory_keyring,
+            "directory_wal_segment": args.directory_keyring,
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
@@ -666,6 +760,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
     if fmt == "directory_primary_checkpoint":
         return verify_directory_checkpoint(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
+    if fmt == "directory_wal_segment":
+        return verify_directory_wal_segment(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
     command = [args.antfly]
@@ -953,6 +1051,10 @@ def main(argv=None):
             "matched_archive_ciphers",
             "manifest_cipher",
             "run_cipher_counts",
+            "wal_cipher_counts",
+            "lane",
+            "segment",
+            "envelope_sha256",
             "destruction_receipt",
             "destruction_receipt_sha256",
             "destruction_confirmed_at",

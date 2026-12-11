@@ -1648,6 +1648,13 @@ reports how many immutable runs use each cipher. This works with
 checkpoints containing both AES-GCM and earlier ChaCha20 runs.
 [Retained checkpoint audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
+After an in-place profile change, audit every retained main and changefeed
+WAL segment from an immutable copy. The verifier identifies the
+authenticated cipher of each record and includes frames older than the
+replay checkpoint. It checks the original ciphertext and rejects a
+truncated tail. The retirement check binds the result to the operator's
+independent inventory of segment and key-envelope digests.
+
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
 the AFSE records they seal. The local wrapper derives a one-time AES

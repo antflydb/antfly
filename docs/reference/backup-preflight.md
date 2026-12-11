@@ -120,7 +120,7 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
-`directory_primary_checkpoint` or `native_repository`), and the lowercase
+`directory_primary_checkpoint`, `directory_wal_segment` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -257,6 +257,22 @@ cipher. Use `--retiring-archive-cipher chacha20-poly1305` to check older
 ChaCha20 runs. The primary checkpoint format covers one sealed LSM
 primary. Account for WAL, independently stored indexes and other
 artifacts separately.
+
+Capture a retained directory's WAL files from an immutable storage copy.
+For each physical segment, run
+`antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment>`.
+The verifier authenticates complete records at their exact lane, segment
+and byte offset. It hashes the original ciphertext as it reads and reports
+counts for AES-GCM and XChaCha20-Poly1305. Include a
+`directory_wal_segment` entry for each retained segment. Supply the
+usual fields and its `owner`, `lane`, numeric `segment`, `envelope` path,
+and `envelope_sha256`. Take both digests from the verified copy at
+retention time. The audit rechecks both files and treats an incomplete or
+damaged record as unverified. Include retained segments that are older
+than the checkpoint as long as their ciphertext is still present on the
+copy. Segment evidence covers the physical log files named in the
+inventory. The directory's manifest journal and indexes have separate
+retention requirements.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

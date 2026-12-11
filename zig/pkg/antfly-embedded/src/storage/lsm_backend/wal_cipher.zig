@@ -245,6 +245,10 @@ pub const VerifiedHeader = struct {
     wire: [header_len]u8,
     crypt: RecordCipher,
 
+    pub fn suite(self: *const VerifiedHeader) Suite {
+        return self.crypt.suite;
+    }
+
     pub fn deinit(self: *VerifiedHeader) void {
         self.crypt.deinit();
     }

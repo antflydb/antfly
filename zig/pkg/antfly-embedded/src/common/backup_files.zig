@@ -79,6 +79,56 @@ pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner:
     return json;
 }
 
+const directory_wal = @import("../storage/lsm_backend/wal.zig");
+pub const DirectoryWalSegment = struct {
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    lane: directory_wal.Lane,
+    segment: u64,
+};
+
+pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: DirectoryWalSegment, max_input: u64) ![]u8 {
+    const directory = @import("directory_key.zig");
+    const envelope = try Dir.cwd().openFile(io, request.envelope, .{ .follow_symlinks = false, .allow_directory = false });
+    defer envelope.close(io);
+    const key_stat = try envelope.stat(io);
+    if (key_stat.kind != .file or key_stat.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
+    const file = try Dir.cwd().openFile(io, request.path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file) return error.InvalidBackupRequest;
+    if (key_stat.size > max_input or initial.size > max_input - key_stat.size) return error.BackupInputLimitExceeded;
+    const bytes = try alloc.alloc(u8, @intCast(key_stat.size));
+    defer alloc.free(bytes);
+    if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+    var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
+    var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
+    defer material.deinit();
+    var protection = directory_wal.Protection.initForManaged(io, &material);
+    defer protection.deinit();
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = file.reader(io, &buffer);
+    const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, initial.size, &protection, request.lane, request.segment);
+    try verifySourcePath(io, request.path, initial);
+    try verifySourcePath(io, request.envelope, key_stat);
+    var envelope_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &envelope_digest, .{});
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_wal_segment",
+        .lane = @tagName(request.lane),
+        .segment = request.segment,
+        .size_bytes = initial.size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = std.fmt.bytesToHex(envelope_digest, .lower),
+        .store_id = std.fmt.bytesToHex(material.store_id, .lower),
+        .wrapping_key_id = (try @import("secret_record.zig").decode(bytes)).key_id,
+        .aes256_gcm_records = verified.aes256_gcm_records,
+        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
+    }, .{});
+}
+
 fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);
