@@ -237,6 +237,19 @@ test("the answer pipeline lists its steps, draws them, and keeps the view in the
     steps: { generation: {}, classification: {}, followup: { count: 3 } },
   });
 
+  // At phone width the table keeps the step and its status, and each step's section says the rest.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(steps.getByRole("columnheader")).toHaveCount(2);
+  const searchStep = content(page).getByRole("region", { name: "Search" });
+  await expect(searchStep).toContainText("2 documents");
+  const fits = await steps.evaluate((table) => {
+    const frame = table.parentElement as HTMLElement;
+    return frame.scrollWidth <= frame.clientWidth + 1;
+  });
+  expect(fits).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(steps.getByRole("columnheader")).toHaveCount(4);
+
   await content(page).getByRole("radio", { name: "Diagram" }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/ask\/pipeline\?view=diagram$/);
   const diagram = content(page).getByRole("group", { name: "Pipeline diagram" });

@@ -591,7 +591,9 @@ them.
   numbers, the agent's steps, the follow-up questions, and the retrieved documents, each
   by its title, a link to its own address when it has one, its key and its score, with
   all of them as JSON), Steps (a table of each step with its status, its time and what
-  it produced, then what each step produced in full, and the agent's steps), Diagram
+  it produced, then what each step produced in full, and the agent's steps; at phone width
+  the table holds the step and its status, and each step's section holds its time and what
+  it produced), Diagram
   (the steps in order, each opening what it produced), and Raw (the request the form
   holds, and with the trace it was sent for, the events of the response). A follow-up
   question is put in the request when it is chosen.

@@ -6,7 +6,7 @@ import {
   StatusLabel,
 } from "@antfly/design-system/console";
 import { ChevronRight } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useId, useState, useSyncExternalStore } from "react";
 import { PipelineGraph } from "@/components/rag/PipelineGraph";
 import {
   ASK_STOPPED,
@@ -137,6 +137,43 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** Phone width: below the breakpoint at which the console's sidebar folds away. */
+const NARROW = "(max-width: 767px)";
+
+function subscribeNarrow(onChange: () => void): () => void {
+  if (typeof window.matchMedia !== "function") return () => {};
+  const query = window.matchMedia(NARROW);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+/** True at phone width. A browser that cannot tell is taken to be wide. */
+function useNarrow(): boolean {
+  return useSyncExternalStore(
+    subscribeNarrow,
+    () => typeof window.matchMedia === "function" && window.matchMedia(NARROW).matches,
+    () => false
+  );
+}
+
+/** A step's time and what it produced, for the step's own section at phone width. */
+function StepSummary({ step }: { step: PipelineStep }) {
+  const rows: Array<[string, string]> = [];
+  if (step.duration !== null) rows.push(["Time", formatDuration(step.duration)]);
+  if (step.outcome) rows.push(["Result", step.outcome]);
+  if (rows.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted-foreground">{label}</dt>
+          <dd className="min-w-0 break-words">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 /** True when the model took steps of its own: tool calls, or reasoning. */
 function tookSteps(turn: AskTurn): boolean {
   return turn.steps.length > 0 || turn.activeSteps.length > 0 || turn.reasoning.trim() !== "";
@@ -226,6 +263,9 @@ export function PipelineResult({
   onChooseQuestion: (question: string) => void;
 }) {
   const [chosen, setChosen] = useState<PipelineStepId | null>(null);
+  // At phone width the table of steps keeps the step and its status, and each
+  // step's own section says its time and what it produced.
+  const narrow = useNarrow();
   const selected = steps.find((step) => step.id === chosen) ?? null;
   const selectedDetail = selected ? stepDetail(selected.id, turn, onChooseQuestion) : null;
 
@@ -284,18 +324,25 @@ export function PipelineResult({
               />
             ),
           },
-          {
-            header: "Time",
-            align: "end",
-            cell: (step) => (step.duration === null ? "" : formatDuration(step.duration)),
-          },
-          { header: "Result", cell: (step) => step.outcome },
+          ...(narrow
+            ? []
+            : [
+                {
+                  header: "Time",
+                  align: "end" as const,
+                  cell: (step: PipelineStep) =>
+                    step.duration === null ? "" : formatDuration(step.duration),
+                },
+                { header: "Result", cell: (step: PipelineStep) => step.outcome },
+              ]),
         ]}
       />
       {steps.map((step) => {
         const detail = stepDetail(step.id, turn, onChooseQuestion);
-        return detail ? (
+        const summary = narrow && (step.duration !== null || step.outcome !== "");
+        return detail || summary ? (
           <Section key={step.id} title={step.label}>
+            {summary ? <StepSummary step={step} /> : null}
             {detail}
           </Section>
         ) : null;
