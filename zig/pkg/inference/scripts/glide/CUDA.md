@@ -390,13 +390,20 @@ overlapped. For the receipt, cuDNN reduced latency by 271 ms relative to
 native FP32 attention. The FP32 path took 28% longer than the BF16 publisher
 on this larger input.
 
-A separate ceiling check centered the same receipt on a 1,024 × 1,024 white
-canvas and encoded it as JPEG at quality 90. At 4,096 raw patches and 1,024
-visual tokens, the GB10 requested 3.02 GiB of scratch and returned
-`MODEL_RESOURCE_LIMIT` under its automatic 2 GiB cap. Starting the service
-with `--scratch-budget-mb 4096` admitted the request. Native and publisher
-both counted 1,139 prompt tokens and selected USD 12.69, with a maximum
-option-probability difference of 0.00000044.
+The fifth publisher fixture centers the receipt on a 1,024 × 1,024 white
+canvas and encodes it as JPEG at quality 90. Its 4,096 raw patches produce
+1,024 visual tokens. On GB10 the request fit the automatic 2 GiB scratch
+budget with both cuDNN BF16 and ordered FP32 attention. The cuDNN run also
+passed with the same weights consolidated into one `model.safetensors`.
+All three runs matched the publisher's 1,139 prompt tokens and USD 12.69
+choice. The maximum absolute option-probability differences were
+0.000000436 with cuDNN and 0.000000423 with ordered FP32.
+
+A 640 MiB scratch-budget probe reported a plan of 1,073,780,360 bytes.
+The session's weight-based workspace allowance sets a 1 GiB backend floor
+for this request, and host input/output staging adds 38,536 bytes. The
+tower itself reserves 683,737,088 bytes for patch staging, transformer
+activations, cuDNN workspace and the ordered FP32 score tile.
 
 ## Long-decoder update — 2026-11-14
 

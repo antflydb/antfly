@@ -69,12 +69,23 @@ def requests():
     ]
 
 
-def receipt_request():
-    """A nonuniform 864 x 640 document from the repository's OCR fixture corpus."""
+def receipt_request(*, maximum_image=False):
+    """Use the original receipt or center it on a 4096-patch JPEG canvas."""
     path = Path(__file__).resolve().parents[1] / "lightonocr3/corpus/receipt.png"
-    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    if maximum_image:
+        from PIL import Image
+
+        with Image.open(path) as receipt:
+            page = Image.new("RGB", (1024, 1024), "white")
+            page.paste(receipt, ((1024 - receipt.width) // 2, (1024 - receipt.height) // 2))
+            encoded = io.BytesIO()
+            page.save(encoded, format="JPEG", quality=90)
+        mime, payload = "image/jpeg", encoded.getvalue()
+    else:
+        mime, payload = "image/png", path.read_bytes()
+    data = base64.b64encode(payload).decode("ascii")
     return {
-        "state": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}],
+        "state": [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}],
         "questions": {"total": {
             "type": "choice",
             "instructions": "What is the total charge including tax on this receipt?",
@@ -98,7 +109,7 @@ def capture(model, output_path, warmup=1, measure=3):
     import torch
 
     cases = []
-    for request in [*requests(), receipt_request()]:
+    for request in [*requests(), receipt_request(), receipt_request(maximum_image=True)]:
         times = []
         for iteration in range(warmup + measure):
             torch.cuda.synchronize()

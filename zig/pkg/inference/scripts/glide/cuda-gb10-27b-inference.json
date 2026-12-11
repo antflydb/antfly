@@ -1072,7 +1072,34 @@
     "max_dprob": 4.357985763370209e-07,
     "input_tokens": 1139,
     "default_scratch_limit_bytes": 2147483648,
-    "planned_scratch_bytes": 3244590728,
-    "qualified_scratch_mib": 4096
+    "planned_scratch_bytes": 1073780360,
+    "backend_scratch_bytes": 1073741824,
+    "host_scratch_bytes": 38536,
+    "qualified_scratch_mib": 2048,
+    "scratch_budget": "automatic",
+    "probe_scratch_limit_bytes": 671088640,
+    "probe_error": "MODEL_RESOURCE_LIMIT",
+    "previous_quadratic_plan": {
+      "planned_scratch_bytes": 3244590728,
+      "default_budget_error": "MODEL_RESOURCE_LIMIT",
+      "qualified_scratch_mib": 4096
+    },
+    "routes": [
+      {
+        "layout": "sharded",
+        "attention": "cudnn_bf16",
+        "max_dprob": 4.357985763370209e-07
+      },
+      {
+        "layout": "consolidated",
+        "attention": "cudnn_bf16",
+        "max_dprob": 4.357985763370209e-07
+      },
+      {
+        "layout": "sharded",
+        "attention": "ordered_f32",
+        "max_dprob": 4.2265290411958034e-07
+      }
+    ]
   }
 }

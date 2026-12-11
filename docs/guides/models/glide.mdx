@@ -32,8 +32,10 @@ antfly inference decisions ./models --request decision.json --backend metal
 
 CUDA serves BF16 safetensors checkpoints. GLiDE-0.4B, 0.8B and 2B accept
 text on CUDA and Metal. GLiDE-0.4B also runs on the native CPU backend.
-GLiDE-27B uses CUDA and accepts text and still images. Download every shard named in the publisher’s safetensors index for
-both text and image requests. Image support uses the indexed vision tower.
+GLiDE-27B uses CUDA and accepts text and still images. For the publisher's
+sharded checkpoint, download the index and every shard it names. A consolidated
+`model.safetensors` can also serve images when it includes the vision tower.
+Both layouts use the same decision sidecars.
 
 ## Run GLiDE-27B on CUDA
 
@@ -83,10 +85,9 @@ resizes both dimensions to multiples of 32 and caps each image at 1,024 visual
 tokens. The readout uses separate temporal, height and width positions for the
 visual tokens. Image-only messages and batches mixing text and image inputs
 use the same decision response schema. Deployment limits on bytes, decoded
-pixels, image count and prompt tokens also apply. On GB10 the 864×640 receipt
-fit the default 2 GiB scratch budget. A 1,024×1,024 JPEG at the 1,024-token
-image ceiling required a 3.02 GiB request plan and ran with
-`antfly inference run --scratch-budget-mb 4096`.
+pixels, image count and prompt tokens also apply. On GB10, both the 864×640
+receipt and a 1,024×1,024 JPEG at the 1,024-visual-token ceiling ran within
+the default 2 GiB scratch budget.
 
 On NVIDIA GB10, the vision tower can use cuDNN 9.13 or newer for BF16
 attention. Install the CUDA-compatible cuDNN runtime and make its library

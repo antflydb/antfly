@@ -2277,6 +2277,7 @@ fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactC
         var budget = safetensors.MetadataBudget{ .bytes = glide.metadata_budget_bytes, .tensors = glide.metadata_budget_tensors };
         var reader = budget.openReader(allocator, path) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
             else => return false,
         };
         defer reader.deinit();
@@ -2287,13 +2288,14 @@ fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactC
         const path = (try catalog.resolve(name)) orelse continue;
         defer allocator.free(path);
         const bytes = c_file.readFileMax(allocator, path, glide.metadata_budget_bytes) catch |err| switch (err) {
-            error.FileTooLarge => return false,
+            error.FileTooLarge => return error.ResourceLimitExceeded,
             else => return err,
         };
         defer allocator.free(bytes);
         if (catalog.find(name)) |artifact| try managed_receipt.verifyArtifactBytes(artifact, bytes);
         var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, glide.metadata_budget_tensors) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
             else => return false,
         };
         defer index.deinit();
@@ -2329,13 +2331,16 @@ test "GLiDE CUDA discovers image weights in the selected consolidated or indexed
     try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
     try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
     try tmp.dir.deleteFile(io, name);
     const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
     defer a.free(oversized);
     @memset(oversized, ' ');
     @memcpy(oversized[0..index.len], index);
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
