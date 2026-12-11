@@ -30,6 +30,25 @@ def response(*docs):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_scheduled_reader_failure_after_successes_reaches_caller(self):
+        from threading import Event
+
+        failed = Event()
+
+        class Probes(LifecycleProbes):
+            def record(self, probe, **fields):
+                if probe == "active" and self.active_ok >= 2:
+                    failed.set()
+                    raise OSError("probe receipt write failed")
+                return super().record(probe, **fields)
+
+        with TemporaryDirectory() as td:
+            probes = Probes(Path(td) / "events", interval=0.005, scheduled=True)
+            with self.assertRaisesRegex(OSError, "probe receipt write failed"):
+                with probes.serving(lambda: response(row), row):
+                    self.assertTrue(failed.wait(5))
+            self.assertGreaterEqual(probes.active_ok, 2)
+
     def test_failure_dimensions(self):
         for hits, expected in [
             ([], (0, False, None, None)),
