@@ -354,7 +354,9 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
         check=False,
     ).returncode
     assert not recovered.exists()
+    assert not list(tmp_path.glob(".antfly-lite-restore-*"))
     cli(*recovery_lite, "restore", migrated, "--out", recovered, "--keyring", new_key)
+    assert not list(tmp_path.glob(".antfly-lite-restore-*"))
     migrated.unlink()
     new_key.unlink()
     row = json.loads(cli(*recovery_lite, "lookup", recovered, "--key", "record").stdout)
