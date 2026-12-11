@@ -843,6 +843,14 @@ pub const Table = opaque {
         return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
     }
 
+    /// The destination provider is borrowed for the rewrap. The mounted
+    /// provider must continue to unwrap all keys used by this table.
+    pub fn rewrapFieldKeyTo(self: *Table, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        return s.rewrapField(destination, target_id);
+    }
+
     /// Compare the authenticated disk envelope and prove the provider can
     /// unlock it now. A mounted page key alone cannot acknowledge a retry.
     pub fn fileUsesWrappingKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
@@ -1783,6 +1791,10 @@ pub const ColumnTable = opaque {
 
     pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn rewrapFieldKeyTo(self: *ColumnTable, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
+        return self.table().rewrapFieldKeyTo(operator_secret, destination, target_id);
     }
 
     pub fn verifyFieldWrapper(self: *ColumnTable, operator_secret: []const u8, expected: []const u8) !void {

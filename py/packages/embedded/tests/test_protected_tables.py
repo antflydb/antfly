@@ -678,8 +678,9 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
                 table.rewrap_key(scope, "new", operator_secret=b"not the operator")
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.rewrap_key(scope, "new", operator_secret=secret)
-            deploy(scope, "new", ["old", "new"])
+            deploy(scope, "old", ["old", "new"])
             assert table.rewrap_key(scope, "new", operator_secret=secret)
+            assert json.loads(Path(options[scope + "_keyring"]).read_text())["active"] == "old"
             deploy(scope, "new", ["new"])
             expected[scope + "_wrapping_key_id"] = "new"
             assert table.key_dependencies(operator_secret=secret) == expected

@@ -459,9 +459,14 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     const authority = handle.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
     const owner = try getWritableProtected(handle, name);
-    if (scope == .field) return switch (owner) {
-        inline else => |t| t.rewrapFieldKey(secret, key_id),
-    };
+    if (scope == .field) {
+        var wrapping = authority.field orelse return error.ProtectedFieldKeyRequired;
+        wrapping.wrapping_key_id = key_id;
+        try wrapping.validate();
+        return switch (owner) {
+            inline else => |t| t.rewrapFieldKeyTo(secret, wrapping.provider(), key_id),
+        };
+    }
     const id = handle.embedded_table_records.get(name).?;
     const record = handle.protected_records.getPtr(id).?;
     var next = record.value;
@@ -469,6 +474,9 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
         inline else => |t| try t.fileUsesWrappingKey(secret, key_id),
     };
     if (already) return false;
+    var wrapping = authority.disk;
+    wrapping.wrapping_key_id = key_id;
+    try wrapping.validate();
     var version: [16]u8 = undefined;
     try authority.io.io().randomSecure(&version);
     if (std.mem.allEqual(u8, &version, 0)) return error.InvalidArgument;
@@ -477,7 +485,7 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, destination);
     defer handle.alloc.free(path);
     switch (owner) {
-        inline else => |t| _ = try t.copyRewrappedFile(secret, path, authority.disk.provider(), key_id),
+        inline else => |t| _ = try t.copyRewrappedFile(secret, path, wrapping.provider(), key_id),
     }
     const opened = try protected.mountNamed(handle, destination, .open);
     errdefer opened.close();

@@ -47,7 +47,10 @@ pub const Keyring = struct {
     const Config = struct { active: []const u8, keys: []const Entry };
 
     pub fn validate(self: *Keyring) !void {
-        var loaded = try self.load(self.wrapping_key_id);
+        var loaded = self.load(self.wrapping_key_id) catch |err| switch (err) {
+            error.WrappingKeyNotFound => return error.InvalidArgument,
+            else => return err,
+        };
         loaded.deinit(self.alloc);
     }
 
@@ -102,8 +105,15 @@ pub const Keyring = struct {
             }
         }
         if (!has_active) return error.CorruptInput;
-        if (!found) return error.Unavailable;
+        if (!found) return error.WrappingKeyNotFound;
         return loaded;
+    }
+
+    fn loadForEnvelope(self: *Keyring, requested: ?[]const u8) !Loaded {
+        return self.load(requested) catch |err| switch (err) {
+            error.WrappingKeyNotFound => error.Unavailable,
+            else => err,
+        };
     }
     fn aad(alloc: std.mem.Allocator, identity: record.Identity, id: []const u8) ![]u8 {
         // JSON array framing is unambiguous, including names containing delimiters.
@@ -111,7 +121,7 @@ pub const Keyring = struct {
     }
     fn wrap(ptr: *anyopaque, alloc: std.mem.Allocator, identity: record.Identity, key: *const record.DataKey) !record.WrappedKey {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
-        var loaded = try self.load(self.wrapping_key_id);
+        var loaded = try self.loadForEnvelope(self.wrapping_key_id);
         defer loaded.deinit(self.alloc);
         const associated = try aad(alloc, identity, loaded.entry.id);
         defer alloc.free(associated);
@@ -166,7 +176,7 @@ pub const Keyring = struct {
 
     fn unwrap(ptr: *anyopaque, identity: record.Identity, id: []const u8, bytes: []const u8, key: *record.DataKey) !void {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
-        var loaded = try self.load(id);
+        var loaded = try self.loadForEnvelope(id);
         defer loaded.deinit(self.alloc);
         const associated = try aad(self.alloc, identity, id);
         defer self.alloc.free(associated);
@@ -255,5 +265,6 @@ test "local keyring rotates to AES wrappers and retains legacy recovery" {
     try Keyring.unwrap(&ring, identity, current.key_id, current.bytes, &recovered);
     try std.testing.expectEqual(key, recovered);
     ring.wrapping_key_id = "missing";
+    try std.testing.expectError(error.InvalidArgument, ring.validate());
     try std.testing.expectError(error.Unavailable, record.seal(a, io, ring.provider(), identity, &key));
 }

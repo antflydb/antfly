@@ -3058,7 +3058,7 @@ Current ordinary create, schema replacement and merge-patch paths reject these d
 
 #### Rotating a named table’s wrapping keys
 
-Deploy an active successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. A row grant cannot authorize this operation.
+Stage the successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. The operation selects that key independently of the keyring's active entry. A row grant cannot authorize this operation.
 
 ```python
 vitals.rewrap_key("field", "clinical-field-2027", operator_secret=issuer_secret)
