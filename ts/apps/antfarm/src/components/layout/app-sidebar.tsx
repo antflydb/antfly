@@ -22,13 +22,15 @@ import {
   TooltipTrigger,
   useSidebar,
 } from "@antfly/design-system";
+import { StatusLabel } from "@antfly/design-system/console";
 import { ArrowLeft, PanelLeft, Plus, X } from "lucide-react";
 import * as React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { SidebarUser } from "@/components/sidebar-user";
-import { useTable } from "@/hooks/use-table";
+import { useDocumentCount, useTable, useTables } from "@/hooks/use-tables";
 import { activeNavItem, type NavGroup, navFor, switchTablePath } from "@/lib/navigation";
 import { CREATE_TABLE_PATH, TABLES_PATH } from "@/lib/routes";
+import { tableStatus } from "@/lib/tables";
 import { cn } from "@/lib/utils";
 import { getCloudInstance } from "@/runtime-config";
 
@@ -119,11 +121,26 @@ function CloudInstanceScope() {
   );
 }
 
-/** The top of the table sidebar: which table you are inside, the switcher, and the way back out. */
+/** The status of the table the sidebar is inside, once the table has loaded. */
+function TableScopeStatus({ table }: { table: string }) {
+  const { table: loaded } = useTable(table);
+  const documents = useDocumentCount(loaded);
+  if (!loaded) return null;
+  return (
+    <SidebarMenuItem className="px-4 pb-2 text-sm group-data-[collapsible=icon]:hidden">
+      <StatusLabel {...tableStatus(loaded, documents)} />
+    </SidebarMenuItem>
+  );
+}
+
+/**
+ * The top of the table sidebar: which table you are inside and its status,
+ * the switcher, and the way back out.
+ */
 function TableScope({ table }: { table: string }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { tables } = useTable();
+  const { tables } = useTables();
   const [open, setOpen] = React.useState(false);
 
   return (
@@ -155,6 +172,7 @@ function TableScope({ table }: { table: string }) {
           </SwitcherContent>
         </Switcher>
       </SidebarMenuItem>
+      <TableScopeStatus table={table} />
       <SidebarMenuItem>
         <SidebarMenuButton asChild tooltip="All tables">
           <Link to={TABLES_PATH}>

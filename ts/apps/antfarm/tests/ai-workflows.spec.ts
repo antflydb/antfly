@@ -804,6 +804,10 @@ test.describe("AI workflow routes", () => {
       window.fetch = async (input, init) => {
         const url = new URL(typeof input === "string" ? input : input.url, window.location.href);
         if (url.pathname !== "/db/v1/tables/docs/query") return originalFetch(input, init);
+        // The sidebar counts the table's documents at the same address. Only the search is held.
+        const body =
+          typeof input === "string" ? String(init?.body ?? "") : await input.clone().text();
+        if (body.includes('"count":true')) return originalFetch(input, init);
         return await new Promise<Response>((resolve) => {
           (window as Window & { __resolveTableQuery?: () => void }).__resolveTableQuery = () =>
             resolve(

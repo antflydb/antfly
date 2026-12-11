@@ -2,13 +2,6 @@ import {
   Alert,
   AlertDescription,
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-  DialogTrigger,
-  Form,
-  FormActions,
   FormControl,
   FormField,
   FormItem,
@@ -32,51 +25,22 @@ import {
   graphIndexSources,
   type IndexConfig,
 } from "@antfly/sdk";
-import { zodResolver } from "@hookform/resolvers/zod";
 import type React from "react";
-import { useEffect, useState } from "react";
-import { useFieldArray, useForm, useFormContext } from "react-hook-form";
+import { useEffect } from "react";
+import { useFieldArray, useFormContext } from "react-hook-form";
 import { z } from "zod";
-import type { TableSchema } from "../api";
-import { useApi } from "../hooks/use-api-config";
-import { createIndexArguments, indexEmbedderConfigFromForm } from "../lib/create-index";
-import AdvancedIndexEditor from "./AdvancedIndexEditor";
-import { Combobox } from "./Combobox";
-import { parseAdvancedIndexConfig, usesArtifactBackedIndexSource } from "./create-index-config";
-import IndexForm from "./IndexForm";
+import { Combobox } from "@/components/Combobox";
+import IndexForm from "@/components/IndexForm";
+import { indexEmbedderConfigFromForm } from "@/lib/create-index";
 
-interface CreateIndexDialogProps {
-  open: boolean;
-  onClose: () => void;
-  tableName: string;
-  onIndexCreated: () => void;
-  schema: TableSchema | null;
-  /** Undefined while capability discovery is loading or unavailable. */
-  artifactSourcesSupported?: boolean;
-  artifactSourcesState?: ArtifactSourcesCapabilityState;
-  artifactSourcesCapabilityError?: boolean;
-  onRetryArtifactSourcesCapability?: () => void;
-}
+/**
+ * The form Create index fills in: its values, the rules they follow, the
+ * fields of each step, and the index configuration the values make.
+ */
 
 export type ArtifactSourcesCapabilityState = "available" | "upgrade_pending" | "unsupported";
 
-export function getSchemaFieldNames(schema: TableSchema | null): string[] {
-  if (!schema?.document_schemas || typeof schema.document_schemas !== "object") {
-    return [];
-  }
-
-  const fields = Object.values(schema.document_schemas).flatMap((documentSchema) => {
-    const properties = documentSchema?.schema?.properties;
-    if (!properties || typeof properties !== "object") {
-      return [];
-    }
-    return Object.keys(properties);
-  });
-
-  return [...new Set(fields)].sort((a, b) => a.localeCompare(b));
-}
-
-const indexFormSchema = z
+export const indexFormSchema = z
   .object({
     name: z.string().trim().min(1, "Index name is required."),
     indexType: z.enum(["embeddings", "full_text", "graph"]),
@@ -260,7 +224,7 @@ const indexFormSchema = z
     });
   });
 
-type IndexFormData = z.infer<typeof indexFormSchema>;
+export type IndexFormData = z.infer<typeof indexFormSchema>;
 type GraphSourceFormData = IndexFormData["graphSources"][number];
 type GraphEdgeTypeFormData = IndexFormData["graphEdgeTypes"][number];
 
@@ -392,10 +356,86 @@ export function buildGraphSourceConfig(source: GraphSourceFormData) {
   };
 }
 
-const IndexKindForm: React.FC<{
+/** The index's type: what kind of search it answers. */
+const IndexTypeField: React.FC = () => {
+  const { control } = useFormContext<IndexFormData>();
+  return (
+    <FormField
+      control={control}
+      name="indexType"
+      render={({ field }) => (
+        <FormItem>
+          <FormLabel>Index type</FormLabel>
+          <FormControl>
+            <RadioGroup onValueChange={field.onChange} value={field.value} className="flex gap-4">
+              {(["embeddings", "full_text", "graph"] as const).map((value) => (
+                <FormItem key={value} className="flex items-center gap-2 space-y-0">
+                  <FormControl>
+                    <RadioGroupItem value={value} />
+                  </FormControl>
+                  <FormLabel className="font-normal">
+                    {value === "embeddings"
+                      ? "Vector"
+                      : value === "full_text"
+                        ? "Full-text"
+                        : "Graph"}
+                  </FormLabel>
+                </FormItem>
+              ))}
+            </RadioGroup>
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  );
+};
+
+/** The index's name. */
+const IndexNameField: React.FC = () => {
+  const { control } = useFormContext<IndexFormData>();
+  return (
+    <FormField
+      control={control}
+      name="name"
+      render={({ field }) => (
+        <FormItem>
+          <FormLabel>Index name</FormLabel>
+          <FormControl>
+            <Input placeholder="document_search" {...field} />
+          </FormControl>
+          <FormMessage />
+        </FormItem>
+      )}
+    />
+  );
+};
+
+interface IndexSourceFieldsProps {
   schemaFields: string[];
+  /** Undefined while it is not known whether this server builds indexes from artifacts. */
   artifactSourcesSupported: boolean | undefined;
-}> = ({ schemaFields, artifactSourcesSupported }) => {
+}
+
+/**
+ * The fields of one step of Create index: the index's type, its name, what it
+ * is built from, or, for a vector index, the model it embeds with.
+ */
+export const IndexFormFields: React.FC<
+  IndexSourceFieldsProps & { part: "type" | "name" | "source" | "model" }
+> = ({ part, ...source }) => {
+  if (part === "type") return <IndexTypeField />;
+  if (part === "name") return <IndexNameField />;
+  if (part === "model") {
+    return <IndexForm part="model" schemaFields={source.schemaFields} showName={false} />;
+  }
+  return <IndexSourceFields {...source} />;
+};
+
+/** What the index is built from: a field, a template, the whole document or artifacts. */
+const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
+  schemaFields,
+  artifactSourcesSupported,
+}) => {
   const { control, setValue, watch } = useFormContext<IndexFormData>();
   const indexType = watch("indexType");
   const sourceType = watch("sourceType");
@@ -421,55 +461,15 @@ const IndexKindForm: React.FC<{
 
   return (
     <div className="space-y-4">
-      <FormField
-        control={control}
-        name="indexType"
-        render={({ field }) => (
-          <FormItem>
-            <FormLabel>Index type</FormLabel>
-            <FormControl>
-              <RadioGroup onValueChange={field.onChange} value={field.value} className="flex gap-4">
-                {(["embeddings", "full_text", "graph"] as const).map((value) => (
-                  <FormItem key={value} className="flex items-center gap-2 space-y-0">
-                    <FormControl>
-                      <RadioGroupItem value={value} />
-                    </FormControl>
-                    <FormLabel className="font-normal">
-                      {value === "embeddings"
-                        ? "Vector"
-                        : value === "full_text"
-                          ? "Full-text"
-                          : "Graph"}
-                    </FormLabel>
-                  </FormItem>
-                ))}
-              </RadioGroup>
-            </FormControl>
-          </FormItem>
-        )}
-      />
-      <FormField
-        control={control}
-        name="name"
-        render={({ field }) => (
-          <FormItem>
-            <FormLabel>Index name</FormLabel>
-            <FormControl>
-              <Input placeholder="document_search" {...field} />
-            </FormControl>
-            <FormMessage />
-          </FormItem>
-        )}
-      />
-
       {indexType === "embeddings" ? (
         <IndexForm
+          part="source"
           schemaFields={schemaFields}
           showName={false}
           allowArtifactSources={artifactSourcesSupported === true}
         />
       ) : indexType === "full_text" ? (
-        <div className="space-y-3 rounded-md border p-3">
+        <div className="space-y-3">
           <FormField
             control={control}
             name="fullTextSourceType"
@@ -605,7 +605,7 @@ const IndexKindForm: React.FC<{
           )}
         </div>
       ) : (
-        <div className="space-y-3 rounded-md border p-3">
+        <div className="space-y-3">
           {artifactSourcesSupported === true ? (
             <FormField
               control={control}
@@ -963,415 +963,213 @@ const IndexKindForm: React.FC<{
   );
 };
 
-const CreateIndexDialog: React.FC<CreateIndexDialogProps> = ({
-  open,
-  onClose,
-  tableName,
-  onIndexCreated,
-  schema,
-  artifactSourcesSupported,
-  artifactSourcesState,
-  artifactSourcesCapabilityError = false,
-  onRetryArtifactSourcesCapability,
-}) => {
-  const client = useApi();
-  const [error, setError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"form" | "json">("form");
-  const [jsonPayload, setJsonPayload] = useState<IndexConfig>({
+/** What the form holds before anything is filled in. */
+export function indexFormDefaults(artifactSourcesAvailable: boolean): IndexFormData {
+  return {
     name: "",
-    type: "embeddings",
-    dimension: 0,
-    embedder: { provider: "ollama", model: "" },
-  });
-  const [jsonSource, setJsonSource] = useState("");
-  const [jsonFormBaseline, setJsonFormBaseline] = useState("");
-  const [jsonValidationError, setJsonValidationError] = useState<string | null>(null);
-  const artifactSourcesPermanentlyUnsupported =
-    artifactSourcesState === "unsupported" ||
-    (artifactSourcesState === undefined && artifactSourcesSupported === false);
-  const artifactSourcesAvailableInEditor =
-    artifactSourcesState === "available" ||
-    artifactSourcesState === "upgrade_pending" ||
-    (artifactSourcesState === undefined && artifactSourcesSupported === true);
-  const artifactSourcesEditorCapability = artifactSourcesPermanentlyUnsupported
-    ? false
-    : artifactSourcesAvailableInEditor
-      ? true
-      : undefined;
-  const form = useForm<IndexFormData>({
-    resolver: zodResolver(indexFormSchema),
-    defaultValues: {
-      name: "",
-      indexType: "embeddings",
-      sourceType: "field",
-      field: "",
-      template: "",
-      artifactSources: [{ artifact: "", sourceArtifact: "", field: "text" }],
-      fullTextSourceType: "field",
-      fullTextField: "",
-      fullTextArtifacts: [{ artifact: "", field: "" }],
-      graphSourceType: artifactSourcesAvailableInEditor ? "artifacts" : "document_fields",
-      graphEdgeTypes: [
-        {
-          name: "",
-          field: "",
-          topology: "graph",
-          allowSelfLoops: true,
-        },
-      ],
-      graphSources: [
-        {
-          artifact: "",
-          path: "$.relations[*]",
-          format: "extraction_relation",
-          mentionEdgeType: "",
-          nodeModel: "document",
-          targetNode: "",
-          edgeType: "",
-          edgeWeight: "",
-          edgeMetadata: "",
-          contextFields: "",
-        },
-      ],
-      dimension: 0,
-      embedder: {
-        provider: "ollama",
-        model: "",
+    indexType: "embeddings",
+    sourceType: "field",
+    field: "",
+    template: "",
+    artifactSources: [{ artifact: "", sourceArtifact: "", field: "text" }],
+    fullTextSourceType: "field",
+    fullTextField: "",
+    fullTextArtifacts: [{ artifact: "", field: "" }],
+    graphSourceType: artifactSourcesAvailable ? "artifacts" : "document_fields",
+    graphEdgeTypes: [
+      {
+        name: "",
+        field: "",
+        topology: "graph",
+        allowSelfLoops: true,
       },
-      chunker: undefined,
+    ],
+    graphSources: [
+      {
+        artifact: "",
+        path: "$.relations[*]",
+        format: "extraction_relation",
+        mentionEdgeType: "",
+        nodeModel: "document",
+        targetNode: "",
+        edgeType: "",
+        edgeWeight: "",
+        edgeMetadata: "",
+        contextFields: "",
+      },
+    ],
+    dimension: 0,
+    embedder: {
+      provider: "ollama",
+      model: "",
     },
-  });
-  const { watch } = form;
-
-  useEffect(() => {
-    if (viewMode === "form") {
-      const subscription = watch((data) => {
-        let indexConfig: IndexConfig;
-        if (data.indexType === "full_text") {
-          indexConfig = {
-            name: data.name || "",
-            type: "full_text",
-            ...(data.fullTextSourceType === "artifacts"
-              ? {
-                  sources: (data.fullTextArtifacts ?? [])
-                    .filter((source) => source?.artifact)
-                    .map((source) => ({
-                      artifact: source?.artifact || "",
-                      ...(source?.field?.trim() ? { field: source.field.trim() } : {}),
-                    })),
-                  ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
-                }
-              : data.fullTextSourceType === "field"
-                ? { field: data.fullTextField || "" }
-                : {}),
-          } as IndexConfig;
-        } else if (data.indexType === "graph") {
-          indexConfig =
-            data.graphSourceType === "document_fields"
-              ? ({
-                  name: data.name || "",
-                  type: "graph",
-                  edge_types: (data.graphEdgeTypes ?? [])
-                    .filter((edgeType) => edgeType?.name)
-                    .map((edgeType) =>
-                      buildGraphEdgeTypeConfig({
-                        name: edgeType?.name ?? "",
-                        field: edgeType?.field,
-                        topology: edgeType?.topology ?? "graph",
-                        allowSelfLoops: edgeType?.allowSelfLoops ?? true,
-                      })
-                    ),
-                } as IndexConfig)
-              : ({
-                  name: data.name || "",
-                  type: "graph",
-                  sources: (data.graphSources ?? [])
-                    .filter((source) => source?.artifact)
-                    .map((source) =>
-                      buildGraphSourceConfig({
-                        artifact: source?.artifact || "",
-                        path: source?.path,
-                        format: source?.format ?? "extraction_relation",
-                        mentionEdgeType: source?.mentionEdgeType,
-                        nodeModel: source?.nodeModel ?? "document",
-                        targetNode: source?.targetNode,
-                        edgeType: source?.edgeType,
-                        edgeWeight: source?.edgeWeight,
-                        edgeMetadata: source?.edgeMetadata,
-                        contextFields: source?.contextFields,
-                      })
-                    ),
-                } as IndexConfig);
-        } else {
-          const sourceType = data.sourceType ?? "field";
-          const artifactSources = data.artifactSources ?? [];
-          indexConfig =
-            sourceType === "artifacts"
-              ? ({
-                  name: data.name || "",
-                  type: "embeddings",
-                  dimension: data.dimension || undefined,
-                  sources: artifactSources
-                    .filter((source) => source?.artifact)
-                    .map((source) => ({ artifact: source?.artifact || "" })),
-                  enrichments: artifactSources
-                    .filter((source) => source?.artifact)
-                    .map((source) => ({
-                      name: source?.artifact || "",
-                      kind: "embedding" as const,
-                      field: source?.field || "text",
-                      ...(source?.sourceArtifact
-                        ? { source_artifact_name: source.sourceArtifact }
-                        : {}),
-                      ...(data.dimension ? { expected_dims: data.dimension } : {}),
-                    })),
-                  embedder: data.embedder as GeneratorConfig,
-                } as IndexConfig)
-              : ({
-                  name: data.name || "",
-                  type: "embeddings",
-                  dimension: data.dimension || 0,
-                  field: sourceType === "field" ? data.field : undefined,
-                  template: sourceType === "template" ? data.template : undefined,
-                  embedder: data.embedder as GeneratorConfig,
-                  chunker: data.chunker || undefined,
-                } as IndexConfig);
-        }
-        setJsonPayload(indexConfig);
-      });
-      return () => subscription.unsubscribe();
-    }
-  }, [watch, viewMode]);
-
-  const onSubmit = async (data: IndexFormData) => {
-    setError(null);
-    try {
-      let indexConfig: IndexConfig;
-      if (viewMode === "json") {
-        indexConfig = parseAdvancedIndexConfig(jsonSource);
-        if (artifactSourcesPermanentlyUnsupported && usesArtifactBackedIndexSource(indexConfig)) {
-          throw new Error("Artifact-backed index sources are unavailable on this deployment.");
-        }
-      } else if (data.indexType === "full_text") {
-        indexConfig =
-          data.fullTextSourceType === "artifacts"
-            ? ({
-                ...artifactFullTextIndexConfig(data.name, {
-                  sources: data.fullTextArtifacts.map((source) => ({
-                    artifact: source.artifact.trim(),
-                    ...(source.field?.trim() ? { field: source.field.trim() } : {}),
-                  })),
-                  ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
-                }),
-              } as IndexConfig)
-            : ({
-                name: data.name,
-                type: "full_text",
-                ...(data.fullTextSourceType === "field"
-                  ? { field: data.fullTextField?.trim() }
-                  : {}),
-              } as IndexConfig);
-      } else if (data.indexType === "graph") {
-        indexConfig =
-          data.graphSourceType === "document_fields"
-            ? ({
-                name: data.name,
-                type: "graph",
-                edge_types: data.graphEdgeTypes.map(buildGraphEdgeTypeConfig),
-              } as IndexConfig)
-            : ({
-                name: data.name,
-                type: "graph",
-                sources: graphIndexSources(...data.graphSources.map(buildGraphSourceConfig)),
-              } as IndexConfig);
-      } else {
-        const embedderConfig = indexEmbedderConfigFromForm(data.embedder);
-
-        indexConfig =
-          data.sourceType === "artifacts"
-            ? artifactEmbeddingIndexConfig(data.name, {
-                sources: data.artifactSources.map((source) => ({
-                  artifact: source.artifact.trim(),
-                  ...(source.sourceArtifact?.trim()
-                    ? { sourceArtifact: source.sourceArtifact.trim() }
-                    : {}),
-                  field: source.field?.trim() || "text",
-                })),
-                embedder: embedderConfig,
-                ...(data.dimension ? { dimension: data.dimension } : {}),
-              })
-            : ({
-                name: data.name,
-                type: "embeddings" as const,
-                dimension: data.dimension || 0,
-                field: data.sourceType === "field" ? data.field : undefined,
-                template: data.sourceType === "template" ? data.template : undefined,
-                embedder: embedderConfig,
-                chunker: data.chunker || undefined,
-              } as IndexConfig);
-      }
-      if (
-        artifactSourcesState === "upgrade_pending" &&
-        usesArtifactBackedIndexSource(indexConfig)
-      ) {
-        throw new Error(
-          "Artifact-backed index sources are temporarily unavailable while the rolling upgrade completes. Retry shortly."
-        );
-      }
-      const { indexName, request } = createIndexArguments(indexConfig);
-      await client.indexes.create(tableName, indexName, request);
-      onIndexCreated();
-      onClose();
-    } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : "Failed to create index.");
-      console.error(e);
-    }
+    chunker: undefined,
   };
+}
 
-  const handleViewChange = (checked: boolean) => {
-    if (checked) {
-      const source = JSON.stringify(jsonPayload, null, 2);
-      setJsonSource(source);
-      setJsonFormBaseline(source);
-      setJsonValidationError(null);
-      setViewMode("json");
-      return;
-    }
-    if (jsonSource !== jsonFormBaseline) {
-      const discard = window.confirm(
-        "Switching back to the form will discard Raw JSON edits that the form cannot represent. Continue?"
-      );
-      if (!discard) return;
-      try {
-        setJsonPayload(parseAdvancedIndexConfig(jsonFormBaseline));
-      } catch {
-        // The baseline is produced by the typed form and should always parse.
-        // Preserve the current payload if an invariant is violated rather than
-        // turning a view transition into an unhandled UI exception.
-      }
-      setJsonSource(jsonFormBaseline);
-      setJsonValidationError(null);
-    }
-    setViewMode("form");
-  };
-
-  const handleJsonChange = (source: string) => {
-    setJsonSource(source);
-    try {
-      const parsed = parseAdvancedIndexConfig(source);
-      setJsonPayload(parsed);
-      setJsonValidationError(null);
-    } catch (validationError) {
-      setJsonValidationError(
-        validationError instanceof Error ? validationError.message : "Invalid index configuration."
-      );
-    }
-  };
-
-  const schemaFields = getSchemaFieldNames(schema);
-  const selectedIndexType = watch("indexType");
-  const describedIndexType = viewMode === "json" ? jsonPayload.type : selectedIndexType;
-  const indexTypeLabel =
-    describedIndexType === "full_text"
-      ? "full-text"
-      : describedIndexType === "graph"
-        ? "graph"
-        : describedIndexType === "relational"
-          ? "relational"
-          : "vector";
-
-  return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="max-h-[90vh] max-w-[640px] overflow-y-auto">
-        <div className="flex justify-between items-center mb-2">
-          <DialogTitle>Create New Index</DialogTitle>
-          <div className="flex items-center gap-2">
-            <p>Raw JSON</p>
-            <Switch checked={viewMode === "json"} onCheckedChange={handleViewChange} />
-          </div>
-        </div>
-        <DialogDescription>Create a new {indexTypeLabel} index for your table.</DialogDescription>
-
-        {error && (
-          <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-
-        {artifactSourcesSupported === undefined && (
-          <Alert variant={artifactSourcesCapabilityError ? "destructive" : undefined}>
-            <AlertDescription>
-              {artifactSourcesCapabilityError
-                ? "Could not verify artifact-source support. Raw JSON requests can still be submitted for server-side validation."
-                : "Checking whether this deployment supports artifact-backed indexes…"}
-              {artifactSourcesCapabilityError && onRetryArtifactSourcesCapability && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="ml-2"
-                  onClick={onRetryArtifactSourcesCapability}
-                >
-                  Retry
-                </Button>
-              )}
-            </AlertDescription>
-          </Alert>
-        )}
-
-        {artifactSourcesState === "upgrade_pending" && (
-          <Alert>
-            <AlertDescription>
-              Artifact-backed index drafts remain editable, but creation is temporarily paused until
-              every table-serving store completes the rolling upgrade.
-            </AlertDescription>
-          </Alert>
-        )}
-
-        <Form
-          form={form}
-          onSubmit={
-            viewMode === "json"
-              ? (event) => {
-                  event.preventDefault();
-                  void onSubmit(form.getValues());
-                }
-              : form.handleSubmit(onSubmit)
-          }
-        >
-          {viewMode === "json" ? (
-            <>
-              <AdvancedIndexEditor
-                source={jsonSource}
-                validationError={jsonValidationError}
-                onChange={handleJsonChange}
-              />
-              <p className="text-xs text-muted-foreground">
-                Relational indexes use type "relational" with composite keys, optional
-                include_columns, and where comparisons. Columns must exist in a relational table.
-                Use strings for exact 64-bit integer literals; partial-index queries must repeat
-                every where conjunct.
-              </p>
-            </>
-          ) : (
-            <IndexKindForm
-              schemaFields={schemaFields}
-              artifactSourcesSupported={artifactSourcesEditorCapability}
-            />
-          )}
-          <FormActions>
-            <DialogTrigger asChild>
-              <Button variant="ghost" type="button">
-                Cancel
-              </Button>
-            </DialogTrigger>
-            <Button type="submit" disabled={viewMode === "json" && jsonValidationError !== null}>
-              Create
-            </Button>
-          </FormActions>
-        </Form>
-      </DialogContent>
-    </Dialog>
-  );
+type Draft = {
+  [Key in keyof IndexFormData]?: IndexFormData[Key] extends Array<infer Item>
+    ? Array<Partial<Item> | undefined>
+    : IndexFormData[Key] extends object
+      ? Partial<IndexFormData[Key]>
+      : IndexFormData[Key];
 };
 
-export default CreateIndexDialog;
+/**
+ * The index configuration a form being filled in makes so far, for showing it
+ * as JSON. Rows without a name are left out.
+ */
+export function draftIndexConfig(data: Draft): IndexConfig {
+  let indexConfig: IndexConfig;
+  if (data.indexType === "full_text") {
+    indexConfig = {
+      name: data.name || "",
+      type: "full_text",
+      ...(data.fullTextSourceType === "artifacts"
+        ? {
+            sources: (data.fullTextArtifacts ?? [])
+              .filter((source) => source?.artifact)
+              .map((source) => ({
+                artifact: source?.artifact || "",
+                ...(source?.field?.trim() ? { field: source.field.trim() } : {}),
+              })),
+            ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
+          }
+        : data.fullTextSourceType === "field"
+          ? { field: data.fullTextField || "" }
+          : {}),
+    } as IndexConfig;
+  } else if (data.indexType === "graph") {
+    indexConfig =
+      data.graphSourceType === "document_fields"
+        ? ({
+            name: data.name || "",
+            type: "graph",
+            edge_types: (data.graphEdgeTypes ?? [])
+              .filter((edgeType) => edgeType?.name)
+              .map((edgeType) =>
+                buildGraphEdgeTypeConfig({
+                  name: edgeType?.name ?? "",
+                  field: edgeType?.field,
+                  topology: edgeType?.topology ?? "graph",
+                  allowSelfLoops: edgeType?.allowSelfLoops ?? true,
+                })
+              ),
+          } as IndexConfig)
+        : ({
+            name: data.name || "",
+            type: "graph",
+            sources: (data.graphSources ?? [])
+              .filter((source) => source?.artifact)
+              .map((source) =>
+                buildGraphSourceConfig({
+                  artifact: source?.artifact || "",
+                  path: source?.path,
+                  format: source?.format ?? "extraction_relation",
+                  mentionEdgeType: source?.mentionEdgeType,
+                  nodeModel: source?.nodeModel ?? "document",
+                  targetNode: source?.targetNode,
+                  edgeType: source?.edgeType,
+                  edgeWeight: source?.edgeWeight,
+                  edgeMetadata: source?.edgeMetadata,
+                  contextFields: source?.contextFields,
+                })
+              ),
+          } as IndexConfig);
+  } else {
+    const sourceType = data.sourceType ?? "field";
+    const artifactSources = data.artifactSources ?? [];
+    indexConfig =
+      sourceType === "artifacts"
+        ? ({
+            name: data.name || "",
+            type: "embeddings",
+            dimension: data.dimension || undefined,
+            sources: artifactSources
+              .filter((source) => source?.artifact)
+              .map((source) => ({ artifact: source?.artifact || "" })),
+            enrichments: artifactSources
+              .filter((source) => source?.artifact)
+              .map((source) => ({
+                name: source?.artifact || "",
+                kind: "embedding" as const,
+                field: source?.field || "text",
+                ...(source?.sourceArtifact ? { source_artifact_name: source.sourceArtifact } : {}),
+                ...(data.dimension ? { expected_dims: data.dimension } : {}),
+              })),
+            embedder: data.embedder as GeneratorConfig,
+          } as IndexConfig)
+        : ({
+            name: data.name || "",
+            type: "embeddings",
+            dimension: data.dimension || 0,
+            field: sourceType === "field" ? data.field : undefined,
+            template: sourceType === "template" ? data.template : undefined,
+            embedder: data.embedder as GeneratorConfig,
+            chunker: data.chunker || undefined,
+          } as IndexConfig);
+  }
+  return indexConfig;
+}
+
+/** The index configuration a finished form makes, as the API takes it. */
+export function indexConfigFromForm(data: IndexFormData): IndexConfig {
+  let indexConfig: IndexConfig;
+  if (data.indexType === "full_text") {
+    indexConfig =
+      data.fullTextSourceType === "artifacts"
+        ? ({
+            ...artifactFullTextIndexConfig(data.name, {
+              sources: data.fullTextArtifacts.map((source) => ({
+                artifact: source.artifact.trim(),
+                ...(source.field?.trim() ? { field: source.field.trim() } : {}),
+              })),
+              ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
+            }),
+          } as IndexConfig)
+        : ({
+            name: data.name,
+            type: "full_text",
+            ...(data.fullTextSourceType === "field" ? { field: data.fullTextField?.trim() } : {}),
+          } as IndexConfig);
+  } else if (data.indexType === "graph") {
+    indexConfig =
+      data.graphSourceType === "document_fields"
+        ? ({
+            name: data.name,
+            type: "graph",
+            edge_types: data.graphEdgeTypes.map(buildGraphEdgeTypeConfig),
+          } as IndexConfig)
+        : ({
+            name: data.name,
+            type: "graph",
+            sources: graphIndexSources(...data.graphSources.map(buildGraphSourceConfig)),
+          } as IndexConfig);
+  } else {
+    const embedderConfig = indexEmbedderConfigFromForm(data.embedder);
+
+    indexConfig =
+      data.sourceType === "artifacts"
+        ? artifactEmbeddingIndexConfig(data.name, {
+            sources: data.artifactSources.map((source) => ({
+              artifact: source.artifact.trim(),
+              ...(source.sourceArtifact?.trim()
+                ? { sourceArtifact: source.sourceArtifact.trim() }
+                : {}),
+              field: source.field?.trim() || "text",
+            })),
+            embedder: embedderConfig,
+            ...(data.dimension ? { dimension: data.dimension } : {}),
+          })
+        : ({
+            name: data.name,
+            type: "embeddings" as const,
+            dimension: data.dimension || 0,
+            field: data.sourceType === "field" ? data.field : undefined,
+            template: data.sourceType === "template" ? data.template : undefined,
+            embedder: embedderConfig,
+            chunker: data.chunker || undefined,
+          } as IndexConfig);
+  }
+  return indexConfig;
+}

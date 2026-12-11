@@ -1,4 +1,3 @@
-import type { TableStatus } from "@antfly/sdk";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -6,16 +5,25 @@ import { isProductEnabled } from "@/config/products";
 import { TableContext } from "@/contexts/table-context";
 import { useApi } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
-import { switchTablePath } from "@/lib/navigation";
+import { useTables } from "@/hooks/use-tables";
+import { switchTablePath, tablePageNamesItself } from "@/lib/navigation";
 import { parseTableRoute, TABLES_PATH } from "@/lib/routes";
-import { normalizeTablesResponse } from "@/lib/table-utils";
 
+/**
+ * What the screens that have not been rebuilt on the page templates share:
+ * the table the address is under, the tables to switch to, and the index
+ * chosen for a request. Tables come from the same query the Tables page
+ * reads, so a table that is created or dropped is known here at once.
+ */
 export function TableProvider({ children }: { children: ReactNode }) {
   const apiClient = useApi();
   // Nothing is asked of the server before the person is known to it: a server
   // with sign-in on refuses, and the browser answers a refusal with a prompt of its own.
   const { isAuthenticated, isLoading: isCheckingSignIn } = useAuth();
   const signedIn = isAuthenticated && !isCheckingSignIn;
+  const { tables, isLoading: isLoadingTables } = useTables({
+    enabled: signedIn && isProductEnabled("antfly"),
+  });
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -25,8 +33,6 @@ export function TableProvider({ children }: { children: ReactNode }) {
   const setSearchParamsRef = useRef(setSearchParams);
   setSearchParamsRef.current = setSearchParams;
 
-  const [tables, setTables] = useState<TableStatus[]>([]);
-  const [isLoadingTables, setIsLoadingTables] = useState(() => isProductEnabled("antfly"));
   const [embeddingIndexes, setEmbeddingIndexes] = useState<string[]>([]);
   const [graphIndexes, setGraphIndexes] = useState<string[]>([]);
   const [chatIndexes, setChatIndexes] = useState<string[]>([]);
@@ -64,43 +70,15 @@ export function TableProvider({ children }: { children: ReactNode }) {
     [navigate]
   );
 
-  const tableRequestId = useRef(0);
-
-  // Fetch tables on mount
-  const refreshTables = useCallback(async () => {
-    if (!isProductEnabled("antfly") || !signedIn) return;
-    const requestId = ++tableRequestId.current;
-    setIsLoadingTables(true);
-    try {
-      const response = await apiClient.tables.list();
-      if (requestId === tableRequestId.current) setTables(normalizeTablesResponse(response));
-    } catch {
-      if (requestId === tableRequestId.current) setTables([]);
-    } finally {
-      if (requestId === tableRequestId.current) setIsLoadingTables(false);
-    }
-  }, [apiClient, signedIn]);
-
-  useEffect(() => {
-    void refreshTables();
-    return () => {
-      tableRequestId.current++;
-    };
-  }, [refreshTables]);
-
-  // An address under a table that is gone, after a deletion or a change of
-  // endpoint, moves to a table that exists, or to Tables when there is none.
-  useEffect(() => {
-    if (!selectedTable || isLoadingTables) return;
-    if (tables.some((table) => table.name === selectedTable)) return;
-    setSelectedTable(tables[0]?.name ?? "");
-  }, [isLoadingTables, tables, selectedTable, setSelectedTable]);
+  // The index is chosen for the screens that read it from here. A page built
+  // from a template reads what it needs itself, and its address is left alone.
+  const readsIndex = selectedTable !== "" && !tablePageNamesItself(location.pathname);
 
   // Discard responses from the previous table or API endpoint.
   useEffect(() => {
     let active = true;
     const fetchIndexes = async () => {
-      if (!isProductEnabled("antfly") || !selectedTable) {
+      if (!isProductEnabled("antfly") || !readsIndex) {
         setIsLoadingIndexes(false);
         setEmbeddingIndexes([]);
         setGraphIndexes([]);
@@ -157,7 +135,7 @@ export function TableProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [selectedTable, apiClient, setSelectedIndex]);
+  }, [selectedTable, readsIndex, apiClient, setSelectedIndex]);
 
   return (
     <TableContext.Provider
@@ -172,7 +150,6 @@ export function TableProvider({ children }: { children: ReactNode }) {
         isLoadingIndexes,
         selectedIndex,
         setSelectedIndex,
-        refreshTables,
       }}
     >
       {children}

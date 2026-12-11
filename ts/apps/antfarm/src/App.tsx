@@ -1,3 +1,4 @@
+import { PageSkeleton } from "@antfly/design-system/console";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
@@ -13,6 +14,7 @@ import { PrivateRoute } from "@/components/private-route";
 import { TableProvider } from "@/components/table-provider";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
+import { useTable } from "@/hooks/use-tables";
 import { ThemeProvider } from "@/hooks/use-theme";
 import { createQueryClient } from "@/lib/query-client";
 import {
@@ -44,12 +46,14 @@ import ChatPlaygroundPage from "./pages/ChatPlaygroundPage";
 import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
 import ClusterPage from "./pages/ClusterPage";
 import ConnectionsPage from "./pages/ConnectionsPage";
-import CreateTablePage from "./pages/CreateTablePage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
 import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
 import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
 import GraphCatalogPage from "./pages/GraphCatalogPage";
 import InferenceGatewayPage from "./pages/InferenceGatewayPage";
+import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
+import { IndexesPage } from "./pages/indexes/IndexesPage";
+import { IndexPage } from "./pages/indexes/IndexPage";
 import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
 import ModelsPage from "./pages/ModelsPage";
 import { PreferencesPage } from "./pages/PreferencesPage";
@@ -63,8 +67,12 @@ import { SecretPage } from "./pages/secrets/SecretPage";
 import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
 import { SecretsPage } from "./pages/secrets/SecretsPage";
 import TableDetailsPage from "./pages/TableDetailsPage";
-import TablesListPage from "./pages/TablesListPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
+import { CreateTablePage } from "./pages/tables/CreateTablePage";
+import { TablePage } from "./pages/tables/TablePage";
+import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
+import { TablesPage } from "./pages/tables/TablesPage";
+import { TableNotFound, useTableName } from "./pages/tables/use-table-page";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
 import { UserPage } from "./pages/users/UserPage";
@@ -87,14 +95,10 @@ function SQLWorkbenchRoute() {
  * them keeps what was typed.
  */
 const TABLE_SECTIONS: Record<string, string> = {
-  [TABLE_PAGES.overview]: "overview",
-  [TABLE_PAGES.settings]: "schema",
   [TABLE_PAGES.uploadDocuments]: "bulk",
   [TABLE_PAGES.addDocument]: "document-builder",
   [TABLE_PAGES.artifacts]: "artifacts",
   [TABLE_PAGES.reprocess]: "reprocess",
-  [TABLE_PAGES.indexes]: "indexes",
-  [TABLE_PAGES.createIndex]: "indexes",
   [TABLE_PAGES.privacy]: "privacy",
   [TABLE_PAGES.search]: "semantic",
   [TABLE_PAGES.searchComponent]: "faceted",
@@ -112,14 +116,24 @@ const TABLE_SCREENS: Record<string, () => ReactNode> = {
   [TABLE_PAGES.exploreChunking]: () => <AntflyChunkingPlaygroundPage />,
 };
 
-/** Every page under `/tables/{table}`. */
+/**
+ * A page under `/tables/{table}` that the table screen or a screen of its own
+ * still draws. Under a table the instance does not have, it says so.
+ */
 function TableRoute() {
   const rest = (useParams()["*"] ?? "").replace(/\/+$/, "");
+  const table = useTable(useTableName());
   const section = TABLE_SECTIONS[rest];
-  if (section) return <TableDetailsPage currentSection={section} />;
   const screen = TABLE_SCREENS[rest];
-  if (screen) return screen();
-  return <Navigate to={getDefaultRoute()} replace />;
+  // The first screen is drawn once the table is known to be there. Moving on
+  // to another table keeps the screen, and so what was typed into it.
+  const drawn = useRef(false);
+  if (!section && !screen) return <Navigate to={getDefaultRoute()} replace />;
+  if (table.isLoading && !drawn.current) return <PageSkeleton />;
+  const missing = !table.isLoading && !table.isError && !table.denied && table.table === null;
+  if (missing) return <TableNotFound />;
+  drawn.current = true;
+  return section ? <TableDetailsPage currentSection={section} /> : screen?.();
 }
 
 /** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
@@ -165,8 +179,32 @@ function AppContent() {
                 <Routes>
                   {isProductEnabled("antfly") && (
                     <>
-                      <Route path={TABLES_PATH} element={<TablesListPage />} />
+                      <Route path={TABLES_PATH} element={<TablesPage />} />
                       <Route path={CREATE_TABLE_PATH} element={<CreateTablePage />} />
+                      <Route
+                        path="/tables/:tableName"
+                        element={
+                          <Moved>
+                            <TablePage />
+                          </Moved>
+                        }
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.settings}`}
+                        element={<TableSettingsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.indexes}`}
+                        element={<IndexesPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.createIndex}`}
+                        element={<CreateIndexPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.indexes}/:indexName`}
+                        element={<IndexPage />}
+                      />
                       <Route
                         path="/tables/:tableName/*"
                         element={

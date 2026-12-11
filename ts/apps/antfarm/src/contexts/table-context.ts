@@ -13,7 +13,6 @@ export interface TableContextType {
   isLoadingIndexes: boolean;
   selectedIndex: string;
   setSelectedIndex: (name: string) => void;
-  refreshTables: () => Promise<void>;
 }
 
 export const TableContext = createContext<TableContextType | undefined>(undefined);

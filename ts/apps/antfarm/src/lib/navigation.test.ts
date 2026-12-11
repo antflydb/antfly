@@ -170,11 +170,13 @@ describe("the crumbs the sidebar knows", () => {
     ]);
   });
 
-  it("ends at the table on its Overview", () => {
-    expect(navCrumbs("/tables/docs")).toEqual([
-      { label: "Tables", href: "/" },
-      { label: "docs", href: "/tables/docs" },
-    ]);
+  it("names Tables alone before a page that names the table and itself", () => {
+    const tables = [{ label: "Tables", href: "/" }];
+    expect(navCrumbs("/tables/docs")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/settings")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/indexes")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/indexes/new")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/indexes/by_title")).toEqual(tables);
   });
 
   it("is empty for an address no item owns", () => {

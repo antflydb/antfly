@@ -12,19 +12,11 @@ import {
   CardHeader,
   CardTitle,
   Checkbox,
-  type ColumnDef,
   DashboardPage,
-  DashboardPageActions,
   DashboardPageDescription,
   DashboardPageHeader,
   DashboardPageTitle,
   DashboardToolbar,
-  DataTable,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-  DialogTrigger,
   Field,
   FieldDescription,
   FieldLabel,
@@ -38,11 +30,6 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
   Tabs,
   TabsContent,
   TabsList,
@@ -50,8 +37,6 @@ import {
   Textarea,
 } from "@antfly/design-system";
 import type { Table as AntflyTable, IndexStatus, QueryResult, TableStatus } from "@antfly/sdk";
-import { queryResultTotalHits } from "@antfly/sdk";
-import { ReloadIcon } from "@radix-ui/react-icons";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -59,9 +44,6 @@ import { type TablePage, tablePagePath } from "@/lib/routes";
 import type { TableSchema } from "../api";
 import AggregationResults from "../components/AggregationResults";
 import AIQueryAssistant from "../components/AIQueryAssistant";
-import CreateIndexDialog, {
-  type ArtifactSourcesCapabilityState,
-} from "../components/CreateIndexDialog";
 import DocumentBuilder from "../components/DocumentBuilder";
 import { GraphIndexExplorer } from "../components/GraphIndexExplorer";
 import BulkInsert from "../components/Insert";
@@ -70,7 +52,6 @@ import FieldSelector from "../components/querybuilder/FieldSelector";
 import QueryBuilder from "../components/querybuilder/QueryBuilder";
 import { QueryResultsList } from "../components/results";
 import SearchBoxBuilder from "../components/SearchBoxBuilder";
-import DocumentSchemasForm from "../components/schema-builder/DocumentSchemasForm";
 import { DocumentArtifactsPanel } from "../components/table/DocumentArtifactsPanel";
 import { TablePrivacyPanel } from "../components/table/TablePrivacyPanel";
 import { TableReprocessPanel } from "../components/table/TableReprocessPanel";
@@ -96,144 +77,10 @@ import {
   tableRequiresSafeProjection,
 } from "./table-query";
 
-const formatBytes = (bytes: number, decimals = 2) => {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / k ** i).toFixed(dm))} ${sizes[i]}`;
-};
-
-function ActionsCell({
-  index,
-  onDrop,
-}: {
-  index: IndexStatus;
-  onDrop: (index: IndexStatus) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <Sheet>
-        <SheetTrigger asChild>
-          <Button variant="outline" size="sm">
-            Details
-          </Button>
-        </SheetTrigger>
-        <SheetContent>
-          <SheetHeader>
-            <SheetTitle>Index Details</SheetTitle>
-          </SheetHeader>
-          <div className="space-y-4">
-            <div>
-              <h3 className="mb-2 font-semibold">Status</h3>
-              <JsonViewer json={index.status} />
-            </div>
-            <div>
-              <h3 className="mb-2 font-semibold">Config</h3>
-              <JsonViewer json={index.config} />
-            </div>
-          </div>
-        </SheetContent>
-      </Sheet>
-      <Button
-        variant="ghost"
-        size="sm"
-        onClick={() => onDrop(index)}
-        disabled={index.config.name.startsWith("full_text_index")}
-        className="text-muted-foreground hover:text-destructive"
-      >
-        Drop
-      </Button>
-    </div>
-  );
-}
-
-function getIndexVersion(name: string) {
-  const match = name.match(/_v(\d+)$/);
-  return match ? match[1] : null;
-}
-
-function getModelInfo(index: IndexStatus) {
-  if (index.config.type === "embeddings") {
-    const embedderConfig = (index.config as { embedder?: { model?: string; provider?: string } })
-      .embedder;
-    return {
-      model: embedderConfig?.model || "N/A",
-      provider: embedderConfig?.provider || "N/A",
-    };
-  }
-  return null;
-}
-
-function getTotalIndexed(index: IndexStatus) {
-  if ("total_indexed" in (index.status || {})) {
-    return (index.status as { total_indexed?: number }).total_indexed ?? "N/A";
-  }
-  return "N/A";
-}
-
-function buildIndexColumns(
-  type: string,
-  onDrop: (index: IndexStatus) => void
-): ColumnDef<IndexStatus>[] {
-  const cols: ColumnDef<IndexStatus>[] = [];
-
-  if (type === "full_text") {
-    cols.push({
-      id: "version",
-      header: "Version",
-      cell: ({ row }) => getIndexVersion(row.original.config.name) ?? "-",
-    });
-    cols.push({
-      id: "total_indexed",
-      header: "Total Indexed",
-      cell: ({ row }) => getTotalIndexed(row.original),
-    });
-    cols.push({
-      id: "disk_usage",
-      header: "Disk Usage",
-      cell: ({ row }) => {
-        const status = row.original.status as { disk_usage?: number } | undefined;
-        return status?.disk_usage !== undefined ? formatBytes(status.disk_usage) : "N/A";
-      },
-    });
-  } else if (type === "embeddings") {
-    cols.push({
-      accessorFn: (row) => row.config.name,
-      id: "name",
-      header: "Name",
-    });
-    cols.push({
-      id: "provider",
-      header: "Provider",
-      cell: ({ row }) => getModelInfo(row.original)?.provider ?? "N/A",
-    });
-    cols.push({
-      id: "model",
-      header: "Model",
-      cell: ({ row }) => getModelInfo(row.original)?.model ?? "N/A",
-    });
-    cols.push({
-      id: "total_indexed",
-      header: "Total Indexed",
-      cell: ({ row }) => getTotalIndexed(row.original),
-    });
-  } else {
-    cols.push({
-      accessorFn: (row) => row.config.name,
-      id: "name",
-      header: "Name",
-    });
-  }
-
-  cols.push({
-    id: "actions",
-    header: "",
-    cell: ({ row }) => <ActionsCell index={row.original} onDrop={onDrop} />,
-  });
-
-  return cols;
+/** The model a vector index embeds with, or null for an index without one. */
+function embeddingModel(index: IndexStatus): string | null {
+  const embedder = (index.config as { embedder?: { model?: string } }).embedder;
+  return embedder?.model || null;
 }
 
 interface TableDetailsPageProps {
@@ -241,14 +88,12 @@ interface TableDetailsPageProps {
 }
 
 const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "overview" }) => {
-  const theme = localStorage.getItem("theme") || "light";
   const client = useApi();
   const { tableName } = useParams<{ tableName: string }>();
   const activeTableName = useRef(tableName);
   activeTableName.current = tableName;
   const indexesRequestSequence = useRef(0);
   const tableMetadataRequestSequence = useRef(0);
-  const artifactSourcesCapabilityRequestSequence = useRef(0);
   const queryAbortController = useRef<AbortController | null>(null);
   const navigate = useNavigate();
   const [indexes, setIndexes] = useState<IndexStatus[]>([]);
@@ -257,19 +102,8 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
   const [tableStatus, setTableStatus] = useState<TableStatus | null>(null);
   const [tableMetadataState, setTableMetadataState] = useState<TableQueryMetadataState>("loading");
   const [tableSchema, setTableSchema] = useState<TableSchema | null>(null);
-  const [storageStatus, setStorageStatus] = useState<TableStatus["storage_status"] | null>(null);
-  const [documentCount, setDocumentCount] = useState<number | null>(null);
   const [migration, setMigration] = useState<AntflyTable["migration"]>(undefined);
   const [error, setError] = useState<string | null>(null);
-  const [openCreateDialog, setOpenCreateDialog] = useState(false);
-  const [artifactSourcesSupported, setArtifactSourcesSupported] = useState<boolean | undefined>(
-    undefined
-  );
-  const [artifactSourcesState, setArtifactSourcesState] =
-    useState<ArtifactSourcesCapabilityState>();
-  const [artifactSourcesCapabilityError, setArtifactSourcesCapabilityError] = useState(false);
-  const [openDropDialog, setOpenDropDialog] = useState(false);
-  const [selectedIndex, setSelectedIndex] = useState<IndexStatus | null>(null);
   const [query, setQuery] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
   const [resultSearchText, setResultSearchText] = useState("");
@@ -279,39 +113,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
   const [semanticQuery, setSemanticQuery] = useState(JSON.stringify({}, null, 2));
   const [selectedFields, setSelectedFields] = useState<string[]>([]);
   const [includeProfile, setIncludeProfile] = useState(false);
-
-  const refreshArtifactSourcesCapability = useCallback(() => {
-    const requestSequence = ++artifactSourcesCapabilityRequestSequence.current;
-    setArtifactSourcesSupported(undefined);
-    setArtifactSourcesState(undefined);
-    setArtifactSourcesCapabilityError(false);
-    void client
-      .getStatus()
-      .then((status) => {
-        if (requestSequence === artifactSourcesCapabilityRequestSequence.current) {
-          const capabilities = status.index_capabilities;
-          const supported = capabilities?.artifact_sources === true;
-          setArtifactSourcesSupported(supported);
-          setArtifactSourcesState(
-            capabilities?.artifact_sources_state ?? (supported ? "available" : "unsupported")
-          );
-          setArtifactSourcesCapabilityError(false);
-        }
-      })
-      .catch(() => {
-        if (requestSequence === artifactSourcesCapabilityRequestSequence.current) {
-          setArtifactSourcesSupported(undefined);
-          setArtifactSourcesCapabilityError(true);
-        }
-      });
-  }, [client]);
-
-  useEffect(() => {
-    refreshArtifactSourcesCapability();
-    return () => {
-      artifactSourcesCapabilityRequestSequence.current++;
-    };
-  }, [refreshArtifactSourcesCapability]);
 
   // Derive search modes from input content instead of toggles
   const hasSemanticQuery = query.trim().length > 0 && queryIndexes.length > 0;
@@ -325,7 +126,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     }
   }, [filterQuery]);
   const [fieldInput, setFieldInput] = useState("");
-  const [isEditingSchema, setIsEditingSchema] = useState(false);
 
   const [queryMode, setQueryMode] = useState<"builder" | "json">("builder");
 
@@ -512,7 +312,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
       } else {
         setTableSchema(null);
       }
-      setStorageStatus((response as TableStatus | undefined)?.storage_status ?? null);
       setMigration(response?.migration);
       setTableMetadataState("ready");
     } catch (e) {
@@ -529,34 +328,10 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     }
   }, [client, tableName]);
 
-  const fetchDocumentCount = useCallback(async () => {
-    if (!tableName) return;
-    if (storageStatus?.empty) {
-      setDocumentCount(0);
-      return;
-    }
-    try {
-      const response = await client.tables.query(tableName, {
-        filter_query: { match_all: {} },
-        count: true,
-        limit: 0,
-      });
-      if (activeTableName.current !== tableName) return;
-      setDocumentCount(queryResultTotalHits(response?.responses?.[0]) ?? null);
-    } catch {
-      if (activeTableName.current !== tableName) return;
-      setDocumentCount(null);
-    }
-  }, [client, storageStatus?.empty, tableName]);
-
   useEffect(() => {
     fetchIndexes();
     fetchTableSchema();
   }, [fetchIndexes, fetchTableSchema]);
-
-  useEffect(() => {
-    fetchDocumentCount();
-  }, [fetchDocumentCount]);
 
   const refreshQueryMetadata = useCallback(async () => {
     setError(null);
@@ -568,7 +343,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     if (!tableName) return;
     queryAbortController.current?.abort();
     queryAbortController.current = null;
-    setIsEditingSchema(false);
     setIndexes([]);
     setIndexesMetadataState("loading");
     setTableStatus(null);
@@ -585,42 +359,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     setError(null);
     return () => queryAbortController.current?.abort();
   }, [tableName]);
-
-  const handleOpenCreateDialog = () => {
-    setOpenCreateDialog(true);
-  };
-
-  const handleCloseCreateDialog = () => {
-    setOpenCreateDialog(false);
-  };
-
-  const handleIndexCreated = () => {
-    void refreshQueryMetadata();
-  };
-
-  const handleOpenDropDialog = (index: IndexStatus) => {
-    setSelectedIndex(index);
-    setOpenDropDialog(true);
-  };
-
-  const handleCloseDropDialog = () => {
-    setSelectedIndex(null);
-    setOpenDropDialog(false);
-  };
-  const handleDropIndex = async () => {
-    if (!tableName || !selectedIndex) return;
-    try {
-      const droppedIndexName = selectedIndex.config.name;
-      await client.indexes.drop(tableName, droppedIndexName);
-      setQueryIndexes((current) => current.filter((name) => name !== droppedIndexName));
-      setFullTextIndex((current) => (current === droppedIndexName ? "" : current));
-      await refreshQueryMetadata();
-      handleCloseDropDialog();
-    } catch (e) {
-      setError(`Failed to drop index ${selectedIndex.config.name}.`);
-      console.error(e);
-    }
-  };
 
   const handleQueryChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setQuery(event.target.value);
@@ -708,39 +446,9 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [currentSection, handleRunQuery]);
 
-  const groupedIndexes = indexes.reduce(
-    (acc, index) => {
-      const type = index.config.type;
-      if (!acc[type]) {
-        acc[type] = [];
-      }
-      acc[type].push(index);
-      return acc;
-    },
-    {} as Record<string, IndexStatus[]>
-  );
-
-  const sortedIndexTypes = Object.keys(groupedIndexes).sort();
-  const indexTypeDisplayNames: Record<string, string> = {
-    embeddings: "Vector Indexes",
-    full_text: "Full Text Index",
-  };
-  const vectorIndexCount = indexes.filter((idx) => idx.config.type === "embeddings").length;
-  const fullTextIndexCount = indexes.filter((idx) => idx.config.type === "full_text").length;
   const graphIndexCount = indexes.filter((idx) => idx.config.type === "graph").length;
   const hasGraphCapability = graphIndexCount > 0;
-  const hasData = documentCount !== 0 && storageStatus?.empty !== true;
-  const isRetrievalReady = hasData && indexes.length > 0;
   const selectedVectorIndexes = indexes.filter((index) => queryIndexes.includes(index.config.name));
-  const schemaCount = tableSchema?.document_schemas
-    ? Object.keys(tableSchema.document_schemas).length
-    : 0;
-  const documentCountLabel =
-    documentCount === null
-      ? storageStatus?.empty
-        ? "0"
-        : "Unknown"
-      : Intl.NumberFormat().format(documentCount);
   const tableSectionPath = (page: TablePage) => tablePagePath(tableName || "", page);
 
   const handleFieldInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -765,22 +473,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
   const handleAddAvailableField = (field: string) => {
     if (!selectedFields.includes(field)) {
       setSelectedFields([...selectedFields, field]);
-    }
-  };
-
-  const handleUpdateSchema = async (schema: Omit<TableSchema, "key"> & { key?: string }) => {
-    if (!tableName) return;
-    try {
-      const schemaWithVersion = {
-        version: 0, // Default version to 0 if not specified
-        ...schema,
-      };
-      await client.tables.replaceSchema(tableName, schemaWithVersion);
-      fetchTableSchema();
-      setIsEditingSchema(false);
-    } catch (error) {
-      setError(`Failed to update schema for table ${tableName}.`);
-      console.error(error);
     }
   };
 
@@ -853,9 +545,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
   }, [tableSchema]);
 
   const sectionLabels: Record<string, string> = {
-    overview: "Overview",
-    indexes: "Indexes",
-    schema: "Schema",
     semantic: "Search",
     graph: "Graph",
     faceted: "Component Builder",
@@ -873,25 +562,15 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
         <div>
           <DashboardPageTitle>{tableName}</DashboardPageTitle>
           <DashboardPageDescription>
-            {currentSection === "overview"
-              ? "Table health, setup status, and next actions."
-              : `${sectionLabels[currentSection] ?? currentSection} for this table.`}
+            {`${sectionLabels[currentSection] ?? currentSection} for this table.`}
           </DashboardPageDescription>
         </div>
-        {currentSection === "indexes" && (
-          <DashboardPageActions>
-            <Button onClick={handleOpenCreateDialog}>Create Index</Button>
-            <Button onClick={fetchIndexes} variant="outline" size="icon">
-              <ReloadIcon />
-            </Button>
-          </DashboardPageActions>
-        )}
       </DashboardPageHeader>
 
       {migration && (
         <Alert className="af-status-badge-warning">
           <AlertDescription>
-            <span className="font-medium">Schema migration in progress</span> — rebuilding full-text
+            <span className="font-medium">Schema migration in progress</span>: rebuilding full-text
             indexes. Reads are served from schema v{migration.read_schema.version} while v
             {tableSchema?.version ?? "?"} is being built.
           </AlertDescription>
@@ -903,228 +582,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
         </Alert>
       )}
       <div className="space-y-6">
-        {/* Overview Section */}
-        {currentSection === "overview" && (
-          <div className="space-y-6">
-            <div className="grid gap-3 md:grid-cols-5">
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm text-muted-foreground">Documents</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="text-2xl font-semibold">{documentCountLabel}</div>
-                  <p className="text-xs text-muted-foreground">
-                    {storageStatus?.disk_usage != null
-                      ? `${formatBytes(storageStatus.disk_usage)} persisted in LSM runs`
-                      : "data count from query API"}
-                  </p>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm text-muted-foreground">Schema</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="text-2xl font-semibold">{schemaCount}</div>
-                  <p className="text-xs text-muted-foreground">document schemas</p>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm text-muted-foreground">Indexes</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="text-2xl font-semibold">{indexes.length}</div>
-                  <p className="text-xs text-muted-foreground">
-                    {vectorIndexCount} vector, {fullTextIndexCount} full-text, {graphIndexCount}{" "}
-                    graph
-                  </p>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm text-muted-foreground">Migration</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="text-2xl font-semibold">{migration ? "Active" : "Idle"}</div>
-                  <p className="text-xs text-muted-foreground">
-                    {migration ? "schema rebuild in progress" : "no rebuild running"}
-                  </p>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm text-muted-foreground">Retrieval</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <div className="text-2xl font-semibold">
-                    {isRetrievalReady ? "Ready" : "Setup"}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {isRetrievalReady
-                      ? "search and ask are available"
-                      : !hasData
-                        ? "add data before retrieval"
-                        : "create an index first"}
-                  </p>
-                </CardContent>
-              </Card>
-            </div>
-
-            <DashboardToolbar className="flex-row flex-wrap items-center gap-2 md:items-center">
-              <Button onClick={() => navigate(tableSectionPath("uploadDocuments"))}>
-                Upload data
-              </Button>
-              <Button variant="outline" onClick={handleOpenCreateDialog}>
-                Create index
-              </Button>
-              <Button variant="outline" onClick={() => navigate(tableSectionPath("search"))}>
-                Search
-              </Button>
-              <Button variant="outline" onClick={() => navigate(tableSectionPath("ask"))}>
-                Ask
-              </Button>
-            </DashboardToolbar>
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              <Card>
-                <CardHeader>
-                  <CardTitle>Setup Path</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3 text-sm">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">1. Define the table shape</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("settings"))}
-                    >
-                      {schemaCount > 0 ? "View schema" : "Define schema"}
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">2. Add documents</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("uploadDocuments"))}
-                    >
-                      {hasData ? "Upload more" : "Upload data"}
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">3. Build retrieval indexes</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("indexes"))}
-                    >
-                      {indexes.length > 0 ? "Manage indexes" : "Create index"}
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">4. Search or ask</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("search"))}
-                      disabled={!isRetrievalReady}
-                    >
-                      Search
-                    </Button>
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card>
-                <CardHeader>
-                  <CardTitle>Retrieval Readiness</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3 text-sm">
-                  {!hasData && (
-                    <Alert>
-                      <AlertDescription>
-                        This table does not appear to have documents yet. Upload data or add a
-                        document manually before evaluating retrieval.
-                      </AlertDescription>
-                    </Alert>
-                  )}
-                  {hasData && indexes.length === 0 && (
-                    <Alert>
-                      <AlertDescription>
-                        This table has data but no indexes. Create a full-text or vector index to
-                        unlock Search and Ask.
-                      </AlertDescription>
-                    </Alert>
-                  )}
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">Search ranked documents</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("search"))}
-                      disabled={!isRetrievalReady}
-                    >
-                      Search
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">Ask questions over this table</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("ask"))}
-                      disabled={!isRetrievalReady}
-                    >
-                      Ask
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">Measure retrieval quality</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("evals"))}
-                      disabled={!isRetrievalReady}
-                    >
-                      Evaluate
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-muted-foreground">Explore graph relationships</span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => navigate(tableSectionPath("graphIndex"))}
-                      disabled={!hasGraphCapability}
-                    >
-                      {hasGraphCapability ? "Graph" : "Needs graph index"}
-                    </Button>
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          </div>
-        )}
-
-        {/* Indexes Section */}
-        {currentSection === "indexes" && (
-          <div className="flex flex-col gap-6">
-            {sortedIndexTypes.map((type) => (
-              <div key={type} className="space-y-2">
-                <h3 className="font-semibold">{indexTypeDisplayNames[type] || type}</h3>
-                <DataTable
-                  label={`${indexTypeDisplayNames[type] || type} indexes`}
-                  bordered
-                  columns={buildIndexColumns(type, handleOpenDropDialog)}
-                  data={groupedIndexes[type]}
-                  emptyMessage="No indexes."
-                />
-              </div>
-            ))}
-          </div>
-        )}
-
         {/* Search Section */}
         {currentSection === "semantic" && (
           <div className="flex flex-col gap-6">
@@ -1390,7 +847,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                           <p className="font-medium">
                             {selectedVectorIndexes.length > 0
                               ? selectedVectorIndexes
-                                  .map((index) => getModelInfo(index)?.model ?? index.config.name)
+                                  .map((index) => embeddingModel(index) ?? index.config.name)
                                   .join(", ")
                               : "No vector index selected"}
                           </p>
@@ -1533,7 +990,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                   This table does not have a graph index yet. Add graph-capable schema or create a
                   graph index before exploring relationships.
                 </p>
-                <Button variant="outline" onClick={() => navigate(tableSectionPath("indexes"))}>
+                <Button variant="outline" onClick={() => navigate(tableSectionPath("createIndex"))}>
                   Create graph index
                 </Button>
               </CardContent>
@@ -1572,74 +1029,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
         )}
 
         {/* Schema Section */}
-        {currentSection === "schema" && (
-          <div className="flex flex-col gap-4">
-            <DashboardToolbar className="justify-between">
-              <h3>Table Schema</h3>
-              <Button
-                onClick={() => setIsEditingSchema(!isEditingSchema)}
-                variant={isEditingSchema ? "destructive" : "default"}
-              >
-                {isEditingSchema ? "Cancel" : "Edit Schema"}
-              </Button>
-            </DashboardToolbar>
-
-            {isEditingSchema ? (
-              <div>
-                <DocumentSchemasForm
-                  onSubmit={handleUpdateSchema}
-                  theme={theme}
-                  initialSchema={tableSchema}
-                  tableName={tableName}
-                />
-              </div>
-            ) : tableSchema?.document_schemas &&
-              Object.keys(tableSchema.document_schemas).length > 0 ? (
-              <JsonViewer json={tableSchema} />
-            ) : (
-              <DocumentSchemasForm
-                onSubmit={handleUpdateSchema}
-                theme={theme}
-                initialSchema={null}
-                tableName={tableName}
-              />
-            )}
-          </div>
-        )}
       </div>
-
-      <CreateIndexDialog
-        open={openCreateDialog}
-        onClose={handleCloseCreateDialog}
-        tableName={tableName || ""}
-        onIndexCreated={handleIndexCreated}
-        schema={tableSchema}
-        artifactSourcesSupported={artifactSourcesSupported}
-        artifactSourcesState={artifactSourcesState}
-        artifactSourcesCapabilityError={artifactSourcesCapabilityError}
-        onRetryArtifactSourcesCapability={refreshArtifactSourcesCapability}
-      />
-      <Dialog open={openDropDialog} onOpenChange={setOpenDropDialog}>
-        <DialogContent className="max-w-[450px]">
-          <DialogTitle>Drop Index</DialogTitle>
-          <DialogDescription>
-            Are you sure you want to drop the index "{selectedIndex?.config.name}"? This action
-            cannot be undone.
-          </DialogDescription>
-          <div className="flex gap-3 mt-4 justify-end">
-            <DialogTrigger>
-              <Button variant="destructive" color="gray">
-                Cancel
-              </Button>
-            </DialogTrigger>
-            <DialogTrigger>
-              <Button color="red" onClick={handleDropIndex}>
-                Drop
-              </Button>
-            </DialogTrigger>
-          </div>
-        </DialogContent>
-      </Dialog>
     </DashboardPage>
   );
 };

@@ -280,6 +280,23 @@ export function switchTablePath(pathname: string, table: string): string {
   return tablePagePath(table, page ?? "overview");
 }
 
+/**
+ * The pages of a table that publish their own crumbs through their template:
+ * the table, then the page and the object. For the other pages of a table the
+ * navigation names the table and the sidebar item.
+ */
+const SELF_NAMED_TABLE_PAGES: TablePage[] = ["overview", "settings", "indexes"];
+
+/** True for a page of a table that is built from a template and names itself in the breadcrumb. */
+export function tablePageNamesItself(pathname: string): boolean {
+  const route = parseTableRoute(pathname);
+  if (!route) return false;
+  return SELF_NAMED_TABLE_PAGES.some((page) => {
+    const rest = TABLE_PAGES[page];
+    return rest === "" ? route.rest === "" : under(`/${route.rest}`, `/${rest}`);
+  });
+}
+
 export interface Crumb {
   label: string;
   href?: string;
@@ -296,7 +313,10 @@ export function navCrumbs(pathname: string): Crumb[] {
   const active = activeNavItem(groups, pathname);
   const crumbs: Crumb[] = [];
   if (table !== null) {
-    crumbs.push({ label: "Tables", href: TABLES_PATH }, { label: table, href: tablePath(table) });
+    crumbs.push({ label: "Tables", href: TABLES_PATH });
+    // A page built from a template names the table and itself.
+    if (tablePageNamesItself(pathname)) return crumbs;
+    crumbs.push({ label: table, href: tablePath(table) });
     // The table's own crumb is its Overview.
     if (active && active.id !== "table-overview") {
       crumbs.push({ label: active.label, href: active.href });

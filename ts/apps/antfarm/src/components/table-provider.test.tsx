@@ -4,11 +4,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useTable } from "@/hooks/use-table";
 import { TableProvider } from "./table-provider";
 
-const api = vi.hoisted(() => ({
-  tables: { list: vi.fn() },
-  indexes: { list: vi.fn() },
-}));
+const api = vi.hoisted(() => ({ indexes: { list: vi.fn() } }));
 vi.mock("@/hooks/use-api-config", () => ({ useApi: () => api }));
+const tables = vi.hoisted(() => ({
+  list: [] as Array<{ name: string }>,
+  asked: [] as boolean[],
+}));
+vi.mock("@/hooks/use-tables", () => ({
+  useTables: (options: { enabled?: boolean } = {}) => {
+    const enabled = options.enabled ?? true;
+    tables.asked.push(enabled);
+    return { tables: enabled ? tables.list : [], isLoading: false };
+  },
+}));
 const auth = vi.hoisted(() => ({ isAuthenticated: true, isLoading: false }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => auth }));
 vi.mock("@/config/products", () => ({ isProductEnabled: () => true }));
@@ -16,6 +24,8 @@ vi.mock("@/config/products", () => ({ isProductEnabled: () => true }));
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  tables.list = [];
+  tables.asked = [];
   auth.isAuthenticated = true;
   auth.isLoading = false;
 });
@@ -41,7 +51,7 @@ function Consumer() {
   );
 }
 function setup() {
-  api.tables.list.mockResolvedValue([{ name: "docs" }, { name: "other" }]);
+  tables.list = [{ name: "docs" }, { name: "other" }];
   return render(
     <MemoryRouter initialEntries={["/tables/docs/ask?index=second"]}>
       <TableProvider>
@@ -66,8 +76,7 @@ describe("table request context", () => {
     expect(api.indexes.list).toHaveBeenCalledTimes(1);
   });
 
-  it("returns to the table list when the selected table no longer exists", async () => {
-    api.tables.list.mockResolvedValue([]);
+  it("leaves the address alone under a table that no longer exists", async () => {
     api.indexes.list.mockResolvedValue([]);
     render(
       <MemoryRouter initialEntries={["/tables/deleted/search"]}>
@@ -76,28 +85,34 @@ describe("table request context", () => {
         </TableProvider>
       </MemoryRouter>
     );
-    await waitFor(() => expect(state().pathname).toBe("/"));
-    expect(state().table).toBe("");
-    expect(state().search).not.toContain("table=");
+    await waitFor(() => expect(state().loading).toBe(false));
+    // The page under the table says the table is not found.
+    expect(state()).toMatchObject({ pathname: "/tables/deleted/search", table: "deleted" });
   });
 
-  it("moves to a table that exists, on the same page, when the one in the address is gone", async () => {
-    api.indexes.list.mockResolvedValue([]);
-    api.tables.list.mockResolvedValue([{ name: "docs" }]);
+  it("asks for no indexes and leaves the address alone on a page built from a template", async () => {
+    api.indexes.list.mockResolvedValue([index("first")]);
+    tables.list = [{ name: "docs" }];
     render(
-      <MemoryRouter initialEntries={["/tables/deleted/search"]}>
+      <MemoryRouter initialEntries={["/tables/docs/indexes?sort=name"]}>
         <TableProvider>
           <Consumer />
         </TableProvider>
       </MemoryRouter>
     );
-    await waitFor(() => expect(state().pathname).toBe("/tables/docs/search"));
-    expect(state().table).toBe("docs");
+    await waitFor(() => expect(state().loading).toBe(false));
+    expect(state()).toMatchObject({
+      pathname: "/tables/docs/indexes",
+      search: "?sort=name",
+      table: "docs",
+      index: "",
+    });
+    expect(api.indexes.list).not.toHaveBeenCalled();
   });
 
   it("selects no table and leaves the address alone outside a table", async () => {
     api.indexes.list.mockResolvedValue([]);
-    api.tables.list.mockResolvedValue([{ name: "docs" }]);
+    tables.list = [{ name: "docs" }];
     render(
       <MemoryRouter initialEntries={["/secrets"]}>
         <TableProvider>
@@ -105,7 +120,6 @@ describe("table request context", () => {
         </TableProvider>
       </MemoryRouter>
     );
-    await waitFor(() => expect(api.tables.list).toHaveBeenCalled());
     await waitFor(() => expect(state().loading).toBe(false));
     expect(state()).toMatchObject({ pathname: "/secrets", search: "", table: "" });
     expect(api.indexes.list).not.toHaveBeenCalled();
@@ -131,9 +145,8 @@ describe("table request context", () => {
     expect(api.indexes.list).toHaveBeenCalledTimes(2);
   });
 
-  it("asks the server for nothing until the person has signed in", async () => {
+  it("asks for no tables until the person has signed in", async () => {
     auth.isAuthenticated = false;
-    api.tables.list.mockResolvedValue([{ name: "docs" }]);
     const tree = () => (
       <MemoryRouter initialEntries={["/login"]}>
         <TableProvider>
@@ -143,9 +156,9 @@ describe("table request context", () => {
     );
     const view = render(tree());
     await act(async () => {});
-    expect(api.tables.list).not.toHaveBeenCalled();
+    expect(tables.asked.every((enabled) => !enabled)).toBe(true);
     auth.isAuthenticated = true;
     view.rerender(tree());
-    await waitFor(() => expect(api.tables.list).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(tables.asked.at(-1)).toBe(true));
   });
 });

@@ -20,8 +20,15 @@ vi.mock("@/runtime-config", async (original) => ({
       ? { name: config.runtime.instanceName, url: config.runtime.cloudInstanceUrl }
       : null,
 }));
-vi.mock("@/hooks/use-table", () => ({
-  useTable: () => ({ tables: [{ name: "docs" }, { name: "orders" }] }),
+vi.mock("@/hooks/use-tables", () => ({
+  useTables: () => ({ tables: [{ name: "docs" }, { name: "orders" }] }),
+  useTable: (name: string) => ({
+    table:
+      name === "docs"
+        ? { name: "docs", indexes: { by_title: { type: "full_text" } }, storage_status: {} }
+        : null,
+  }),
+  useDocumentCount: () => 12,
 }));
 vi.mock("@/components/sidebar-user", () => ({ SidebarUser: () => null }));
 vi.mock("@/components/command-palette-provider", () => ({
@@ -108,6 +115,18 @@ describe("the sidebar", () => {
     expect(screen.getByRole("combobox").textContent).toContain("docs");
   });
 
+  it("shows the status of the table it is inside, once the table has loaded", () => {
+    shell("/tables/docs/search");
+    const header = document.querySelector('[data-sidebar="header"]') as HTMLElement;
+    expect(within(header).getByText("Ready")).toBeTruthy();
+    cleanup();
+
+    shell("/tables/orders/search");
+    const other = document.querySelector('[data-sidebar="header"]') as HTMLElement;
+    expect(within(other).queryByText("Ready")).toBeNull();
+    expect(within(other).queryByText("Empty")).toBeNull();
+  });
+
   it("goes to another page by its link", () => {
     shell("/tables/docs/search");
     fireEvent.click(screen.getByRole("link", { name: "Indexes" }));
@@ -166,6 +185,18 @@ describe("the breadcrumb", () => {
   it("names the table and the page inside a table", () => {
     shell("/tables/docs/search");
     expect(crumbs()).toEqual(["Tables", "docs", "Search"]);
+  });
+
+  it("names the table by the page on a table's own pages, and the page after it", () => {
+    shell("/tables/docs", <DetailPage title="docs" />);
+    expect(crumbs()).toEqual(["Tables", "docs"]);
+    cleanup();
+
+    shell(
+      "/tables/docs/settings",
+      <SettingsPage title="Settings" back={{ label: "docs", href: "/tables/docs" }} />
+    );
+    expect(crumbs()).toEqual(["Tables", "docs", "Settings"]);
   });
 
   it("names the object a detail page is about, by the name the page gives", () => {
