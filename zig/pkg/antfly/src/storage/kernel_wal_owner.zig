@@ -90,25 +90,23 @@ pub fn append(
     if (request.mode == .positioned and request.expected_next_lsn == 0) return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
+    const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
+    if (len != 0 and request.data.ptr == null) return .invalid_argument;
+    const data = request.data.slice();
     const assigned_lsn = (switch (request.mode) {
-        .ordinary => handle.wal.append(request.data.slice()),
-        .positioned => handle.wal.appendAt(request.expected_next_lsn, request.data.slice()),
-        .synced => handle.wal.appendSynced(request.data.slice()),
+        .ordinary => handle.wal.append(data),
+        .positioned => handle.wal.appendAt(request.expected_next_lsn, data),
+        .synced => handle.wal.appendSynced(data),
         .synced_pair => pair: {
-            const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
-            if (len != 0 and request.data.ptr == null) return .invalid_argument;
-            if (request.expected_next_lsn > len) return .invalid_argument;
+            if (request.expected_next_lsn > data.len) return .invalid_argument;
             const first_len: usize = @intCast(request.expected_next_lsn);
-            const data = request.data.slice();
             break :pair handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]);
         },
         .synced_triple => triple: {
-            const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
-            if (len < 8 or request.data.ptr == null or request.expected_next_lsn > len - 8) return .invalid_argument;
-            const data = request.data.slice();
+            if (data.len < 8 or request.expected_next_lsn > data.len - 8) return .invalid_argument;
             const first_end: usize = 8 + @as(usize, @intCast(request.expected_next_lsn));
             const second_len = std.mem.readInt(u64, data[0..8], .little);
-            if (second_len > len - first_end) return .invalid_argument;
+            if (second_len > data.len - first_end) return .invalid_argument;
             const second_end = first_end + @as(usize, @intCast(second_len));
             break :triple handle.wal.appendSyncedTriple(data[8..first_end], data[first_end..second_end], data[second_end..]);
         },
@@ -154,10 +152,12 @@ test "storage owner synced WAL append survives loss of unsynced device state for
                 .expected_next_lsn = 100,
                 .data = .fromSlice("payloadvote"),
             }, &receipt));
-            try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
-                .mode = .synced_pair,
-                .data = .{ .len = 1 },
-            }, &receipt));
+            for ([_]abi.WalAppendMode{ .ordinary, .positioned, .synced, .synced_pair, .synced_triple }) |mode| {
+                try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
+                    .mode = mode,
+                    .data = .{ .len = 1 },
+                }, &receipt));
+            }
             try std.testing.expectEqual(@as(u64, 0), voter.wal.lastLsn());
             try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{
                 .mode = .synced_pair,
