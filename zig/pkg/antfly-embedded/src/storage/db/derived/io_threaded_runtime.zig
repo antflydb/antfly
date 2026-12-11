@@ -1341,6 +1341,8 @@ fn workerMain(worker: *Worker) void {
                         runtime.cond.broadcast(io);
                         runtime.mutex.unlock(io);
                         close_success = false;
+                        if (workerIsStopping(runtime, worker, io)) return;
+                        if (scheduleCoverageReadRetry(worker, err)) return;
                         runtime.recordError(io, worker, "target_visibility", err);
                         return;
                     };
@@ -1413,6 +1415,8 @@ fn workerMain(worker: *Worker) void {
         const target_advance_allowed = if (stats.shouldTryTargetAdvance(from_sequence, target_sequence))
             canAdvanceToTarget(runtime, worker, from_sequence, target_sequence, stats.targetAdvanceFromSequence(from_sequence, target_sequence)) catch |err| {
                 close_success = false;
+                if (workerIsStopping(runtime, worker, io)) return;
+                if (scheduleCoverageReadRetry(worker, err)) return;
                 runtime.recordError(io, worker, "target_advance", err);
                 return;
             }
@@ -1759,6 +1763,11 @@ fn isRecoverableCatchUpError(worker: *const Worker, err: anyerror) bool {
         error.NotFound => catch_up_policy.forIndex(worker.kind, worker.runtime.backlog.resource_manager).not_found_is_recoverable,
         else => false,
     };
+}
+
+fn scheduleCoverageReadRetry(worker: *Worker, err: anyerror) bool {
+    if (!catch_up_policy.isRecoverableCoverageReadError(err)) return false;
+    return scheduleRecoverableCatchUpRetry(worker, err);
 }
 
 fn workerIsStopping(runtime: *DerivedRuntime, worker: *const Worker, io: Io) bool {
@@ -2171,6 +2180,44 @@ test "io threaded deferred source capture advances empty targets only through co
     try std.testing.expectEqual(@as(u64, 0), capture.begin_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), capture.apply_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), capture.finish_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), capture.persisted_sequence.load(.monotonic));
+}
+
+test "db pending producer replay resumes full text after transient coverage read errors" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/coverage-read", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = 1,
+        .changed_doc_keys = &.{"dense:only"},
+        .target_hints = &.{.dense_vector},
+    });
+    const Coverage = struct {
+        fn allow(ctx: *anyopaque, _: index_manager_mod.ManagedIndexRef, _: u64, _: u64, _: u64) !bool {
+            const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+            const attempt = capture.empty_coverage_checks.fetchAdd(1, .monotonic);
+            try std.testing.expectEqual(attempt, capture.finish_calls.load(.monotonic));
+            try std.testing.expectEqual(@as(u64, 0), capture.persisted_sequence.load(.monotonic));
+            return switch (attempt) {
+                0 => error.ProcessFdQuotaExceeded,
+                1 => error.InputOutput,
+                else => true,
+            };
+        }
+    };
+    var capture = TestThreadedRuntimeCapture{};
+    var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, testThreadedRuntimeBeginCatchUp, testThreadedRuntimeFinishCatchUp, Coverage.allow, null, null, null);
+    defer runtime.deinit();
+    try runtime.addWorker("text", .{ .name = "text", .kind = .full_text }, 0);
+    try runtime.waitForAllWithVisibilityWait(1, .{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s });
+    try runtime.failIfUnhealthy();
+    try std.testing.expectEqual(@as(u64, 3), capture.empty_coverage_checks.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 3), capture.finish_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), capture.apply_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), capture.persisted_sequence.load(.monotonic));
 }
 
