@@ -1005,7 +1005,7 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 | Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Score, Document |
 | Knowledge graph | Model, text (blank lines split documents), entity and relation labels, similarity threshold, three merge switches | "Build graph" | Nodes, Edges and Documents. Views: Graph, Table (nodes and edges), Raw |
 | Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
-| Read image | Reader, prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions, JSON |
+| Read image | Reader (a model, or Apple Vision OCR with recognition and languages), prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |
 
 The choices each tool declares. A tool keeps what was typed and not sent in the browser,
@@ -1030,8 +1030,12 @@ as a draft.
   (with score bars, and each vector as a sparkline that "Show vectors" shows and hides) /
   views: Table, Raw / comparing: none / samples: Photosynthesis.
 - **Read image.** runs: on the button / steps: one run / layout: beside / first view: Text
-  / views: Text, Fields, Regions (boxes over the image, with their table), JSON, Raw, and
-  "Image 1", "Image 2" select the image shown / comparing: none / samples: Sample invoice.
+  / views: Text, Fields, Regions (boxes over the image, in pixels of the image, with their
+  table), Raw; Fields and Regions are offered when the reader found some, and "Image 1",
+  "Image 2" select the image shown / comparing: none / samples: Sample invoice. The
+  address holds the reader, its settings and how many images were read; the images are
+  not kept in it, so an address opened again loads the settings and runs nothing until
+  images are added.
 - **Transcribe.** runs: on the button / steps: one run / layout: beside / first view: Text
   (the segments, shown as each arrives) / views: Text, Raw / comparing: before and after
   inside one result: the transcript as heard beside the transcript after cleanup /

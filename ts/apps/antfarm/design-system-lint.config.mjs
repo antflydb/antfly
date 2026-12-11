@@ -9,7 +9,6 @@ export default {
     "src/pages/ChunkingPlaygroundPage.tsx",
     "src/pages/EmbeddingPlaygroundPage.tsx",
     "src/pages/InferenceGatewayPage.tsx",
-    "src/pages/ReaderPlaygroundPage.tsx",
     "src/components/playground/BackendInfoBar.tsx",
     "src/components/playground/NoModelsGuide.tsx",
     "src/components/playground/SamplePresets.tsx",

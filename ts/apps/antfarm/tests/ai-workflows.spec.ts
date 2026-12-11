@@ -29,7 +29,7 @@ const routes = [
   ["/tools/rerank", "Rerank"],
   ["/tools/knowledge-graph", "Knowledge graph"],
   ["/tools/embed", "Embedding Playground"],
-  ["/tools/read", "Reader Playground"],
+  ["/tools/read", "Read image"],
   ["/tools/transcribe", "Transcribe"],
   ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))
@@ -427,11 +427,11 @@ test.describe("AI workflow routes", () => {
     await page.goto("/tools/read?model=apple-vision-ocr");
     await expect(page.getByLabel("Recognition")).toBeVisible();
     await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
-    await expect(page.getByLabel("Max Tokens", { exact: true })).toHaveCount(0);
-    await page.getByRole("button", { name: "Load Sample" }).click();
-    await page.getByRole("button", { name: "Read Images" }).click();
+    await expect(page.getByLabel("Max tokens", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Load sample", exact: true }).click();
+    await page.getByRole("button", { name: "Read images" }).click();
     await expect(page.getByText("Invoice 12345", { exact: true }).first()).toBeVisible();
-    await expect(page.getByRole("tab", { name: /Regions/ })).toBeVisible();
+    await expect(page.getByRole("radio", { name: "Regions" })).toBeVisible();
   });
 
   test("Apple OCR is only offered on the local inference connection", async ({ page }) => {
@@ -450,13 +450,16 @@ test.describe("AI workflow routes", () => {
       route.fulfill({ json: { apple_ocr: { available: true } } })
     );
     await page.goto("/tools/read?connection=remote-inference&model=apple-vision-ocr");
-    await expect(page.getByLabel("Inference connection")).toHaveValue("remote-inference");
+    await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(
+      "Remote inference"
+    );
     await expect(page.getByLabel("Reader", { exact: true })).toBeEnabled();
     await page.getByLabel("Reader", { exact: true }).click();
     await expect(page.getByRole("option", { name: "Apple Vision OCR" })).toHaveCount(0);
     await expect(page.getByRole("option", { name: "mock-reader", exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByLabel("Inference connection").selectOption("local-inference");
+    await page.getByRole("combobox", { name: "Connection" }).click();
+    await page.getByRole("option", { name: "Local inference" }).click();
     await expect(page.getByLabel("Reader", { exact: true })).toBeEnabled();
     await page.getByLabel("Reader", { exact: true }).click();
     await expect(page.getByRole("option", { name: "Apple Vision OCR" })).toBeVisible();
@@ -501,11 +504,13 @@ test.describe("AI workflow routes", () => {
     ]);
     await expect(page.getByAltText("first.png").first()).toBeVisible();
     await expect(page.getByAltText("second.png").first()).toBeVisible();
-    await page.getByRole("button", { name: "Read Images" }).click();
+    await page.getByRole("button", { name: "Read images" }).click();
 
-    await expect(page.getByText("8 output tokens")).toBeVisible();
+    await expect(
+      page.getByText("Output tokens", { exact: true }).locator("xpath=following-sibling::dd")
+    ).toHaveText("8");
     await expect(page.getByText("first image text")).toBeVisible();
-    await page.getByRole("button", { name: "Image 2" }).click();
+    await page.getByRole("radio", { name: "Image 2" }).click();
     await expect(page.getByText("second image text")).toBeVisible();
   });
 

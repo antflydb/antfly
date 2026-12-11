@@ -80,7 +80,6 @@ import { PreferencesPage } from "./pages/PreferencesPage";
 import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
 import { PrivacyPage } from "./pages/privacy/PrivacyPage";
 import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
-import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import { RuntimeProfilePage } from "./pages/runtime-profile/RuntimeProfilePage";
 import { RuntimeProfileSettingsPage } from "./pages/runtime-profile/RuntimeProfileSettingsPage";
 import { SignInPage } from "./pages/SignInPage";
@@ -98,6 +97,7 @@ import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
 import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
+import { ReadToolPage } from "./pages/tools/ReadToolPage";
 import { RerankToolPage } from "./pages/tools/RerankToolPage";
 import { TranscribeToolPage } from "./pages/tools/TranscribeToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
@@ -334,7 +334,7 @@ function AppContent() {
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
                       <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
                       <Route path={TOOLS.embed} element={<EmbeddingPlaygroundPage />} />
-                      <Route path={TOOLS.read} element={<ReaderPlaygroundPage />} />
+                      <Route path={TOOLS.read} element={<ReadToolPage />} />
                       <Route path={TOOLS.transcribe} element={<TranscribeToolPage />} />
                     </>
                   )}

@@ -12,20 +12,29 @@ export function useAddressForm<Form>({
   read,
   write,
   initial,
+  shown = [],
 }: {
   /** The address of the page with no request in it. */
   path: string;
   read: (params: URLSearchParams) => Form | null;
   write: (form: Form) => URLSearchParams;
   initial: () => Form;
+  /**
+   * Address parameters that choose what is shown of a result, as the view
+   * does: the part of a result in several. They are not part of the request,
+   * and they stay when the view changes.
+   */
+  shown?: string[];
 }) {
   const [params] = useSearchParams();
   const navigate = useNavigate();
+  const shownNames = shown.join(" ");
   const addressKey = useMemo(() => {
     const request = new URLSearchParams(params);
     request.delete("view");
+    for (const name of shownNames.split(" ")) if (name) request.delete(name);
     return request.toString();
-  }, [params]);
+  }, [params, shownNames]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
   const ran = useMemo(() => read(params), [addressKey]);
   const [form, setForm] = useState<Form>(() => ran ?? initial());
@@ -42,6 +51,10 @@ export function useAddressForm<Form>({
   const href = (request: string, chosen: string | null) => {
     const next = new URLSearchParams(request);
     if (chosen) next.set("view", chosen);
+    for (const name of shown) {
+      const value = params.get(name);
+      if (value !== null) next.set(name, value);
+    }
     const text = next.toString();
     return text ? `${path}?${text}` : path;
   };
@@ -75,5 +88,13 @@ export function useAddressForm<Form>({
     },
     /** The address of this request drawn in a view. The first view is not named. */
     viewHref: (chosen: string, first: string) => href(addressKey, chosen === first ? null : chosen),
+    /** The address of this request with one of the `shown` parameters set, or left out when null. */
+    shownHref: (name: string, value: string | null) => {
+      const next = new URLSearchParams(params);
+      if (value === null) next.delete(name);
+      else next.set(name, value);
+      const text = next.toString();
+      return text ? `${path}?${text}` : path;
+    },
   };
 }

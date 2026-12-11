@@ -117,6 +117,7 @@ export function useToolForm<Form extends ToolFormBase>({
   write,
   initial,
   draft = true,
+  shown,
 }: {
   tool: ModelTool;
   path: string;
@@ -134,6 +135,8 @@ export function useToolForm<Form extends ToolFormBase>({
   initial: () => Form;
   /** False for a tool whose input is not text, which keeps no draft. */
   draft?: boolean;
+  /** Address parameters that choose what is shown of a result, as the view does. */
+  shown?: string[];
 }) {
   const [params] = useSearchParams();
   const { inferenceConnectionId } = useApiConfig();
@@ -154,7 +157,7 @@ export function useToolForm<Form extends ToolFormBase>({
     },
     [write, inferenceConnectionId]
   );
-  const address = useAddressForm<Form>({ path, read, write: writeAll, initial: start });
+  const address = useAddressForm<Form>({ path, read, write: writeAll, initial: start, shown });
   const { form } = address;
   useEffect(() => {
     if (draft) keepDraft(tool, form);
