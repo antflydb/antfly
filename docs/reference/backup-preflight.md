@@ -126,6 +126,13 @@ and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
 catalog. Record each independently wrapped directory, including shard owners.
 
+For AFE, AFLite or directory envelope copies that need different keyrings,
+set `recovery_profile` on each inventory entry and supply a trusted
+`--keyring-profiles` JSON file. Each named profile contains `keyring` with an
+absolute path or a path relative to the profile file. An unknown profile
+makes the copy unverified. Entries without a profile still use the keyring
+specified for their format on the command line.
+
 A single directory envelope can be checked directly with
 `antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
 The JSON report includes the authenticated store ID, wrapping key ID, index

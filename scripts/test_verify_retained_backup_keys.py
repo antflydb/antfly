@@ -608,6 +608,87 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
 
 
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
+def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
+    tmp_path, monkeypatch, capsys, fmt
+):
+    source = tmp_path / "retained"
+    source.write_bytes(b"retained ciphertext")
+    sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    catalog = tmp_path / "retention.json"
+    catalog.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(
+                        ref=name,
+                        format=fmt,
+                        owner="owner",
+                        path=source.name,
+                        sha256=sha,
+                        recovery_profile=name,
+                    )
+                    for name in ("historical", "unknown")
+                ],
+            )
+        )
+    )
+    selected = tmp_path / "historical.keys"
+    selected.touch()
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps(dict(historical=dict(keyring=selected.name))))
+    common = dict(sha256=sha, wrapping_key_id="historical")
+    identity = "aa" * 16
+    evidence = {
+        "directory_key": dict(format=fmt, store_id=identity, **common),
+        "afe": dict(format=fmt, stream_id=identity, **common),
+        "aflite": dict(
+            completeness=dict(scan_complete=True),
+            source=dict(
+                format="lite",
+                sha256=sha,
+                file_protection=dict(file_id=identity, wrapping_key_id="historical"),
+            ),
+        ),
+    }
+    calls = []
+
+    def scan(command, **kwargs):
+        calls.append(command)
+        assert selected in command and "unused-default" not in command
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(evidence[fmt]))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(catalog),
+                "--keyring-profiles",
+                str(profiles),
+                "--staging-dir",
+                str(tmp_path),
+                "--archive-keyring",
+                "unused-default",
+                "--file-keyring",
+                "unused-default",
+                "--directory-keyring",
+                "unused-default",
+                "--retiring-key",
+                "historical",
+            ]
+        )
+        == 2
+    )
+    assert len(calls) == 1
+    verified, missing = json.loads(capsys.readouterr().out)["copies"]
+    assert (
+        verified["status"] == "requires_key"
+        and verified["wrapping_key_id"] == "historical"
+    )
+    assert missing["reason"] == "missing_recovery_configuration"
+
+
+@pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
 def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt):
     source = tmp_path / "copy"
     source.write_bytes(b"original")

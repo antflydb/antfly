@@ -68,9 +68,7 @@ def inventory(raw):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         profile = copy.get("recovery_profile")
         if "recovery_profile" in copy and (
-            fmt not in ("managed_afe", "native_repository")
-            or not isinstance(profile, str)
-            or not profile.strip()
+            not isinstance(profile, str) or not profile.strip()
         ):
             raise ValueError(f"invalid recovery profile at index {i}")
         required = {
@@ -464,38 +462,47 @@ def verify(copy, args, verified_sources, blob_reports=None):
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
     if wants_cipher and fmt == "directory_key":
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
-    archive_keyring = args.archive_keyring
     profile_name = copy.get("recovery_profile")
+    profile_generation = None
     if managed:
         if profile_name is None:
             profile = dict(
-                archive_keyring=archive_keyring,
+                archive_keyring=args.archive_keyring,
                 options=args.managed_options,
                 operator_secret=args.managed_operator_secret,
             )
         else:
             profile = args.managed_profiles.get(profile_name, {})
-        if not (profile and all(profile.values()) and args.staging_dir):
-            return {"status": "unverified", "reason": "missing_recovery_configuration"}
-        archive_keyring = profile["archive_keyring"]
+            if profile:
+                profile_generation = args.managed_profiles_generation
+        keyring = profile.get("archive_keyring") if all(profile.values()) else None
+    elif profile_name is not None:
+        keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
+        if keyring is not None:
+            profile_generation = args.keyring_profiles_generation
+    else:
+        keyring = {
+            "aflite": args.file_keyring,
+            "directory_key": args.directory_keyring,
+            "afe": args.archive_keyring,
+        }[fmt]
+    if keyring is None or (
+        fmt in ("aflite", "managed_afe") and args.staging_dir is None
+    ):
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
     command = [args.antfly]
     if fmt == "directory_key":
-        if args.directory_keyring is None:
-            return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.extend(
             (
                 "storage",
                 "verify-directory-key",
                 source_path,
                 copy["owner"],
-                args.directory_keyring,
+                keyring,
             )
         )
     else:
         physical = fmt == "aflite"
-        keyring = args.file_keyring if physical else archive_keyring
-        if keyring is None or (physical and args.staging_dir is None):
-            return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.extend(
             (
                 "--no-agent",
@@ -521,10 +528,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "input_limit_exceeded"}
         deadline = time.monotonic() + args.timeout
         observed = [(source_path, file_generation(initial))]
-        if managed:
-            observed.append(recovery_generation(Path(archive_keyring)))
-            if profile_name is not None:
-                observed.append(args.managed_profiles_generation)
+        if managed or profile_generation is not None:
+            observed.append(recovery_generation(Path(keyring)))
+        if profile_generation is not None:
+            observed.append(profile_generation)
         report = native_report(command, args.timeout)
         if file_generation(source_path.stat()) != file_generation(initial):
             return {"status": "unverified", "reason": "source_changed"}
@@ -619,6 +626,12 @@ def main(argv=None):
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(
+        "--keyring-profiles",
+        dest="keyring_profiles_path",
+        type=Path,
+        help="trusted JSON map of keyrings for individual AFE, Lite and directory envelope copies",
+    )
+    parser.add_argument(
         "--native-catalog-keyring",
         help="authorized native backup catalog recovery keyring",
     )
@@ -678,7 +691,7 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
-    args.managed_profiles, args.native_profiles = {}, {}
+    args.managed_profiles, args.native_profiles, args.keyring_profiles = {}, {}, {}
     try:
         if args.managed_recovery_profiles is not None:
             args.managed_profiles, args.managed_profiles_generation = (
@@ -693,6 +706,10 @@ def main(argv=None):
                     args.native_recovery_profiles,
                     {"catalog_keyring", "shard_keyring", "policy"},
                 )
+            )
+        if args.keyring_profiles_path is not None:
+            args.keyring_profiles, args.keyring_profiles_generation = (
+                load_recovery_profiles(args.keyring_profiles_path, {"keyring"})
             )
     except (OSError, ValueError) as exc:
         print(f"Invalid recovery profiles ({exc})", file=sys.stderr)
