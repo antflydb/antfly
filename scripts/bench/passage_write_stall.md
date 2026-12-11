@@ -1388,3 +1388,25 @@ scalar routes and matched the original placement and ranking digest. Leaf
 selection took 24.76/23.61/23.13/24.77 ms in control/borrow/borrow/control
 order. Entire inserts took 625/640/632/634 ms. This demonstrates an
 allocation-free cached route; it does not establish an end-to-end speedup.
+
+#### Verifying the qualification symptoms in isolation
+
+The metadata fixture verifies eviction with `mincore` before each cold start.
+Set `ANTFLY_BENCH_METADATA_QUERY_ORDER=1` to sort candidate references once
+per query within the lookup timer. Both modes issue at most 128 IDs per call
+and check every returned value against the manifest. On the public fixture
+above, four cold starts per shape ran in control/change/change/control order.
+With eight broad callers, wave time was 1.73–1.80 s versus 1.30 s and physical
+reads were 534–535 versus 384–395, with 21.95–22.00 MB read. One broad caller
+issued 143 versus 96 reads. Sparse waves retained the same device footprint
+(one read for one caller, eight for eight). All warm waves issued zero device
+reads. A deliberately incorrect expected value failed both modes. These
+measurements isolate directory access. Use the shared-recovery opening test
+above for ranked query latency, and public requests for HTTP availability.
+
+In the matched fixed-backlog diagnostic both insertion modes received the same
+1,024 supplied vectors in one recovery group. Scalar/batched write p95 was
+336/424 ms, but last acknowledgement to targeted visibility took 59.53/57.82 s
+and broad rank one took 62.56/60.88 s. Both correctly failed the two-second
+visibility gate. From first dispatch to broad rank one the times were
+65.57/66.33 s. A write-only benchmark would miss this delay entirely.
