@@ -472,10 +472,7 @@ describe("DataTableSortButton", () => {
         <DataTableSortButton column={withClear}>Kind</DataTableSortButton>
       </>
     );
-    expect(screen.getByRole("button", { name: "Name" })).toHaveAttribute(
-      "title",
-      "Sort ascending"
-    );
+    expect(screen.getByRole("button", { name: "Name" })).toHaveAttribute("title", "Sort ascending");
   });
 
   it("goes from descending back to ascending when the column cannot clear its sort", async () => {
