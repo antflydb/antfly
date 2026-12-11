@@ -92,6 +92,10 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   one request at a time: `src/lib/eval-sets.ts`, `src/hooks/use-eval-sets.ts`,
   `src/pages/evals/`. SQL is the page to copy from for a request that must never be
   sent twice: `src/lib/sql.ts`, `src/hooks/use-sql.ts`, `src/pages/sql/`.
+- Graphs are the noun to copy from for a definition edited as repeating groups or as
+  JSON and saved against a revision: `src/lib/graphs.ts`, `src/hooks/use-graphs.ts`,
+  `src/pages/graphs/`. Graph query keeps the record of a write in this browser before
+  the write is sent (`src/lib/graph-query.ts`).
 - A streamed request goes through the shared client of `@antfly/sdk`
   (`streamAnswer` in `src/lib/ask.ts`), which carries the session. The page keeps what
   has arrived in state, and a hook built on a mutation starts and stops the request.
@@ -101,7 +105,7 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   chooses a sentence by status, and asks `sharedRequestError` first. The one place the
   server's answer is shown is a workbench request written as JSON or as a statement that
   was refused: it is data under the alert (`searchRefusalData` in `src/lib/search.ts`,
-  `sqlFailure` in `src/lib/sql.ts`).
+  `sqlFailure` in `src/lib/sql.ts`, `graphQueryFailure` in `src/lib/graph-query.ts`).
 - Query defaults are in `src/lib/query-client.ts`. An answer with a 4xx status is not
   asked again, and a mutation is never sent twice. A mutation invalidates every query
   that shows what it changed.

@@ -1,7 +1,7 @@
 import { Button } from "@antfly/design-system";
 import type { GraphValue } from "@antfly/sdk";
 import { useId, useMemo, useState } from "react";
-import { collectGraph } from "./GraphQueryWorkbench";
+import { collectGraph } from "@/lib/graph-query";
 import { graphEdgeLanes, graphIdentity as key } from "./graph-edge-lanes";
 
 /** Displays only values already returned by SQL. No implicit document fetches. */

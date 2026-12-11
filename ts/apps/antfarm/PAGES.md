@@ -197,7 +197,7 @@ which links to that address. Without them the header shows "Antfarm" alone.
 
 | Type | Pages |
 |---|---|
-| List | 12 |
+| List | 13 |
 | Detail | 12 |
 | Create | 12 |
 | Settings | 7 |
@@ -733,28 +733,48 @@ the server does not run models for the console, a run says so in its error.
 
 ### Graphs (`/graphs`, List; Create, Detail, Settings)
 
-- **List columns:** Name, Node labels, Relationship types, Revision. Create: "Create
-  graph". Empty: "No graphs yet. A graph names how documents in your tables relate, so
-  you can query them with Cypher."
-- **Create graph:** 1. Name. 2. Node labels, a repeating group: label, document table,
-  and optionally database, namespace and a filter. 3. Relationship types, a repeating
-  group: type, source graph index, stored edge type, source label, target label. The form
-  carries "Edit as JSON".
+- **List columns:** Name, Node labels, Relationship types, Revision. Filter: name.
+  Create: "Create graph". Empty: "No graphs yet. A graph names how documents in your
+  tables relate, so you can query them with Cypher."
+- **Create graph:** 1. Name. 2. Definition, with "Edit as JSON": Node labels, a repeating
+  group (label, document table, and optionally database, namespace and a filter), and
+  Relationship types, a repeating group (type, source label, target label, source graph
+  index, stored edge type). A name the instance already has is refused at the field.
 - **Graph (Detail):** header: name; identity line: revision. Primary action: "Query
-  graph", which opens Graph query with this graph. Other action: "Settings". Facts:
-  Revision, Cypher pattern. Related: Node labels (Label, Table), Relationship types (Type,
-  From, To, Graph index). The definition as a code block.
+  graph", which opens Graph query with this graph. Other actions: "Check graph" and
+  "Settings". "Check graph" asks the server whether the graph can be queried now, and the
+  page then carries Ready or Unavailable with one sentence. Facts: Revision, Cypher
+  pattern. Related: Node labels (Label, Table, Filter), Relationship types (Type, From,
+  To, Graph index, Stored edge type). The definition as a code block.
 - **Graph settings:** Definition (node labels and relationship types, as repeating
-  groups, with "Edit as JSON"). Danger: "Drop graph", with a confirmation that names the
-  graph and states that queries against it stop. Dropping a graph deletes no documents.
+  groups, with "Edit as JSON") with its revision, saved with "Save definition". A save is
+  sent with the revision the form was read at. When the graph was changed elsewhere, the
+  save is refused, the form is kept, and "Reload definition" reads the saved one. Danger:
+  "Drop graph", with a confirmation that names the graph and states that queries against
+  it stop. Dropping a graph deletes no documents.
 
 ### Graph query (`/graph-query`, Workbench)
 
-- **Header:** "Graph query". Menu: "Explain", "Profile", "Inspect transaction".
-- **Request:** Graph, Language (Cypher or JSON), Statement, Parameters. The graph is kept
-  in the address. SQL statements belong on the SQL page.
-- **Run:** "Run query".
-- **Result:** Views: Table, Graph, JSON, Plan.
+- **Header:** "Graph query". Menu: "Explain statement", "Profile statement", "Inspect
+  transaction" (when this browser holds the record of a write), "Query with SQL", which
+  opens SQL with a statement over this graph, and "Open graph index", which opens the
+  Graph index of the first relationship type's table.
+- **Request:** Graph, Statement, "Insert syntax" (the graph's labels, relationship types
+  and properties, and Cypher clauses, added to the statement). Options: Parameters, and
+  whether they are written as typed values. The language is Cypher. The graph, the
+  statement and the view are kept in the address. A statement is never run from the
+  address.
+- **Run:** "Run query", and Cmd or Ctrl+Enter.
+- **Result:** Views: Table, Graph, JSON, Plan. A node, relationship or path in a cell
+  opens beside the result with its properties, and a node carries "Expand neighbors",
+  which adds what it is related to. The Graph view draws at most 200 nodes and 400
+  relationships and says so when the result holds more.
+- A refused statement shows the server's diagnostic as data under the alert, with the
+  line and column, and selects what it points at in the statement.
+- The page asks the server whether a statement writes before running it. A write is
+  recorded in this browser before it is sent. When its outcome is not known, the alert
+  has no retry, and other statements are held with the reason at the run button until
+  "Inspect transaction" has read what became of it.
 - With no graphs, the page shows one sentence and "Create graph" in place of the request.
 
 ### Models (`/models`, List)
@@ -951,7 +971,7 @@ All of it is kept in this browser. It is reached from the account menu.
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
 - **Browser state.** Eval sets and the runtime profile stay in `localStorage`, behind the
-  same query hooks. Preferences are kept by the providers that apply them: the theme, the
+  same query hooks. Graph query keeps the record of its last write there. Preferences are kept by the providers that apply them: the theme, the
   density, the default generator and the API addresses.
 - **Sign-in.** Where Antfarm handles sign-in, a request made with `apiRequest` carries the
   signed-in person's `Authorization` header and none of the browser's own credentials. A
@@ -972,8 +992,7 @@ All of it is kept in this browser. It is reached from the account menu.
 
 Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
 mounted at its new route inside the new shell. A page whose content is part of another
-present screen opens that screen: Graph query opens Graphs, and Runtime profile opens
-Models. A page with no present screen is mounted by the slice that builds it, and until
+present screen opens that screen: Runtime profile opens Models. A page with no present screen is mounted by the slice that builds it, and until
 then its address lands on Tables like any unknown address.
 
 | # | Slice | What lands |

@@ -13,6 +13,7 @@ import { PrivateRoute } from "@/components/private-route";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
+import { CREATE_GRAPH_PATH } from "@/lib/graphs";
 import { createQueryClient } from "@/lib/query-client";
 import {
   CLUSTER_PATH,
@@ -58,8 +59,12 @@ import { ImportEvalSetPage } from "./pages/evals/ImportEvalSetPage";
 import { ChunkingExplorerPage } from "./pages/explorers/ChunkingExplorerPage";
 import { EmbeddingExplorerPage } from "./pages/explorers/EmbeddingExplorerPage";
 import { RerankingExplorerPage } from "./pages/explorers/RerankingExplorerPage";
-import GraphCatalogPage from "./pages/GraphCatalogPage";
 import { GraphIndexPage } from "./pages/graph-index/GraphIndexPage";
+import { CreateGraphPage } from "./pages/graphs/CreateGraphPage";
+import { GraphPage } from "./pages/graphs/GraphPage";
+import { GraphQueryPage } from "./pages/graphs/GraphQueryPage";
+import { GraphSettingsPage } from "./pages/graphs/GraphSettingsPage";
+import { GraphsPage } from "./pages/graphs/GraphsPage";
 import InferenceGatewayPage from "./pages/InferenceGatewayPage";
 import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
 import { IndexesPage } from "./pages/indexes/IndexesPage";
@@ -256,8 +261,14 @@ function AppContent() {
                         element={<EvaluatePage />}
                       />
                       <Route path={SQL_PATH} element={<SqlPage />} />
-                      <Route path={GRAPHS_PATH} element={<GraphCatalogPage />} />
-                      <Route path={GRAPH_QUERY_PATH} element={<GraphCatalogPage />} />
+                      <Route path={GRAPHS_PATH} element={<GraphsPage />} />
+                      <Route path={CREATE_GRAPH_PATH} element={<CreateGraphPage />} />
+                      <Route path={`${GRAPHS_PATH}/:graphName`} element={<GraphPage />} />
+                      <Route
+                        path={`${GRAPHS_PATH}/:graphName/settings`}
+                        element={<GraphSettingsPage />}
+                      />
+                      <Route path={GRAPH_QUERY_PATH} element={<GraphQueryPage />} />
                       <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
                       <Route path={CLUSTER_PATH} element={<ClusterPage />} />
                       {showLocalAdminRoutes && (
