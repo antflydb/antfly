@@ -1421,6 +1421,7 @@ pub const Store = struct {
                     error.TableTopologyProtocolUpgradeRequired,
                     error.MetadataTopologyCommandTooLarge,
                     error.RestoreJobRecordTooLarge,
+                    error.NativeRestoreManifestRequired,
                     => {
                         self.releaseReservationLocked(job_id);
                         if (submitted) |observed| observed.* = false;

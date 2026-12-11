@@ -19,8 +19,13 @@ const std = @import("std");
 pub const version: u32 = 6;
 pub const native_backup_job_version: u32 = 7;
 pub const signed_native_backup_job_version: u32 = 8;
+pub const native_manifest_required_marker = "v1";
 pub const suffix = ".inputs";
 pub const max_bytes: usize = 64 * 1024 * 1024;
+
+pub fn nativeManifestRequiredKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:native-restore-manifest-required", .{group});
+}
 
 pub const NativeBackupBinding = struct {
     source: @import("../metadata/native_primary_birth.zig").RestoreSource,

@@ -693,6 +693,12 @@ generation and both key fingerprints with the manifest digest. The
 worker pauses while the matching policy is unavailable and can resume
 from its retained manifest after the mutable repository ref is removed.
 Keep the matching policy available until its admitted jobs finish.
+Starting with decoder 305, the first new signed restore admission
+records a group-wide signature requirement in the same Raft transaction.
+Fresh native restore jobs require manifest verification after that commit,
+including after the verifier configuration is removed. Raft snapshots carry
+the requirement, and voters that have recorded it reject snapshots that omit
+it. Previously admitted restores continue under their original policy.
 When rotating the active recovery policy, set
 `ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES` to an absolute path
 for the trusted JSON file containing `version: 1` and `policy_files`, an

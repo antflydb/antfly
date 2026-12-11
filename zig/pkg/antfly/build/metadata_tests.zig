@@ -254,7 +254,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, online_merge_driver_tests).step);
     const backup_cohort_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "backup cohort", "metadata module compiles", "metadata storage module compiles" },
+        .filters = &.{ "backup cohort", "native restore manifest requirement", "metadata module compiles", "metadata storage module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-backup-cohort-test", "Run durable backup cohort admission and recovery contracts").dependOn(&addFilteredTestRunArtifact(b, backup_cohort_tests).step);
