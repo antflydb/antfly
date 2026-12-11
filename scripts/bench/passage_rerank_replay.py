@@ -23,6 +23,18 @@ from pathlib import Path
 from passage_rerank_oracle import score_plan, verify
 
 
+OPENING_ARRIVALS_NS = (
+    0,
+    507116079,
+    1077898026,
+    1632941008,
+    2248468876,
+    2866024971,
+    3379991055,
+    4010811806,
+)
+
+
 def device_stats(lines, device):
     for line in lines:
         fields = line.split()
@@ -34,7 +46,7 @@ def device_stats(lines, device):
     return None
 
 
-def parse_wave(lines, device, ordinal):
+def parse_wave(lines, device, ordinal, *, scheduled=False):
     first, second = lines.index("BEFORE"), lines.index("AFTER")
     prior = device_stats(lines[first + 1 : second], device)
     after = device_stats(lines[second + 1 :], device)
@@ -57,13 +69,39 @@ def parse_wave(lines, device, ordinal):
     ]
     if len(peaks) > 1 or any(value <= 0 for value in peaks):
         raise ValueError("invalid peak RSS receipt")
+    elapsed = {int(q["ordinal"]): int(q["ns"]) for q in queries}
+    response = elapsed.copy()
+    if scheduled:
+        arrivals = [
+            dict(p.split("=") for p in line.split()[1:])
+            for line in lines
+            if line.startswith("ARRIVAL ")
+        ]
+        if (
+            len(arrivals) != 8
+            or len(queries) != 8
+            or set(elapsed) != set(range(8))
+            or {int(a["ordinal"]) for a in arrivals} != set(elapsed)
+        ):
+            raise ValueError("missing scheduled arrivals")
+        for a in arrivals:
+            i, planned, actual, latency = (
+                int(a[key])
+                for key in ("ordinal", "planned_ns", "actual_ns", "response_ns")
+            )
+            if (
+                planned != OPENING_ARRIVALS_NS[i]
+                or actual < planned
+                or latency != actual - planned + elapsed[i]
+            ):
+                raise ValueError("inconsistent scheduled response time")
+            response[i] = latency
     return {
         "peak_rss_bytes": peaks[0] if peaks else None,
         "wave_s": int(lines[0].split("ns=")[1]) / 1e9,
-        "slowest_s": max(int(q["ns"]) for q in queries) / 1e9,
-        "same_caller_s": next(
-            int(q["ns"]) / 1e9 for q in queries if int(q["ordinal"]) == ordinal
-        ),
+        "slowest_s": max(response.values()) / 1e9,
+        "slowest_service_s": max(elapsed.values()) / 1e9,
+        "same_caller_s": response[ordinal] / 1e9,
         "reads": after[0] - prior[0],
         "read_bytes": after[1] - prior[1],
     }
@@ -84,15 +122,21 @@ def reproduces(rows):
             and r["cold"]["wave_s"] > 5
             and r["cold"]["same_caller_s"] > 2 * max(alone)
             and 3500 <= r["cold"]["reads"] <= 8500
-            and r["warm"]["wave_s"] < 1
+            and r["warm"]["slowest_s" if r.get("scheduled") else "wave_s"] < 1
             and r["warm"]["reads"] <= 16
             for r in broad
         )
-        and all(r["cold"]["wave_s"] < 1 and r["cold"]["reads"] <= 16 for r in sparse)
+        and all(
+            r["cold"]["slowest_s" if r.get("scheduled") else "wave_s"] < 1
+            and r["cold"]["reads"] <= 16
+            for r in sparse
+        )
     )
 
 
-def run(binary, fixture, output, device, *, shared_locations=False):
+def run(
+    binary, fixture, output, device, *, shared_locations=False, opening_arrivals=False
+):
     limits = Path("/sys/fs/cgroup/io.max").read_text().splitlines()
     if not any(
         line.split()[0] == device and "riops=300" in line.split()[1:]
@@ -107,6 +151,7 @@ def run(binary, fixture, output, device, *, shared_locations=False):
         plan = json.loads(manifest.read_text())
         ordinal = plan["queries"][0]["ordinal"]
         for i, width in enumerate((1, 8, 8, 1)):
+            scheduled = opening_arrivals and width == 8
             path = output / f"{shape}-{i}-w{width}.log"
             with path.open("x") as f:
                 subprocess.run(
@@ -115,6 +160,7 @@ def run(binary, fixture, output, device, *, shared_locations=False):
                         str(manifest),
                         "native",
                         *([str(ordinal)] if width == 1 else []),
+                        *(["--opening-arrivals"] if scheduled else []),
                     ],
                     stdout=f,
                     stderr=subprocess.STDOUT,
@@ -127,9 +173,14 @@ def run(binary, fixture, output, device, *, shared_locations=False):
             row = {
                 "shape": shape,
                 "width": width,
+                "scheduled": scheduled,
                 "receipt": path.name,
-                "cold": parse_wave(data[:boundary], device, ordinal),
-                "warm": parse_wave(data[boundary:], device, ordinal),
+                "cold": parse_wave(
+                    data[:boundary], device, ordinal, scheduled=scheduled
+                ),
+                "warm": parse_wave(
+                    data[boundary:], device, ordinal, scheduled=scheduled
+                ),
             }
             rows.append(row)
             print(json.dumps(row), flush=True)
@@ -165,6 +216,11 @@ if __name__ == "__main__":
         action="store_true",
         help="use shared opening payload addresses while keeping the original oracle",
     )
+    p.add_argument(
+        "--opening-arrivals",
+        action="store_true",
+        help="replay the frozen opening dispatch intervals in eight-reader waves",
+    )
     args = p.parse_args()
     rows = run(
         args.binary.resolve(),
@@ -172,6 +228,7 @@ if __name__ == "__main__":
         args.output,
         args.device,
         shared_locations=args.shared_locations,
+        opening_arrivals=args.opening_arrivals,
     )
     result = {"rankings_verified": True, "slow_control_reproduced": reproduces(rows)}
     (args.output / "summary.json").write_text(
