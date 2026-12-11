@@ -89,9 +89,9 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !std.json.Parsed
     return parsed;
 }
 
-test "history control entry clock requires a new decoder and stays outside generic row work" {
+test "data raft history control entry clock requires apply decoding and preserves returned row admission" {
     const a = std.testing.allocator;
-    const body = try batch_api.encodeBatchRequest(a, .{ .source_producer = .ordinary, .writes = &.{.{ .key = "x", .value = "{}" }} });
+    const body = try batch_api.encodeBatchRequest(a, .{ .source_producer = .ordinary, .sync_level = .write, .writes = &.{.{ .key = "x", .value = "{}" }} });
     defer a.free(body);
     const entry: Entry = .{
         .table = "docs",
@@ -110,4 +110,8 @@ test "history control entry clock requires a new decoder and stays outside gener
     try std.testing.expectEqual(entry.history_commit_time_ns, applied.batch.history_commit_time_ns.?);
     try std.testing.expectEqualDeep(entry.storage_owner, applied.batch.storage_owner_descriptor.?.view());
     try std.testing.expectEqualStrings("x", applied.batch.batch.req.writes[0].key);
+    var identified = try raft.decodeReturnedRows(a, bytes);
+    defer identified.deinit(a);
+    try std.testing.expectEqual(entry.history_commit_time_ns, identified.history_commit_time_ns.?);
+    try std.testing.expectEqualDeep(entry.storage_owner, identified.storage_owner_descriptor.?.view());
 }

@@ -104,11 +104,10 @@ const Campaign = struct {
         const source = http.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
         const call: @import("../../../../system_catalog/server_call.zig").Call = .{ .scope_retirement_prepare = .{ .kind = .namespace, .name = "tenant_ops", .creator = .bootstrap, .cascade = true } };
         try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, call));
-        const context: local.api_operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 10 * std.time.ns_per_s };
         const bytes = if (self.admitted) |admitted| stored: {
-            try std.testing.expectError(error.TableTransitionActive, source.systemCatalog(a, context, call));
-            break :stored try source.systemCatalog(a, context, .{ .scope_retirement_manifest = admitted.query.lookup });
-        } else try source.systemCatalog(a, context, call);
+            try std.testing.expectError(error.TableTransitionActive, ctx.readCatalogBody(a, call, 10000));
+            break :stored try ctx.readCatalogBody(a, .{ .scope_retirement_manifest = admitted.query.lookup }, 10000);
+        } else try ctx.readCatalogBody(a, call, 10000);
         const manifest = try std.json.parseFromSliceLeaky(contract.Manifest, a, bytes, .{});
         try manifest.validate(a);
         try std.testing.expectEqualStrings("tenant_ops", manifest.scope.root().name);
@@ -232,9 +231,8 @@ const Campaign = struct {
         var region: std.heap.ArenaAllocator = .init(ctx.alloc);
         defer region.deinit();
         const a = region.allocator();
-        const context: local.api_operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 20 * std.time.ns_per_s };
         if (!cancel) {
-            const bytes = try http.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc).systemCatalog(a, context, .{ .scope_retirement_prepare = .{ .kind = .namespace, .name = "tenant_ops", .creator = .bootstrap, .cascade = true } });
+            const bytes = try ctx.readCatalogBody(a, .{ .scope_retirement_prepare = .{ .kind = .namespace, .name = "tenant_ops", .creator = .bootstrap, .cascade = true } }, 20000);
             const manifest = try std.json.parseFromSliceLeaky(contract.Manifest, a, bytes, .{});
             const request: wire.Request = .{ .admission = .{ .nonce = @splat(71), .head = manifest.catalog_revision }, .operation = .{ .reserve = manifest } };
             self.reservation = try request.encodeAlloc(self.retained_alloc);
@@ -278,7 +276,7 @@ const Campaign = struct {
             }
         } else {
             const original = self.admitted.?;
-            const prior = try std.json.parseFromSliceLeaky(wire.Observation, a, try http.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc).systemCatalog(a, context, .{ .scope_retirement_observation = original.query }), .{});
+            const prior = try std.json.parseFromSliceLeaky(wire.Observation, a, try ctx.readCatalogBody(a, .{ .scope_retirement_observation = original.query }, 20000), .{});
             try std.testing.expectEqualDeep(original, prior.outcome.?);
             const request: wire.Request = .{ .admission = .{ .nonce = @splat(72), .head = 0 }, .operation = .{ .cancel = .{ .lookup = original.query.lookup, .expected_revision = 1 } } };
             const canceled_bytes = try remote.forwardSystemCatalog(ctx.metadata_uri, .{ .scope_retirement_submit = request }, .{ .remaining_ms = 20000, .forwards_remaining = 0, .campaign_allowed = false }, true);

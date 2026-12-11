@@ -2471,6 +2471,9 @@ pub const TableStatusTarget = union(enum) {
 
 pub fn httpStatus(err: anyerror) u16 {
     return switch (err) {
+        error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
+        error.ConflictingSuccessorPlan, error.SuccessorPlanNotApplied, error.IncompleteSuccessorReadiness, error.ConflictingSuccessorReadiness, error.SuccessorPlacementChanged => 409,
+        error.SuccessorReadinessNotApplied => 503,
         error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction => 400,
         error.SqlUndefinedProcedure => 404,
         error.CatalogSourceUntracked => 409,
@@ -2478,7 +2481,7 @@ pub fn httpStatus(err: anyerror) u16 {
         error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.UndefinedColumn, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlViewCycle, error.SqlProgramLimitExceeded => 400,
         error.SqlDependentObjectsExist => 409,
         error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced => 409,
-        error.CatalogOccupancyNotReady => 503,
+        error.CatalogOccupancyNotReady, error.MetadataSnapshotUnavailable => 503,
         error.MetadataReplicationPending => 503,
         error.InvalidSchemaValidationJob, error.InvalidSchemaOwnerControl, error.InvalidScopeRetirement => 400,
         error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.SchemaValidationJobRequired, error.SchemaValidationRuntimeRecoveryRequired, error.SchemaValidationNotReady, error.SchemaValidationCanceled, error.SchemaValidationCancellationRequired => 409,

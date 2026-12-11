@@ -20,6 +20,10 @@ const schema_contract = @import("relational/schema_change/schema_owner_contract.
 pub const Origin = @import("native_backup_origin.zig").Origin;
 pub const InstalledOrigin = @import("native_backup_origin.zig").Installation;
 pub const header_size = 80;
+pub const through_index_offset = 40;
+pub const frozen_header_bytes = 104;
+pub const frozen_magic = "NRSP3\x00\x00\x00";
+const frozen = @import("relational/rows/frozen_contract.zig");
 
 pub const Identity = struct {
     group_id: u64,
@@ -29,7 +33,7 @@ pub const Identity = struct {
     native_index: u64,
     origin: ?Origin = null,
     schema_header: ?schema_contract.Header = null,
-    frozen_base: ?@import("relational/rows/frozen_contract.zig").Binding = null,
+    frozen_base: ?frozen.Binding = null,
 
     pub fn nativeJsonSkipField(self: Identity, comptime name: []const u8) bool {
         return std.mem.eql(u8, name, "frozen_base") and self.frozen_base == null;
@@ -66,6 +70,52 @@ pub const Identity = struct {
         } else if (self.schema_header != null) return error.InvalidSnapshot;
     }
 };
+
+pub fn decodeIdentity(raw: []const u8) !Identity {
+    if (raw.len < header_size + 32) return error.InvalidSnapshot;
+    const v3 = std.mem.eql(u8, raw[0..8], frozen_magic);
+    const v2 = std.mem.eql(u8, raw[0..8], "NRSP2\x00\x00\x00");
+    const archive_size: usize = if (v3) frozen_header_bytes else 0;
+    const origin_size = std.mem.readInt(u64, raw[72..80], .little);
+    var schema_header: ?schema_contract.Header = null;
+    const origin: ?Origin = if (v2 or v3) blk: {
+        if (origin_size < Origin.encoded_len + 4 + archive_size or origin_size > Origin.encoded_len + 4 + schema_contract.max_header + 44 + archive_size or
+            raw.len < header_size + origin_size + 32) return error.InvalidSnapshot;
+        const length = std.mem.readInt(u32, raw[header_size + Origin.encoded_len ..][0..4], .little);
+        if (origin_size != Origin.encoded_len + 4 + @as(u64, length) + archive_size) return error.InvalidSnapshot;
+        if (length != 0) schema_header = schema_contract.Header.decode(raw[header_size + Origin.encoded_len + 4 ..][0..length]) catch return error.InvalidSnapshot;
+        break :blk Origin.decode(raw[header_size..][0..Origin.encoded_len]) catch return error.InvalidSnapshot;
+    } else blk: {
+        if (!std.mem.eql(u8, raw[0..8], "NRSP1\x00\x00\x00") or origin_size != 0) return error.InvalidSnapshot;
+        break :blk null;
+    };
+    const archive_binding: ?frozen.Binding = if (v3) blk: {
+        const base = raw[header_size + @as(usize, @intCast(origin_size)) - frozen_header_bytes ..][0..frozen_header_bytes];
+        break :blk .{
+            .scope = base[0..32].*,
+            .population = base[32..64].*,
+            .content = base[64..96].*,
+            .rows = std.mem.readInt(u64, base[96..104], .little),
+            .namespace = .{
+                .table_id = std.mem.readInt(u64, raw[16..24], .big),
+                .shard_id = std.mem.readInt(u64, raw[24..32], .big),
+                .range_id = std.mem.readInt(u64, raw[32..40], .big),
+            },
+        };
+    } else null;
+    const value: Identity = .{
+        .group_id = std.mem.readInt(u64, raw[8..16], .little),
+        .namespace = raw[16..40].*,
+        .through_index = std.mem.readInt(u64, raw[through_index_offset..][0..8], .little),
+        .native_term = std.mem.readInt(u64, raw[48..56], .little),
+        .native_index = std.mem.readInt(u64, raw[56..64], .little),
+        .origin = origin,
+        .schema_header = schema_header,
+        .frozen_base = archive_binding,
+    };
+    try value.validate();
+    return value;
+}
 
 /// Actual completed native stream, not evidence that an outer artifact was
 /// durably published. A producer must join that separate lifecycle decision.

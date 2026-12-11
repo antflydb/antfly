@@ -193,7 +193,22 @@ pub const ProvisioningSnapshot = struct {
 /// child owners are fenced and the new child owners remain hidden while each
 /// external parent activates its generation tombstone. Cancellation after
 /// this point would revive old children without their inverse references.
-pub const State = enum { importing, validating, cutover, activating, published, canceling, canceled, preparing_sources };
+pub const State = enum {
+    importing,
+    validating,
+    cutover,
+    activating,
+    published,
+    canceling,
+    canceled,
+    preparing_sources,
+
+    /// Cancellation requires a durable owner receipt for every planned shard.
+    /// A shard without placement still needs a private owner to write it.
+    pub fn allowsInitialRestorePlacement(self: State) bool {
+        return self == .importing or self == .canceling;
+    }
+};
 pub const SourceArtifact = @import("restore_provisioning_contract.zig").SourceArtifact;
 pub const SourceRangeGenerationAdmissions = struct {
     target_group_id: u64,
@@ -2382,6 +2397,12 @@ pub const Command = struct {
         }
     }
 };
+
+pub fn isProgressCommand(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+    const envelope = try std.json.parseFromSlice(struct { action: Command.Action }, alloc, bytes, .{ .ignore_unknown_fields = true });
+    defer envelope.deinit();
+    return Command.isProgressOnly(envelope.value.action);
+}
 
 pub fn parseCommand(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
     return parseCommandWithCatalog(alloc, bytes, null);

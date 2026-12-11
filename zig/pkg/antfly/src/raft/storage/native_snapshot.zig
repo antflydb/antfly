@@ -30,8 +30,8 @@ pub const max_files = 1_000_000;
 pub const header_size = wire.header_size;
 const max_file_bytes: u64 = 1 << 40;
 const frozen = @import("antfly_local_sources").storage_db_relational_frozen_contract;
-const frozen_header_bytes: usize = 104;
-const frozen_magic = "NRSP3\x00\x00\x00";
+const frozen_header_bytes = wire.frozen_header_bytes;
+const frozen_magic = wire.frozen_magic;
 pub const Identity = wire.Identity;
 pub const StreamReceipt = wire.StreamReceipt;
 pub const MaterializationWitness = wire.MaterializationWitness;
@@ -93,7 +93,7 @@ pub const Capture = struct {
         @memcpy(header[0..8], if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
         std.mem.writeInt(u64, header[8..16], self.identity.group_id, .little);
         header[16..40].* = self.identity.namespace;
-        std.mem.writeInt(u64, header[40..48], self.identity.through_index, .little);
+        std.mem.writeInt(u64, header[wire.through_index_offset..][0..8], self.identity.through_index, .little);
         std.mem.writeInt(u64, header[48..56], self.identity.native_term, .little);
         std.mem.writeInt(u64, header[56..64], self.identity.native_index, .little);
         std.mem.writeInt(u64, header[64..72], count, .little);
@@ -259,51 +259,7 @@ pub fn loadInstalledOrigin(alloc: std.mem.Allocator, io: std.Io, root: []const u
     return try @import("antfly_local_sources").storage_db_native_backup.loadInstalledOrigin(alloc, io, root, group, namespace, destination_root, .{});
 }
 
-pub fn identity(raw: []const u8) !Identity {
-    if (raw.len < header_size + 32) return error.InvalidSnapshot;
-    const v3 = std.mem.eql(u8, raw[0..8], frozen_magic);
-    const v2 = std.mem.eql(u8, raw[0..8], "NRSP2\x00\x00\x00");
-    const archive_size: usize = if (v3) frozen_header_bytes else 0;
-    const origin_size = std.mem.readInt(u64, raw[72..80], .little);
-    var schema_header: ?schema_contract.Header = null;
-    const origin: ?Origin = if (v2 or v3) blk: {
-        if (origin_size < Origin.encoded_len + 4 + archive_size or origin_size > Origin.encoded_len + 4 + schema_contract.max_header + 44 + archive_size or
-            raw.len < header_size + origin_size + 32) return error.InvalidSnapshot;
-        const length = std.mem.readInt(u32, raw[header_size + Origin.encoded_len ..][0..4], .little);
-        if (origin_size != Origin.encoded_len + 4 + @as(u64, length) + archive_size) return error.InvalidSnapshot;
-        if (length != 0) schema_header = schema_contract.Header.decode(raw[header_size + Origin.encoded_len + 4 ..][0..length]) catch return error.InvalidSnapshot;
-        break :blk Origin.decode(raw[header_size..][0..Origin.encoded_len]) catch return error.InvalidSnapshot;
-    } else blk: {
-        if (!std.mem.eql(u8, raw[0..8], "NRSP1\x00\x00\x00") or origin_size != 0) return error.InvalidSnapshot;
-        break :blk null;
-    };
-    const archive_binding: ?frozen.Binding = if (v3) blk: {
-        const base = raw[header_size + @as(usize, @intCast(origin_size)) - frozen_header_bytes ..][0..frozen_header_bytes];
-        break :blk .{
-            .scope = base[0..32].*,
-            .population = base[32..64].*,
-            .content = base[64..96].*,
-            .rows = std.mem.readInt(u64, base[96..104], .little),
-            .namespace = .{
-                .table_id = std.mem.readInt(u64, raw[16..24], .big),
-                .shard_id = std.mem.readInt(u64, raw[24..32], .big),
-                .range_id = std.mem.readInt(u64, raw[32..40], .big),
-            },
-        };
-    } else null;
-    const value: Identity = .{
-        .group_id = std.mem.readInt(u64, raw[8..16], .little),
-        .namespace = raw[16..40].*,
-        .through_index = std.mem.readInt(u64, raw[40..48], .little),
-        .native_term = std.mem.readInt(u64, raw[48..56], .little),
-        .native_index = std.mem.readInt(u64, raw[56..64], .little),
-        .origin = origin,
-        .schema_header = schema_header,
-        .frozen_base = archive_binding,
-    };
-    try value.validate();
-    return value;
-}
+pub const identity = wire.decodeIdentity;
 
 /// Extracts only deterministic manifest/run names into an unpublished, empty
 /// generation owned by the caller. No corpus-sized allocation or trusted path

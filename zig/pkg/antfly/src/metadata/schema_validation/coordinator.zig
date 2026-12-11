@@ -29,6 +29,7 @@ pub fn isDeferred(err: anyerror) bool {
         error.DeadlineExceeded,
         error.Timeout,
         error.MetadataUnavailable,
+        error.MetadataMutationNotApplied,
         error.MetadataMutationOutcomeUnknown,
         error.MetadataReplicationPending,
         error.GenerationPublicationChanged,
@@ -55,9 +56,9 @@ pub const Coordinator = struct {
     cursor: work.Cursor = .{ .scan = 0 },
     idle_until_ns: u64 = 0,
 
-    /// Host supplies CURRENT metadata leadership/native writer authority.
-    /// Both receiving metadata reads and accepting writes independently rejoin
-    /// that authority; this scheduling identity is never an execution grant.
+    /// The host supplies the active metadata scope and enforces its own
+    /// admission rules for each call. The replicated decision requires the
+    /// exact job identity and revision; the cursor grants no authority.
     pub fn step(self: *@This(), a: std.mem.Allocator, group: u64, host: anytype, now_ns: u64) !bool {
         if (self.running.swap(true, .acq_rel)) return false;
         defer self.running.store(false, .release);

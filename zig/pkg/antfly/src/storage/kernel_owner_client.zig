@@ -476,7 +476,7 @@ pub const Owner = struct {
         target_index_name: ?[]const u8,
         advance_index_repair: bool,
     ) !abi.ReconcileResult {
-        return self.reconcileWithPublication(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, null);
+        return self.reconcileControlled(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, .{});
     }
 
     pub fn reconcileWithPublication(
@@ -486,17 +486,42 @@ pub const Owner = struct {
         indexes_json: []const u8,
         target_index_name: ?[]const u8,
         advance_index_repair: bool,
-        publication: ?abi.RepairControls,
+        publication: abi.RepairControls,
+    ) !abi.ReconcileResult {
+        return self.reconcileWithControls(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, publication, true);
+    }
+
+    pub fn reconcileControlled(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        controls: abi.RepairControls,
+    ) !abi.ReconcileResult {
+        return self.reconcileWithControls(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, controls, false);
+    }
+
+    fn reconcileWithControls(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        controls: abi.RepairControls,
+        staged_publication: bool,
     ) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{
-            .version = if (publication != null) abi.staged_reconcile_version else abi.abi_version,
-            .repair_controls = publication orelse .{},
+            .version = if (staged_publication) abi.staged_reconcile_version else abi.abi_version,
             .advance_index_repair = @intFromBool(advance_index_repair),
             .table_name = .fromSlice(table_name),
             .schema_json = .fromSlice(schema_json),
             .indexes_json = .fromSlice(indexes_json),
             .target_index_name = .fromSlice(target_index_name orelse ""),
+            .repair_controls = controls,
         }, &result));
         if (result.version != abi.abi_version) return error.InvalidAbi;
         return result;
@@ -2307,6 +2332,12 @@ pub const Snapshot = struct {
     pub fn prepare(request: abi.SnapshotPrepareRequest) !Snapshot {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_storage_snapshot_prepare(&request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
+    pub fn prepareImport(request: abi.SnapshotPrepareRequest, origin: [32]u8) !Snapshot {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_storage_snapshot_prepare_import(&request, &origin, &handle));
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 

@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qualify co-located agent voters using three production metadata processes."""
+
+import argparse
+import json
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+class MetadataCluster:
+    def __init__(self, binary, root):
+        self.binary = binary
+        self.root = root
+        self.processes = {}
+        self.logs = {}
+        self.cluster = {}
+        self.sockets = []
+        self.credentials = {
+            "ANTFLY_QUEPAXA_PEER_KEY": secrets.token_hex(32),
+            "ANTFLY_INTERNAL_SERVICE_SECRET": secrets.token_hex(32),
+            "ANTFLY_INTERNAL_SERVICE_ISSUER": "quepaxa-qualification",
+        }
+
+    def __enter__(self):
+        try:
+            for _ in range(6):
+                sock = socket.socket()
+                self.sockets.append(sock)
+                sock.bind(("127.0.0.1", 0))
+            for idx in range(3):
+                peer, admin = self.sockets[2 * idx : 2 * idx + 2]
+                self.cluster[str(idx + 1)] = {
+                    "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",
+                    "orchestration_url": f"http://127.0.0.1:{admin.getsockname()[1]}",
+                }
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def close(self):
+        for sock in self.sockets:
+            sock.close()
+        for node in list(self.processes):
+            self.stop(node)
+
+    def __exit__(self, *_):
+        self.close()
+
+    def start(
+        self,
+        node,
+        mode=None,
+        claim=None,
+        *,
+        incarnation="2" * 32,
+        binary=None,
+        catalog=False,
+        initial_placement=False,
+        placement_backend="raft",
+        reconcile_successors=False,
+        repair_placements=False,
+        repair_failed_stores=False,
+        automatic_split_bytes=None,
+    ):
+        home = self.root / str(node)
+        home.mkdir(exist_ok=True)
+        command = [
+            binary or self.binary,
+            "--id",
+            str(node),
+            "--data-dir",
+            str(home),
+            "--cluster",
+            json.dumps(self.cluster),
+            "--raft-host",
+            "127.0.0.1",
+            "--raft-port",
+            self.cluster[str(node)]["raft_url"].rsplit(":", 1)[1],
+            "--api-host",
+            "127.0.0.1",
+            "--api-port",
+            self.cluster[str(node)]["orchestration_url"].rsplit(":", 1)[1],
+            "--health",
+            "false",
+            "--auth",
+            "false",
+        ]
+        if automatic_split_bytes is not None:
+            config = home / "split-config.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "disable_shard_alloc": False,
+                        "max_shard_size_bytes": automatic_split_bytes,
+                        "max_shards_per_table": 2,
+                    }
+                )
+            )
+            command.extend(("--config", str(config)))
+        if mode is not None:
+            group = (1 << 63) | 1 if catalog else 901
+            profile = {"group": group, "incarnation": incarnation, "mode": mode}
+            if initial_placement:
+                profile["initial_placement"] = True
+                profile["initial_placement_backend"] = placement_backend
+            if reconcile_successors:
+                profile["reconcile_successors"] = True
+            if repair_placements:
+                profile["repair_placements"] = True
+            if repair_failed_stores:
+                profile["repair_failed_stores"] = True
+            if claim is not None:
+                profile["claim_from_generation"] = claim
+            path = home / "profile.json"
+            path.write_text(json.dumps(profile))
+            flag = "--quepaxa-catalog" if catalog else "--quepaxa-agents"
+            command.extend([flag, str(path)])
+        for sock in self.sockets[2 * node - 2 : 2 * node]:
+            sock.close()
+        self.logs[node] = home / "process.log"
+        with self.logs[node].open("wb") as log:
+            self.processes[node] = subprocess.Popen(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env={**os.environ, **self.credentials},
+            )
+
+    def stop(self, node):
+        proc = self.processes.pop(node)
+        proc.kill()
+        proc.wait(timeout=15)
+
+    def wait_for(self, node, text):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            log = self.logs[node].read_text(errors="replace")
+            if text in log:
+                return
+            if self.processes[node].poll() is not None:
+                break
+            time.sleep(0.1)
+        raise AssertionError(f"node {node} did not report {text!r}\n{log[-6000:]}")
+
+    def create_job(self, node, query="durable publication"):
+        jobs_url = (
+            self.cluster[str(node)]["orchestration_url"] + "/db/v1/agents/research/jobs"
+        )
+        payload = {
+            "request": {
+                "query": query,
+                "queries": [{"table": "docs"}],
+                "generator": {
+                    "provider": "ollama",
+                    "model": "qualification",
+                    "url": "http://127.0.0.1:1",
+                },
+            },
+            "advance": 0,
+        }
+        request = urllib.request.Request(
+            jobs_url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 202:
+                raise AssertionError(f"job submission returned HTTP {response.status}")
+            accepted = json.load(response)
+            location = response.headers["Location"]
+        if location != "/db/v1/agents/research/jobs/" + accepted["job_id"]:
+            raise AssertionError("job receipt and Location disagree")
+        return accepted, location
+
+    def cancel_job(self, node, path):
+        url = self.cluster[str(node)]["orchestration_url"] + path + "/cancel"
+        with urllib.request.urlopen(
+            urllib.request.Request(url, data=b""), timeout=15
+        ) as response:
+            if response.status != 200:
+                raise AssertionError(f"cancel returned HTTP {response.status}")
+            return json.load(response)
+
+    def check_worker_unavailable(self, node, path):
+        for operation, args in (
+            (self.create_job, (node,)),
+            (self.cancel_job, (node, path)),
+        ):
+            try:
+                operation(*args)
+            except urllib.error.HTTPError as err:
+                with err:
+                    if err.code != 503:
+                        raise
+            else:
+                raise AssertionError(f"node {node} acknowledged {operation.__name__}")
+
+    def check_read(self, node, path, expected, accepted=None):
+        url = self.cluster[str(node)]["orchestration_url"] + path
+        try:
+            with urllib.request.urlopen(url, timeout=15) as response:
+                status = response.status
+                row = json.load(response)
+                if accepted is not None:
+                    for field in ("job_id", "created_at_ms", "query"):
+                        if row[field] != accepted[field]:
+                            raise AssertionError(
+                                f"node {node}: acknowledged {field} changed"
+                            )
+        except urllib.error.HTTPError as err:
+            status = err.code
+            err.close()
+            row = None
+        if status != expected:
+            raise AssertionError(f"node {node}: expected HTTP {expected}, got {status}")
+        return row
+
+
+def exercise(binary, root):
+    job_path = "/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef"
+    with MetadataCluster(binary, root) as host:
+        for node in (1, 2, 3):
+            host.start(node, "provision", 0 if node == 2 else None)
+            if node == 1:
+                host.wait_for(node, "metadata admin api listening")
+                host.check_read(node, job_path, 503)
+        for node in host.processes:
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, job_path, 404)
+        host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
+        # Submit through the designated worker using the public HTTP API.
+        # No inference endpoint is needed to accept a queued request.
+        accepted, job_path = host.create_job(2)
+        for node in host.processes:
+            host.check_read(node, job_path, 200, accepted)
+        host.stop(1)
+        host.stop(3)
+        host.check_read(2, job_path, 503)
+        host.check_worker_unavailable(2, job_path)
+        host.stop(2)
+        # A crossed profile must be rejected even if the old quorum is down.
+        host.start(1, "recover", incarnation="3" * 32)
+        host.wait_for(1, "ReplicaManifestMismatch")
+        if host.processes[1].wait(timeout=15) == 0:
+            raise AssertionError("foreign voter manifest was accepted")
+        del host.processes[1]
+        # Boot the old follower majority first. Its first worker is still the
+        # offline node. Claim exactly that generation before bringing it back.
+        host.start(1, "recover")
+        host.start(3, "recover", 2)
+        for node in (1, 3):
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, job_path, 200, accepted)
+        host.wait_for(3, "agent worker assigned group=901 node=3 generation=")
+        host.start(2, "recover", 0)
+        host.wait_for(2, "retained the newer committed worker assignment")
+        host.check_read(2, job_path, 200, accepted)
+        host.check_worker_unavailable(2, job_path)
+        for node in (1, 2, 3):
+            if host.check_read(node, job_path, 200, accepted)["cancel_requested"]:
+                raise AssertionError("an isolated or retired worker cancelled the job")
+        cancellation = host.cancel_job(3, job_path)
+        if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
+            raise AssertionError("successor failed to cancel the queued job")
+        for node in (1, 2, 3):
+            if host.check_read(node, job_path, 200, accepted) != cancellation:
+                raise AssertionError(f"node {node} lost the successor's cancellation")
+        accepted, job_path = host.create_job(3)
+        for node in (1, 2, 3):
+            host.check_read(node, job_path, 200, accepted)
+
+
+def exercise_rolling(candidate, previous, root):
+    with MetadataCluster(candidate, root) as host:
+        for node in (1, 2, 3):
+            host.start(node, "provision", 0 if node == 2 else None, binary=previous)
+        for node in (1, 2, 3):
+            host.wait_for(node, "agent placement verified")
+        host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
+        receipts = [host.create_job(2, "before upgrade")]
+
+        def check_receipts(node):
+            for receipt, path in receipts:
+                observed = host.check_read(node, path, 200, receipt)
+                if receipt["state"] == "cancelled" and observed != receipt:
+                    raise AssertionError(f"node {node} lost the terminal row at {path}")
+
+        for node in (1, 2, 3):
+            host.stop(node)
+            host.start(node, "recover")
+            host.wait_for(node, "agent placement verified")
+            check_receipts(node)
+            if node == 1:
+                # The previous writer needs a candidate voter to commit.
+                host.stop(3)
+                receipts.append(
+                    host.create_job(2, "previous writer with candidate follower")
+                )
+                host.start(3, "recover", binary=previous)
+                host.wait_for(3, "agent placement verified")
+            if node == 2:
+                # The candidate writer needs a previous voter to commit.
+                host.stop(1)
+                receipts.append(
+                    host.create_job(2, "candidate writer with previous follower")
+                )
+                host.start(1, "recover")
+                host.wait_for(1, "agent placement verified")
+            receipts.append(host.create_job(2, f"upgraded node {node}"))
+
+        _, path = receipts[-1]
+        cancellation = host.cancel_job(2, path)
+        if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
+            raise AssertionError("candidate failed to cancel the last acknowledged job")
+        receipts[-1] = cancellation, path
+
+        # Only the old executable and the two non-writers' candidate-written
+        # directories are available to recover the last acknowledged job.
+        for node in (2, 1, 3):
+            host.stop(node)
+        host.start(1, "recover", 2, binary=previous)
+        host.start(3, "recover", binary=previous)
+        host.wait_for(1, "agent worker assigned group=901 node=1 generation=")
+        host.wait_for(3, "agent placement verified")
+        receipts.append(host.create_job(1, "after rollback"))
+        for node in (1, 3):
+            check_receipts(node)
+        host.start(2, "recover", 0)
+        host.wait_for(2, "retained the newer committed worker assignment")
+        host.check_worker_unavailable(2, receipts[-1][1])
+        check_receipts(2)
+        return len(receipts)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--previous-binary",
+        type=Path,
+        help="also exercise a rolling upgrade and cold rollback from this build",
+    )
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(args.binary.resolve(), Path(tmp))
+    print(
+        "Production metadata agent provisioning, quorum loss and cold worker handoff passed."
+    )
+    if args.previous_binary:
+        with tempfile.TemporaryDirectory() as tmp:
+            count = exercise_rolling(
+                args.binary.resolve(), args.previous_binary.resolve(), Path(tmp)
+            )
+        print(
+            f"Rolling upgrade and cold previous-build majority recovered {count} acknowledged jobs."
+        )

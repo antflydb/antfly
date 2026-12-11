@@ -1662,6 +1662,7 @@ pub const Backend = struct {
     root_generation: u64 = 0,
     root_dir: ?[]u8 = null,
     root_lock_state: ?*RootLockState = null,
+    root_parents_synced: bool = false,
     root_writer_registered: bool = false,
     root_writer_lock: ?storage_io.NativePathLock = null,
     wal_operation_lock_file: ?storage_io.NativePathLockFile = null,
@@ -2174,10 +2175,27 @@ pub const Backend = struct {
         return if (configured) |executor| executor.* else BackgroundExecutor.initInline(0);
     }
 
+    // A synced WAL file is unreachable after a crash if any newly created
+    // directory in its path loses its entry. A previous asynchronous open
+    // may also have left those entries volatile. Pay once per writable open,
+    // at provisioning or the first durable write or explicit barrier.
+    pub fn syncRootParents(self: *Backend) !void {
+        if (self.root_parents_synced) return;
+        var path: []const u8 = self.root_dir orelse return;
+        while (true) {
+            const parent = std.fs.path.dirname(path);
+            if (parent == null and std.fs.path.isAbsolute(path)) break;
+            try self.storage.?.syncParentAbsolute(path);
+            path = parent orelse break;
+        }
+        self.root_parents_synced = true;
+    }
+
     pub fn sync(self: *Backend, force: bool) !void {
         if (self.root_dir == null) return;
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
+        if (force and !self.options.backend.read_only) try self.syncRootParents();
         if (force and !self.options.backend.read_only and self.options.wal_enabled) {
             var wal_lock = try self.acquireWalOperationLock(.exclusive);
             defer wal_lock.release();
@@ -2255,6 +2273,7 @@ pub const Backend = struct {
         if (self.root_dir == null) return .{};
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
+        if (!self.options.backend.read_only) try self.syncRootParents();
         if (!self.options.backend.read_only and self.options.wal_enabled) {
             var wal_lock = try self.acquireWalOperationLock(.exclusive);
             defer wal_lock.release();
@@ -6016,6 +6035,7 @@ pub const Backend = struct {
     fn writeRunSetManifestSnapshotInTurnLocked(self: *Backend, root_dir: []const u8, runs: []const Run, start_ns: u64, live: bool, waited: bool) !u64 {
         std.debug.assert(self.manifest_publish_in_flight);
         if (self.manifest_recovery_required) return error.RecoveryRequired;
+        if (self.options.backend.durability == .full) try self.syncRootParents();
         self.manifest_publish_allow_concurrency = live;
         // Live publication is identified explicitly, never by a borrowed
         // writer-array address that could have changed while waiting.
@@ -6091,6 +6111,7 @@ pub const Backend = struct {
             }
         } else std.debug.assert(prepared == null);
         if (!wal_enabled) return;
+        if (self.options.wal_sync_on_commit) try self.syncRootParents();
 
         const start_ns = self.writeStatsNowNs();
         var wal_write_bytes: u64 = 0;

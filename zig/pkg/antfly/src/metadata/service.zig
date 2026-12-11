@@ -29,6 +29,7 @@ const extension_domain = @import("../extensions/mod.zig");
 const metadata_api = @import("api.zig");
 const metadata_authority = @import("authority.zig");
 const catalog_projection_reader = @import("catalog_projection_reader.zig");
+const table_topology_projection = @import("table_topology_projection.zig");
 const metadata_http_client = @import("http_client.zig");
 const raft_engine = @import("raft_engine");
 const metadata_control_loop = @import("control_loop.zig");
@@ -678,13 +679,21 @@ fn commentColumnWithContextReceipt(service: anytype, context: api_operation.Requ
     return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
 }
 
-fn replaceTableDefinitionGuardedWithContextReceipt(
+fn ensureTableDefinitionRead(service: anytype, context: api_operation.RequestContext) !void {
+    if (comptime @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext"))
+        return service.ensureTableDefinitionReadWithContext(context);
+    return service.ensureLinearizableReadWithContext(context);
+}
+
+pub fn replaceTableDefinitionGuardedWithContextReceipt(
     service: anytype,
     expected: metadata_table_manager.TableRecord,
     proposed: metadata_table_manager.TableRecord,
     relation_guard: ?relation_catalog.RelationMutationGuard,
     context: api_operation.RequestContext,
 ) !metadata_api.CatalogMutationStamp {
+    const separate_replay_position = @hasDecl(@TypeOf(service.*), "tableDefinitionApplyPosition");
+    const validate_projection = @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext") or @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService;
     var replacement = proposed;
     // Names are authority attached to the native configuration, not a separate
     // lifecycle. Dropping via /indexes must withdraw the SQL relation atomically.
@@ -693,7 +702,7 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
     const normalized_names = if (retained_names.len != 0) try native_names.prune(service.alloc, retained_names, proposed.indexes_json) else null;
     defer if (normalized_names) |bytes| service.alloc.free(bytes);
     if (normalized_names) |bytes| replacement.sql_native_indexes_json = bytes;
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
+    if (comptime validate_projection) {
         if (retained_names.len != 0 or expected.sql_native_indexes_json.len != 0) try ensureSqlNativeIndexNamespaceCapabilityWithContext(service, context);
     }
     try context.ensureActive();
@@ -702,15 +711,12 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         !std.mem.eql(u8, replacement.name, expected.name))
         return error.InvalidTableDefinitionReplacement;
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
-        try service.ensureLinearizableReadWithContext(context);
+    if (comptime validate_projection) {
+        try ensureTableDefinitionRead(service, context);
         if (!try store.resolverProjectionValid(service.alloc, service.metadata_group_id, replacement)) return error.ResolverCurationConflict;
         try store.validateTableIndexMutation(service.metadata_group_id, expected, replacement);
-    }
-
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
         if (replacement.lake_index_catalog_json.len != 0 or expected.lake_index_catalog_json.len != 0) {
-            try service.ensureLinearizableReadWithContext(context);
+            try ensureTableDefinitionRead(service, context);
             var arena = std.heap.ArenaAllocator.init(service.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -728,17 +734,17 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         // Policy bytecode binds the typed-row layout. Reject uncoupled
         // relational index/schema DDL before proposing a metadata mutation;
         // apply repeats the guard at its authoritative table-record writer.
-        if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
-            try service.ensureLinearizableReadWithContext(context);
+        if (comptime validate_projection) {
+            try ensureTableDefinitionRead(service, context);
             try store.requirePolicyIndexMutationAllowed(service.metadata_group_id, expected.table_id);
         }
     }
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
+    if (comptime validate_projection) {
         if (relation_guard) |guard| {
             // Reuse indexed occupancy and the existing guarded writer rather
             // than fencing ordinary indexes through UNIQUE publication.
             try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.constraint_occupancy_version);
-            try service.ensureLinearizableReadWithContext(context);
+            try ensureTableDefinitionRead(service, context);
             try store.validateRelationReplacement(service.metadata_group_id, guard, expected, replacement);
         }
     }
@@ -755,11 +761,12 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         .replacement = replacement,
         .relation_guard = relation_guard,
     } });
+    const position = if (comptime separate_replay_position) service.tableDefinitionApplyPosition(receipt) else receipt;
 
     service.waitForTransitionAppliedWithContext(receipt, context) catch |err| {
         std.log.warn(
             "table definition mutation outcome became ambiguous after admission table={s} table_id={} term={} index={} err={s}",
-            .{ expected.name, expected.table_id, receipt.term, receipt.index, @errorName(err) },
+            .{ expected.name, expected.table_id, position.term, position.index, @errorName(err) },
         );
         return error.MetadataMutationOutcomeUnknown;
     };
@@ -767,10 +774,10 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
     // One post-admission boundary covers every fallible observation, including
     // receipt reads and semantic comparisons. A failed observation cannot
     // establish rejection or authorize replay of this already-admitted write.
-    const outcome = observeTableDefinitionApply(store, service.alloc, service.metadata_group_id, expected, replacement, receipt) catch |err| {
+    const outcome = observeTableDefinitionApply(store, service.alloc, service.metadata_group_id, expected, replacement, position) catch |err| {
         std.log.warn(
             "table definition mutation applied but outcome observation failed table={s} table_id={} term={} index={} err={s}",
-            .{ expected.name, expected.table_id, receipt.term, receipt.index, @errorName(err) },
+            .{ expected.name, expected.table_id, position.term, position.index, @errorName(err) },
         );
         return error.MetadataMutationOutcomeUnknown;
     };
@@ -779,14 +786,14 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         .accepted => return .{
             .metadata_group_id = service.metadata_group_id,
             .metadata_incarnation = metadata_incarnation,
-            .term = receipt.term,
-            .index = receipt.index,
+            .term = position.term,
+            .index = position.index,
         },
         .unknown => {
             // A later command may have superseded or reverted this definition.
             std.log.warn(
                 "table definition mutation applied but exact replacement is no longer projected table={s} table_id={} term={} index={}",
-                .{ expected.name, expected.table_id, receipt.term, receipt.index },
+                .{ expected.name, expected.table_id, position.term, position.index },
             );
             return error.MetadataMutationOutcomeUnknown;
         },
@@ -1067,23 +1074,7 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
     try std.testing.expectEqual(@as(usize, 1), settled.store.reads);
 }
 
-/// A compact drop command derived from one coherent storage read transaction.
-/// Keeping the range membership and its generation together prevents a newly
-/// applied range from being orphaned without making the Raft entry grow with
-/// the table's shard count.
-pub const TableDropAdmission = struct {
-    table_id: u64,
-    expected_name: []u8,
-    expected_transition_generation: u64,
-    range_membership: metadata_topology_protocol.RangeMembership,
-    range_group_ids: []u64,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.range_group_ids);
-        alloc.free(self.expected_name);
-        self.* = undefined;
-    }
-};
+pub const TableDropAdmission = table_topology_projection.DropAdmission;
 
 fn initialPlacementProofForGroup(service: anytype, range_group_id: u64) !?fk_generation_publication.InitialPlacementProof {
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
@@ -1862,77 +1853,6 @@ test "metadata reconciliation plan hides retryable errors after admission" {
             std.testing.allocator,
             &plan,
             .{},
-        ),
-    );
-}
-
-fn tableDropAdmissionFromProjection(
-    alloc: std.mem.Allocator,
-    table: *const metadata_table_manager.TableRecord,
-    fence: metadata_storage.raft_apply_store.TableTransitionFence,
-    extension_owned: bool,
-    range_group_ids: []const u64,
-) !TableDropAdmission {
-    if (fence.active()) return error.TableTransitionActive;
-    if (extension_owned) return error.ExtensionOwnedObject;
-    const expected_name = try alloc.dupe(u8, table.name);
-    errdefer alloc.free(expected_name);
-    const owned_range_group_ids = try alloc.dupe(u64, range_group_ids);
-    return .{
-        .table_id = table.table_id,
-        .expected_name = expected_name,
-        .expected_transition_generation = fence.generation,
-        .range_membership = fence.membership(table.table_id),
-        .range_group_ids = owned_range_group_ids,
-    };
-}
-
-test "metadata service table drop admission binds compact range membership to one fence" {
-    const tables = [_]metadata_table_manager.TableRecord{
-        .{ .table_id = 7, .name = "docs" },
-        .{ .table_id = 8, .name = "other" },
-    };
-    var membership: metadata_topology_protocol.RangeMembershipAccumulator = .{};
-    try membership.add(302);
-    try membership.add(301);
-    const fence: metadata_storage.raft_apply_store.TableTransitionFence = .{
-        .generation = 9,
-        .range_membership = membership,
-    };
-    const admission = try tableDropAdmissionFromProjection(
-        std.testing.allocator,
-        &tables[0],
-        fence,
-        false,
-        &.{ 301, 302 },
-    );
-    defer {
-        var owned_admission = admission;
-        owned_admission.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(u64, 7), admission.table_id);
-    try std.testing.expectEqual(@as(u64, 9), admission.expected_transition_generation);
-    try std.testing.expectEqualStrings("docs", admission.expected_name);
-    try std.testing.expect(admission.range_membership.eql(membership.finish(7)));
-
-    try std.testing.expectError(
-        error.TableTransitionActive,
-        tableDropAdmissionFromProjection(
-            std.testing.allocator,
-            &tables[0],
-            .{ .generation = 9, .active_count = 1 },
-            false,
-            &.{},
-        ),
-    );
-    try std.testing.expectError(
-        error.ExtensionOwnedObject,
-        tableDropAdmissionFromProjection(
-            std.testing.allocator,
-            &tables[0],
-            fence,
-            true,
-            &.{},
         ),
     );
 }
@@ -2756,31 +2676,14 @@ pub fn onlineMergeContext(service: anytype, alloc: std.mem.Allocator, expected: 
     const lease = (try service.getProjectedReconcileLease()) orelse return error.NotLeader;
     if (lease.owner_node_id != service.reconcile_lease.local_node_id or lease.expires_at_ms <= service.reconcile_lease.nowMs()) return error.NotLeader;
     const record = (try store.getMergeTransition(alloc, service.metadata_group_id, expected.scope.fence.transition_id)) orelse return error.OnlineMergeRevisionChanged;
-    const current = record.online orelse return error.OnlineMergeRevisionChanged;
-    try current.validateRecord(record);
-    if (!current.eql(expected)) return error.OnlineMergeRevisionChanged;
     const donor = try store.getRange(alloc, service.metadata_group_id, expected.scope.fence.owner_group_id);
     const receiver = (try store.getRange(alloc, service.metadata_group_id, expected.scope.fence.peer_group_id)) orelse return error.OnlineMergeReceiptMismatch;
-    if (receiver.table_id != expected.scope.receiver_namespace.table_id or
-        metadata_table_manager.rangeDocIdentityShardId(receiver) != expected.scope.receiver_namespace.shard_id or metadata_table_manager.rangeDocIdentityRangeId(receiver) != expected.scope.receiver_namespace.range_id) return error.OnlineMergeReceiptMismatch;
-    if (donor) |range| {
-        if (range.table_id != expected.scope.fence.namespace.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != expected.scope.fence.namespace.shard_id or metadata_table_manager.rangeDocIdentityRangeId(range) != expected.scope.fence.namespace.range_id) return error.OnlineMergeReceiptMismatch;
-    } else if (expected.phase != .release and expected.phase != .complete) return error.OnlineMergeReceiptMismatch;
-    return .{ .record = record, .donor = donor, .receiver = receiver, .lease = lease };
+    const context: @import("online_merge_driver.zig").Context = .{ .record = record, .donor = donor, .receiver = receiver, .authority = .{ .raft = lease } };
+    try @import("online_merge_driver.zig").validateContext(context, expected);
+    return context;
 }
 
-pub const OnlineMergeRoutes = struct {
-    donor_uri: []const u8,
-    receiver_uri: []const u8,
-    donor_replica_uris: []const []const u8,
-
-    pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.donor_uri);
-        alloc.free(self.receiver_uri);
-        for (self.donor_replica_uris) |uri| alloc.free(uri);
-        alloc.free(self.donor_replica_uris);
-    }
-};
+pub const OnlineMergeRoutes = @import("online_merge_driver.zig").Routes;
 
 /// Capture needed routes and artifact-recovery peers from one non-observational
 /// projection. The transition driver holds its own mutex: administrative
@@ -2937,7 +2840,7 @@ pub fn onlineMergeAdmissionContext(service: anytype, alloc: std.mem.Allocator, e
     if (record.online == null and !std.mem.eql(u8, &try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(alloc, record), &try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(alloc, expected))) return error.OnlineMergeRevisionChanged;
     const donor = try store.getRange(alloc, service.metadata_group_id, record.donor_group_id);
     const receiver = (try store.getRange(alloc, service.metadata_group_id, record.receiver_group_id)) orelse return error.OnlineMergeReceiptMismatch;
-    return .{ .record = record, .donor = donor, .receiver = receiver, .lease = lease };
+    return .{ .record = record, .donor = donor, .receiver = receiver, .authority = .{ .raft = lease } };
 }
 
 pub fn admitOnlineMerge(service: anytype, context: @import("online_merge_driver.zig").Context, next: @import("online_merge.zig").State, request: api_operation.RequestContext) !void {
@@ -2947,7 +2850,7 @@ pub fn admitOnlineMerge(service: anytype, context: @import("online_merge_driver.
     const proposal = try service.proposeTransitionCommandWithReceipt(.{ .admit_online_merge = .{
         .expected_record_digest = try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(arena.allocator(), context.record),
         .next = next,
-        .lease = context.lease,
+        .lease = context.authority.raft,
     } });
     try service.waitForTransitionAppliedWithContext(proposal, request);
     const actual = try currentOnlineMerge(service, next);
@@ -2976,12 +2879,57 @@ pub fn compareAndSetOnlineMerge(service: anytype, previous: @import("online_merg
         .expected = previous,
         .next = next,
         .expected_cancel = expected_cancel,
-        .lease = context.lease,
+        .lease = context.authority.raft,
         .publish_cutover = previous.phase == .cutover and next.phase == .release,
         .cutover_bounds = cutover_bounds,
     } });
     try service.waitForTransitionAppliedWithContext(proposal, request);
     return (try currentOnlineMerge(service, previous)).state.eql(next);
+}
+
+fn onlineMergeCatalog(service: anytype) @import("online_merge_driver.zig").Catalog {
+    const driver = @import("online_merge_driver.zig");
+    const Service = @TypeOf(service.*);
+    const Adapter = struct {
+        fn owner(ptr: *anyopaque) *Service {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn current(ptr: *anyopaque, state: @import("online_merge.zig").State) !@import("online_merge.zig").Driver.Current {
+            return currentOnlineMerge(owner(ptr), state);
+        }
+        fn context(ptr: *anyopaque, alloc: std.mem.Allocator, state: @import("online_merge.zig").State, request: api_operation.RequestContext) !driver.Context {
+            return onlineMergeContext(owner(ptr), alloc, state, request);
+        }
+        fn admission(ptr: *anyopaque, alloc: std.mem.Allocator, record: transition_state.MergeTransitionRecord, request: api_operation.RequestContext) !driver.Context {
+            return onlineMergeAdmissionContext(owner(ptr), alloc, record, request);
+        }
+        fn routes(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, donor: u64, receiver: ?u64, request: api_operation.RequestContext) !driver.Routes {
+            return onlineMergeRoutes(owner(ptr), alloc, donor, receiver, request);
+        }
+        fn admit(ptr: *anyopaque, observed: driver.Context, state: @import("online_merge.zig").State, request: api_operation.RequestContext) !void {
+            return admitOnlineMerge(owner(ptr), observed, state, request);
+        }
+        fn compareAndSet(ptr: *anyopaque, previous: @import("online_merge.zig").State, next: @import("online_merge.zig").State, cancel: bool, bounds: ?metadata_storage.raft_apply_store.OnlineMergeCutoverBounds) !bool {
+            return compareAndSetOnlineMerge(owner(ptr), previous, next, cancel, bounds);
+        }
+        fn io(ptr: *anyopaque) !std.Io {
+            return (try owner(ptr).ensureBackendRuntime()).io() orelse error.BackendIoUnavailable;
+        }
+    };
+    return .{
+        .ptr = service,
+        .vtable = &.{
+            .current = Adapter.current,
+            .context = Adapter.context,
+            .admission = Adapter.admission,
+            .routes = Adapter.routes,
+            .admit = Adapter.admit,
+            .compare_and_set = Adapter.compareAndSet,
+            .io = Adapter.io,
+        },
+        .internal_service_secret = service.internal_service_secret,
+        .internal_service_issuer = service.internal_service_issuer,
+    };
 }
 
 /// Called after the service has its final address and shared HTTP executor.
@@ -2995,7 +2943,7 @@ pub fn installOnlineMergeDriver(service: anytype, executor: @import("antfly_loca
 /// their source fences. Recovery retains the same complete driver; only the
 /// optional ordinary-to-online admission callback is removed.
 pub fn installOnlineMergeDriverWithAdmission(service: anytype, executor: @import("antfly_local_sources").common_http_http_common.RequestExecutor, capabilities: @import("online_merge.zig").Capabilities, allow_new_admissions: bool) !void {
-    var runtime = try @import("online_merge_driver.zig").create(service, executor, capabilities);
+    var runtime = try @import("online_merge_driver.zig").create(service.alloc, onlineMergeCatalog(service), executor, capabilities);
     errdefer runtime.deinit();
     if (!allow_new_admissions) runtime.driver.admit = null;
     service.transition_mutex.lockUncancelable(std.Options.debug_io);
@@ -3505,6 +3453,35 @@ fn storesHaveDenseNativeAuthority(stores: []const metadata_table_manager.StoreRe
     return false;
 }
 
+pub fn requiredStoreRegistrationDecoderVersion(service: anytype, record: metadata_table_manager.StoreRecord) !u16 {
+    return @max(
+        try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record }),
+        try schemaReaderDecoderFloor(service),
+    );
+}
+
+pub fn validateStoreRegistrationAdmission(service: anytype, stores: []const metadata_table_manager.StoreRecord, record: metadata_table_manager.StoreRecord) !void {
+    const activated_version = if (service.projectedStore()) |store|
+        try store.getDenseNativeStorageProtocolActivationVersion(service.metadata_group_id)
+    else
+        0;
+    try validateDenseNativeStoreAdmission(stores, activated_version, record);
+    try requirePrivacyStoreAdmission(service, record);
+    try requireIndexAliasStoreAdmission(service, record);
+    const topology_floor = if (service.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(service.metadata_group_id) else 0;
+    try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
+    const reader_floor = if (service.projectedStore()) |store| try store.getSchemaReaderFloor(service.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
+    try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+}
+
+pub fn validateObservedStoreAdmission(self: anytype, record: metadata_table_manager.StoreRecord) !void {
+    const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
+    try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
+    const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
+    try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+    try requireIndexAliasStoreAdmission(self, record);
+}
+
 fn requirePrivacyStoreAdmission(service: anytype, record: metadata_table_manager.StoreRecord) !void {
     if (!metadata_table_manager.storeServesTableData(record.role) or metadata_table_manager.privacyProtocolSupported(record.reporter_incarnation, record.artifact_sources_protocol_version)) return;
     const tables = try service.listProjectedTables(service.alloc);
@@ -3822,8 +3799,14 @@ test "relation mutation admission projects naming capability without materializi
 }
 
 /// Allocation failure aborts admission instead of selecting another floor.
-pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
+pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
     const wire = @import("schema_reader_wire.zig");
+    const ledger = @import("schema_validation/ledger.zig");
+    const schema_validation_floor = if (encoded == .apply_schema_validation) ledger.requiredDecoderVersion(encoded.apply_schema_validation) else 0;
+    const command: metadata_storage.TransitionCommand = switch (encoded) {
+        .apply_schema_validation => |bytes| .{ .apply_schema_validation = ledger.decoderJson(bytes) orelse return metadata_topology_protocol.current_version },
+        else => encoded,
+    };
     const index_proof_envelope = switch (command) {
         .apply_system_catalog, .apply_restore_staging, .apply_fk_initial_create, .apply_fk_generation_publication, .begin_relational_index_publication, .apply_schema_validation => |bytes| bytes,
         .create_restore_job_with_staging => |request| request.plan_json,
@@ -3839,7 +3822,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         if (wire.catalogMarkers(command.apply_restore_staging) == null) return metadata_topology_protocol.current_version;
         return @max(index_proof_version, metadata_topology_protocol.restore_reservation_outcome_version);
     }
-    var required = @max(index_proof_version, try transitionBaseDecoderVersion(a, command));
+    var required = @max(index_proof_version, schema_validation_floor, try transitionBaseDecoderVersion(a, command));
     switch (command) {
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
@@ -3934,6 +3917,26 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         else => {},
     }
     return required;
+}
+
+test "system catalog schema validation inspects framed manifests for decoder capabilities" {
+    const protocol = metadata_topology_protocol;
+    const fixtures = [_]struct { json: []const u8, version: u16 }{
+        .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"not_null\":[\"score\"]}}}}", .version = protocol.schema_validation_publication_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"retirement_root\":{}}}}", .version = protocol.table_retirement_survivors_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"required_indexes\":[{}]}}}", .version = protocol.sql_document_view_indexes_version },
+    };
+    const magic = "SVBI\x01\x00\x00\x00";
+    for (fixtures) |fixture| {
+        var frame: [512]u8 = @splat(0xff);
+        @memcpy(frame[0..8], magic);
+        std.mem.writeInt(u32, frame[8..12], @intCast(fixture.json.len), .little);
+        std.mem.writeInt(u32, frame[12..16], 1, .little);
+        @memcpy(frame[16..][0..fixture.json.len], fixture.json);
+        try std.testing.expectEqual(fixture.version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_schema_validation = &frame }));
+    }
+    try std.testing.expectEqual(protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_schema_validation = magic }));
 }
 
 // Decode only table features relevant to admission. Field types come from the
@@ -4059,6 +4062,12 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
     }
 
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
+    if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
+    if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
@@ -4424,6 +4433,12 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     };
     if (population) return metadata_topology_protocol.sql_population_version;
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
+    if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
+    if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
@@ -5100,6 +5115,8 @@ pub fn ensureCatalogRestoreDecoderWithContext(service: anytype, context: api_ope
 /// Capability observation alone does not install the apply-side barrier. Own
 /// and observe its durable receipt before admitting the user's guarded write.
 fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
+    if (comptime @hasDecl(@TypeOf(service.*), "ensureCatalogDecoderActivation"))
+        return service.ensureCatalogDecoderActivation(context, required_version);
     const readiness = try service.ensureTableTopologyProtocolReadyWithContext(context, required_version);
     const activation: metadata_topology_protocol.Activation = .{
         .version = readiness.required_version,
@@ -7420,6 +7437,15 @@ fn selectedOwnersAllowIdentityRead(service: anytype, request: metadata_api.Owner
     return true;
 }
 
+/// A successful batch acknowledges a durable replay of every observation.
+pub fn applySchemaProgressBatch(backend: anytype, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
+    try metadata_table_manager.validateSchemaProgressBatch(records);
+    const readiness = try backend.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
+    try backend.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+    const receipt = try backend.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
+    try backend.waitForTransitionAppliedWithContext(receipt, context);
+}
+
 pub const MetadataService = struct {
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
@@ -8240,37 +8266,7 @@ pub const MetadataService = struct {
         table_name: []const u8,
     ) !TableDropAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            var projection = (store.captureTableDropProjection(
-                alloc,
-                self.metadata_group_id,
-                table_name,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            }) orelse return error.TableNotFound;
-            defer projection.deinit(alloc);
-            if (projection.fence.active()) return error.TableTransitionActive;
-            if (projection.extension_owned) return error.ExtensionOwnedObject;
-            const expected_name = try alloc.dupe(u8, projection.table.name);
-            errdefer alloc.free(expected_name);
-            const range_group_ids = projection.range_group_ids;
-            projection.range_group_ids = &.{};
-            return .{
-                .table_id = projection.table.table_id,
-                .expected_name = expected_name,
-                .expected_transition_generation = projection.fence.generation,
-                .range_membership = projection.fence.membership(projection.table.table_id),
-                .range_group_ids = range_group_ids,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureDrop(store, alloc, self.metadata_group_id, table_name);
     }
 
     pub fn captureTableCreateGeneration(
@@ -8279,23 +8275,7 @@ pub const MetadataService = struct {
         table_id: u64,
     ) !u64 {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            return store.captureTableCreateGeneration(
-                alloc,
-                self.metadata_group_id,
-                table_id,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureCreateGeneration(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn resolveTableCreateIdentity(self: *MetadataService, initial: u64) !u64 {
@@ -8310,20 +8290,7 @@ pub const MetadataService = struct {
         expected_ranges: []const metadata_table_manager.RangeRecord,
     ) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.verifyTableCreateProjectionExact(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-                expected_ranges,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.verifyCreate(store, alloc, self.metadata_group_id, expected_table, expected_ranges);
     }
 
     pub fn captureTableRestoreAdmission(
@@ -8332,27 +8299,12 @@ pub const MetadataService = struct {
         expected_table: metadata_table_manager.TableRecord,
     ) !metadata_storage.raft_apply_store.TableRestoreAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.captureTableRestoreAdmission(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureRestore(store, alloc, self.metadata_group_id, expected_table);
     }
 
     pub fn verifyTableDropProjection(self: *MetadataService, alloc: std.mem.Allocator, table_id: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        if (try store.getTable(alloc, self.metadata_group_id, table_id)) |projected| {
-            metadata_table_manager.freeTable(alloc, projected);
-            return error.TableTransitionActive;
-        }
+        return table_topology_projection.verifyDrop(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn verifyTableDropRangesProjection(self: *MetadataService, alloc: std.mem.Allocator, range_group_ids: []const u64) !void {
@@ -8444,11 +8396,7 @@ pub const MetadataService = struct {
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
-        const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
-        try requireIndexAliasStoreAdmission(self, record);
+        try validateObservedStoreAdmission(self, record);
         try self.proposeTransitionCommand(.{ .upsert_store = record });
     }
 
@@ -8484,24 +8432,14 @@ pub const MetadataService = struct {
     }
 
     pub fn registerStore(self: *MetadataService, record: metadata_table_manager.StoreRecord) !void {
-        const required_version = @max((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })), try schemaReaderDecoderFloor(self));
+        const required_version = try requiredStoreRegistrationDecoderVersion(self, record);
         const readiness = if (required_version != 0) try self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version) else null;
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
         const stores = try self.listProjectedStores(self.alloc);
         defer self.freeProjectedStores(self.alloc, stores);
-        const activated_version = if (self.projectedStore()) |store|
-            try store.getDenseNativeStorageProtocolActivationVersion(self.metadata_group_id)
-        else
-            0;
-        try validateDenseNativeStoreAdmission(stores, activated_version, record);
-        try requirePrivacyStoreAdmission(self, record);
-        try requireIndexAliasStoreAdmission(self, record);
-        const topology_floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+        try validateStoreRegistrationAdmission(self, stores, record);
         try self.proposeTransitionCommand(.{ .register_store = record });
     }
 
@@ -8656,11 +8594,7 @@ pub const MetadataService = struct {
     }
 
     pub fn upsertSchemaProgressBatch(self: *MetadataService, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
-        try metadata_table_manager.validateSchemaProgressBatch(records);
-        const readiness = try self.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
-        try self.waitForTransitionAppliedWithContext(receipt, context);
+        try applySchemaProgressBatch(self, context, records);
     }
 
     pub fn upsertSchemaProgress(self: *MetadataService, record: metadata_table_manager.SchemaProgressRecord) !void {
@@ -10322,6 +10256,8 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    agent_job_mount: ?@import("agent_placement.zig").Mount = null,
+
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
     alloc: std.mem.Allocator,
@@ -10999,7 +10935,7 @@ pub const MetadataHttpService = struct {
         activation_admission: ?CoordinatedDecoderAdmission,
         submitted: ?*bool,
     ) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true);
+        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true, null);
     }
 
     fn proposeTransitionCommandWithReceiptInContext(
@@ -11010,6 +10946,7 @@ pub const MetadataHttpService = struct {
         submitted: ?*bool,
         request: api_operation.RequestContext,
         track_receipt: bool,
+        work_token: ?@import("job_state.zig").WorkToken,
     ) !MetadataProposalReceipt {
         try request.ensureActive();
         const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionWithContext(self, &.{command}, request);
@@ -11027,6 +10964,10 @@ pub const MetadataHttpService = struct {
         }
         if (expected_term) |term| {
             if (raft_status.hard.current_term != term) return error.NotLeader;
+        }
+        if (work_token) |token| {
+            const current = try self.jobTokenLocked(raft_status.id, raft_status.hard.current_term);
+            if (!std.meta.eql(current, token)) return error.NotLeader;
         }
         const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
         defer self.alloc.free(encoded);
@@ -11165,6 +11106,110 @@ pub const MetadataHttpService = struct {
         return receipt;
     }
 
+    const AgentGrant = @import("agent_placement_record.zig").Grant;
+
+    fn agentPlacement(self: *MetadataHttpService) !?AgentGrant {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getJobState(self.alloc, self.metadata_group_id, AgentGrant.key) orelse return null;
+        defer self.alloc.free(record);
+        const grant = try AgentGrant.decode(record);
+        if (grant.metadata_group != self.metadata_group_id) return error.AgentPlacementMismatch;
+        return grant;
+    }
+
+    pub fn requireRaftAgentNamespace(self: *MetadataHttpService) !void {
+        const placement = self.agentPlacement() catch |err| switch (err) {
+            // An older storage owner rejects the reserved projection key. It
+            // can serve legacy jobs only on a pre-reservation protocol floor.
+            error.InvalidDocumentCheckpoint => {
+                const store = self.projectedStore() orelse return error.MissingMetadataStore;
+                const activation = try store.topologyActivation(self.metadata_group_id) orelse return;
+                if (activation.version < metadata_topology_protocol.agent_placement_version) return;
+                return err;
+            },
+            else => return err,
+        };
+        if (placement != null) return error.NotLeader;
+    }
+
+    /// Placement is immutable. Any member may verify its locally applied
+    /// grant, including a follower during a subsequent metadata election.
+    pub fn confirmedAgentGroup(self: *MetadataHttpService) !@import("job_state.zig").FencedAgentGroup {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const grant = blk: {
+            self.lockRuntime();
+            defer self.unlockRuntime();
+            const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            const id = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
+                !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
+            break :blk grant;
+        };
+        // A lagging destination voter may need a quorum read. Release the
+        // source runtime lock before recovering its immutable first decision.
+        return mount.resolve(grant);
+    }
+
+    /// Supply the exact source and destination identities to the destination
+    /// provisioner. Reading the request grants no authority on either group.
+    pub fn requestedAgentPlacement(self: *MetadataHttpService) !AgentGrant {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const id = try self.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
+        return .{ .metadata_group = self.metadata_group_id, .metadata_incarnation = id, .agent_group = scope.group, .agent_incarnation = scope.incarnation };
+    }
+
+    /// Only explicit provisioning can reserve an empty source namespace.
+    /// The committed projection distinguishes a winning reservation from a
+    /// competing command or a reservation rejected by existing job history.
+    pub fn reserveAgentPlacement(self: *MetadataHttpService) !void {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        if (mount.mode != .provision) return error.AgentPlacementProvisionRequired;
+        if (self.confirmedAgentGroup()) |_| return else |err| switch (err) {
+            error.MissingAgentPlacement => {},
+            else => return err,
+        }
+        const term = self.localMetadataLeadershipTerm() orelse return error.NotLeader;
+        const grant = try self.requestedAgentPlacement();
+        _ = try mount.resolve(grant);
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.bound_agent_placement_version);
+        _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = grant }, term);
+        _ = self.confirmedAgentGroup() catch |err| switch (err) {
+            // The command was applied and the source declined it. Repeated
+            // startup retries would only append more rejected reservations.
+            error.MissingAgentPlacement => return error.AgentPlacementRejected,
+            else => return err,
+        };
+    }
+
+    fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
+        try self.requireRaftAgentNamespace();
+        return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+    }
+
+    pub fn acquireJobWork(self: *MetadataHttpService) !@import("job_state.zig").WorkToken {
+        self.lockRuntime();
+        defer self.unlockRuntime();
+        const term = self.localMetadataLeadershipTermLocked() orelse return error.NotLeader;
+        return self.jobTokenLocked(self.raft.host.http_host.host.cfg.local_node_id, term);
+    }
+
+    pub fn publishJobCommand(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, token: @import("job_state.zig").WorkToken) !MetadataProposalReceipt {
+        const key = switch (command) {
+            .compare_and_set_job_state => |cas| cas.key,
+            .remove_job_state_if_matches => |remove| remove.key,
+            else => return error.InvalidDocumentCheckpoint,
+        };
+        if (!@import("job_state.zig").isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(command, token.generation, null, null, .{}, true, token);
+        try self.waitForTransitionApplied(receipt);
+        return receipt;
+    }
+
     pub fn proposeTransitionCommandAndWaitAppliedInTerm(
         self: *MetadataHttpService,
         command: metadata_storage.TransitionCommand,
@@ -11181,7 +11226,7 @@ pub const MetadataHttpService = struct {
         const controlled = hasRequestControl(context);
         const local_deadline = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
         if (controlled) request.deadline_ns = @min(request.deadline_ns orelse local_deadline, local_deadline);
-        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled);
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled, null);
         if (!controlled) try self.waitForTransitionApplied(receipt);
         const projected = self.projectedStore() orelse return error.MissingMetadataStore;
         while (true) {
@@ -11248,11 +11293,7 @@ pub const MetadataHttpService = struct {
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
-        const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
-        try requireIndexAliasStoreAdmission(self, record);
+        try validateObservedStoreAdmission(self, record);
         try self.proposeTransitionCommand(.{ .upsert_store = record });
     }
 
@@ -11617,24 +11658,14 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn registerStore(self: *MetadataHttpService, record: metadata_table_manager.StoreRecord) !void {
-        const required_version = @max((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })), try schemaReaderDecoderFloor(self));
+        const required_version = try requiredStoreRegistrationDecoderVersion(self, record);
         const readiness = if (required_version != 0) try self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version) else null;
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
         const stores = try self.listProjectedStores(self.alloc);
         defer self.freeProjectedStores(self.alloc, stores);
-        const activated_version = if (self.projectedStore()) |store|
-            try store.getDenseNativeStorageProtocolActivationVersion(self.metadata_group_id)
-        else
-            0;
-        try validateDenseNativeStoreAdmission(stores, activated_version, record);
-        try requirePrivacyStoreAdmission(self, record);
-        try requireIndexAliasStoreAdmission(self, record);
-        const topology_floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+        try validateStoreRegistrationAdmission(self, stores, record);
         try self.proposeTransitionCommand(.{ .register_store = record });
     }
 
@@ -11646,178 +11677,40 @@ pub const MetadataHttpService = struct {
         try ensureDurableDecoderActivation(self, context, metadata_topology_protocol.sql_sequence_catalog_version);
     }
 
-    /// A response acknowledges the exact applied cursor. Lost responses can
-    /// retry the same command; stale bases never turn into partial overwrites.
     pub fn reportStoreBaseline(self: *MetadataHttpService, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
-        if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-        var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
-        defer parsed.deinit();
-        const envelope = parsed.value;
-        try envelope.validate(alloc);
-        const materializes_fragment = if (envelope.fragment) |fragment| try fragment.final() else false;
-        // A large group may need more memory than one transport frame. Admit
-        // at most one reconstruction per service, without queuing control work.
-        if (materializes_fragment and !self.baseline_fragment_materialization_mutex.tryLock()) return error.ResourceTemporarilyUnavailable;
-        defer if (materializes_fragment) self.baseline_fragment_materialization_mutex.unlock();
-        const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (envelope.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_baseline_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
-            else => return err,
-        };
-        const lane = &self.store_report_lanes[envelope.report.store_id % self.store_report_lanes.len];
-        lane.lockUncancelable(std.Options.debug_io);
-        defer lane.unlock(std.Options.debug_io);
-        try self.ensureLinearizableReadWithContext(context);
-        self.catalog_mutation_mutex.lockSharedUncancelable(std.Options.debug_io);
-        var catalog_locked = true;
-        defer if (catalog_locked) self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const last_request = if (envelope.action == .batch) envelope.batch[envelope.batch.len - 1] else envelope;
-        const reader_floor = try store.getSchemaReaderFloor(self.metadata_group_id);
-        const last_admission = try last_request.admissionFacts();
-        const last_facts = last_request.progressQueryWithDigest(last_admission.digest);
-        // Check the end of the batch first: an acknowledged retry never rewrites
-        // a prefix. The Raft entry applies all chunks in one storage transaction.
-        const existing = store.reportBaselineProgressForKey(self.metadata_group_id, last_facts) catch |err| switch (err) {
-            error.StoreReportBaseMismatch => null,
-            else => return err,
-        };
-        if (existing) |value| {
-            if (value.activated or ((last_request.action == .chunk or last_request.action == .fragment) and value.next_chunk > last_request.chunk_index)) return value;
-        }
-        var commands: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer {
-            for (commands.items) |command| alloc.free(command);
-            commands.deinit(alloc);
-        }
-        const requests = if (envelope.action == .batch) envelope.batch else &.{envelope};
-        for (requests, 0..) |request, i| {
-            const facts = if (i + 1 == requests.len) last_admission else try request.admissionFacts();
-            const cursor = try store.reportCursor(self.metadata_group_id, request.report.store_id);
-            if (cursor) |active| {
-                if (std.meta.eql(active, request.cursor)) return .{ .cursor = active, .next_chunk = request.chunk_count, .activated = true };
-                if (active.reporter_incarnation == request.cursor.reporter_incarnation and active.sequence >= request.cursor.sequence) return error.StoreReportBaseMismatch;
-            }
-            const fragment_final = if (request.fragment) |fragment| try fragment.final() else false;
-            if (fragment_final and !runtimeStatusProtocolVersionReady(self, try store.admitBaselineFragment(self.metadata_group_id, request))) return error.RuntimeStatusProtocolUnavailable;
-            const report = request.report;
-            // Admission checks only this chunk's complete group replacements.
-            // Root activation independently compares the original header and cursor.
-            const prior = (try store.readStoreReportTargets(alloc, self.metadata_group_id, .{
-                .sequence = request.cursor.sequence,
-                .base = .{ .reporter_incarnation = request.cursor.reporter_incarnation, .sequence = 0, .digest = @splat(0) },
-                .report = report,
-            })) orelse return error.UnknownStore;
-            defer metadata_table_manager.freeStore(alloc, prior);
-            if (prior.reporter_incarnation != request.report.reporter_incarnation or request.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
-            try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, metadata_store_observer.applyObservation(prior, report));
-            if (request.action == .chunk) {
-                if (try metadata_store_observer.admitObservation(alloc, prior, report, true)) |admitted| {
-                    defer metadata_table_manager.freeStore(alloc, admitted);
-                    if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
-                } else if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), report)) return error.StoreReportBaseMismatch;
-            }
-            try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const command = try metadata_storage.raft_apply_store.encodeAdmittedStoreReportBaseline(alloc, store_report_baseline.Command{
-                .request = request,
-                .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior),
-                .admission_cursor = cursor,
-                .report_digest = facts.digest,
-                .report_bytes = facts.bytes,
-            });
-            commands.append(alloc, command) catch |err| {
-                alloc.free(command);
-                return err;
-            };
-            if (command.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-        }
-        const combined = if (commands.items.len > 1) try metadata_storage.raft_apply_store.encodeStoreReportBaselineBatch(alloc, commands.items) else null;
-        defer if (combined) |bytes_owned| alloc.free(bytes_owned);
-        const command = combined orelse commands.items[0];
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_baseline = command });
-        self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        catalog_locked = false;
-        try self.waitForTransitionAppliedWithContext(receipt, context);
-        const observed = try store.reportBaselineProgressForKey(self.metadata_group_id, last_facts);
-        if ((last_request.action == .chunk or last_request.action == .fragment) and observed.next_chunk != last_request.chunk_index + 1) return error.StoreReportBaseMismatch;
-        if (last_request.action == .activate and !observed.activated) return error.StoreReportBaseMismatch;
-        return observed;
+        return applyStoreReportBaseline(self, alloc, context, bytes);
     }
 
     pub fn reportStoreUpdate(self: *MetadataHttpService, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
-        var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
-        defer parsed.deinit();
-        const update = parsed.value;
-        try update.validate(alloc);
-        if (update.telemetry_only) {
-            // Volatile observations need committed identities, not a new Raft
-            // read barrier or a durable cursor CAS. An old leader's cache is
-            // harmless and never promotes an observation to durable state.
-            try context.ensureActive();
-            if (self.localMetadataLeadershipTerm() == null) return error.NotLeader;
-            try self.observeSparseReportActivity(alloc, update);
-            return update.base.?;
-        }
-        const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (update.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_update_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
-            else => return err,
-        };
-        const lane = &self.store_report_lanes[update.report.store_id % self.store_report_lanes.len];
-        lane.lockUncancelable(std.Options.debug_io);
-        defer lane.unlock(std.Options.debug_io);
-        try self.ensureLinearizableReadWithContext(context);
+        return applyStoreReportUpdate(self, alloc, context, bytes);
+    }
+
+    fn storeReportGroup(self: *MetadataHttpService) u64 {
+        return self.metadata_group_id;
+    }
+
+    fn storeReportIo(_: *MetadataHttpService) std.Io {
+        return std.Options.debug_io;
+    }
+
+    fn storeReportLane(self: *MetadataHttpService, store_id: u64) *std.Io.Mutex {
+        return &self.store_report_lanes[store_id % self.store_report_lanes.len];
+    }
+
+    fn reportFragmentMutex(self: *MetadataHttpService) *std.atomic.Mutex {
+        return &self.baseline_fragment_materialization_mutex;
+    }
+
+    fn lockReportProjection(self: *MetadataHttpService) void {
         self.catalog_mutation_mutex.lockSharedUncancelable(std.Options.debug_io);
-        var catalog_locked = true;
-        defer if (catalog_locked) self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var expected: store_report_update.Cursor = .{ .reporter_incarnation = update.report.reporter_incarnation, .sequence = update.sequence, .digest = undefined };
-        std.crypto.hash.sha2.Sha256.hash(bytes, &expected.digest, .{});
-        const admission_cursor = try store.reportCursor(self.metadata_group_id, update.report.store_id);
-        if (admission_cursor) |cursor| {
-            if (std.meta.eql(cursor, expected)) return cursor;
-            if (update.base) |base| {
-                if (!std.meta.eql(cursor, base)) return error.StoreReportBaseMismatch;
-            } else if (cursor.reporter_incarnation == expected.reporter_incarnation and cursor.sequence >= expected.sequence) return error.StoreReportBaseMismatch;
-        } else if (update.base != null) return error.StoreReportBaseMismatch;
-        const prior = (try store.readStoreReportTargets(alloc, self.metadata_group_id, update)) orelse return error.UnknownStore;
-        defer metadata_table_manager.freeStore(alloc, prior);
-        if (prior.reporter_incarnation != update.report.reporter_incarnation or update.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
-        try metadata_table_manager.requireSchemaReaderAtFloor(try store.getSchemaReaderFloor(self.metadata_group_id), metadata_store_observer.applyObservation(prior, update.report));
-        // Reuse admission's repair-identity and reporter-generation safety
-        // rules, but compare only complete replacement/removal groups.
-        if (try metadata_store_observer.admitObservation(alloc, prior, update.report, true)) |admitted| {
-            defer metadata_table_manager.freeStore(alloc, admitted);
-            if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
-        } else {
-            if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), update.report)) return error.StoreReportBaseMismatch;
-            if (update.base != null and update.report.group_statuses.len == 0 and update.report.runtime_statuses.len == 0 and update.removed_groups.len == 0) {
-                // No durable change: retain the applied base, including for
-                // telemetry-only requests. Do not create a Raft entry merely
-                // to acknowledge a new transport sequence.
-                self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-                catalog_locked = false;
-                self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
-                return update.base.?;
-            }
-        }
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        var durable = update;
-        durable.activity = &.{};
-        for (durable.report.runtime_statuses) |*runtime| for (runtime.indexes) |*index| {
-            index.embedding_activity_observed = false;
-            index.embedding_activity = .{};
-        };
-        const command_bytes = try metadata_storage.raft_apply_store.encodeStoreReportUpdate(alloc, .{ .update = durable, .request_digest = expected.digest, .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior), .admission_cursor = admission_cursor });
-        defer alloc.free(command_bytes);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_update = command_bytes });
+    }
+
+    fn unlockReportProjection(self: *MetadataHttpService) void {
         self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        catalog_locked = false;
-        try self.waitForTransitionAppliedWithContext(receipt, context);
-        const observed = (try store.reportCursor(self.metadata_group_id, update.report.store_id)) orelse return error.StoreReportBaseMismatch;
-        if (!std.meta.eql(observed, expected)) return error.StoreReportBaseMismatch;
-        // Activity is sequenced HTTP telemetry, independent of the replicated
-        // projection. Verify its identities against the now-committed groups.
-        self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
-        return observed;
+    }
+
+    fn ensureStoreTelemetryAuthority(self: *MetadataHttpService) !void {
+        if (self.localMetadataLeadershipTerm() == null) return error.NotLeader;
     }
 
     fn observeSparseReportActivity(self: *MetadataHttpService, alloc: std.mem.Allocator, update: store_report_update.Update) !void {
@@ -12030,11 +11923,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn upsertSchemaProgressBatch(self: *MetadataHttpService, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
-        try metadata_table_manager.validateSchemaProgressBatch(records);
-        const readiness = try self.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
-        try self.waitForTransitionAppliedWithContext(receipt, context);
+        try applySchemaProgressBatch(self, context, records);
     }
 
     pub fn upsertSchemaProgress(self: *MetadataHttpService, record: metadata_table_manager.SchemaProgressRecord) !void {
@@ -15017,24 +14906,7 @@ pub const MetadataHttpService = struct {
         }
         try budget.checkpoint();
         snapshot.local_bootstrap_statuses = try self.listLocalBootstrapStatuses(self.alloc);
-        snapshot.replication_source_action_hints = try metadata_api.deriveReplicationSourceActionHints(
-            self.alloc,
-            snapshot.tables,
-            snapshot.replication_source_statuses,
-        );
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(
-            self.alloc,
-            snapshot.tables,
-            snapshot.ranges,
-            snapshot.placement_intents,
-            snapshot.restore_progresses,
-            snapshot.stores,
-            snapshot.split_transitions,
-            snapshot.merge_transitions,
-            &.{},
-            &.{},
-        );
-        try budget.checkpoint();
+        try metadata_api.finishSnapshot(self.alloc, &snapshot, budget);
         return snapshot;
     }
 
@@ -15163,40 +15035,7 @@ pub const MetadataHttpService = struct {
         table_name: []const u8,
     ) !TableDropAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            var projection = (store.captureTableDropProjection(
-                alloc,
-                self.metadata_group_id,
-                table_name,
-            ) catch |err| switch (err) {
-                // Snapshot install atomically removes local indexes, while a
-                // damaged row can disagree with a still-current marker. Force
-                // one authoritative rebuild instead of repeating ensure.
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            }) orelse return error.TableNotFound;
-            defer projection.deinit(alloc);
-            if (projection.fence.active()) return error.TableTransitionActive;
-            if (projection.extension_owned) return error.ExtensionOwnedObject;
-            const expected_name = try alloc.dupe(u8, projection.table.name);
-            errdefer alloc.free(expected_name);
-            const range_group_ids = projection.range_group_ids;
-            projection.range_group_ids = &.{};
-            return .{
-                .table_id = projection.table.table_id,
-                .expected_name = expected_name,
-                .expected_transition_generation = projection.fence.generation,
-                .range_membership = projection.fence.membership(projection.table.table_id),
-                .range_group_ids = range_group_ids,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureDrop(store, alloc, self.metadata_group_id, table_name);
     }
 
     pub fn captureTableCreateGeneration(
@@ -15205,23 +15044,7 @@ pub const MetadataHttpService = struct {
         table_id: u64,
     ) !u64 {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            return store.captureTableCreateGeneration(
-                alloc,
-                self.metadata_group_id,
-                table_id,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureCreateGeneration(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn resolveTableCreateIdentity(self: *MetadataHttpService, initial: u64) !u64 {
@@ -15236,20 +15059,7 @@ pub const MetadataHttpService = struct {
         expected_ranges: []const metadata_table_manager.RangeRecord,
     ) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.verifyTableCreateProjectionExact(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-                expected_ranges,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.verifyCreate(store, alloc, self.metadata_group_id, expected_table, expected_ranges);
     }
 
     pub fn captureTableRestoreAdmission(
@@ -15258,27 +15068,12 @@ pub const MetadataHttpService = struct {
         expected_table: metadata_table_manager.TableRecord,
     ) !metadata_storage.raft_apply_store.TableRestoreAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.captureTableRestoreAdmission(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureRestore(store, alloc, self.metadata_group_id, expected_table);
     }
 
     pub fn verifyTableDropProjection(self: *MetadataHttpService, alloc: std.mem.Allocator, table_id: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        if (try store.getTable(alloc, self.metadata_group_id, table_id)) |projected| {
-            metadata_table_manager.freeTable(alloc, projected);
-            return error.TableTransitionActive;
-        }
+        return table_topology_projection.verifyDrop(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn verifyTableDropRangesProjection(self: *MetadataHttpService, alloc: std.mem.Allocator, range_group_ids: []const u64) !void {
@@ -18941,7 +18736,181 @@ fn syncLocalStoreStatus(
     try maybeRequestStoreStatusBackfillMarkerRescan(service, status_io, replica_root_dir, scanned_backfill_markers, backfill_markers);
 }
 
-fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.StoreStatusReport) !void {
+/// A response acknowledges the exact applied cursor. Lost responses can
+/// retry the same command; stale bases never turn into partial overwrites.
+pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
+    if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
+    var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
+    defer parsed.deinit();
+    const envelope = parsed.value;
+    try envelope.validate(alloc);
+    const materializes_fragment = if (envelope.fragment) |fragment| try fragment.final() else false;
+    // A large group may need more memory than one transport frame. Admit
+    // at most one reconstruction per service, without queuing control work.
+    if (materializes_fragment and !self.reportFragmentMutex().*.tryLock()) return error.ResourceTemporarilyUnavailable;
+    defer if (materializes_fragment) self.reportFragmentMutex().*.unlock();
+    const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (envelope.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_baseline_version) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
+        else => return err,
+    };
+    const lane = self.storeReportLane(envelope.report.store_id);
+    lane.lockUncancelable(self.storeReportIo());
+    defer lane.unlock(self.storeReportIo());
+    try self.ensureLinearizableReadWithContext(context);
+    self.lockReportProjection();
+    var catalog_locked = true;
+    defer if (catalog_locked) self.unlockReportProjection();
+    const store = self.projectedStore() orelse return error.MissingMetadataStore;
+    const last_request = if (envelope.action == .batch) envelope.batch[envelope.batch.len - 1] else envelope;
+    const reader_floor = try store.getSchemaReaderFloor(self.storeReportGroup());
+    const last_admission = try last_request.admissionFacts();
+    const last_facts = last_request.progressQueryWithDigest(last_admission.digest);
+    // Check the end of the batch first: an acknowledged retry never rewrites
+    // a prefix. The Raft entry applies all chunks in one storage transaction.
+    const existing = store.reportBaselineProgressForKey(self.storeReportGroup(), last_facts) catch |err| switch (err) {
+        error.StoreReportBaseMismatch => null,
+        else => return err,
+    };
+    if (existing) |value| {
+        if (value.activated or ((last_request.action == .chunk or last_request.action == .fragment) and value.next_chunk > last_request.chunk_index)) return value;
+    }
+    var commands: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (commands.items) |command| alloc.free(command);
+        commands.deinit(alloc);
+    }
+    const requests = if (envelope.action == .batch) envelope.batch else &.{envelope};
+    for (requests, 0..) |request, i| {
+        const facts = if (i + 1 == requests.len) last_admission else try request.admissionFacts();
+        const cursor = try store.reportCursor(self.storeReportGroup(), request.report.store_id);
+        if (cursor) |active| {
+            if (std.meta.eql(active, request.cursor)) return .{ .cursor = active, .next_chunk = request.chunk_count, .activated = true };
+            if (active.reporter_incarnation == request.cursor.reporter_incarnation and active.sequence >= request.cursor.sequence) return error.StoreReportBaseMismatch;
+        }
+        const fragment_final = if (request.fragment) |fragment| try fragment.final() else false;
+        if (fragment_final and !runtimeStatusProtocolVersionReady(self, try store.admitBaselineFragment(self.storeReportGroup(), request))) return error.RuntimeStatusProtocolUnavailable;
+        const report = request.report;
+        // Admission checks only this chunk's complete group replacements.
+        // Root activation independently compares the original header and cursor.
+        const prior = (try store.readStoreReportTargets(alloc, self.storeReportGroup(), .{
+            .sequence = request.cursor.sequence,
+            .base = .{ .reporter_incarnation = request.cursor.reporter_incarnation, .sequence = 0, .digest = @splat(0) },
+            .report = report,
+        })) orelse return error.UnknownStore;
+        defer metadata_table_manager.freeStore(alloc, prior);
+        if (prior.reporter_incarnation != request.report.reporter_incarnation or request.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
+        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, metadata_store_observer.applyObservation(prior, report));
+        if (request.action == .chunk) {
+            if (try metadata_store_observer.admitObservation(alloc, prior, report, true)) |admitted| {
+                defer metadata_table_manager.freeStore(alloc, admitted);
+                if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
+            } else if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), report)) return error.StoreReportBaseMismatch;
+        }
+        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+        const command = try metadata_storage.raft_apply_store.encodeAdmittedStoreReportBaseline(alloc, store_report_baseline.Command{
+            .request = request,
+            .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior),
+            .admission_cursor = cursor,
+            .report_digest = facts.digest,
+            .report_bytes = facts.bytes,
+        });
+        commands.append(alloc, command) catch |err| {
+            alloc.free(command);
+            return err;
+        };
+        if (command.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
+    }
+    const combined = if (commands.items.len > 1) try metadata_storage.raft_apply_store.encodeStoreReportBaselineBatch(alloc, commands.items) else null;
+    defer if (combined) |bytes_owned| alloc.free(bytes_owned);
+    const command = combined orelse commands.items[0];
+    const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_baseline = command });
+    self.unlockReportProjection();
+    catalog_locked = false;
+    try self.waitForTransitionAppliedWithContext(receipt, context);
+    const observed = try store.reportBaselineProgressForKey(self.storeReportGroup(), last_facts);
+    if ((last_request.action == .chunk or last_request.action == .fragment) and observed.next_chunk != last_request.chunk_index + 1) return error.StoreReportBaseMismatch;
+    if (last_request.action == .activate and !observed.activated) return error.StoreReportBaseMismatch;
+    return observed;
+}
+
+pub fn applyStoreReportUpdate(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
+    var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
+    defer parsed.deinit();
+    const update = parsed.value;
+    try update.validate(alloc);
+    if (update.telemetry_only) {
+        // Volatile observations need committed identities, not a new Raft
+        // read barrier or a durable cursor CAS. An old leader's cache is
+        // harmless and never promotes an observation to durable state.
+        try context.ensureActive();
+        try self.ensureStoreTelemetryAuthority();
+        try self.observeSparseReportActivity(alloc, update);
+        return update.base.?;
+    }
+    const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (update.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_update_version) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
+        else => return err,
+    };
+    const lane = self.storeReportLane(update.report.store_id);
+    lane.lockUncancelable(self.storeReportIo());
+    defer lane.unlock(self.storeReportIo());
+    try self.ensureLinearizableReadWithContext(context);
+    self.lockReportProjection();
+    var catalog_locked = true;
+    defer if (catalog_locked) self.unlockReportProjection();
+    const store = self.projectedStore() orelse return error.MissingMetadataStore;
+    var expected: store_report_update.Cursor = .{ .reporter_incarnation = update.report.reporter_incarnation, .sequence = update.sequence, .digest = undefined };
+    std.crypto.hash.sha2.Sha256.hash(bytes, &expected.digest, .{});
+    const admission_cursor = try store.reportCursor(self.storeReportGroup(), update.report.store_id);
+    if (admission_cursor) |cursor| {
+        if (std.meta.eql(cursor, expected)) return cursor;
+        if (update.base) |base| {
+            if (!std.meta.eql(cursor, base)) return error.StoreReportBaseMismatch;
+        } else if (cursor.reporter_incarnation == expected.reporter_incarnation and cursor.sequence >= expected.sequence) return error.StoreReportBaseMismatch;
+    } else if (update.base != null) return error.StoreReportBaseMismatch;
+    const prior = (try store.readStoreReportTargets(alloc, self.storeReportGroup(), update)) orelse return error.UnknownStore;
+    defer metadata_table_manager.freeStore(alloc, prior);
+    if (prior.reporter_incarnation != update.report.reporter_incarnation or update.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
+    try metadata_table_manager.requireSchemaReaderAtFloor(try store.getSchemaReaderFloor(self.storeReportGroup()), metadata_store_observer.applyObservation(prior, update.report));
+    // Reuse admission's repair-identity and reporter-generation safety
+    // rules, but compare only complete replacement/removal groups.
+    if (try metadata_store_observer.admitObservation(alloc, prior, update.report, true)) |admitted| {
+        defer metadata_table_manager.freeStore(alloc, admitted);
+        if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
+    } else {
+        if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), update.report)) return error.StoreReportBaseMismatch;
+        if (update.base != null and update.report.group_statuses.len == 0 and update.report.runtime_statuses.len == 0 and update.removed_groups.len == 0) {
+            // No durable change: retain the applied base, including for
+            // telemetry-only requests. Do not create a Raft entry merely
+            // to acknowledge a new transport sequence.
+            self.unlockReportProjection();
+            catalog_locked = false;
+            self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
+            return update.base.?;
+        }
+    }
+    try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+    var durable = update;
+    durable.activity = &.{};
+    for (durable.report.runtime_statuses) |*runtime| for (runtime.indexes) |*index| {
+        index.embedding_activity_observed = false;
+        index.embedding_activity = .{};
+    };
+    const command_bytes = try metadata_storage.raft_apply_store.encodeStoreReportUpdate(alloc, .{ .update = durable, .request_digest = expected.digest, .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior), .admission_cursor = admission_cursor });
+    defer alloc.free(command_bytes);
+    const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_update = command_bytes });
+    self.unlockReportProjection();
+    catalog_locked = false;
+    try self.waitForTransitionAppliedWithContext(receipt, context);
+    const observed = (try store.reportCursor(self.storeReportGroup(), update.report.store_id)) orelse return error.StoreReportBaseMismatch;
+    if (!std.meta.eql(observed, expected)) return error.StoreReportBaseMismatch;
+    // Activity is sequenced HTTP telemetry, independent of the replicated
+    // projection. Verify its identities against the now-committed groups.
+    self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
+    return observed;
+}
+
+pub fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.StoreStatusReport) !void {
     if (report.reporter_incarnation == 0 or report.runtime_statuses.len != 0) return error.StoreReportBaseMismatch;
     if (!report.schema_reader.validForReporter(report.reporter_incarnation)) return error.InvalidStoreReporterFence;
     // All metadata voters must understand the distinct reference command.
@@ -18967,7 +18936,7 @@ fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.
     try service.proposeTransitionCommand(.{ .upsert_store_heartbeat = replacement });
 }
 
-fn reportStoreStatusesWithProjected(
+pub fn reportStoreStatusesWithProjected(
     service: anytype,
     projected: []metadata_table_manager.StoreRecord,
     reports: []const metadata_table_manager.StoreStatusReport,
@@ -21897,8 +21866,10 @@ test "metadata service proposes split transitions into the metadata group" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22031,8 +22002,10 @@ test "metadata service status reflects reconcile lease ownership" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22256,8 +22229,10 @@ test "metadata service can apply reconciliation plan proposals" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22397,8 +22372,10 @@ test "metadata control loop preserves prepared state while renewing its lease" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22770,8 +22747,10 @@ test "metadata service projects committed table and range topology" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22883,8 +22862,10 @@ test "table workflow can drive real metadata service topology and split setup" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23050,8 +23031,10 @@ test "metadata service projects committed placement intents into local hosted re
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23151,8 +23134,10 @@ test "table workflow can drive placement intents through the real metadata contr
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23259,8 +23244,10 @@ test "metadata service reports store status without losing placement attributes"
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23417,8 +23404,10 @@ test "metadata service batches store status reports" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23535,8 +23524,10 @@ test "metadata service persists coalesces promotes and clears reallocation reque
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23660,8 +23651,10 @@ test "metadata service auto-reports local store backfill status during runRound"
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23776,8 +23769,10 @@ test "metadata service reports automatic store status across shared multi-store 
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23903,8 +23898,10 @@ test "metadata service reports automatic store status across explicit multi-stor
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24036,8 +24033,10 @@ test "metadata service prefers placement-role-compatible store affinity in share
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24231,8 +24230,10 @@ test "metadata service lifecycle round uses cached backfill markers" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24379,8 +24380,10 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24496,8 +24499,10 @@ test "metadata service lifecycle round backs off empty backfill probes after ini
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24904,8 +24909,10 @@ test "metadata service status reports repair and rebalance counts" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25162,8 +25169,10 @@ test "metadata service admin snapshot captures projected topology and status" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25300,8 +25309,10 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25650,8 +25661,10 @@ test "metadata http service catalog cache is independent from volatile projectio
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -26016,8 +26029,10 @@ test "metadata http service linearizable reads leave elections to the cadence dr
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -26321,8 +26336,10 @@ test "metadata service local replica root reconcile permit hook defers reconcile
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -26981,7 +26998,7 @@ fn proposalWithContextResult(comptime ProposalResult: type) type {
 pub fn proposeCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
     try context.ensureActive();
     if (comptime @TypeOf(service.*) == MetadataHttpService)
-        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true);
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true, null);
     if (comptime @TypeOf(service.*) == MetadataService)
         return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context);
     if (comptime @hasDecl(@TypeOf(service.*), "proposeTransitionCommandWithReceiptObserved"))

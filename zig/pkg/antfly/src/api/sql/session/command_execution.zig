@@ -108,7 +108,11 @@ pub const Controller = struct {
             const cut = observed.value;
             if (cut.group == 0 or cut.standalone != self.standalone or std.mem.allEqual(u8, &cut.incarnation, 0) or cut.database_id == null or cut.database_id.? == 0 or
                 cut.scope != null or cut.owner != null or cut.next_work != null or cut.receipt != null or cut.wait_resource != null) return error.InvalidSqlBackendResponse;
-            if (predecessor != null and cut.idle_session_reenrollment != true) return error.SqlConnectionUnavailable;
+            if (predecessor) |prior| {
+                // A retired connection can resume only within its original database.
+                if (prior.registration.lease.database != cut.database_id.?) return error.SqlConnectionNotFound;
+                if (cut.idle_session_reenrollment != true) return error.SqlConnectionUnavailable;
+            }
             try self.check();
             const replaces = if (predecessor) |prior| prior.retiredNativeBackend() else null;
             const backend: @FieldType(authority.Request, "backend") = if (replaces) |prior| .{

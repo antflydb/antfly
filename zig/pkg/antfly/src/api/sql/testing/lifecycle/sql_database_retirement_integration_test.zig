@@ -101,8 +101,7 @@ const Campaign = struct {
             if (try observe(ctx, token)) return;
             try ctx.io.sleep(.fromMilliseconds(20), .awake);
         }
-        const source = @import("../../../http_server.zig").StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
-        const work = source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .schema_validation_authority = true }, .{ .scope_retirement_work = 0 }) catch |err| {
+        const work = ctx.readCatalogBody(ctx.alloc, .{ .scope_retirement_work = 0 }, 5000) catch |err| {
             std.debug.print("database retirement timeout: work read failed {s}\n", .{@errorName(err)});
             return error.DatabaseDropCompletionTimeout;
         };

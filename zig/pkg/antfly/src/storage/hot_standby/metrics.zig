@@ -22,8 +22,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const primary_mod = @import("primary.zig");
-const rejoin = @import("rejoin.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const rejoin = @import("../../replication/hot_standby/rejoin.zig");
 const slot_store = @import("slot_store.zig");
 const status_mod = @import("status.zig");
 
