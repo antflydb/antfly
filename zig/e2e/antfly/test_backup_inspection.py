@@ -407,3 +407,151 @@ def test_lite_encrypted_export_restore_and_import(tmp_path):
         assert hashlib.sha256(restored.read_bytes()).digest() == before
     assert scratch.read_bytes() == b"reserved"
     assert not list(tmp_path.glob(".antfly-restore-*"))
+
+
+def test_offline_repository_manifest_signatures(tmp_path):
+    openssl_library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
+    if not openssl_library:
+        pytest.skip("set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def crypto(*args):
+        return subprocess.run(
+            [openssl, *map(str, args)], check=True, capture_output=True, timeout=60
+        ).stdout
+
+    def cli(*args, check=True):
+        return subprocess.run(
+            [binary, "backup", *map(str, args)],
+            check=check,
+            capture_output=True,
+            timeout=60,
+            env={**os.environ, "ANTFLY_URL": "://invalid-server-url"},
+        )
+
+    policy = {"version": 1, "repository_id": "a4" * 32, "generation": 42}
+    schemes = (
+        ("mldsa", "ML-DSA-87", 2592),
+        ("slhdsa", "SLH-DSA-SHA2-256s", 64),
+    )
+    for name, algorithm, public_bytes in schemes:
+        key = tmp_path / f"{name}.pem"
+        crypto("genpkey", "-algorithm", algorithm, "-out", key)
+        der = crypto("pkey", "-in", key, "-pubout", "-outform", "DER")
+        policy[f"{name}_public_key"] = der[-public_bytes:].hex()
+
+    object_digest = hashlib.sha256(b"inventory test").hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "backup_id": "retained",
+                "table_id": 1,
+                "table_name": "patients",
+                "catalog_sha256": object_digest,
+                "representation": "portable",
+                "mode": "full",
+                "parent_manifest_sha256": None,
+                "created_at_unix_ns": 42,
+                "compatibility": {
+                    "min_afb_reader": 2,
+                    "storage_engine": "",
+                    "min_antfly_version": "",
+                },
+                "compression": "none",
+                "encryption": None,
+                "shards": [
+                    {
+                        "group_id": 7,
+                        "start_key_base64": "",
+                        "end_key_base64": None,
+                        "object_paths": ["catalog.afe"],
+                        "capture_revision": 8,
+                        "checkpoint_revision": 7,
+                    }
+                ],
+                "objects": [
+                    {
+                        "logical_path": "catalog.afe",
+                        "role": "catalog",
+                        "content_sha256": object_digest,
+                        "logical_size_bytes": 14,
+                    }
+                ],
+                "blobs": [
+                    {
+                        "content_sha256": object_digest,
+                        "storage_sha256": object_digest,
+                        "representative_object_path": "catalog.afe",
+                        "logical_size_bytes": 14,
+                        "stored_size_bytes": 14,
+                        "compression": "none",
+                        "encryption_key_id": None,
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        )
+    )
+    manifest_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    trusted_policy = tmp_path / "trusted-policy.json"
+    trusted_policy.write_text(json.dumps(policy))
+    common = (
+        "--manifest",
+        manifest,
+        "--policy",
+        trusted_policy,
+        "--manifest-sha256",
+        manifest_digest,
+    )
+    statement = tmp_path / "statement"
+    cli("manifest-statement", *common, "--out", statement)
+    for name, _, _ in schemes:
+        crypto(
+            "pkeyutl",
+            "-sign",
+            "-rawin",
+            "-inkey",
+            tmp_path / f"{name}.pem",
+            "-in",
+            statement,
+            "-out",
+            tmp_path / f"{name}.sig",
+            "-pkeyopt",
+            "context-string:antfly-backup-manifest-v1",
+        )
+        (tmp_path / f"{name}.pem").unlink()
+
+    verify = ("verify-manifest", *common, "--openssl-library", openssl_library)
+    signature_set = tmp_path / "manifest.sigset"
+    mldsa_signature = tmp_path / "mldsa.sig"
+    slhdsa_signature = tmp_path / "slhdsa.sig"
+    result = cli(
+        *verify,
+        "--mldsa-signature",
+        mldsa_signature,
+        "--slhdsa-signature",
+        slhdsa_signature,
+        "--out",
+        signature_set,
+    )
+    assert json.loads(result.stdout) == {
+        "manifest_sha256": manifest_digest,
+        "backup_id": "retained",
+        "policy_generation": 42,
+    }
+    assert cli(*verify, "--signature-set", signature_set).stdout == result.stdout
+
+    assert cli(*verify, "--mldsa-signature", mldsa_signature, check=False).returncode
+    raw = signature_set.read_bytes()
+    signature_set.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    assert cli(*verify, "--signature-set", signature_set, check=False).returncode
+    signature_set.write_bytes(raw)
+
+    trusted_policy.write_text(json.dumps({**policy, "generation": 43}))
+    assert cli(*verify, "--signature-set", signature_set, check=False).returncode
+    trusted_policy.write_text(json.dumps(policy))
+    manifest.write_bytes(manifest.read_bytes().replace(b"patients", b"subjects"))
+    assert cli(*verify, "--signature-set", signature_set, check=False).returncode

@@ -159,6 +159,11 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
                 _ = args.next();
                 return cli.backup.runInspect(init.gpa, io, args);
             }
+            if (std.mem.eql(u8, subcommand, "manifest-statement") or std.mem.eql(u8, subcommand, "verify-manifest")) {
+                _ = args.next();
+                const action: cli.backup.ManifestCommand = if (std.mem.eql(u8, subcommand, "verify-manifest")) .verify else .statement;
+                return cli.backup.runManifestCommand(action, init.gpa, io, args);
+            }
             if (std.mem.eql(u8, subcommand, "verify")) {
                 _ = args.next();
                 return cli.backup.runVerify(init.gpa, io, args);

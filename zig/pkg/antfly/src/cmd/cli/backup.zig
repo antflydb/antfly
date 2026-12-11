@@ -193,6 +193,111 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
     try cli.output.writeJsonArtifact(allocator, io, json);
 }
 
+pub const ManifestCommand = enum { statement, verify };
+
+/// Offline commands parse the canonical manifest and independently provisioned
+/// policy without opening an archive, a keyring or a server connection.
+pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    var manifest_path: ?[]const u8 = null;
+    var policy_path: ?[]const u8 = null;
+    var digest: ?[]const u8 = null;
+    var provider_path: ?[]const u8 = null;
+    var set_path: ?[]const u8 = null;
+    var mldsa_path: ?[]const u8 = null;
+    var slhdsa_path: ?[]const u8 = null;
+    var output_path: ?[]const u8 = null;
+    while (args.next()) |arg| {
+        if (cli.isHelpArg(arg)) {
+            switch (command) {
+                .statement => cli.output.notice("usage: antfly backup manifest-statement --manifest FILE --policy FILE --manifest-sha256 HEX --out FILE\n", .{}),
+                .verify => cli.output.notice("usage: antfly backup verify-manifest --manifest FILE --policy FILE --manifest-sha256 HEX --openssl-library PATH (--signature-set FILE | --mldsa-signature FILE --slhdsa-signature FILE) [--out FILE]\n", .{}),
+            }
+            return;
+        }
+        const dest = if (std.mem.eql(u8, arg, "--manifest"))
+            &manifest_path
+        else if (std.mem.eql(u8, arg, "--policy"))
+            &policy_path
+        else if (std.mem.eql(u8, arg, "--manifest-sha256"))
+            &digest
+        else if (std.mem.eql(u8, arg, "--out"))
+            &output_path
+        else if (command == .verify and std.mem.eql(u8, arg, "--openssl-library"))
+            &provider_path
+        else if (command == .verify and std.mem.eql(u8, arg, "--signature-set"))
+            &set_path
+        else if (command == .verify and std.mem.eql(u8, arg, "--mldsa-signature"))
+            &mldsa_path
+        else if (command == .verify and std.mem.eql(u8, arg, "--slhdsa-signature"))
+            &slhdsa_path
+        else
+            return error.UnknownArgument;
+        if (dest.* != null) return error.DuplicateArgument;
+        dest.* = try nextRequired(args);
+    }
+
+    const repository = antfly.backup_repository;
+    const attestation = repository.manifest_attestation;
+    const expected_digest = digest orelse return error.MissingArgument;
+    try antfly.backup_bundle.validateSha256(expected_digest);
+    const policy = try attestation.loadPolicy(alloc, io, policy_path orelse return error.MissingArgument);
+    const manifest = try cli.readFileAlloc(io, alloc, manifest_path orelse return error.MissingArgument, repository.max_manifest_bytes + 1);
+    defer alloc.free(manifest);
+    const actual_digest = try repository.manifestDigestHexAlloc(alloc, manifest);
+    defer alloc.free(actual_digest);
+    if (!std.mem.eql(u8, actual_digest, expected_digest)) return error.BackupArtifactIntegrityMismatch;
+    const parsed = try repository.parseManifestCanonical(alloc, manifest);
+    defer parsed.deinit();
+    switch (command) {
+        .statement => {
+            const statement = try policy.statement(manifest);
+            try writeManifestArtifact(io, output_path orelse return error.MissingArgument, &statement);
+        },
+        .verify => {
+            var encoded: [attestation.signature_set_bytes]u8 = undefined;
+            if (set_path) |path| {
+                if (mldsa_path != null or slhdsa_path != null) return error.ConflictingArguments;
+                try readManifestSignature(alloc, io, path, &encoded);
+            } else {
+                var mldsa: [attestation.mldsa_signature_bytes]u8 = undefined;
+                var slhdsa: [attestation.slhdsa_signature_bytes]u8 = undefined;
+                try readManifestSignature(alloc, io, mldsa_path orelse return error.MissingArgument, &mldsa);
+                try readManifestSignature(alloc, io, slhdsa_path orelse return error.MissingArgument, &slhdsa);
+                encoded = attestation.encodeSignatureSet(&mldsa, &slhdsa);
+            }
+            var provider = try attestation.OpenSslVerifier.open(provider_path orelse return error.MissingArgument);
+            defer provider.close();
+            try attestation.verify(&policy, manifest, &encoded, provider.verifier());
+            if (output_path) |path| try writeManifestArtifact(io, path, &encoded);
+            const json = try std.json.Stringify.valueAlloc(alloc, .{
+                .manifest_sha256 = actual_digest,
+                .backup_id = parsed.value.backup_id,
+                .policy_generation = policy.generation,
+            }, .{});
+            defer alloc.free(json);
+            try cli.output.writeJsonArtifact(alloc, io, json);
+        },
+    }
+}
+
+fn readManifestSignature(alloc: std.mem.Allocator, io: std.Io, path: []const u8, destination: []u8) !void {
+    const bytes = cli.readFileAlloc(io, alloc, path, destination.len + 1) catch |err| switch (err) {
+        error.StreamTooLong => return error.InvalidBackupAttestation,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    if (bytes.len != destination.len) return error.InvalidBackupAttestation;
+    @memcpy(destination, bytes);
+}
+
+fn writeManifestArtifact(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = try fs_paths.createFilePortable(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer deleteFile(io, path) catch {};
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, 0);
+    try file.sync(io);
+}
+
 fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
     var out: InspectArgs = .{};
     while (args.next()) |arg| {
@@ -824,6 +929,8 @@ pub const usage =
     \\  antfly backup --list --connection <id> --location <uri> [--limit <1-1000>] [--cursor <cursor>] [--output json] [--url <url>]
     \\
     \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER]
+    \\  antfly backup manifest-statement --help
+    \\  antfly backup verify-manifest --help
     \\  antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]

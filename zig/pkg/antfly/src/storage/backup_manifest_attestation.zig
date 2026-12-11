@@ -39,8 +39,7 @@ pub const Policy = struct {
     /// The digest commits to the entire canonical manifest, including its
     /// parent and physical object inventory, with no per-object signing.
     pub fn statement(policy: *const Policy, canonical_manifest: []const u8) ![statement_bytes]u8 {
-        const zero_id: [32]u8 = @splat(0);
-        if (std.mem.eql(u8, &policy.repository_id, &zero_id) or policy.generation == 0 or canonical_manifest.len == 0)
+        if (std.mem.allEqual(u8, &policy.repository_id, 0) or policy.generation == 0 or canonical_manifest.len == 0)
             return error.InvalidBackupAttestationPolicy;
 
         var result: [statement_bytes]u8 = undefined;
@@ -54,6 +53,51 @@ pub const Policy = struct {
         return result;
     }
 };
+
+pub const max_policy_bytes = 16 * 1024;
+
+pub fn loadPolicy(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Policy {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_policy_bytes + 1));
+    defer alloc.free(bytes);
+    return try parsePolicy(alloc, bytes);
+}
+
+pub fn parsePolicy(alloc: std.mem.Allocator, encoded: []const u8) !Policy {
+    const Document = struct {
+        version: u32,
+        repository_id: []const u8,
+        generation: u64,
+        mldsa_public_key: []const u8,
+        slhdsa_public_key: []const u8,
+    };
+    if (encoded.len == 0 or encoded.len > max_policy_bytes) return error.InvalidBackupAttestationPolicy;
+    const parsed = std.json.parseFromSlice(Document, alloc, encoded, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidBackupAttestationPolicy,
+    };
+    defer parsed.deinit();
+    const document = parsed.value;
+    if (document.version != 1 or document.generation == 0) return error.InvalidBackupAttestationPolicy;
+    const repository_id = try decodePolicyHex(32, document.repository_id);
+    if (std.mem.allEqual(u8, &repository_id, 0)) return error.InvalidBackupAttestationPolicy;
+    return .{
+        .repository_id = repository_id,
+        .generation = document.generation,
+        .mldsa_public_key = try decodePolicyHex(MLDSA87.PublicKey.encoded_length, document.mldsa_public_key),
+        .slhdsa_public_key = try decodePolicyHex(64, document.slhdsa_public_key),
+    };
+}
+
+fn decodePolicyHex(comptime size: usize, hex: []const u8) ![size]u8 {
+    if (hex.len != size * 2) return error.InvalidBackupAttestationPolicy;
+    for (hex) |ch| {
+        if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f'))
+            return error.InvalidBackupAttestationPolicy;
+    }
+    var decoded: [size]u8 = undefined;
+    _ = std.fmt.hexToBytes(&decoded, hex) catch return error.InvalidBackupAttestationPolicy;
+    return decoded;
+}
 
 /// The caller supplies the recovery host's trusted FIPS 205 implementation.
 /// Returning an error from either verifier prevents attestation acceptance.
@@ -199,6 +243,26 @@ test "backup attestation binds both signers to the repository, policy and manife
         .mldsa_public_key = pair.public_key.toBytes(),
         .slhdsa_public_key = @splat(2),
     };
+    const a = std.testing.allocator;
+    const repository_hex = std.fmt.bytesToHex(policy.repository_id, .lower);
+    const mldsa_hex = std.fmt.bytesToHex(policy.mldsa_public_key, .lower);
+    const slhdsa_hex = std.fmt.bytesToHex(policy.slhdsa_public_key, .lower);
+    const policy_document = try std.json.Stringify.valueAlloc(a, .{
+        .version = 1,
+        .repository_id = repository_hex[0..],
+        .generation = policy.generation,
+        .mldsa_public_key = mldsa_hex[0..],
+        .slhdsa_public_key = slhdsa_hex[0..],
+    }, .{});
+    defer a.free(policy_document);
+    try std.testing.expectEqualDeep(policy, try parsePolicy(a, policy_document));
+    const unknown_field = try std.fmt.allocPrint(a, "{{\"openssl_library\":\"/untrusted.so\",{s}", .{policy_document[1..]});
+    defer a.free(unknown_field);
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, parsePolicy(a, unknown_field));
+    const duplicate_version = try std.fmt.allocPrint(a, "{{\"version\":1,{s}", .{policy_document[1..]});
+    defer a.free(duplicate_version);
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, parsePolicy(a, duplicate_version));
+
     const manifest = "{\"schema_version\":2}";
     const statement = try policy.statement(manifest);
     const signature = try pair.signWithContext(&statement, null, signature_context);

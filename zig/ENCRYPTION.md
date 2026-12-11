@@ -608,9 +608,48 @@ fingerprints of both raw public keys and the SHA-512 digest of the
 canonical manifest bytes. The manifest commits to the complete
 inventory, so signature verification runs once per manifest. The
 SLH-DSA verifier can use OpenSSL 3.5 or later from an absolute library
-path in the recovery host's trusted configuration. CLI and hosted
-policy enrollment, signer operation, attestation retention and packaged
-recovery qualification are pending.
+path in the recovery host's trusted configuration. Hosted policy
+enrollment, automated signer operation, attestation retention and
+packaged recovery qualification are pending.
+
+For offline qualification, provision a policy JSON file through a
+trusted channel independent of the repository. Set `version` to 1,
+`repository_id` to the stable 32-byte ID in lowercase hexadecimal,
+and `generation` to the approved positive integer. Set
+`mldsa_public_key` and `slhdsa_public_key` to the lowercase hexadecimal
+raw public keys, 2,592 bytes and 64 bytes respectively. Provision the
+expected SHA-256 digest of the exact canonical manifest through the
+same trusted channel. The signer and recovery hosts should read
+manifest and signature files from the backup source while taking the
+policy and digest from this independent record.
+
+```sh
+antfly backup manifest-statement --manifest manifest.json \
+  --policy "$TRUSTED_POLICY" --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" \
+  --out manifest.statement
+```
+
+Each signer signs the statement with its enrolled key on its own
+signing host. Run this command separately for each signer.
+
+```sh
+"$OPENSSL" pkeyutl -sign -rawin -inkey "$SIGNER_KEY" \
+  -in manifest.statement -out "$DETACHED_SIGNATURE" \
+  -pkeyopt context-string:antfly-backup-manifest-v1
+```
+
+Verify both signatures and optionally produce the detached signature
+set. To verify a previously assembled set, pass `--signature-set
+manifest.sigset` in place of the two signature arguments. The command
+checks the signed inventory. The restore reader must also verify the
+actual archive objects against that inventory.
+
+```sh
+antfly backup verify-manifest --manifest manifest.json \
+  --policy "$TRUSTED_POLICY" --manifest-sha256 "$TRUSTED_MANIFEST_SHA256" \
+  --openssl-library "$TRUSTED_LIBCRYPTO" --mldsa-signature manifest.mldsa \
+  --slhdsa-signature manifest.slhdsa --out manifest.sigset
+```
 
 Run a recovery drill from a fresh destination using the packaged recovery
 reader and independently provisioned trust roots. Restore a valid backup,
