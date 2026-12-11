@@ -13,6 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@antfly/design-system";
+import { FormField } from "@antfly/design-system/console";
 import type { GeneratorConfig, GeneratorProvider } from "@antfly/sdk";
 import { generatorProviders } from "@antfly/sdk";
 import { useEffect, useId, useMemo } from "react";
@@ -45,7 +46,7 @@ export const GENERATOR_PROVIDER_LABELS: Partial<Record<GeneratorProvider, string
   vertex: "Google Cloud Vertex AI",
 };
 
-/** Default generator config used as the initial "custom" value across playgrounds. */
+/** Default generator config used as the initial "custom" value across pages. */
 export const GENERATOR_DEFAULT_CONFIG: GeneratorConfig = {
   provider: "openai",
   model: "gpt-4.1",
@@ -123,7 +124,7 @@ export function GeneratorSelector({
   defaultLabel = "Server default",
   defaultDescription = "Omit the generator override and let the backend choose the configured default.",
   customLabel = "Custom override",
-  customDescription = "Pick a provider and model for this playground only.",
+  customDescription = "Pick the provider and the model these requests use.",
   allowPersonalConnections = false,
   showTemperature = true,
   temperatureDisabled = false,
@@ -306,110 +307,113 @@ export function GeneratorSelector({
               : "grid-cols-1 lg:grid-cols-2"
           )}
         >
-          <Field className="gap-2">
-            <FieldLabel className="text-xs text-muted-foreground">Provider</FieldLabel>
-            <Select value={value.provider} onValueChange={handleProviderChange}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {availableProviders.map((provider) => (
-                  <SelectItem key={provider} value={provider}>
-                    {GENERATOR_PROVIDER_LABELS[provider] || provider}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Field>
-          {value.provider === "cloudflare" && (
-            <>
-              <Field className="gap-2">
-                <FieldLabel className="text-xs text-muted-foreground">
-                  Cloudflare account ID
-                </FieldLabel>
-                <Input
-                  value={value.account_id}
-                  onChange={(event) => onChange({ ...value, account_id: event.target.value })}
-                />
-              </Field>
-              <Field className="gap-2">
-                <FieldLabel className="text-xs text-muted-foreground">
-                  AI Gateway ID (optional)
-                </FieldLabel>
-                <Input
-                  value={value.gateway_id ?? ""}
-                  onChange={(event) =>
-                    onChange({ ...value, gateway_id: event.target.value || undefined })
-                  }
-                />
-              </Field>
-            </>
-          )}
-          {value.provider === "chatgpt" && (
-            <Field className="gap-2">
-              <FieldLabel className="text-xs text-muted-foreground">ChatGPT account</FieldLabel>
-              <Select
-                value={value.connection_id}
-                onValueChange={(id) =>
-                  onChange({
-                    provider: "chatgpt",
-                    connection_id: id,
-                    model: chatgpt.models[id]?.[0]?.slug ?? "",
-                  })
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Choose an account" />
+          <FormField label="Provider">
+            {(control) => (
+              <Select value={value.provider} onValueChange={handleProviderChange}>
+                <SelectTrigger {...control}>
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {accounts.map((account) => (
-                    <SelectItem key={account.connection_id} value={account.connection_id}>
-                      {account.email || "ChatGPT account"} · {account.label}
+                  {availableProviders.map((provider) => (
+                    <SelectItem key={provider} value={provider}>
+                      {GENERATOR_PROVIDER_LABELS[provider] || provider}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-            </Field>
+            )}
+          </FormField>
+          {value.provider === "cloudflare" && (
+            <>
+              <FormField label="Cloudflare account ID">
+                {(control) => (
+                  <Input
+                    {...control}
+                    value={value.account_id}
+                    onChange={(event) => onChange({ ...value, account_id: event.target.value })}
+                  />
+                )}
+              </FormField>
+              <FormField label="AI Gateway ID" description="Optional.">
+                {(control) => (
+                  <Input
+                    {...control}
+                    value={value.gateway_id ?? ""}
+                    onChange={(event) =>
+                      onChange({ ...value, gateway_id: event.target.value || undefined })
+                    }
+                  />
+                )}
+              </FormField>
+            </>
+          )}
+          {value.provider === "chatgpt" && (
+            <FormField label="ChatGPT account">
+              {(control) => (
+                <Select
+                  value={value.connection_id}
+                  onValueChange={(id) =>
+                    onChange({
+                      provider: "chatgpt",
+                      connection_id: id,
+                      model: chatgpt.models[id]?.[0]?.slug ?? "",
+                    })
+                  }
+                >
+                  <SelectTrigger {...control}>
+                    <SelectValue placeholder="Choose an account" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {accounts.map((account) => (
+                      <SelectItem key={account.connection_id} value={account.connection_id}>
+                        {account.email || "ChatGPT account"} · {account.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </FormField>
           )}
           {value.provider !== "apple" && (
-            <Field className="gap-2">
-              <FieldLabel className="text-xs text-muted-foreground">Model</FieldLabel>
-              <Combobox
-                options={modelOptions}
-                value={"model" in value ? value.model : undefined}
-                onChange={(model) => onChange({ ...value, model })}
-                placeholder={GENERATOR_PROVIDER_DEFAULTS[value.provider]}
-                searchPlaceholder="Search or type a model..."
-                emptyText="Type a model name."
-                allowCustomValue={value.provider !== "chatgpt"}
-              />
-            </Field>
+            <FormField label="Model">
+              {(control) => (
+                <Combobox
+                  {...control}
+                  options={modelOptions}
+                  value={"model" in value ? value.model : undefined}
+                  onChange={(model) => onChange({ ...value, model })}
+                  placeholder={GENERATOR_PROVIDER_DEFAULTS[value.provider]}
+                  searchPlaceholder="Search or type a model..."
+                  emptyText="Type a model name."
+                  allowCustomValue={value.provider !== "chatgpt"}
+                />
+              )}
+            </FormField>
           )}
           {showTemperature && value.provider !== "chatgpt" && (
-            <Field className="gap-2">
-              <FieldLabel className="text-xs text-muted-foreground">Temperature</FieldLabel>
-              <Input
-                type="number"
-                value={value.temperature ?? defaultConfig.temperature ?? 0}
-                onChange={(e) => {
-                  const parsed = Number.parseFloat(e.target.value);
-                  onChange({
-                    ...value,
-                    temperature: Number.isFinite(parsed)
-                      ? parsed
-                      : (defaultConfig.temperature ?? 0),
-                  });
-                }}
-                min={0}
-                max={2}
-                step={0.1}
-                disabled={temperatureDisabled}
-                className={cn(temperatureDisabled && "bg-muted")}
-              />
-              {temperatureHelpText && (
-                <FieldDescription className="text-xs">{temperatureHelpText}</FieldDescription>
+            <FormField label="Temperature" description={temperatureHelpText}>
+              {(control) => (
+                <Input
+                  {...control}
+                  type="number"
+                  value={value.temperature ?? defaultConfig.temperature ?? 0}
+                  onChange={(e) => {
+                    const parsed = Number.parseFloat(e.target.value);
+                    onChange({
+                      ...value,
+                      temperature: Number.isFinite(parsed)
+                        ? parsed
+                        : (defaultConfig.temperature ?? 0),
+                    });
+                  }}
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  disabled={temperatureDisabled}
+                  className={cn(temperatureDisabled && "bg-muted")}
+                />
               )}
-            </Field>
+            </FormField>
           )}
         </div>
       )}

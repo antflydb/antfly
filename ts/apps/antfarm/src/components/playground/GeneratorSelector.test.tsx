@@ -21,3 +21,29 @@ it("shows Apple options without a model selector", () => {
   expect(screen.getByText("Temperature")).toBeDefined();
   expect(formatGeneratorSummary({ provider: "apple" })).toBe("Apple (On Device)");
 });
+
+it("names every control by a label", () => {
+  render(
+    <GeneratorSelector
+      value={{ provider: "openai", model: "gpt-4o", temperature: 0.2 }}
+      defaultConfig={{ provider: "openai", model: "gpt-4o" }}
+      onChange={vi.fn()}
+    />
+  );
+  expect(screen.getByLabelText("Provider")).toBeDefined();
+  expect(screen.getByLabelText("Model")).toBeDefined();
+  expect(screen.getByLabelText("Temperature")).toBeDefined();
+  expect(document.body.textContent).not.toMatch(/playground/i);
+});
+
+it("names the Cloudflare fields by a label", () => {
+  render(
+    <GeneratorSelector
+      value={{ provider: "cloudflare", model: "m", account_id: "" } as never}
+      defaultConfig={{ provider: "cloudflare", model: "m" } as never}
+      onChange={vi.fn()}
+    />
+  );
+  expect(screen.getByLabelText("Cloudflare account ID")).toBeDefined();
+  expect(screen.getByLabelText(/AI Gateway ID/)).toBeDefined();
+});
