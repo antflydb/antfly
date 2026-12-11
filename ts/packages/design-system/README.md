@@ -280,6 +280,10 @@ Parts a page or a shell uses beside its template:
   button is named for its row with `rowName`. The action's column stays at the right
   edge of the table while the other columns scroll under it, so the action is in reach
   at phone width.
+- **`SettingsSection`'s `saveDeniedReason`** is for a person who may not save a section.
+  The form stays readable: its values are shown, its controls are disabled, and the one
+  line saying who can save is beside Save without the form having changed. `unavailable`
+  is for a section nobody can change right now.
 - **`Sidebar`** is a sheet over the page at phone width. It closes when a link in it is
   followed and when the path `ConsoleProvider` gives changes, so every console gets it.
 - **`EntryShell`** is the plain shell around an entry page shown before the person is

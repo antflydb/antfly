@@ -1,6 +1,5 @@
 import { Button, toast } from "@antfly/design-system";
 import {
-  CodeValue,
   ConfirmDialog,
   Danger,
   DangerAction,
@@ -10,7 +9,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useDropTable, useReplaceTableSchema, useSampleTableDocuments } from "@/hooks/use-tables";
-import { addDetectedFields, schemaJson } from "@/lib/table-schema";
+import { addDetectedFields } from "@/lib/table-schema";
 import {
   DROP_TABLE_CONSEQUENCE,
   SAMPLE_SIZE,
@@ -98,8 +97,6 @@ function TableSettings({
     }
   };
 
-  const documentTypes = Object.keys(table.schema?.document_schemas ?? {});
-
   return (
     <>
       <SettingsPage title="Settings" back={{ label: table.name, href: tablePath(table.name) }}>
@@ -112,21 +109,7 @@ function TableSettings({
           saveLabel="Save schema"
           saveUnavailableReason={editor.problem}
           error={saveError}
-          unavailable={
-            changeUnavailable
-              ? {
-                  reason: changeUnavailable,
-                  currentValues: [
-                    { label: "Document types", value: documentTypes.join(", ") || "None" },
-                    { label: "Default document type", value: table.schema?.default_type || "None" },
-                    {
-                      label: "Schema",
-                      value: <CodeValue label="schema" value={schemaJson(table.schema)} />,
-                    },
-                  ],
-                }
-              : null
-          }
+          saveDeniedReason={changeUnavailable}
         >
           <SchemaFields
             editor={editor}

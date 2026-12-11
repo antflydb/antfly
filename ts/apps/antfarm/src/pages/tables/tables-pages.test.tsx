@@ -535,11 +535,14 @@ describe("Table settings", () => {
     expect(
       screen.getAllByText("Only a person with the Admin permission on this table can change it.")
     ).toHaveLength(2);
-    // The schema section shows its values in place of its controls.
-    expect(screen.queryByRole("button", { name: "Save schema" })).toBeNull();
-    expect(screen.queryByLabelText("Document type")).toBeNull();
-    const types = screen.getByText("Document types", { selector: "dt" });
-    expect((types.nextElementSibling as HTMLElement).textContent).toBe("article");
+    // The schema section keeps its form, with its values shown and its controls disabled.
+    expect(screen.getByRole("button", { name: "Save schema" })).toHaveProperty("disabled", true);
+    const type = screen.getByLabelText("Document type") as HTMLInputElement;
+    expect(type.value).toBe("article");
+    expect(type.matches(":disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Detect from data" }).matches(":disabled")).toBe(
+      true
+    );
   });
 
   it("opens a schema the form cannot show as JSON", async () => {

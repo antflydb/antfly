@@ -387,6 +387,64 @@ describe("SettingsSection", () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it("keeps the form readable for a person who may not save it, with the reason beside Save", () => {
+    const onSave = vi.fn();
+    const onClear = vi.fn();
+    render(
+      page(
+        <SettingsSection
+          title="Schema"
+          dirty={false}
+          onSave={onSave}
+          saveLabel="Save schema"
+          saveDeniedReason="Only a person with the Admin permission on this table can change it."
+          secondaryAction={{ label: "Clear schema", onSelect: onClear }}
+        >
+          <input aria-label="Default document type" defaultValue="article" />
+        </SettingsSection>
+      )
+    );
+
+    // The value is shown, and the control cannot be used.
+    const field = screen.getByLabelText("Default document type");
+    expect(field).toHaveValue("article");
+    expect(field).toBeDisabled();
+    // The reason needs no change to the form to be shown.
+    const save = screen.getByRole("button", { name: "Save schema" });
+    expect(save).toBeDisabled();
+    expect(save).toHaveAccessibleDescription(
+      "Only a person with the Admin permission on this table can change it."
+    );
+    const clear = screen.getByRole("button", { name: "Clear schema" });
+    expect(clear).toBeDisabled();
+    expect(
+      screen.getAllByText("Only a person with the Admin permission on this table can change it.")
+    ).toHaveLength(1);
+    fireEvent.submit(screen.getByRole("form"));
+    fireEvent.click(clear);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onClear).not.toHaveBeenCalled();
+  });
+
+  it("does not save a changed form for a person who may not save it", () => {
+    const onSave = vi.fn();
+    render(
+      page(
+        <SettingsSection
+          title="Schema"
+          dirty
+          onSave={onSave}
+          saveDeniedReason="Ask an administrator."
+        >
+          <input aria-label="Default document type" />
+        </SettingsSection>
+      )
+    );
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form"));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it("says nothing about why a form cannot be saved until it has changed", () => {
     render(
       page(

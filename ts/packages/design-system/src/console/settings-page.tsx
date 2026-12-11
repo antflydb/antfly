@@ -50,6 +50,13 @@ export interface SettingsSectionProps {
    */
   saveUnavailableReason?: string | null;
   /**
+   * Why this person may not save the section: one line saying who can. The
+   * form stays, with its values and its controls disabled, and the line is
+   * shown beside Save whether or not anything changed. Use `unavailable` where
+   * nobody can change the section right now.
+   */
+  saveDeniedReason?: string | null;
+  /**
    * Set when something Save depends on, such as a check of the change, could
    * not be worked out. The sentence is shown above the button with a retry,
    * and the button is held until the retry succeeds.
@@ -167,6 +174,7 @@ export function SettingsSection({
   saveLabel = "Save changes",
   note,
   saveUnavailableReason,
+  saveDeniedReason,
   checkError,
   secondaryAction,
   error,
@@ -262,9 +270,11 @@ export function SettingsSection({
   }
 
   // A check that failed is shown with its own retry, so it is not repeated beside the button.
-  const failedCheck = dirty ? (checkError ?? null) : null;
-  const held = dirty && !saving && (!!failedCheck || !!saveUnavailableReason);
-  const heldReason = failedCheck ? null : saveUnavailableReason;
+  // An empty string is no reason.
+  const denied = saveDeniedReason || null;
+  const failedCheck = dirty && !denied ? (checkError ?? null) : null;
+  const held = denied ? true : dirty && !saving && (!!failedCheck || !!saveUnavailableReason);
+  const heldReason = denied ?? (failedCheck ? null : saveUnavailableReason);
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!dirty || saving || held) return;
@@ -282,7 +292,10 @@ export function SettingsSection({
         aria-labelledby={headingId}
         className="flex flex-col items-start gap-4"
       >
-        <fieldset disabled={saving} className="flex w-full min-w-0 max-w-2xl flex-col gap-4">
+        <fieldset
+          disabled={saving || !!denied}
+          className="flex w-full min-w-0 max-w-2xl flex-col gap-4"
+        >
           {children}
         </fieldset>
         {preview ? (
@@ -360,7 +373,12 @@ export function SettingsSection({
               </p>
             ) : null}
           </div>
-          {secondaryAction ? (
+          {secondaryAction && denied ? (
+            // The line beside Save says who can use both buttons, so it is not repeated.
+            <Button type="button" variant="outline" disabled aria-describedby={reasonId}>
+              {secondaryAction.label}
+            </Button>
+          ) : secondaryAction ? (
             <ActionButton
               // Only what an action in place has is passed on, so it is always a button.
               action={{
