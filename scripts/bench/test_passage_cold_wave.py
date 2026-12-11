@@ -54,3 +54,40 @@ class ColdWaveTest(unittest.TestCase):
             write("new-b", 1.5, shift=1)
             with self.assertRaisesRegex(ValueError, "different frozen queries"):
                 compare(control, candidate)
+
+    def test_fast_failures_keep_http_query_and_ranking_distinct(self):
+        from passage_cold_wave import wave
+
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "wave.jsonl"
+            rows = [
+                dict(
+                    ordinal=i,
+                    warm=False,
+                    status=200,
+                    seconds=0.01,
+                    completed_from_wave_start_s=0.02,
+                    rank_and_scope_match=True,
+                    scope_match=True,
+                )
+                for i in range(8)
+            ]
+            rows[0].update(http_status=503, query_status=None, failure="RequestFailed")
+            rows[1].update(http_status=200, query_status=503, failure="RequestFailed")
+            rows[2].update(rank_and_scope_match=False)
+            rows[3].update(scope_match=False)
+            rows[4].update(http_status=None, query_status=None, failure="TimeoutError")
+            p.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            _, elapsed, result = wave(p)
+            self.assertEqual(len(elapsed), 8)
+            self.assertEqual(result["correct"], 3)
+            self.assertEqual(
+                [r["reason"] for r in result["failures"]],
+                [
+                    "http_error",
+                    "query_error",
+                    "ranking_mismatch",
+                    "scope_mismatch",
+                    "request_failure",
+                ],
+            )

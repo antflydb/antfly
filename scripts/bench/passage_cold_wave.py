@@ -33,13 +33,46 @@ def wave(path):
         raise ValueError(f"{path.name} contains an invalid clock")
     if any(end < elapsed for end, elapsed in zip(ends, timings)):
         raise ValueError(f"{path.name} request outlasts its wave clock")
-    correct = sum(
-        r.get("rank_and_scope_match") is True and r.get("status") == 200 for r in rows
-    )
+    failures = []
+    for row in rows:
+        http = row.get("http_status")
+        query = row.get("query_status", row.get("status"))
+        if http is not None and http != 200:
+            reason = "http_error"
+        elif query is not None and query != 200:
+            reason = "query_error"
+        elif row.get("failure"):
+            reason = "request_failure"
+        elif query != 200:
+            reason = "missing_query_status"
+        elif row.get("scope_match") is False:
+            reason = "scope_mismatch"
+        elif row.get("rank_and_scope_match") is not True:
+            reason = (
+                "ranking_mismatch"
+                if row.get("scope_match") is True
+                else "ranking_or_scope_mismatch"
+            )
+        else:
+            continue
+        failures.append(
+            {
+                "ordinal": row["ordinal"],
+                "reason": reason,
+                "http_status": http,
+                "query_status": query,
+                "seconds": row["seconds"],
+            }
+        )
     return (
         frozenset(ids),
         timings,
-        dict(correct=correct, slowest_s=max(timings), wave_s=max(ends)),
+        dict(
+            correct=len(rows) - len(failures),
+            failures=failures,
+            slowest_s=max(timings),
+            wave_s=max(ends),
+        ),
     )
 
 
