@@ -1628,3 +1628,45 @@ For cold DB optimization trials, score repeated independent starts with
 and scoped oracle. The highest candidate serving read count must fall below
 the lowest successful control count. The qualification-opening mode also
 enforces this comparison alongside its correctness and latency checks.
+
+#### Bounded freshness and recovery I/O controls
+
+The retained replacement trial used 32 batches of 32 supplied 768-dimensional
+vectors. It held the worker until the final write acknowledgement, then released
+it and independently polled the applied sequence, targeted visibility, and
+broad rank one. Both runs used binary SHA-256
+`610634410c9c634b1654f6a37063aae8180887d5ecaf00165f7fc4f08cb081a7`
+and plan SHA-256
+`fc8bea839cef84e266d70d77969b063f789afaa57369918656e82471b1462190`.
+The filter arm enabled the experimental delta-metadata membership filter and
+DB-open profiling. Each arm ran once.
+
+| Observation | Control | Filter |
+|---|---:|---:|
+| Write p95 over 32 batches (ms) | 293 | 184 |
+| Applied sequence reached target after last ack (s) | 54.206 | 62.467 |
+| First targeted match after last ack (s) | 54.339 | 62.590 |
+| First broad rank one after last ack (s) | 57.265 | 65.393 |
+| Device reads during replay and concurrent probes | 14,393 | 14,392 |
+| Bytes read during that window | 210,046,976 | 210,046,976 |
+
+Both runs advanced from 9078 at acknowledgement to 9110 in the same process.
+Each recorded 31 known-positive reads during dispatch and verified 100
+projected hits. Both missed the two-second targeted and ten-second convergence
+and broad-search targets. The control's longest targeted request took 90 ms.
+Its last miss completed 54.329 s after acknowledgement. Loading vectors for
+leaf splits took 10.61 s and 10.18 s respectively across the insertion batch.
+Stage timings can nest.
+
+Two additional eight-query starts capped the competing recovery process at
+60 read IOPS during DB open and the cold and warm waves. Both retained the
+shared 300-read-IOPS parent cap after recovery's child cap was released.
+
+| Cold wave (s) | Serving reads | Recovery reads | Catch-up from dispatch (s) |
+|---:|---:|---:|---:|
+| 25.61 | 6,432 | 1,263 | 172.18 |
+| 26.51 | 6,738 | 1,218 | 176.70 |
+
+Across the paused, unrestricted and 60-IOPS starts all 96 cold and warm
+answers matched the scoped oracle. These durations cover the tested cap
+schedule. Sustained throttling through convergence requires another trial.
