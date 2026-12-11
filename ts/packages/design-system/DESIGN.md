@@ -223,13 +223,17 @@ workbench creates nothing and is run many times.
 - One column, in this order: the request, the run button, the result.
 - The request is one form. Options that are rarely changed sit in a closed "Options"
   group inside it. It may carry the "Edit as JSON" switch, as a create page may.
+- The request may hold one secondary action, a plain button with its own pending state,
+  that proposes a change to the request ("Write filters"). The proposal is shown in the
+  request, and the person accepts it with a plain button ("Use filters").
 - The run button is the page's one solid button, and it names the action and the noun
   ("Run search", "Run statement"). It sits after the request, because it acts on what was
   just filled in. While the request runs it becomes "Cancel request".
 - Cmd+Enter, or Ctrl+Enter, anywhere inside the request runs it, when the run button
   could be pressed.
 - The result replaces the previous result. A result that is drawn follows the rule for
-  charts: it states its unit and can show its values as a table.
+  charts: it states its unit and can show its values as a table. A result may frame a
+  working component from another package with a border.
 - A result section may carry one view control that changes only how the same result is
   drawn (Table, Graph, JSON). The first view is a table or text. The chosen view is kept
   in the address. This is the one exception to the rule against tabs.
@@ -292,8 +296,8 @@ inline editing on detail pages.
 ## Layout
 
 - One content column with a fixed maximum width. Nothing sits beside it.
-- Flat. A border earns its place only around a form field, a code block, a chart, or the
-  danger section. No card inside a card, and no grids of tiles outside a catalog.
+- Flat. A border earns its place only around a form field, a code block, a chart, the
+  danger section, or a working component framed in a workbench result. No card inside a card, and no grids of tiles outside a catalog.
 - At most one primary (solid) button per page. Everything else is outline or text. Where
   it sits depends on the page type:
   - List: top right in the header, the create button. On an empty list it moves into the
