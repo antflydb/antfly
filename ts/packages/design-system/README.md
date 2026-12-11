@@ -252,10 +252,10 @@ from its template and does not compose its own layout.
 A template throws when a page gives it a child that is not one of its sections, or breaks
 a rule it can check. Each page type has a skeleton (`ListPageSkeleton` and the rest) for
 loading. `ConfirmDialog`, `SecretRevealDialog`, `CopyValue`, `StatusLabel`, `Unavailable`,
-`FormField`, `RepeatingGroup`, `JsonEditable` and the formatters (`formatDate`,
-`formatBytes`, `humanize`) are the shared parts. They are built from the primitives of
-this package, so a page that uses them needs no markup of its own for a field or a code
-block.
+`FormField`, `RepeatingGroup`, `JsonEditable`, `HighlightedText` and the formatters
+(`formatDate`, `formatBytes`, `humanize`) are the shared parts. They are built from the
+primitives of this package, so a page that uses them needs no markup of its own for a
+field, a code block or a marked text.
 
 Parts a page or a shell uses beside its template:
 
@@ -267,6 +267,12 @@ Parts a page or a shell uses beside its template:
 - **`CodeValue`** shows a value whole in the `CodeBlock` primitive, with a "Copy {noun}"
   button under it. Use it for any text a person reads as data: a plan, a filter, a
   server's message.
+- **`HighlightedText`** draws a text with stretches of it marked, for a workbench result:
+  the chunks a text was cut into, or the entities found in it. Give it `text`, `spans`
+  (each a `start` and an `end`, as character offsets) and `noun`. Every span carries its
+  number. Spans with a `label` are colored by kind from the chart colors of the theme,
+  and the legend lists each kind with the numbers of its spans. Spans with no label take
+  turns between two tints.
 - **`HiddenValueField`** is the field a secret or a password is typed into. The value is
   hidden as it is typed, and a labelled checkbox under the field shows it. `showLabel`
   sets the checkbox's words ("Show password"), and `autoComplete` says what a browser may

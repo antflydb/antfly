@@ -109,6 +109,11 @@ export {
 } from "./format";
 export { HeaderBreadcrumb, type HeaderBreadcrumbProps } from "./header-breadcrumb";
 export { HiddenValueField, type HiddenValueFieldProps } from "./hidden-value-field";
+export {
+  type HighlightedSpan,
+  HighlightedText,
+  type HighlightedTextProps,
+} from "./highlighted-text";
 export { ListFilter, type ListFilterProps } from "./list-filter";
 export { ListPage, type ListPageProps } from "./list-page";
 export { PageError, type PageErrorProps } from "./page-error";
