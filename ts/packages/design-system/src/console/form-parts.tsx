@@ -157,7 +157,8 @@ export function RepeatingGroup<Item>({
               <li key={itemKey(item, index)} className="flex flex-wrap items-end gap-3">
                 <fieldset
                   aria-label={name}
-                  className="flex min-w-0 flex-1 flex-wrap items-end gap-3"
+                  // A row narrower than its fields and the remove button puts the button under them.
+                  className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-end gap-3"
                 >
                   {children(item, index)}
                 </fieldset>

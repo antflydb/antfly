@@ -601,6 +601,8 @@ The frame's own parts:
 - **`missing.keepsRequest`** shows the sentence and its fixing action above a working
   request, for a workbench that can still be partly used. Without it they take the place
   of the request and the result.
+- **`missing.details`** is what the person needs to act on the sentence (the commands that
+  download a model, with copy), shown between the sentence and its action.
 - **`WorkbenchRequest`'s `against`** shows the thing the workbench runs against after the
   fields, with the link that opens its own page to edit it.
 - **`conversation.turns`** hands the list of turns to the template. Each turn is an

@@ -1098,6 +1098,28 @@ describe("WorkbenchPage frame", () => {
     expect(screen.queryByRole("region", { name: "Result" })).not.toBeInTheDocument();
   });
 
+  it("shows the details of what is missing between its sentence and its action", () => {
+    render(
+      page({
+        missing: {
+          sentence: "No reranking model is available.",
+          action: { label: "Browse models", href: "/models" },
+          keepsRequest: true,
+          details: <p>antfly inference pull antflydb/mxbai-rerank-base-v1</p>,
+        },
+      })
+    );
+    const notice = document.querySelector('[data-slot="workbench-missing"]') as HTMLElement;
+    const details = within(notice).getByText("antfly inference pull antflydb/mxbai-rerank-base-v1");
+    const sentence = within(notice).getByText("No reranking model is available.");
+    const action = within(notice).getByRole("link", { name: "Browse models" });
+    expect(
+      sentence.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(details.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run search" })).toBeEnabled();
+  });
+
   it("shows what the workbench runs against after the fields, with the action that edits it", () => {
     render(
       <WorkbenchPage

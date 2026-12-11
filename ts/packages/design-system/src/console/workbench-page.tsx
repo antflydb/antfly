@@ -1086,9 +1086,16 @@ export interface WorkbenchPageProps {
    * Set when something the workbench needs is missing or turned off. The one
    * sentence and the action that fixes it are shown in place of the request
    * and the result. With `keepsRequest`, for a request that can still be
-   * filled in and partly used, they stand above a working request.
+   * filled in and partly used, they stand above a working request. `details`
+   * is what the person needs to act on the sentence, such as the commands
+   * that download a model, shown between the sentence and the action.
    */
-  missing?: { sentence: string; action: PageAction; keepsRequest?: boolean } | null;
+  missing?: {
+    sentence: string;
+    action: PageAction;
+    keepsRequest?: boolean;
+    details?: ReactNode;
+  } | null;
   /**
    * Set when what the request is filled in from could not be loaded. The error
    * and a retry are shown in place of the request.
@@ -1466,6 +1473,14 @@ export function WorkbenchPage({
   const missingNotice = missing ? (
     <div className="flex flex-col items-start gap-3" data-slot="workbench-missing">
       <p className="max-w-2xl text-sm text-foreground">{missing.sentence}</p>
+      {missing.details ? (
+        <div
+          className="flex w-full max-w-2xl min-w-0 flex-col gap-2"
+          data-slot="workbench-missing-details"
+        >
+          {missing.details}
+        </div>
+      ) : null}
       <ActionButton action={missing.action} variant="outline" align="start" />
     </div>
   ) : null;
