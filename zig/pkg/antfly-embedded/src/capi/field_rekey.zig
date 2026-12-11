@@ -121,7 +121,6 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
         try tables.replaceProtection(handle, id, frozen);
         job = entry.value.field_rekey.?;
     }
-    try fence(source, secret, job.successor.file_id, .verify);
     var destination = destinationRecord(entry.value, job);
     {
         const target = try protected.mountNamed(handle, destination, .{ .provision = job.successor });
@@ -133,7 +132,6 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
                 break :page try t.copyFieldRekeyPage(successor, secret, request.max_rows);
             },
         };
-        try fence(source, secret, job.successor.file_id, .verify);
         if (!progress.complete) return .{ .rows_copied = progress.rows_copied, .file_id = active };
         const receipt = switch (target) {
             inline else => |t| try t.signedEnrollment(secret),

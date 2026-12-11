@@ -252,6 +252,8 @@ const State = struct {
     frozen: std.atomic.Value(bool) = .init(false),
     wrapped: []u8 = &.{},
     mutex: std.Io.Mutex = .init,
+    rekey_mutex: std.Io.Mutex = .init,
+    rekey_fence_sync_pending: bool = false,
     pruned_conditional_outcomes_through: u64 = 0,
     field_key: ?record.DataKey = null,
     column_schema: ?ColumnSchema.Schema = null,
@@ -449,6 +451,7 @@ const State = struct {
         const source = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.frozen.load(.acquire)) return error.FileBusy;
         const store = self.connection.backend.native_docstore.?;
         const existing = try store.getCatalogRecordAlloc(self.alloc, self.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         var retained = false;
@@ -832,7 +835,6 @@ pub const Table = opaque {
     pub fn rewrapFieldKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
-        if (s.frozen.load(.acquire)) return error.FileBusy;
         return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
     }
 
@@ -1146,6 +1148,12 @@ pub const Table = opaque {
     pub fn fieldRekeyFence(self: *Table, secret: []const u8, successor: [16]u8, mode: FenceMode) !void {
         const s = self.state();
         try requireOperator(s.config.signing_secret, secret);
+        s.rekey_mutex.lockUncancelable(s.io);
+        defer s.rekey_mutex.unlock(s.io);
+        try updateRekeyFence(s, successor, mode);
+    }
+
+    fn updateRekeyFence(s: *State, successor: [16]u8, mode: FenceMode) !void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         const store = s.connection.backend.native_docstore.?;
@@ -1153,11 +1161,16 @@ pub const Table = opaque {
         defer if (saved) |bytes| s.alloc.free(bytes);
         const frozen = if (saved) |bytes| bytes.len != 0 else false;
         if (frozen and !std.mem.eql(u8, saved.?, &successor)) return error.SourceFileChanged;
-        if (mode == .verify and !frozen) return error.SourceFileChanged;
+        if (mode == .verify and (!frozen or s.rekey_fence_sync_pending)) return error.SourceFileChanged;
         if ((mode == .install and !frozen) or (mode == .release and frozen)) {
             s.frozen.store(true, .release);
+            s.rekey_fence_sync_pending = true;
             try store.putCatalogRecord(rekey_fence, if (mode == .release) "" else &successor);
+        }
+        // A retry may see a record written before a failed sync.
+        if (mode != .verify and s.rekey_fence_sync_pending) {
             try s.connection.db.sync(true);
+            s.rekey_fence_sync_pending = false;
         }
         s.frozen.store(mode != .release, .release);
     }
@@ -1171,6 +1184,12 @@ pub const Table = opaque {
         try requireOperator(source.config.signing_secret, operator_secret);
         try requireOperator(target.config.signing_secret, operator_secret);
         if (!std.mem.eql(u8, &source.file_keys.binding, &target.file_keys.binding)) return error.InvalidProtectedFieldPolicy;
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        if (std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
+        source.rekey_mutex.lockUncancelable(source.io);
+        defer source.rekey_mutex.unlock(source.io);
+        try updateRekeyFence(source, target_id, .verify);
         return copyRekeyRowsPage(source, target, limit, null);
     }
 
@@ -1253,7 +1272,10 @@ pub const Table = opaque {
             rows = std.mem.readInt(u64, bytes[32..40], .little);
             after = bytes[header_size..];
             if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
-            if (bytes[40] == 1) return .{ .rows_copied = rows, .complete = true };
+            if (bytes[40] == 1) {
+                try target.connection.db.sync(true);
+                return .{ .rows_copied = rows, .complete = true };
+            }
         }
         // One lookahead identity avoids an empty final publication call. A
         // target range seek locates the prefix written before an interrupted
@@ -3044,6 +3066,8 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             try std.testing.expectEqualStrings("{\"patient\":{\"notes\":\"secret-notes\",\"diagnosis\":\"updated-diagnosis\",\"visits\":3},\"account\":\"updated-account\"}", clear.bytes);
             const successor = try Table.create(a, io, next_file, multi);
             defer successor.close();
+            const successor_id = try successor.confirmEnrollment(signing);
+            try reports.fieldRekeyFence(signing, successor_id, .install);
             try std.testing.expect((try reports.copyFieldRekeyPage(successor, signing, 8)).complete);
             var restored = (try successor.get(a, doctor, "row", true)).?;
             defer restored.deinit(a);
@@ -3073,14 +3097,28 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 const unrelated = try Table.create(a, io, unrelated_path, cfg);
                 defer unrelated.close();
                 try unrelated.put(put, "not-in-source", patient);
+                const unrelated_id = try unrelated.confirmEnrollment(signing);
+                try table.fieldRekeyFence(signing, unrelated_id, .install);
                 try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(unrelated, signing, 8));
+                try table.fieldRekeyFence(signing, unrelated_id, .release);
             }
             const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "field-rekey.aflite" });
             const newer = try Table.create(a, io, next_path, cfg);
+            const successor = try newer.confirmEnrollment(signing);
             {
                 defer newer.close();
                 try std.testing.expectError(error.Forbidden, table.copyFieldRekeyPage(newer, read, 1));
                 try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(table, signing, 1));
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                const wrong_successor: [16]u8 = @splat(0x71);
+                try table.fieldRekeyFence(signing, wrong_successor, .install);
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                try table.fieldRekeyFence(signing, wrong_successor, .release);
+                try table.fieldRekeyFence(signing, successor, .install);
+                table.state().rekey_fence_sync_pending = true;
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                try table.fieldRekeyFence(signing, successor, .install);
+                try std.testing.expect(!table.state().rekey_fence_sync_pending);
                 // The row commit survived but the progress record did not.
                 var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state() };
                 defer partial.deinit();
@@ -3088,11 +3126,9 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 try partial.flush();
                 const page = try table.copyFieldRekeyPage(newer, signing, 1);
                 try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
-                const successor = try newer.confirmEnrollment(signing);
-                try table.fieldRekeyFence(signing, successor, .install);
                 try std.testing.expectError(error.FileBusy, table.batch(put, pair));
+                try std.testing.expectError(error.FileBusy, table.rewrapFieldKey(signing, "replacement"));
                 try std.testing.expectError(error.FileBusy, table.patch(put, "one", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"changed\"}]", null));
-                try table.fieldRekeyFence(signing, successor, .release);
                 try std.testing.expect(!page.complete);
             }
             const resumed = try Table.open(a, io, next_path, cfg, false);
@@ -3101,6 +3137,8 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             try std.testing.expect(final.complete);
             try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
             try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));
+            try table.fieldRekeyFence(signing, successor, .release);
+            try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(resumed, signing, 2));
             var original_version: u64 = 0;
             var copied_version: u64 = 0;
             var original = (try table.getVersioned(a, decrypt, "one", true, &original_version)).?;
@@ -3897,7 +3935,10 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rekey-column.aflite" });
             const newer = try ColumnTable.create(a, io, next_path, cfg, schema);
             defer newer.close();
+            const successor = try newer.confirmEnrollment(cfg.signing_secret);
+            try t.fieldRekeyFence(cfg.signing_secret, successor, .install);
             const progress = try t.copyFieldRekeyPage(newer, cfg.signing_secret, 4);
+            try t.fieldRekeyFence(cfg.signing_secret, successor, .release);
             try std.testing.expect(progress.complete and progress.rows_copied == 1);
             var recovered = (try newer.get(a, doctor, "one", true)).?;
             defer recovered.deinit(a);

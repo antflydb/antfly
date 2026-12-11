@@ -3000,8 +3000,11 @@ while True:
 
 The source serves authorized reads throughout the copy. A signed catalog record
 fences writes, rewraps and backups that select this table. An encrypted source
-record binds the freeze to the reserved successor. Each call processes up to
-256 rows. Only the encrypted successor contains the resume cursor. Each row
+record binds the freeze to the reserved successor. The storage owner checks
+that binding before each copy page and holds the freeze through the page.
+If recording or releasing the freeze has an uncertain sync outcome, the
+owner retries the sync before acknowledging the change. Each call processes
+up to 256 rows. Only the encrypted successor contains the resume cursor. Each row
 keeps its logical version, public values and original grants. The owner decrypts
 the private value, seals it under the new field key, and rebuilds the supported
 public relational indexes through the ordinary storage write path.
