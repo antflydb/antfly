@@ -1344,6 +1344,7 @@ pub const Detail = enum(c_int) {
     managed_row_outside_range = 1252,
     invalid_managed_row_command = 1253,
     invalid_protected_row = 1254,
+    native_restore_manifest_required = 1255,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2400,6 +2401,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedExtensionScope => status(.unsupported, .unsupported_extension_scope),
         error.InvalidExtensionLifecycleRequest => status(.invalid_argument, .invalid_extension_lifecycle_request),
         error.RestoreJobFenced => status(.conflict, .restore_job_fenced),
+        error.NativeRestoreManifestRequired => status(.unavailable, .native_restore_manifest_required),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -3686,6 +3688,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_extension_scope => "UnsupportedExtensionScope",
         .invalid_extension_lifecycle_request => "InvalidExtensionLifecycleRequest",
         .restore_job_fenced => "RestoreJobFenced",
+        .native_restore_manifest_required => "NativeRestoreManifestRequired",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",
@@ -4122,6 +4125,14 @@ test "every classified boundary outcome retains its identity" {
     for (classified) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
+}
+
+test "signed native restore admission refusal retains its exact callback identity" {
+    const rejected = error.NativeRestoreManifestRequired;
+    const wire = statusFromErrorWithFallback(rejected, error.RestoreJobPersistenceUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1255), wire.detail);
+    try std.testing.expectEqual(rejected, errorFromStatus(wire));
 }
 
 test "stable status has a C layout" {
