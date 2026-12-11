@@ -55593,15 +55593,20 @@ fn qualifyPlannedMetalCrossAttention(comptime prefix: bool) !void {
     const zeros = try a.alloc(f32, keys * dim);
     defer a.free(zeros);
     @memset(zeros, 0);
+    // A scored last key makes the independent result depend on the query row.
+    if (!prefix) zeros[(keys - 1) * dim] = 1;
     const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &.{ keys, dim }));
     defer cb.free(k);
     for (zeros, 0..) |*value, index| value.* = @floatFromInt((index / dim + index % dim) % 11);
     const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &.{ keys, dim }));
     defer cb.free(v);
-    const query_sizes: []const u32 = if (prefix) &.{1} else &.{ 1, 3 };
+    const query_sizes: []const u32 = if (prefix) &.{1} else &.{ 1, 3, 32, 33, 65 };
     for (query_sizes) |rows| {
         const query_shape = Shape.init(.f32, &.{ rows, dim });
-        const queries: [3 * dim]f32 = @splat(0);
+        var queries: [65 * dim]f32 = @splat(0);
+        if (!prefix) for (0..rows) |row| {
+            queries[row * dim] = @as(f32, @floatFromInt(row)) - 32;
+        };
         const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(queries[0 .. rows * dim], &.{ @intCast(rows), dim }));
         defer cb.free(q);
         const descriptor: ops.kernel_descriptor.Descriptor = .{
@@ -55625,7 +55630,7 @@ fn qualifyPlannedMetalCrossAttention(comptime prefix: bool) !void {
         })) orelse return error.MissingOwnedPreparedRoute;
         defer selected.deinit();
         const scratch_bytes = selected.requirements.workspace.byte_size;
-        try std.testing.expectEqual(@as(usize, rows) * @as(usize, if (prefix) 16 else 4) * 72 * @sizeOf(f32), scratch_bytes);
+        try std.testing.expectEqual(@as(usize, @min(rows, 32)) * @as(usize, if (prefix) 16 else 4) * 72 * @sizeOf(f32), scratch_bytes);
         const lease = (try ops.physical_storage.Lease.create(a, cb, out_bytes)).?;
         defer lease.release();
         const scratch_lease = (try ops.physical_storage.Lease.create(a, cb, scratch_bytes)).?;
@@ -55669,8 +55674,11 @@ fn qualifyPlannedMetalCrossAttention(comptime prefix: bool) !void {
             }
             for (0..rows) |row| for (0..dim) |lane| {
                 var sum: f32 = 0;
-                for (0..live) |key| sum += zeros[key * dim + lane];
-                try std.testing.expectApproxEqAbs(sum / @as(f32, @floatFromInt(live)), actual[row * dim + lane], 0.0001);
+                for (0..live - 1) |key| sum += zeros[key * dim + lane];
+                const weight: f32 = @exp(queries[row * dim] / 8);
+                sum += weight * zeros[(live - 1) * dim + lane];
+                const denominator = @as(f32, @floatFromInt(live - 1)) + weight;
+                try std.testing.expectApproxEqAbs(sum / denominator, actual[row * dim + lane], 0.0001);
             };
         }
     }
