@@ -1275,6 +1275,9 @@ pub const WasmCompute = struct {
     fn shouldPreferGpuLinear(self: *WasmCompute, inp: *WasmBuf, weight: *WasmBuf, rows: usize, out_dim: usize) bool {
         if (!(build_options.enable_webgpu and self.use_gpu)) return false;
         if (weight.bf16_data != null and !self.resident_dense_gpu) return false;
+        // A quantized weight the GPU multiplies directly is uploaded once and
+        // stays resident; the CPU path would dequantize all of it every call.
+        if (weight.quant_type) |qt| if (supportsGpuQuantMatmul(qt)) return true;
         return self.resident_dense_gpu or inp.gpu_tensor != null or self.gpu_weights.hasResident(weight) or rows * out_dim >= WEBGPU_MATMUL_THRESHOLD;
     }
 

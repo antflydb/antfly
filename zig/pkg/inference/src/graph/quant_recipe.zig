@@ -501,7 +501,10 @@ const LanePosition = struct { first: usize = 0, subblock: usize = 0, offset: usi
 inline fn evaluateValue(comptime recipe: Recipe, comptime width: usize, comptime group_width: usize, comptime subblock_size: usize, block: []const u8, position: LanePosition) (if (width == 1) (if (recipe.isFloat(recipe.result)) f32 else i32) else @Vector(width, if (recipe.isFloat(recipe.result)) f32 else i32)) {
     @setEvalBranchQuota(1000000);
     const first_lane = if (subblock_size != 0) position.subblock * subblock_size + position.offset else position.first;
-    std.debug.assert(block.len >= recipe.blockBytes() and first_lane + width <= recipe.blockValues());
+    // Comptime geometry: release-safe builds evaluate the assertion per group.
+    const block_bytes = comptime recipe.blockBytes();
+    const block_values = comptime recipe.blockValues();
+    std.debug.assert(block.len >= block_bytes and first_lane + width <= block_values);
     const types = comptime blk: {
         var types: [recipe.count]type = undefined;
         for (&types, 0..) |*t, index| t.* = valueType(recipe, @intCast(index), width, group_width);
