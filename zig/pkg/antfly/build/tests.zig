@@ -5281,6 +5281,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
     b.step("antfly-filtered-passage-test", "Measure eight filtered dense page queries against a reopened database")
         .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
+    const insert_route_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "coalesced batch insert keeps routed child nodes", "coalesced batch insert routes writes with quantized child scores" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, insert_route_tests, "install-hbc-insert-route-bench", "Install the replacement batch routing benchmark", "hbc-insert-route-bench");
+    b.step("antfly-hbc-insert-route-test", "Check exact and quantized replacement batch routing")
+        .dependOn(&addFilteredTestRunArtifact(b, insert_route_tests).step);
     const split_matrix_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"five qualification-sized leaf splits"},

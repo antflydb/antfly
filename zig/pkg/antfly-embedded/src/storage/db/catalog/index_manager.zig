@@ -33816,7 +33816,7 @@ pub const IndexManager = struct {
             },
         );
         std.log.info(
-            "antfly_bench_hbc_write_route phase={s} index={s} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d}",
+            "antfly_bench_hbc_write_route phase={s} index={s} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_child_handle_loads={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d}",
             .{
                 phase,
                 entry.config.name,
@@ -33825,6 +33825,7 @@ pub const IndexManager = struct {
                 deltaU64(after_profile.batch_route_leaf_groups, before_profile.batch_route_leaf_groups),
                 deltaU64(after_profile.batch_route_items, before_profile.batch_route_items),
                 deltaU64(after_profile.batch_route_quantized_nodes, before_profile.batch_route_quantized_nodes),
+                deltaU64(after_profile.batch_route_child_handle_loads, before_profile.batch_route_child_handle_loads),
                 deltaU64(after_profile.batch_route_exact_child_scores, before_profile.batch_route_exact_child_scores),
                 deltaU64(after_profile.batch_route_fallback_nodes, before_profile.batch_route_fallback_nodes),
             },
