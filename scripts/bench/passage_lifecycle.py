@@ -65,6 +65,25 @@ def bounded_supplied_batches(template, seed, *, batch_count=32, batch_size=32):
     return marker_row, batches
 
 
+def write_bounded_plan(path, batches):
+    """Save the ordered HTTP batch inputs for the standalone Zig fixture."""
+    if len(batches) != 32 or any(len(batch) != 32 for batch in batches):
+        raise ValueError("the bounded workload requires 32 batches of 32")
+    with path.open("x", encoding="utf-8") as f:
+        json.dump(
+            [
+                {
+                    "key": key,
+                    "value": json.dumps(doc, separators=(",", ":"), allow_nan=False),
+                }
+                for batch in batches
+                for key, doc in batch.items()
+            ],
+            f,
+            separators=(",", ":"),
+        )
+
+
 def observe(query, expected, *, targeted):
     """query returns (outer HTTP status, inner Antfly query response)."""
     result = dict(

@@ -22,6 +22,54 @@ from passage_cold_wave import compare
 
 
 class ColdWaveTest(unittest.TestCase):
+    def test_standalone_serving_plan_requires_scoped_oracle_and_exact_range(self):
+        from passage_serving_plan import build
+
+        vector = [1.0] + [0.0] * 767
+        questions = [
+            dict(
+                phase="after-schema-change",
+                tenant="archive",
+                a=vector,
+                filter={"field": "retention_years", "equals": 7},
+            )
+            for _ in range(8)
+        ]
+        oracle = {str(i): f"{i:064x}" for i in range(8)}
+        observations = [
+            dict(
+                ordinal=i,
+                warm=False,
+                rank_and_scope_match=True,
+                ordered_digest=oracle[str(i)],
+                stages=dict(
+                    native_filter_candidate_count=112,
+                    hbc_rerank_candidate_count=110,
+                ),
+            )
+            for i in reversed(range(8))
+        ]
+        plan = build(questions, observations, oracle)
+        self.assertEqual([r["ordinal"] for r in plan], list(range(8)))
+        self.assertEqual(
+            json.loads(plan[0]["filter"])["conjuncts"],
+            [
+                {"term": {"tenant": "archive"}},
+                {
+                    "numeric_range": {
+                        "field": "retention_years",
+                        "min": 7,
+                        "max": 7,
+                        "inclusive_min": True,
+                        "inclusive_max": True,
+                    }
+                },
+            ],
+        )
+        observations[0]["ordered_digest"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "oracle"):
+            build(questions, observations, oracle)
+
     def test_single_reader_oracle_and_width(self):
         from passage_cold_wave import wave
 
