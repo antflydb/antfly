@@ -135657,7 +135657,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
     try std.testing.expect(!try Fixture.matchesMarker(&.{ invalid_hit, marker_hit }, "marker", false));
     const Reader = struct {
         db: *DB,
-        vector: []const f32,
+        probe: Fixture.Query,
         stop: std.atomic.Value(bool) = .init(false),
         dispatch_started: std.atomic.Value(bool) = .init(false),
         dispatch_completions: std.atomic.Value(usize) = .init(0),
@@ -135679,7 +135679,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             while (!self.stop.load(.acquire)) {
                 const during_dispatch = self.dispatch_started.load(.acquire);
                 const started = monotonicTimeNs();
-                const match = Fixture.lookup(self.db, .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = self.vector }, true, null) catch |err| {
+                const match = Fixture.lookup(self.db, self.probe, true, null) catch |err| {
                     self.longest_service_ns = @max(self.longest_service_ns, monotonicTimeNs() - started);
                     self.err = err;
                     return;
@@ -135802,13 +135802,39 @@ test "passage replacement times final acknowledgement through autonomous dense c
     if (min_replay_reads != 0 and !paused) return error.ReplayIoSignatureRequiresPausedWorker;
     try Fixture.verifyActiveTenantScopes(&active, &marker_vector);
     const before = replacement.executor.appliedSequence("vec") orelse 0;
-    var reader: Reader = .{ .db = &active, .vector = &marker_vector };
+    var reader: Reader = .{ .db = &active, .probe = .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = &marker_vector } };
+    const replacement_seed_vector = Fixture.vectorFor(0, false);
+    if (platform.env.getenvBool("ANTFLY_BENCH_READ_REPLACEMENT_SEED")) {
+        reader.db = &replacement;
+        reader.probe.text_index = replacement_text_index;
+        reader.probe.vector = &replacement_seed_vector;
+        if (frozen_shard != null) {
+            const path = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_READER_ROW") orelse return error.MissingFrozenReplacementReader;
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(128 * 1024));
+            const Seed = struct { id: []const u8, tenant: []const u8, page: []const u8, vec: []const f32 };
+            const seed = try std.json.parseFromSliceLeaky(Seed, allocator, bytes, .{ .ignore_unknown_fields = true });
+            try std.testing.expectEqual(dimensions, seed.vec.len);
+            reader.probe = .{
+                .text_index = replacement_text_index,
+                .key = seed.id,
+                .page = seed.page,
+                .tenant = seed.tenant,
+                .vector = seed.vec,
+                .filter = try std.json.Stringify.valueAlloc(allocator, .{ .term = .{ .tenant = seed.tenant } }, .{}),
+            };
+        }
+        std.debug.print("passage_reader_source replacement_seed\n", .{});
+    }
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     {
         var joined = false;
         defer if (!joined) reader.finish(thread);
         reader.ready.waitUncancelable(std.testing.io);
-        try std.testing.expect(reader.successes.load(.acquire) > 0);
+        if (reader.successes.load(.acquire) == 0) {
+            reader.finish(thread);
+            joined = true;
+            return reader.err orelse error.MissingActivePassage;
+        }
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
         var batch_ack_ns: [32]u64 = undefined;

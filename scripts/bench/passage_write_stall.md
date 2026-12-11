@@ -1410,3 +1410,27 @@ In the matched fixed-backlog diagnostic both insertion modes received the same
 and broad rank one took 62.56/60.88 s. Both correctly failed the two-second
 visibility gate. From first dispatch to broad rank one the times were
 65.57/66.33 s. A write-only benchmark would miss this delay entirely.
+
+#### Previously acknowledged row on the replacement shard
+
+On the historical `c254a7ed42` replay, the continuing reader queried
+`rows[0]` on the replacement table. Preflight verified the primary document.
+It did not verify a dense hit for that ID before writes to rows 1–16,384.
+At 235.521 s the reader had accumulated all 406 failures and zero successes.
+At 237.610 s it had three successes. Both samples still reported applied
+sequence 8485. The aggregate exception omits which response check failed.
+
+Set `ANTFLY_BENCH_READ_REPLACEMENT_SEED=1` on the standalone replacement
+benchmark to keep reading a previously indexed row on the same shard through
+writes and catch-up. On a retained copy, supply the private historical row
+as `ANTFLY_BENCH_REPLACEMENT_READER_ROW` (JSON fields `id`, `tenant`, `page`,
+`vec`). The reader checks the scoped ID and projected contents before the
+first batch and on every subsequent read. On synthetic one-seed main/backport
+Debug runs with replay paused during writes, 39/31 reads completed within
+dispatch, and the last acknowledged vector ranked first at 525/512 ms.
+
+On the retained metadata-only shortlists, query-wide ordering gave eight-caller
+cold waves of 2.40–2.51 s versus 2.41–2.51 s with the existing window order.
+All four read 23,605,248 bytes. The single-caller broad cases issued 268 reads
+in both arms. Eight-caller sparse waves issued three reads in both arms.
+These results do not support changing production metadata ordering.
