@@ -26,6 +26,7 @@ from pathlib import Path
 COUNTS = (521, 376, 899, 871, 737, 854, 612, 896)
 UNIQUE = 5307
 VECTOR = struct.Struct("<768f")
+POSTING_ROWS = 128
 
 
 def generate(path, seed, *, packed_copy=False):
@@ -62,6 +63,18 @@ def generate(path, seed, *, packed_copy=False):
         if out is not None:
             out.flush()
             os.fsync(out.fileno())
+    if packed_copy:
+        for member, row in enumerate(rows):
+            row["leaf"] = 1 + member // POSTING_ROWS
+            row["slot"] = member % POSTING_ROWS
+        (path / "members.json").write_text(
+            json.dumps(
+                {
+                    "postings": sorted({row["leaf"] for row in rows}),
+                    "members": [[row["id"], row["packed_offset"]] for row in rows],
+                }
+            )
+        )
     cursor = 0
     queries = []
     for ordinal, count in enumerate(COUNTS):

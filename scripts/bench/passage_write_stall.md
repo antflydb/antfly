@@ -894,3 +894,22 @@ In the direct DB wave on the same capped guest, positional payload reads took 7.
 Using native payload locations on the matched guest reproduced a larger tail. With random advice, exact-only broad waves took 6.93–6.94 s (10,446–10,447 reads, 61.8 MB). With normal advice they took 3.26–3.29 s (5,020–5,022 reads, 470–471 MB). The bounded directory took 7.65–7.68 s with random advice and 3.25 s with normal advice. Normal advice on the first sparse exact eight-caller wave read 1.21 MB versus 0.21 MB with random advice. Both the posting directory and the payload mappings received the selected advice. This comparison measures their combined effect. It does not establish that a global advice change would improve the application under replacement traffic.
 
 To compare complete receipts, run `python3 scripts/bench/passage_posting_waves.py --device 253:16 packed-results native-random-results native-normal-results`. Each input directory must contain the 16 cold/warm log pairs named `{sparse,broad}-{1,8}-{1,2,3,4}-{exact,bounded}.log` for the trial order above. The scorer rejects missing trials and inconsistent ordered digests. Across these 48 pairs the native and packed rankings agreed. A final eight-caller pass with the inline exhaustive oracle verified the native random-advice results in both modes. Altering a known member's posting slot made the negative control fail with `MemberMismatch`.
+
+### Public cold-tail control
+
+On Linux, generate the public fixture in the filesystem where the benchmark will run. Use the data disk's cgroup limit of 1,500 read IOPS for the slow control. With Docker, set `--device-read-iops /dev/vda:1500` if the data device is vda and confirm the major/minor and limit in `/sys/fs/cgroup/io.max`. Use a Linux volume or the container filesystem. Each benchmark invocation verifies eviction and checks its ordered results against exhaustive scoring.
+
+```sh
+python3 scripts/bench/passage_rerank_fixture.py /tmp/passage-fixture --packed-copy
+cd /tmp/passage-fixture
+vector_projection_bounds_bench --synthetic-posting-directory packed.f32 source.afqd
+vector_projection_bounds_bench --build-posting-plane source.afqd packed.f32 members.json bounded.afqd
+for trial in 1 2; do
+  vector_projection_bounds_bench --measure-posting-plane source.afqd packed.f32 broad.json exact 8 native random > "control-$trial.log" 2>&1
+done
+python3 "$REPO/scripts/bench/passage_posting_waves.py" --cold-control --device 254:0 control-1.log control-2.log
+```
+
+Use the actual device in the scorer. The negative control requires all eight broad exact lists, unchanged ordered scores, a slowest caller exceeding five seconds, at least 5,000 physical reads, and a warm repeat within 300 ms with no physical reads. This verifies that a candidate is being tested against a reproducibly slow storage control. It does not assign server qualification latency to storage alone.
+
+With the default seed on a local four-vCPU Docker container, two cold random-advice waves took 6.21 and 6.17 s, issuing 9,310 and 9,309 reads for the same 38,719,488 bytes. Immediate warm repeats took 5.2 and 2.0 ms with zero reads. With normal advice the two cold waves took 3.48 and 3.58 s and correctly failed the slow-control signature. Across a separate broad/sparse, one/eight, packed/native, exact/bounded matrix, all 32 cold and warm waves matched exhaustive scoring. The synthetic directory has 5,307 unique vectors in postings of up to 128 members, with the measured qualification candidate counts and overlap. It exercises the rerank I/O mechanism without gated data or a server build.

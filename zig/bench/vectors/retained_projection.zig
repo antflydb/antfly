@@ -38,6 +38,49 @@ const Map = struct {
     }
 };
 
+// Public fixture: member IDs follow packed row order, with 128 members per
+// posting. The retained workload uses its original directory and membership.
+pub fn buildSynthetic(init: std.process.Init, vectors: []const u8, output: []const u8) !void {
+    const a = std.heap.smp_allocator;
+    const payload = try Map.open(init.io, vectors);
+    defer payload.close(init.io);
+    if (payload.bytes.len % (dims * 4) != 0) return error.InvalidVectorOffset;
+    const count = payload.bytes.len / (dims * 4);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(a, dims, 2067, .cosine);
+    defer q.deinit();
+    var writer = try dir.Writer.init(a, dims, 2);
+    defer writer.deinit();
+    const coordinates = std.mem.bytesAsSlice(f32, payload.bytes);
+    var ids: [128]u64 = undefined;
+    var first: usize = 0;
+    while (first < count) {
+        const n: usize = @min(count - first, ids.len);
+        const values = coordinates[first * dims ..][0 .. n * dims];
+        var center: [dims]f32 = @splat(0);
+        for (ids[0..n], 0..) |*id, i| {
+            id.* = first + i;
+            for (&center, values[i * dims ..][0..dims]) |*sum, x| sum.* += x;
+        }
+        for (&center) |*sum| sum.* /= @floatFromInt(n);
+        var set = try q.quantize(&center, values, n);
+        defer set.deinit(a);
+        try writer.appendWithMemberBytes(1 + first / ids.len, &set, std.mem.sliceAsBytes(ids[0..n]));
+        first += n;
+    }
+    try writeDirectory(init.io, a, &writer, output);
+}
+
+fn writeDirectory(io: std.Io, a: std.mem.Allocator, writer: *dir.Writer, output: []const u8) !void {
+    const data = try writer.build();
+    defer a.free(data);
+    const f = try std.Io.Dir.cwd().createFile(io, output, .{ .exclusive = true });
+    defer f.close(io);
+    errdefer std.Io.Dir.cwd().deleteFile(io, output) catch {};
+    try f.writeStreamingAll(io, data);
+    try f.sync(io);
+    std.debug.print("projection_directory bytes={d}\n", .{data.len});
+}
+
 pub fn build(init: std.process.Init, original: []const u8, vectors: []const u8, manifest: []const u8, output: []const u8) !void {
     const a = std.heap.smp_allocator;
     const base = try Map.open(init.io, original);
@@ -76,14 +119,8 @@ pub fn build(init: std.process.Init, original: []const u8, vectors: []const u8, 
         }
         try writer.appendWithLeafPlanes(leaf, &view.asProto(), std.mem.sliceAsBytes(view.member_ids), values);
     }
-    const data = try writer.build();
-    defer a.free(data);
-    const f = try std.Io.Dir.cwd().createFile(init.io, output, .{ .exclusive = true });
-    defer f.close(init.io);
-    errdefer std.Io.Dir.cwd().deleteFile(init.io, output) catch {};
-    try f.writeStreamingAll(init.io, data);
-    try f.sync(init.io);
-    std.debug.print("projection_directory bytes={d} original_bytes={d} members={d}\n", .{ data.len, base.bytes.len, offsets.count() });
+    try writeDirectory(init.io, a, &writer, output);
+    std.debug.print("projection_source original_bytes={d} members={d}\n", .{ base.bytes.len, offsets.count() });
 }
 
 const Score = struct {
