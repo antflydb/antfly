@@ -365,6 +365,9 @@ test "query joins cold owner recovery and reads its acknowledged document before
         fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
             return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
         }
+        fn routing(ptr: *anyopaque, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return capture(ptr, "docs", deadline);
+        }
         fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
             var snapshot = try table_catalog.emptyCatalogSource().adminSnapshot();
@@ -401,7 +404,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
         }
     };
     var f: Fixture = .{};
-    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .linearizable_table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting } };
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .routing_snapshot = Fixture.routing, .linearizable_routing_snapshot = Fixture.routing, .table_routing_snapshot = Fixture.capture, .linearizable_table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting } };
     {
         var writer = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
         defer writer.deinit();
