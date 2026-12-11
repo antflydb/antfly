@@ -260,8 +260,11 @@ pub const Node = struct {
 
         const opened = try a.create(OpenedManagedFile);
         errdefer a.destroy(opened);
+        const initial_keys = if (ticket.entry.installed == null) definition.policy.initial_wrapping_keys else null;
         opened.keyring = .{ .alloc = a, .io = io, .path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy }) };
         errdefer a.free(opened.keyring.path);
+        if (initial_keys) |pins| opened.keyring.wrapping_key_id = try a.dupe(u8, pins.file);
+        errdefer if (opened.keyring.wrapping_key_id) |id| a.free(id);
         const parent = try std.fs.path.join(a, &.{ self.replica_root_dir, "managed-tables" });
         defer a.free(parent);
         const directory = try std.fmt.allocPrint(a, "{s}/group-{d}", .{ parent, plan.group.group_id });
@@ -270,7 +273,6 @@ pub const Node = struct {
         errdefer a.free(opened.path);
 
         const protected = local.storage_lite_protected_documents;
-        const initial_keys = if (ticket.entry.installed == null) definition.policy.initial_wrapping_keys else null;
         var open: protected.Config = .{
             .policy = definition.policy,
             .issuer = definition.issuer,
@@ -351,6 +353,7 @@ const OpenedManagedFile = struct {
         }
         a.free(self.path);
         a.free(self.keyring.path);
+        if (self.keyring.wrapping_key_id) |id| a.free(id);
         a.destroy(self);
     }
 };
@@ -545,6 +548,11 @@ pub const ManagedFileOwner = struct {
         errdefer a.destroy(mounted);
         mounted.fields = .{ .alloc = a, .io = io, .path = try a.dupe(u8, field_keyring_path) };
         errdefer a.free(mounted.fields.path);
+        if (ticket.entry.installed == null) {
+            if (ticket.authority.pending.definition.policy.initial_wrapping_keys) |pins|
+                mounted.fields.wrapping_key_id = try a.dupe(u8, pins.field);
+        }
+        errdefer if (mounted.fields.wrapping_key_id) |id| a.free(id);
         mounted.auth_revision = .init(1);
         mounted.sql_catalog_epoch = .init(ticket.authority.pending.definition.policy.catalog_epoch);
         mounted.plan = ticket.entry.plan;
@@ -795,6 +803,7 @@ pub const ManagedFileOwner = struct {
         const a = self.fields.alloc;
         self.selected.deinit();
         a.free(self.fields.path);
+        if (self.fields.wrapping_key_id) |id| a.free(id);
         a.destroy(self);
     }
 };

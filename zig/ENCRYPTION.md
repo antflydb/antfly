@@ -3081,8 +3081,9 @@ clustered backups separately. [Backup preflight](../docs/reference/backup-prefli
 Clustered enrollment can pin the initial file and field wrapping key
 IDs with `"initial_wrapping_keys":{"file":"clinical-disk-2027","field":"clinical-field-2027"}`
 inside `managed_encryption`. The metadata reservation binds both IDs in
-the policy digest. Set the corresponding active keys on every prospective
-replica before enrolling. Each owner checks the wrappers before it
+the policy digest. Make both named keys available on every prospective
+replica before enrolling. The replica selects them independently of the
+keyring defaults. Each owner checks the wrappers before it
 acknowledges installation, including when it resumes a file it already
 created. The option requires metadata decoder 306 and upgraded data owners.
 

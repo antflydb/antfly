@@ -34,6 +34,9 @@ pub const Keyring = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    /// Optional host-selected key for new envelopes. Reads still use each
+    /// authenticated envelope's stored key ID.
+    wrapping_key_id: ?[]const u8 = null,
     const Cipher = enum { @"xchacha20-poly1305", @"aes256-gcm" };
     const Entry = struct {
         id: []const u8,
@@ -44,7 +47,7 @@ pub const Keyring = struct {
     const Config = struct { active: []const u8, keys: []const Entry };
 
     pub fn validate(self: *Keyring) !void {
-        var loaded = try self.load(null);
+        var loaded = try self.load(self.wrapping_key_id);
         loaded.deinit(self.alloc);
     }
 
@@ -108,7 +111,7 @@ pub const Keyring = struct {
     }
     fn wrap(ptr: *anyopaque, alloc: std.mem.Allocator, identity: record.Identity, key: *const record.DataKey) !record.WrappedKey {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
-        var loaded = try self.load(null);
+        var loaded = try self.load(self.wrapping_key_id);
         defer loaded.deinit(self.alloc);
         const associated = try aad(alloc, identity, loaded.entry.id);
         defer alloc.free(associated);
@@ -238,4 +241,19 @@ test "local keyring rotates to AES wrappers and retains legacy recovery" {
     var second = try Keyring.wrap(&ring, a, identity, &key);
     defer second.deinit(a);
     try std.testing.expect(!std.mem.eql(u8, second.bytes[aes_prefix.len..aes_header_len], current.bytes[aes_prefix.len..aes_header_len]));
+
+    ring.wrapping_key_id = "old";
+    const active = try ring.activeIdAlloc(a);
+    defer a.free(active);
+    try std.testing.expectEqualStrings("new", active);
+    const pinned = try record.seal(a, io, ring.provider(), identity, &key);
+    defer a.free(pinned);
+    try std.testing.expectEqualStrings("old", (try record.decode(pinned)).key_id);
+    var opened = try record.open(a, ring.provider(), identity, pinned);
+    defer opened.deinit(a);
+    try std.testing.expectEqualSlices(u8, &key, opened.bytes);
+    try Keyring.unwrap(&ring, identity, current.key_id, current.bytes, &recovered);
+    try std.testing.expectEqual(key, recovered);
+    ring.wrapping_key_id = "missing";
+    try std.testing.expectError(error.Unavailable, record.seal(a, io, ring.provider(), identity, &key));
 }

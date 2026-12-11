@@ -117,12 +117,18 @@ def _setting_admin_headers(body: bytes) -> dict[str, str]:
     }
 
 
-def _write_keyring(path: Path, key_id: str = "test") -> None:
+def _write_keyring(path: Path, key_id: str = "test", *, staged_ids=()) -> None:
     pending = path.with_suffix(".tmp")
     pending.touch(mode=0o600, exist_ok=False)
     pending.write_text(
         json.dumps(
-            {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]}
+            {
+                "active": key_id,
+                "keys": [
+                    {"id": entry, "key": secrets.token_hex(32)}
+                    for entry in (key_id, *staged_ids)
+                ],
+            }
         ),
         encoding="utf-8",
     )
@@ -2698,7 +2704,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             "write_role": write_role,
             **({"file_cipher": file_cipher} if file_cipher is not None else {}),
             **(
-                {"initial_wrapping_keys": {"file": "managed-disk", "field": "test"}}
+                {
+                    "initial_wrapping_keys": {
+                        "file": "managed-disk",
+                        "field": "managed-fields",
+                    }
+                }
                 if pinned_wrapping_keys
                 else {}
             ),
@@ -2759,9 +2770,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     # metadata's background supervisor can advance this reservation.
     if strict_pq:
         _write_keyring(cluster.snapshot_keyrings / f"{primary_policy}.json")
+    if pinned_wrapping_keys:
+        _write_keyring(
+            cluster.root / "managed-fields.json", staged_ids=("managed-fields",)
+        )
     _write_keyring(
         cluster.primary_keyrings / f"{primary_policy}.json",
-        "managed-disk" if pinned_wrapping_keys else "test",
+        staged_ids=("managed-disk",) if pinned_wrapping_keys else (),
     )
     published = status_in("published")
     assert published, cluster.debug_logs()
