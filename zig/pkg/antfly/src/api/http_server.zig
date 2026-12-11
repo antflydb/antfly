@@ -5979,10 +5979,14 @@ pub const ApiHttpServer = struct {
         return @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
     }
 
+    fn apiMonotonicNs(self: *ApiHttpServer) u64 {
+        const io = self.sharedApiIo() orelse return platform_time.monotonicNs();
+        return platform_time.awakeNs(io);
+    }
+
     fn joinCtxMonotonicNowNs(ptr: *anyopaque) u64 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        const io = self.sharedApiIo() orelse return platform_time.monotonicNs();
-        return @intCast(@max(0, std.Io.Clock.now(.awake, io).nanoseconds));
+        return self.apiMonotonicNs();
     }
 
     fn joinCtxLocalTableStats(
@@ -6602,7 +6606,7 @@ pub const ApiHttpServer = struct {
         };
         if (self.sql_prepared_work_mutex.tryLock()) {
             defer self.sql_prepared_work_mutex.unlock();
-            const now = platform_time.monotonicNs();
+            const now = self.apiMonotonicNs();
             if (now >= self.sql_prepared_work_due_ns) {
                 self.sql_prepared_work_due_ns = now +| std.time.ns_per_s;
                 @import("sql/session/prepared_coordinator.zig").advanceWork(self, &self.sql_prepared_work_cursor) catch |err| switch (err) {
@@ -8071,7 +8075,7 @@ pub const ApiHttpServer = struct {
     pub fn runSqlLockMaintenanceOnce(self: *ApiHttpServer) void {
         if (!self.sql_prepared_work_mutex.tryLock()) return;
         defer self.sql_prepared_work_mutex.unlock();
-        const now = platform_time.monotonicNs();
+        const now = self.apiMonotonicNs();
         // Claim only the wake observed at entry. A foreground publication
         // during this slice must survive an empty-work result at its end.
         const notified = self.sql_lock_work_pending.swap(false, .acq_rel);
@@ -8089,7 +8093,7 @@ pub const ApiHttpServer = struct {
                     break :blk false;
                 },
             };
-            if (!pending or platform_time.monotonicNs() >= end) break;
+            if (!pending or self.apiMonotonicNs() >= end) break;
         }
         if (pending) self.sql_lock_work_pending.store(true, .release);
     }
@@ -8117,8 +8121,9 @@ pub const ApiHttpServer = struct {
         // The data runtime can complete many rounds per second. Rate-limit
         // submission before allocating work so an idle server does not churn
         // cleanup jobs. The worker's per-task clocks retain the configured
-        // cleanup and lease-renewal cadence.
-        const now_ns = platform_time.monotonicNs();
+        // cleanup and lease-renewal cadence. Reserve zero for a server
+        // that has never scheduled maintenance.
+        const now_ns = self.apiMonotonicNs() +| 1;
         const pending_locks = self.sql_lock_work_pending.load(.acquire);
         const min_schedule_interval_ns: u64 = if (pending_locks) 100 * std.time.ns_per_ms else std.time.ns_per_s;
         const previous_ns = self.last_session_maintenance_schedule_ns.load(.acquire);
@@ -50237,6 +50242,29 @@ test "api http server enforces session adoption timeout when configured" {
     defer server.deinit();
 
     try std.testing.expect(!(try server.tryAdoptSession(session.txn_id)));
+}
+
+test "api session maintenance schedules on the shared executor clock" {
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer clock.deinit();
+    var server = ApiHttpServer.init(std.testing.allocator, .{
+        .session_maintenance_local_only = true,
+        .imported_runtime_io = .{ .api = clock.io() },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    try clock.advance(100 * std.time.ns_per_ms);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1), server.last_session_maintenance_schedule_ns.load(.acquire));
+    server.sql_lock_work_pending.store(true, .release);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms + 1), server.last_session_maintenance_schedule_ns.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    try clock.advance(std.time.ns_per_s);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1100 * std.time.ns_per_ms + 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
 }
 
 test "api http server keeps session maintenance off public request paths" {

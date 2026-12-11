@@ -445,12 +445,14 @@ and LEANN reads carry the Raft executor clock through admission. Context
 route lookups start their deadlines on the catalog clock. Context maintenance
 uses the background clock to expire its cached declaration check. Replicated
 split and merge integrity transfers use the Raft clock for their bounded work
-slices.
+slices. The API session maintenance dispatcher uses the shared API clock for
+its submission cadence and SQL lock retries. That cadence controls when the
+background memory lookup requests a privacy-policy binding.
 
 The policy callback now receives the original routing budget and converts
 once at the catalog boundary. When request and catalog share a clock, the
 catalog sees the original deadline. The metadata privacy endpoint keeps its
-own ingress clock through ReadIndex admission and converts at the native
-projection boundary. The production-cluster baseline and active
+own ingress clock through ReadIndex admission. Production ReadIndex wait
+loops and native projection capture translate it at their boundaries. The production-cluster baseline and active
 split histories exercise the callback through the metadata HTTP facade. The
 lookup transport and catalog tests also cover clock propagation and expiry.
