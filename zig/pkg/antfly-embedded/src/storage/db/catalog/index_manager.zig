@@ -55850,7 +55850,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         var scratch: [768]f32 = undefined;
         var offset: usize = 0;
         var slowest_ns: u64 = 0;
-        const device_before = try benchmark_io.Device.sample();
+        const device_before = try benchmark_io.Device.baseline();
         const start_ns = platform_time.monotonicNs();
         for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
             const end = offset + members;
