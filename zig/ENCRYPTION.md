@@ -161,6 +161,16 @@ files cold-opened under the destination key and returned their document
 and relational rows.
 [Python SDK archive test](../py/packages/embedded/tests/test_file_encryption.py)
 
+The current stripped macOS arm64 library at SHA-256 prefix `901a0c43ccc8`
+passed 12 Python archive and index cases, two focused Go cases, two
+focused Rust cases and three Node storage cases. For managed archives,
+both outer ciphers carried protected document and relational tables with
+different file ciphers. A missing or wrong archive, file, or field key
+blocked publication. A selected table restored after its former file
+and field wrapping keys were removed. Cold reads used the mounted table
+keys and current grants with the transport archive and key absent.
+[Managed archive tests](../py/packages/embedded/tests/test_protected_archives.py)
+
 Same-namespace restores leave the validated canonical identity map in place.
 Complete document and relational image imports reuse the canonical coverage
 check from archive validation while the destination is unpublished. This

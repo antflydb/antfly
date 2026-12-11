@@ -113,7 +113,11 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["flat-field", "nested-field"])
-def test_managed_named_archive_requires_all_credentials_before_publication(require_native, tmp_path, nested):
+@pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
+def test_managed_named_archive_requires_all_credentials_before_publication(
+    require_native, tmp_path, monkeypatch, nested, cipher, format_version
+):
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
     secret = secrets.token_bytes(32)
     options = {
         "database": "main",
@@ -222,28 +226,34 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
         assert not list(tmp_path.glob("refused.afe.partial-*"))
     shutil.rmtree(source)
     wire = archive.read_bytes()
+    for retained in (archive, scoped, ordinary):
+        with retained.open("rb") as stream:
+            assert stream.read(8) == b"ANTFLYE\n"
+            assert int.from_bytes(stream.read(2), "little") == format_version
     assert marker.encode() not in wire
     assert not list(tmp_path.glob("*.children"))
     damaged = tmp_path / "damaged.afe"
     damaged.write_bytes(wire[:-1] + bytes([wire[-1] ^ 1]))
 
-    for name, config, signing_key, file in (
-        ("missing-authority", None, secret, archive),
-        ("wrong-authority", options, secrets.token_bytes(32), archive),
-        ("wrong-issuer", {**options, "issuer": "other"}, secret, archive),
-        ("stale-revision", {**options, "auth_revision": 6}, secret, archive),
-        ("stale-epoch", {**options, "catalog_epoch": 3}, secret, archive),
-        ("wrong-file", {**options, "file_keyring": wrong_ring}, secret, archive),
-        ("missing-field", {**options, "field_keyring": None}, secret, archive),
-        ("wrong-field", {**options, "field_keyring": wrong_ring}, secret, archive),
-        ("damaged", options, secret, damaged),
+    for name, config, signing_key, file, transport_key in (
+        ("missing-authority", None, secret, archive, archive_key),
+        ("wrong-authority", options, secrets.token_bytes(32), archive, archive_key),
+        ("wrong-issuer", {**options, "issuer": "other"}, secret, archive, archive_key),
+        ("stale-revision", {**options, "auth_revision": 6}, secret, archive, archive_key),
+        ("stale-epoch", {**options, "catalog_epoch": 3}, secret, archive, archive_key),
+        ("wrong-file", {**options, "file_keyring": wrong_ring}, secret, archive, archive_key),
+        ("missing-field", {**options, "field_keyring": None}, secret, archive, archive_key),
+        ("wrong-field", {**options, "field_keyring": wrong_ring}, secret, archive, archive_key),
+        ("missing-archive-key", options, secret, archive, tmp_path / "missing.keys"),
+        ("wrong-archive-key", options, secret, archive, wrong_ring),
+        ("damaged", options, secret, damaged, archive_key),
     ):
         path = tmp_path / name
         with af.open(path, storage=af.Storage.DIRECTORY) as target:
             if config:
                 target.configure_protected_tables(config, signing_secret=signing_key)
             with pytest.raises(af.errors.AntflyError):
-                target.import_encrypted_file(file, keyring=archive_key, staging_dir=scratch)
+                target.import_encrypted_file(file, keyring=transport_key, staging_dir=scratch)
             assert target.list_tables() == ["default"]
         with af.open(path, storage=af.Storage.DIRECTORY) as target:
             assert target.list_tables() == ["default"]
@@ -265,6 +275,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
         target.import_encrypted_file(ordinary, keyring=archive_key)
         assert target.list_tables() == ["default", "ordinary"]
 
+    offline_archive_key = archive_key.with_suffix(".offline")
     for file, expected in ((archive, ["default", "ordinary", "reports", "vitals"]), (scoped, ["default", "reports"])):
         if file == scoped:
             # This child was fully rewrapped before the export. It must recover
@@ -279,6 +290,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
             target.configure_protected_tables(options, signing_secret=secret)
             target.import_encrypted_file(file, keyring=archive_key, staging_dir=scratch)
         file.unlink()
+        archive_key.rename(offline_archive_key)
         with af.open(path, storage=af.Storage.DIRECTORY) as target:
             assert target.list_tables() == expected
             with pytest.raises(af.errors.AntflyError):
@@ -314,5 +326,9 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
             if "ordinary" in expected:
                 with target.open_table("ordinary") as child:
                     assert child.lookup("one") == {"public": True}
+        if file == archive:
+            offline_archive_key.rename(archive_key)
+        else:
+            offline_archive_key.unlink()
         assert all(marker.encode() not in child.read_bytes() for child in path.rglob("*.aflite"))
     assert scratch.read_bytes() == b"no plaintext scratch"
