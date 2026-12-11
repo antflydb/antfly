@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,12 +124,15 @@ def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=Fa
                 traffic.append((self.command, self.path, response.status, captured))
                 self.send_response(response.status)
                 for name, value in response.getheaders():
-                    if name.lower() not in {
+                    if name.lower() in {
                         "connection",
                         "content-length",
                         "transfer-encoding",
-                    }:
-                        self.send_header(name, value)
+                    } or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+                        continue
+                    single_line = value.replace("\r", "").replace("\n", "")
+                    if single_line == value:
+                        self.send_header(name, single_line)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
