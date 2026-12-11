@@ -162,6 +162,18 @@ the file ID and the policy ID for each table. Missing keys or differing
 table lists make the copy unverified. The audit removes its temporary
 database on normal completion or restore timeout.
 
+For copies that need different keyrings or operator identities, set the
+copy's `recovery_profile` to a name from `--managed-recovery-profiles`.
+Keep this trusted JSON file separate from the retention catalog. Each
+profile names an `archive_keyring`, `options` and `operator_secret` file.
+Use absolute paths or paths relative to the profile file. An unknown profile
+leaves the copy unverified. Entries without a profile use the command-line
+credentials.
+
+```json
+{"historical": {"archive_keyring": "archive.json", "options": "tables.json", "operator_secret": "operator.bin"}}
+```
+
 ```sh
 python3 scripts/verify_retained_backup_keys.py retention.json \
   --retiring-key old-key --file-keyring /run/keys/db.json \

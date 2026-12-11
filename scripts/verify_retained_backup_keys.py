@@ -32,13 +32,14 @@ MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
 
 
-def inventory(raw):
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("repeated JSON field in retention inventory")
-        return fields
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated JSON field")
+    return fields
 
+
+def inventory(raw):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -83,6 +84,12 @@ def inventory(raw):
                 raise ValueError(
                     f"managed_afe requires unique table names at index {i}"
                 )
+        if "recovery_profile" in copy and (
+            fmt != "managed_afe"
+            or not isinstance(copy["recovery_profile"], str)
+            or not copy["recovery_profile"].strip()
+        ):
+            raise ValueError(f"invalid managed recovery profile at index {i}")
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -349,11 +356,38 @@ def recovery_generation(path):
     return path, file_generation(info)
 
 
-def managed_dependencies(copy, args, source, deadline):
-    config = Path(args.managed_options).resolve(strict=True)
-    operator = Path(args.managed_operator_secret).absolute()
+def load_managed_profiles(path):
+    path = path.absolute()
+    observed = recovery_generation(path)
+    document = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(document, dict) or not document:
+        raise ValueError("expected a nonempty object of managed recovery profiles")
+    field_names = {"archive_keyring", "options", "operator_secret"}
+    profiles = {}
+    for name, profile in document.items():
+        if (
+            not name.strip()
+            or not isinstance(profile, dict)
+            or profile.keys() != field_names
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for value in profile.values()
+            )
+        ):
+            raise ValueError("invalid managed recovery profile")
+        profiles[name] = {
+            field: path.parent / value for field, value in profile.items()
+        }
+    if not current_generations([observed]):
+        raise ValueError("managed recovery profiles changed while loading")
+    return profiles, observed
+
+
+def managed_dependencies(copy, args, source, deadline, profile):
+    config = Path(profile["options"]).absolute()
+    operator = Path(profile["operator_secret"]).absolute()
     observed = [recovery_generation(config), recovery_generation(operator)]
-    options = json.loads(config.read_bytes())
+    options = json.loads(config.read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(options, dict):
         raise ValueError("expected protected table options")
     for field in ("file_keyring", "field_keyring"):
@@ -370,7 +404,7 @@ def managed_dependencies(copy, args, source, deadline):
                 str(Path(__file__).resolve()),
                 "--managed-restore-worker",
                 source,
-                args.archive_keyring,
+                profile["archive_keyring"],
                 scratch,
                 operator,
             ],
@@ -417,10 +451,20 @@ def verify(copy, args, verified_sources, blob_reports=None):
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
     if wants_cipher and fmt == "directory_key":
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
-    if managed and not (
-        args.managed_options and args.managed_operator_secret and args.staging_dir
-    ):
-        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    archive_keyring = args.archive_keyring
+    profile_name = copy.get("recovery_profile")
+    if managed:
+        if profile_name is None:
+            profile = dict(
+                archive_keyring=archive_keyring,
+                options=args.managed_options,
+                operator_secret=args.managed_operator_secret,
+            )
+        else:
+            profile = args.managed_profiles.get(profile_name, {})
+        if not (profile and all(profile.values()) and args.staging_dir):
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        archive_keyring = profile["archive_keyring"]
     command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -436,7 +480,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     else:
         physical = fmt == "aflite"
-        keyring = args.file_keyring if physical else args.archive_keyring
+        keyring = args.file_keyring if physical else archive_keyring
         if keyring is None or (physical and args.staging_dir is None):
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.extend(
@@ -465,7 +509,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
         deadline = time.monotonic() + args.timeout
         observed = [(source_path, file_generation(initial))]
         if managed:
-            observed.append(recovery_generation(Path(args.archive_keyring)))
+            observed.append(recovery_generation(Path(archive_keyring)))
+            if profile_name is not None:
+                observed.append(args.managed_profiles_generation)
         report = native_report(command, args.timeout)
         if file_generation(source_path.stat()) != file_generation(initial):
             return {"status": "unverified", "reason": "source_changed"}
@@ -508,7 +554,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if managed:
         try:
             dependencies, recovery_sources = managed_dependencies(
-                copy, args, source_path, deadline
+                copy, args, source_path, deadline, profile
             )
             observed.extend(recovery_sources)
             if not current_generations(observed):
@@ -579,6 +625,11 @@ def main(argv=None):
         help="path to the 32-byte protected table operator secret",
     )
     parser.add_argument(
+        "--managed-recovery-profiles",
+        type=Path,
+        help="trusted JSON map of named managed recovery profiles",
+    )
+    parser.add_argument(
         "--staging-dir", help="protected scratch for physical database inspection"
     )
     parser.add_argument("--antfly", default="antfly", help="Antfly CLI executable")
@@ -609,6 +660,15 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
+    args.managed_profiles = {}
+    if args.managed_recovery_profiles is not None:
+        try:
+            args.managed_profiles, args.managed_profiles_generation = (
+                load_managed_profiles(args.managed_recovery_profiles)
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Invalid managed recovery profiles ({exc})", file=sys.stderr)
+            return 2
     verified_sources = {}
     blob_reports = {}
     results = [
@@ -616,6 +676,11 @@ def main(argv=None):
             "ref": c["ref"],
             "format": c["format"],
             "expected_sha256": c["sha256"],
+            **(
+                {"recovery_profile": c["recovery_profile"]}
+                if "recovery_profile" in c
+                else {}
+            ),
             **verify(c, args, verified_sources, blob_reports),
         }
         for c in copies

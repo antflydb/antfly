@@ -433,6 +433,106 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
         assert "tables" not in result and "wrapping_key_id" not in result
 
 
+def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "table.afe"
+    source.write_bytes(b"retained ciphertext")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    profiles = {}
+    for name in ("historical", "active"):
+        home = trusted / name
+        home.mkdir()
+        profiles[name] = dict(
+            archive_keyring=f"{name}/archive",
+            options=f"{name}/options",
+            operator_secret=f"{name}/operator",
+        )
+        (home / "options").write_text(
+            json.dumps(dict(file_keyring="file", field_keyring="field"))
+        )
+        for file in ("archive", "operator", "file", "field"):
+            (home / file).touch()
+    config = trusted / "profiles.json"
+    config.write_text(json.dumps(profiles))
+    entries = [
+        dict(
+            ref=name,
+            path=source.name,
+            format="managed_afe",
+            sha256=digest,
+            tables=["reports"],
+            recovery_profile=name,
+        )
+        for name in ("historical", "active", "unknown")
+    ]
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(json.dumps(dict(version=1, copies=entries)))
+    calls = []
+
+    def scan(command, **kwargs):
+        if command[2] == "--managed-restore-worker":
+            name = Path(command[4]).parent.name
+            assert Path(command[6]) == trusted / name / "operator"
+            sent_options, _ = json.loads(kwargs["input"])
+            assert sent_options["field_keyring"] == str(trusted / name / "field")
+            report = [
+                dict(
+                    file_id="cd" * 16,
+                    policy_id="ef" * 16,
+                    file_wrapping_key_id="file",
+                    field_wrapping_key_id=name,
+                )
+            ]
+        else:
+            name = Path(command[command.index("--keyring") + 1]).parent.name
+            calls.append(name)
+            report = dict(
+                format="afe",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="archive",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--managed-recovery-profiles",
+                str(config),
+                "--staging-dir",
+                str(tmp_path),
+                "--retiring-key",
+                "historical",
+                "--archive-keyring",
+                "unused-default",
+                "--managed-options",
+                "unused-default",
+                "--managed-operator-secret",
+                "unused-default",
+            ]
+        )
+        == 2
+    )
+    report = json.loads(capsys.readouterr().out)["copies"]
+    assert calls == ["historical", "active"]
+    assert [copy["recovery_profile"] for copy in report] == [
+        "historical",
+        "active",
+        "unknown",
+    ]
+    assert [copy["status"] for copy in report] == [
+        "requires_key",
+        "verified_other_key",
+        "unverified",
+    ]
+    assert report[-1]["reason"] == "missing_recovery_configuration"
+
+
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
 def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt):
     source = tmp_path / "copy"
