@@ -607,6 +607,15 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
     if (comptime @hasDecl(childType(@TypeOf(self)), "loadNativeLeafScanViewFromHandle")) {
         if (probe.native_scan_resolved) {
             const handle = probe.native_scan_handle orelse return try loadNativeLeafScanReadView(self, txn, probe.posting_id, profile);
+            var hint = if (comptime @hasDecl(childType(@TypeOf(self)), "adviseNativeLeafProbe"))
+                self.adviseNativeLeafProbe(txn, probe)
+            else
+                @as(@import("mapped_checksum_read.zig").Hint, .{});
+            defer hint.release();
+            if (hint.bytes != 0) {
+                profile.native_adjacent_leaf_hints += 1;
+                profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
+            }
             return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;

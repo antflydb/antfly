@@ -18074,6 +18074,16 @@ pub const HBCIndex = struct {
         return null;
     }
 
+    pub fn adviseNativeLeafProbe(self: *HBCIndex, txn: anytype, probe: vectorindex_search_types.FlatCentroidProbe) @import("antfly_vectorindex").quantized_directory.ReadHint {
+        _ = self;
+        if (probe.adjacent_span.before == 0 and probe.adjacent_span.after == 0) return .{};
+        const handle = probe.native_scan_handle orelse return .{};
+        const generation = experimentalPostingGenerationFromTxn(txn) orelse return .{};
+        if (handle.generation != @as(*const anyopaque, generation)) return .{};
+        const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        return directory.adviseAdjacent(handle.entry_index, probe.adjacent_span);
+    }
+
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
@@ -19259,6 +19269,7 @@ pub const HBCIndex = struct {
         filtered: bool,
         lease: *SearchAdmissionLease,
     ) !u64 {
+        probe.adjacent_span = .{};
         probe.native_scan_handle = try generation.resolveLeafScanHandle(probe.posting_id);
         probe.native_scan_resolved = true;
         const exact = if (probe.native_scan_handle) |handle| blk: {
@@ -19397,6 +19408,30 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
+    fn planAdjacentLeafReads(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
+        if (builtin.os.tag != .linux) return;
+        const manager = self.resource_manager orelse return;
+        if (!manager.dense_adjacent_leaf_reads or probes.len < 2) return;
+        const root = experimentalPostingRootState(generation) orelse return;
+        const directory = if (root.quantized_directory) |*dir| dir else return;
+        const count = directory.reader.posting_count;
+        // At most one byte of auxiliary bitmap per selected probe. Sparse
+        // frontiers and overlays retain their ordinary lookup paths.
+        if (count > probes.len *| 8) return;
+        var selected: ?std.DynamicBitSetUnmanaged = null;
+        defer if (selected) |*bits| bits.deinit(self.alloc);
+        for (probes) |probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(directory)) or !directory.canGroupColdEntry(handle.entry_index)) continue;
+            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            selected.?.set(handle.entry_index);
+        }
+        if (selected) |*bits| for (probes) |*probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory == @as(*anyopaque, @ptrCast(directory))) probe.adjacent_span = directory.planAdjacentSpan(bits, handle.entry_index);
+        };
+    }
+
     /// Complete the second phase of native flat-search admission. The routing
     /// frontier and generation are already immutable, so this sums the exact
     /// authenticated per-posting costs. MVCC deltas publish their own costs;
@@ -19432,6 +19467,7 @@ pub const HBCIndex = struct {
             selected_bytes = @max(selected_bytes, 1);
         }
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) selected_bytes = @max(selected_bytes, lease.estimated_scan_bytes);
+        self.planAdjacentLeafReads(generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
         lease.deferred_flat_bandwidth = false;

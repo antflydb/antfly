@@ -147409,6 +147409,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
             result_finalize_ns: u64 = 0,
             hbc_leaves_explored: u64 = 0,
             hbc_native_leaf_scan_hits: u64 = 0,
+            hbc_native_adjacent_leaf_hints: u64 = 0,
+            hbc_native_adjacent_leaf_hint_bytes: u64 = 0,
             hbc_rerank_read_mapped_requests: u64 = 0,
             hbc_rerank_read_mapped_bytes: u64 = 0,
         } = .{},
