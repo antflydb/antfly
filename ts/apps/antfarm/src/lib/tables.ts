@@ -229,6 +229,60 @@ export function tableRetrieval(
   return "Ready";
 }
 
+/** A page that reads a table to find something, with what it is for and whether it can run. */
+export interface RetrievalPage {
+  page: "search" | "ask" | "evals" | "graphIndex";
+  label: string;
+  purpose: string;
+  status: StatusValue;
+  /** What the page still needs, under its status, or null when it is ready. */
+  needs: string | null;
+}
+
+/** The pages that search a table, for its Overview, each with what it still needs. */
+export function tableRetrievalPages(
+  table: Pick<Table, "indexes" | "storage_status">,
+  documents?: number | null
+): RetrievalPage[] {
+  const readiness = tableRetrieval(table, documents);
+  const needs = readiness === "Ready" ? null : readiness;
+  const status = (missing: string | null): StatusValue =>
+    missing === null ? { kind: "ok", label: "Ready" } : { kind: "warn", label: "Setup needed" };
+  const graph = indexesOf(table).some((index) => index.type === "graph")
+    ? needs
+    : (needs ?? "Needs a graph index");
+  return [
+    {
+      page: "search",
+      label: "Search",
+      purpose: "Find documents by their words or their meaning.",
+      status: status(needs),
+      needs,
+    },
+    {
+      page: "ask",
+      label: "Ask",
+      purpose: "Ask a question and get an answer drawn from the documents.",
+      status: status(needs),
+      needs,
+    },
+    {
+      page: "evals",
+      label: "Eval sets",
+      purpose: "Measure how well search finds the documents it should.",
+      status: status(needs),
+      needs,
+    },
+    {
+      page: "graphIndex",
+      label: "Graph index",
+      purpose: "Follow the relationships between documents.",
+      status: status(graph),
+      needs: graph,
+    },
+  ];
+}
+
 /** What the alert on the Overview says while a schema change is applied, or null. */
 export function tableRebuilding(table: Pick<Table, "migration" | "schema">): string | null {
   if (!table.migration) return null;

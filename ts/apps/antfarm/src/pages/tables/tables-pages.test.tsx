@@ -81,6 +81,10 @@ function address(): string {
   return screen.getByTestId("address").textContent ?? "";
 }
 
+function rowIn(table: HTMLElement, name: string): HTMLElement {
+  return within(table).getByRole("link", { name }).closest("tr") as HTMLElement;
+}
+
 function rowOf(name: string): HTMLElement {
   return screen.getByRole("link", { name }).closest("tr") as HTMLElement;
 }
@@ -428,7 +432,17 @@ describe("Overview", () => {
     await waitFor(() => expect(fact("Documents")).toBe("3"));
     expect(fact("Shards")).toBe("2");
     expect(fact("Schema")).toBe("1 document type, version 2");
-    expect(fact("Retrieval")).toBe("Ready");
+    const retrieval = screen.getByRole("table", { name: "Retrieval" });
+    for (const [name, href] of [
+      ["Search", "/tables/orders/search"],
+      ["Ask", "/tables/orders/ask"],
+      ["Eval sets", "/tables/orders/evals"],
+      ["Graph index", "/tables/orders/graph-index"],
+    ]) {
+      expect(within(retrieval).getByRole("link", { name }).getAttribute("href")).toBe(href);
+    }
+    expect(within(rowIn(retrieval, "Search")).getByText("Ready")).toBeTruthy();
+    expect(within(rowIn(retrieval, "Graph index")).getByText("Needs a graph index")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy table name" })).toBeTruthy();
 
     expect(screen.getByRole("link", { name: "Upload documents" }).getAttribute("href")).toBe(
@@ -444,6 +458,17 @@ describe("Overview", () => {
     );
     expect(within(indexes).getByText("Vector")).toBeTruthy();
     expect(within(indexes).getByText("Full-text")).toBeTruthy();
+  });
+
+  it("says what each retrieval page still needs", async () => {
+    fakeTablesServer({ orders: { documents: [{ id: 1 }] } });
+    renderConsole(ROUTES, "/tables/orders");
+    const retrieval = await screen.findByRole("table", { name: "Retrieval" });
+    for (const name of ["Search", "Ask", "Eval sets", "Graph index"]) {
+      const row = rowIn(retrieval, name);
+      expect(within(row).getByText("Setup needed")).toBeTruthy();
+      expect(within(row).getByText("Needs an index")).toBeTruthy();
+    }
   });
 
   it("says a rebuild is running, and from which version to which", async () => {

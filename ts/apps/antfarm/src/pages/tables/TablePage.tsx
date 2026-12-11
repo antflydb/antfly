@@ -26,7 +26,7 @@ import { tablePagePath } from "@/lib/routes";
 import {
   type Table,
   tableRebuilding,
-  tableRetrieval,
+  tableRetrievalPages,
   tableSchemaSummary,
   tableSettingsPath,
   tableShardCount,
@@ -98,8 +98,22 @@ function TableOverview({
         <Fact label="Size" value={size === null ? null : formatBytes(size)} />
         <Fact label="Shards" value={formatCount(tableShardCount(table))} />
         <Fact label="Schema" value={tableSchemaSummary(table)} />
-        <Fact label="Retrieval" value={tableRetrieval(table, documents)} />
       </Facts>
+      <Related
+        title="Retrieval"
+        description="The pages that search this table, and what each still needs."
+      >
+        <LinkTable
+          label="Retrieval"
+          rows={tableRetrievalPages(table, documents)}
+          rowKey={(row) => row.page}
+          href={(row) => tablePagePath(table.name, row.page)}
+          name={(row) => row.label}
+          nameDetail={(row) => row.purpose}
+          status={(row) => row.status}
+          statusDetail={(row) => row.needs}
+        />
+      </Related>
       <Related
         title="Indexes"
         description="What makes this table searchable."
