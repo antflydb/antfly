@@ -241,6 +241,13 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
         ("wrong-issuer", {**options, "issuer": "other"}, secret, archive, archive_key),
         ("stale-revision", {**options, "auth_revision": 6}, secret, archive, archive_key),
         ("stale-epoch", {**options, "catalog_epoch": 3}, secret, archive, archive_key),
+        (
+            "missing-file",
+            {**options, "file_keyring": str(tmp_path / "missing-disk.keys")},
+            secret,
+            archive,
+            archive_key,
+        ),
         ("wrong-file", {**options, "file_keyring": wrong_ring}, secret, archive, archive_key),
         ("missing-field", {**options, "field_keyring": None}, secret, archive, archive_key),
         ("wrong-field", {**options, "field_keyring": wrong_ring}, secret, archive, archive_key),
