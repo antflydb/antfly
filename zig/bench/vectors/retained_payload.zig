@@ -113,12 +113,30 @@ const Worker = struct {
         hash.final(&self.digest);
     }
 };
-fn ioStat(io: std.Io, alloc: std.mem.Allocator) ![]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
+fn readPseudoFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buf: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &buf);
     return reader.interface.allocRemaining(alloc, .limited(65536));
+}
+fn peakRssBytes(status: []const u8) !u64 {
+    var lines = std.mem.tokenizeScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        const value = std.mem.cutPrefix(u8, line, "VmHWM:") orelse continue;
+        var fields = std.mem.tokenizeAny(u8, value, " \t");
+        const kib = try std.fmt.parseUnsigned(u64, fields.next() orelse return error.InvalidProcStatus, 10);
+        if (!std.mem.eql(u8, fields.next() orelse return error.InvalidProcStatus, "kB") or fields.next() != null)
+            return error.InvalidProcStatus;
+        return try std.math.mul(u64, kib, 1024);
+    }
+    return error.MissingPeakRss;
+}
+
+test "peak resident bytes use the process high water mark" {
+    try std.testing.expectEqual(12 * 1024, try peakRssBytes("VmRSS:\t6 kB\nVmHWM:\t12 kB\n"));
+    try std.testing.expectError(error.MissingPeakRss, peakRssBytes("VmRSS:\t6 kB\n"));
+    try std.testing.expectError(error.InvalidProcStatus, peakRssBytes("VmHWM: 12 MB"));
 }
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
@@ -180,14 +198,16 @@ pub fn main(init: std.process.Init) !void {
             started += 1;
         }
         while (ready.load(.acquire) != selected.len) std.atomic.spinLoopHint();
-        const before = try ioStat(io, alloc);
+        const before = try readPseudoFile(io, alloc, "/sys/fs/cgroup/io.stat");
         const start = now(io);
         gate.set(io);
         for (threads[0..started]) |t| t.join();
         started = 0;
         const wave = now(io) - start;
-        const after = try ioStat(io, alloc);
+        const after = try readPseudoFile(io, alloc, "/sys/fs/cgroup/io.stat");
         std.debug.print("WAVE warm={} ns={d}\nBEFORE\n{s}AFTER\n{s}", .{ warm, wave, before, after });
+        const status = try readPseudoFile(io, alloc, "/proc/self/status");
+        std.debug.print("MEMORY peak_rss_bytes={d}\n", .{try peakRssBytes(status)});
         for (workers[0..selected.len]) |w| {
             if (w.failure) |err| return err;
             std.debug.print("QUERY ordinal={d} n={d} ns={d} ops={d} bytes={d} sha={x}\n", .{ w.query.ordinal, w.query.rows.len, w.elapsed, w.ops, w.bytes, w.digest });

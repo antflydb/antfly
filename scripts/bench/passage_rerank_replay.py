@@ -41,7 +41,16 @@ def parse_wave(lines, device, ordinal):
         for line in lines
         if line.startswith("QUERY ")
     ]
+    # Older standalone binaries only recorded timings and device I/O.
+    peaks = [
+        int(line.removeprefix("MEMORY peak_rss_bytes="))
+        for line in lines
+        if line.startswith("MEMORY peak_rss_bytes=")
+    ]
+    if len(peaks) > 1 or any(value <= 0 for value in peaks):
+        raise ValueError("invalid peak RSS receipt")
     return {
+        "peak_rss_bytes": peaks[0] if peaks else None,
         "wave_s": int(lines[0].split("ns=")[1]) / 1e9,
         "slowest_s": max(int(q["ns"]) for q in queries) / 1e9,
         "same_caller_s": next(
