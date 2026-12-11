@@ -159,6 +159,22 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 with self.assertRaises(ValueError):
                     db_wave(path, plan, 8)
 
+    def test_opening_tail_requires_staggered_original_callers(self):
+        from passage_cold_wave import check_opening_wave
+
+        plan = [dict(ordinal=i, arrival_offset_ns=i * 500_000_000) for i in range(8)]
+        oracle = {str(i): "a" * 64 for i in range(8)}
+        check_opening_wave(plan, oracle, 8)
+        for invalid in (
+            plan[::-1],
+            plan[1:],
+            [dict(q, arrival_offset_ns=0) for q in plan],
+        ):
+            with self.assertRaises(ValueError):
+                check_opening_wave(invalid, oracle, 8)
+        with self.assertRaises(ValueError):
+            check_opening_wave(plan, None, 8)
+
     def test_zig_plan_must_agree_with_separate_source_oracle(self):
         plan = [dict(ordinal=0, expected_digest="a" * 64)]
         for oracle in ({}, {"0": "b" * 64}, {"0": "a" * 64, "1": "b" * 64}):
