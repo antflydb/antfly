@@ -1,14 +1,15 @@
-import { Button, toast } from "@antfly/design-system";
+import { Button, Spinner, toast } from "@antfly/design-system";
 import {
   ConfirmDialog,
   Danger,
   DangerAction,
   DetailPageError,
   formatCount,
+  PageError,
   SettingsPage,
   SettingsSection,
 } from "@antfly/design-system/console";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   useDropTable,
@@ -56,11 +57,12 @@ function TableSettings({
   const recheck = useRecheckTable(table.name);
   const editor = useSchemaEditor(table.schema);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [detected, setDetected] = useState<{
-    ok: boolean;
-    sentence: string;
-    fields?: DetectedField[];
-  } | null>(null);
+  // What "Detect from data" did: a sentence, with the fields it found, or why
+  // the documents could not be read.
+  const [detected, setDetected] = useState<
+    { sentence: string; fields?: DetectedField[] } | { failed: string } | null
+  >(null);
+  const detectHelpId = useId();
   const [confirmingDrop, setConfirmingDrop] = useState(false);
   // When it is not known whether a change was applied, nothing is sent again
   // until the table has been read again. `before` is the schema the table
@@ -133,14 +135,13 @@ function TableSettings({
     try {
       const documents = await sample.mutateAsync();
       if (documents.length === 0) {
-        setDetected({ ok: false, sentence: "This table has no documents to detect fields from." });
+        setDetected({ sentence: "This table has no documents to detect fields from." });
         return;
       }
       const found = addDetectedFields(editor.form, documents);
       editor.setForm(found.form);
       const read = `${formatCount(documents.length)} ${documents.length === 1 ? "document" : "documents"} of ${documentTypesSentence(found.types)}`;
       setDetected({
-        ok: true,
         sentence:
           found.added === 0
             ? `The form already has every field found in ${read}.`
@@ -150,7 +151,7 @@ function TableSettings({
         fields: found.detected,
       });
     } catch (cause) {
-      setDetected({ ok: false, sentence: tableErrorMessage("sample", cause) });
+      setDetected({ failed: tableErrorMessage("sample", cause) });
     }
   };
 
@@ -215,23 +216,29 @@ function TableSettings({
                   variant="outline"
                   disabled={sample.isPending}
                   onClick={() => void detect()}
+                  aria-describedby={detectHelpId}
                 >
+                  {sample.isPending ? <Spinner aria-hidden="true" /> : null}
                   Detect from data
                 </Button>
-                <p className="text-sm text-muted-foreground">
+                <p id={detectHelpId} className="text-sm text-muted-foreground">
                   {`Reads up to ${SAMPLE_SIZE} of this table's documents and adds the fields they hold.`}
                 </p>
-                {detected ? (
-                  <p
-                    role={detected.ok ? "status" : "alert"}
-                    className={
-                      detected.ok ? "text-sm text-muted-foreground" : "text-sm text-destructive"
-                    }
-                  >
-                    {detected.sentence}
-                  </p>
+                {/* The sentence is announced whenever it changes. */}
+                <p role="status" className="text-sm text-muted-foreground">
+                  {detected && "sentence" in detected ? detected.sentence : ""}
+                </p>
+                {detected && "failed" in detected ? (
+                  <PageError
+                    title="Unable to detect fields"
+                    message={detected.failed}
+                    onRetry={() => void detect()}
+                    retrying={sample.isPending}
+                  />
                 ) : null}
-                {detected?.fields ? <DetectedFields fields={detected.fields} /> : null}
+                {detected && "fields" in detected && detected.fields ? (
+                  <DetectedFields fields={detected.fields} />
+                ) : null}
               </div>
             }
           />

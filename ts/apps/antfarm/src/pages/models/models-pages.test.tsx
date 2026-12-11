@@ -231,6 +231,20 @@ describe("Model", () => {
     expect(screen.getByText("antfly inference pull acme/embed")).toBeTruthy();
   });
 
+  it("links to the model on Hugging Face, in a new tab", async () => {
+    fakeServer();
+    renderConsole(routes, `/models/${EMBED}`);
+    fireEvent.keyDown(await screen.findByRole("button", { name: "More actions" }), {
+      key: "Enter",
+    });
+    const menu = await screen.findByRole("menu");
+    const source = within(menu).getByRole("menuitem", {
+      name: /^View on Hugging Face ?\(opens in a new tab\)$/,
+    });
+    expect(source.getAttribute("href")).toBe("https://huggingface.co/acme/embed");
+    expect(source.getAttribute("target")).toBe("_blank");
+  });
+
   it("loads a model that has no instance, and then lists the instance", async () => {
     const api = fakeServer();
     renderConsole(routes, `/models/${EMBED}`);

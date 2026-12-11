@@ -134,7 +134,9 @@ test.describe("Connections", () => {
     await content(page).getByRole("link", { name: "ada@example.com" }).click();
     await expect(content(page).getByText(/are sent to OpenAI/)).toBeVisible();
     await expect(content(page).getByText("Allowed", { exact: true })).toBeVisible();
-    await expect(content(page).getByRole("button", { name: "Manage usage" })).toBeVisible();
+    await expect(
+      content(page).getByRole("link", { name: "Manage usage (opens in a new tab)" })
+    ).toBeVisible();
     await expect(content(page).getByRole("button", { name: /^(Disconnect|Sign)/ })).toHaveCount(0);
     expect(api.errors).toEqual([]);
   });

@@ -123,7 +123,8 @@ function ModelDetail({ model }: { model: Model }) {
   if (model.sourceUrl) {
     menu.push({
       label: "View on Hugging Face",
-      onSelect: () => window.open(model.sourceUrl, "_blank", "noopener,noreferrer"),
+      href: model.sourceUrl,
+      external: true,
     });
   }
 

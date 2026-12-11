@@ -637,6 +637,33 @@ describe("Table settings", () => {
     ).toEqual(["title", "views"]);
   });
 
+  it("says why the documents could not be read for Detect from data, with a retry", async () => {
+    const server = fakeTablesServer({
+      orders: {
+        schema: ARTICLE_SCHEMA,
+        documents: [{ _type: "article", title: "a", views: 4 }],
+      },
+    });
+    const state = { failing: true };
+    server.override(({ method, path }) =>
+      state.failing && method === "POST" && path.endsWith("/tables/orders/query")
+        ? { status: 500, body: { error: "the shard is not ready" } }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/orders/settings");
+    fireEvent.click(await screen.findByRole("button", { name: "Detect from data" }));
+    expect(await screen.findByText("Unable to detect fields")).toBeTruthy();
+    expect(
+      screen.getByText("The table's documents could not be read. Try again in a moment.")
+    ).toBeTruthy();
+    state.failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("1 field was added from 1 document of 1 document type.")
+    ).toBeTruthy();
+    expect(screen.queryByText("Unable to detect fields")).toBeNull();
+  });
+
   it("says the server refused a schema, and keeps the form", async () => {
     const server = fakeTablesServer({ orders: { schema: ARTICLE_SCHEMA } });
     server.override(({ method }) => (method === "PUT" ? { status: 400 } : undefined));

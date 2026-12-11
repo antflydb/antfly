@@ -330,7 +330,8 @@ Button: "Create table". The table, its schema and its indexes are created by one
 
 - **Schema.** The same fields as the Schema step of Create table, and "Detect from data",
   which reads up to 50 of the table's documents, adds the fields they hold, and lists the
-  fields found as "Detect from JSON" does. Save
+  fields found as "Detect from JSON" does. While it reads, the button shows that it is
+  working. When the documents cannot be read, an alert says why, with "Retry". Save
   replaces the schema. The section carries "Edit as JSON". What a schema holds that the
   form has no field for is kept when the form is saved, and a schema the form cannot show
   opens as JSON. For a person who may not change the table, the section keeps its form,
@@ -377,6 +378,10 @@ no fields, show the JSON editor alone. A document of a type other than the table
 default names its type in `_type`.
 
 ### Artifacts (`T/artifacts`, Workbench)
+
+Artifacts are reached through a document: the server lists them for one document key and
+has no list of every artifact in a table. So the page asks for a key and reads the answer,
+which is a workbench. Each artifact it finds has its own detail page.
 
 - **Header:** "Artifacts". Other action: "Reprocess table".
 - **Request:** Document key.
@@ -988,7 +993,8 @@ The address names a model by its type, its connection and its name.
   model", for a model of this server's inference server that has no instance. Menu: "Open in
   {tool}" for each page that runs the model, with the model and its connection chosen
   (the tool for its type; Knowledge graph too for an extractor that finds relations; the
-  Inference gateway for a model of the gateway), "View on Hugging Face". Where "Load model" is absent the header says why in
+  Inference gateway for a model of the gateway), "View on Hugging Face", a link that opens
+  in a new tab. Where "Load model" is absent the header says why in
   one sentence: a provider loads its own models, the built-in chunking mode loads none,
   and a server without instance controls loads a model when a request first uses it.
 - **Facts:** Type, Connection (a link to the connection), Capabilities, Inputs, Hardware
@@ -1118,8 +1124,8 @@ as a draft.
   connection.
 - **ChatGPT account (Detail):** an alert that says what is sent to OpenAI. Facts: Kind,
   Email, Label, Plan usage, Connection ID, with one line saying the account is connected
-  and signed out from the command line. Action: "Manage usage", which opens the usage
-  settings of ChatGPT.
+  and signed out from the command line. Action: "Manage usage", a link to the usage
+  settings of ChatGPT that opens in a new tab.
 
 ### Cluster (`/cluster`, Detail; Nodes and Ranges, Lists of records)
 

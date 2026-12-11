@@ -259,20 +259,16 @@ describe("Connection", () => {
   it("shows a ChatGPT account with its plan usage, and no action that connects or disconnects", async () => {
     chatgpt.accounts = [account];
     fakeServer();
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
     renderConsole(routes, "/connections/chatgpt%3Aone");
     expect(await screen.findByRole("heading", { level: 1, name: "ada@example.com" })).toBeTruthy();
     expect(screen.getByText("Plan usage").parentElement?.textContent).toContain("Not allowed");
     expect(screen.getByText(/are sent to OpenAI/)).toBeTruthy();
     expect(screen.getByText(/antfly connections login chatgpt/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^(Disconnect|Connect|Sign)/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Manage usage" }));
-    expect(open).toHaveBeenCalledWith(
-      "https://chatgpt.com/settings/usage",
-      "_blank",
-      "noopener,noreferrer"
-    );
-    open.mockRestore();
+    // ChatGPT's own page opens in a new tab, from a link.
+    const usage = screen.getByRole("link", { name: /^Manage usage ?\(opens in a new tab\)$/ });
+    expect(usage.getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+    expect(usage.getAttribute("target")).toBe("_blank");
   });
 
   it("says when the instance has no such connection", async () => {

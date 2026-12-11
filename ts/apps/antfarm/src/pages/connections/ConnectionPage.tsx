@@ -170,7 +170,8 @@ function ChatGPTConnection({
       actions={[
         {
           label: "Manage usage",
-          onSelect: () => window.open(CHATGPT_USAGE_URL, "_blank", "noopener,noreferrer"),
+          href: CHATGPT_USAGE_URL,
+          external: true,
         },
       ]}
     >
