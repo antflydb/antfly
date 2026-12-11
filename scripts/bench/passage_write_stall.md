@@ -1695,3 +1695,26 @@ each. Normal read-ahead took 14 and 12 ms with 25 and 19 reads. All four read
 scan on one synthetic file. The frozen DB trial includes opening multiple
 files, validating vectors and executing queries. Its original binary used
 point advice during preparation in both arms.
+
+#### Shared exact payloads through the retained DB search path
+
+The matched 4-vCPU, 8-GiB VM ran the same ReleaseFast benchmark at
+`2a91ba349a` in control/shared/shared/control order. Each eligible start
+paused recovery and retained the 300-read-IOPS parent cap. The independent
+source oracle checked the ordered tenant-scoped top 100 and their projections
+for all 64 cold and warm responses. Every warm wave issued zero device reads.
+The controls built the same alias table and redirected zero reads.
+
+| Arm | Cold reads | Cold wave (s) | Slowest request (s) | Preparation (s) | Preparation reads | Process peak through preparation (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 6,618 | 22.01 | 21.91 | 563.65 | 169,060 | 930,996 |
+| Shared | 5,048 | 16.80 | 16.71 | 565.67 | 169,698 | 896,684 |
+| Shared | 5,051 | 16.90 | 16.59 | 550.76 | 165,190 | 931,060 |
+| Control | 6,688 | 22.30 | 22.12 | 550.81 | 165,190 | 930,936 |
+
+All starts found 170,009 duplicate rows across 512 files. Both shared runs
+used fewer physical reads and finished sooner than both controls. The
+five-second cold-wave target remains unmet. The fixture computed the alias
+table before evicting pages and dispatching queries. This measures the cost
+of constructing an in-memory alias table on an existing frozen generation.
+It does not measure a persisted generation format or eliminate bytes on disk.
