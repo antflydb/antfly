@@ -1273,3 +1273,18 @@ for false negatives and still consults newer deltas first. The filter occupied
 (1,367 reads, 5,861,376 bytes). This experiment measures a resident filter.
 Persisting it, opening it on restart, and looking up positive rerank candidates
 require separate measurements.
+
+#### Scheduled cleanup behind a retained reader
+
+In the bounded public trial a broad query held shared DB admission for
+6.345 s. Scheduled source GC waited 6.344 s for exclusive admission, held it
+for 54 µs, and a targeted probe spent 5.753 s waiting to enter. The trace
+identified the queued owner but did not record its source-store preconditions.
+
+The cold split suite exercises the same admission ordering with a shared reader,
+an expired GC deadline, and a checkpoint held open. A scheduled cleanup turn
+must finish its inspection and leave a second reader able to enter while the
+first remains pinned. The cold storage suite checks that the same debt regains
+required admission once the checkpoint completes. This models one cause of
+unproductive exclusive admission. Attribution of an individual public retry
+requires a trace from that request.

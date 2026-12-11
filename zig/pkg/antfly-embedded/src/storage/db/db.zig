@@ -161305,7 +161305,7 @@ test "idle artifact metadata maintenance admits new readers" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("metadata-admission");
     defer dir.cleanup();
-    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var db = try DB.open(a, dir.path(), .{ .table_storage = .{ .dense_embeddings = .vector_store }, .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
     try db.runArtifactRepairMetadataMaintenanceUntilIdle();
     const Turn = struct {
@@ -161318,7 +161318,21 @@ test "idle artifact metadata maintenance admits new readers" {
             t.done.set(std.testing.io);
         }
     };
-    for ([_]bool{ false, true }) |scheduled| {
+    for (0..3) |scenario| {
+        const scheduled = scenario != 0;
+        const blocked_gc = scenario == 2;
+        if (blocked_gc) {
+            try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+            try db.runArtifactRepairMetadataMaintenanceUntilIdle();
+            const src = db.local_execution.source_vectors.load(.acquire).?;
+            src.background_gc = true;
+            src.cost_based_gc = true;
+            src.garbage_deadline_seconds = 1;
+            src.checkpoint_running = true;
+        }
+        defer if (blocked_gc) {
+            db.local_execution.source_vectors.load(.acquire).?.checkpoint_running = false;
+        };
         var turn: Turn = .{ .db = &db, .scheduled = scheduled };
         db.core.lockApplyShared();
         var held = true;
@@ -161330,7 +161344,7 @@ test "idle artifact metadata maintenance admits new readers" {
             held = false;
             return err;
         };
-        try std.testing.expect(!try turn.outcome);
+        try std.testing.expectEqual(blocked_gc, try turn.outcome);
         try std.testing.expect(db.core.tryLockApplyShared());
         db.core.unlockApplyShared();
     }
