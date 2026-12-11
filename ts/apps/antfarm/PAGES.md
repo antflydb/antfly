@@ -205,6 +205,9 @@ which links to that address. Without them the header shows "Antfarm" alone.
 | Entry | 1 |
 | Workbench | 21 |
 
+The 13 List pages include the 5 lists of records: Privacy findings, Items, Nodes, Ranges
+and Permissions. The 21 Workbench pages include Ask, the one conversation.
+
 ### Redirects
 
 Each old address answers with a redirect to its new route, and keeps the rest of its
@@ -580,7 +583,8 @@ them.
   server said as data under it, and the question stays in the form.
 - **Choices:** runs: on the button, and Enter / steps: one run, and a follow-up question
   or an answer to the model's question is asked when it is chosen / layout: conversation /
-  first view: text / views: none but Raw / comparing: none / samples: none.
+  first view: Result (the turns, as text) / views: Result, Raw / comparing: none / samples:
+  none.
 
 ### Answer pipeline (`T/ask/pipeline`, Workbench)
 
@@ -667,7 +671,7 @@ them.
   request.
 - **Choices:** runs: on the button / steps: one run / layout: beside / first view: Graph
   (the drawn graph with its inspector and edges) / views: Graph, Table, Raw / comparing:
-  none / samples: the first five document keys of the table.
+  none / samples: the first five documents of the table, each named by its title or its key.
 
 ### Eval sets (`T/evals`, List)
 
@@ -746,7 +750,7 @@ found", with the way back to Eval sets.
   on the page. A result is kept only while the page is open.
 - **Choices:** runs: on the button / steps: one run / layout: beside, with the set's items
   after the request and "Edit items" / first view: Results (text) / views: Results,
-  Table, Raw / comparing: none / samples: one.
+  Table, Raw / comparing: none / samples: Sample eval set.
 
 ### Embedding explorer (`T/explore/embeddings`, Workbench)
 
@@ -1003,8 +1007,8 @@ address (`connection`), and the first connection that lists models is shown with
   the models installed on the server in a table.
 - **Choices:** runs: on the button / steps: one run / layout: stacked / first view:
   Response (text, or an audio player) / views: Response, Raw / comparing: none / samples:
-  one request for each operation, and for a deciding model a batch request and, when it
-  reads images, an image request.
+  one for each operation, named by the operation, and for a deciding model "decisions
+  with an image" (when it reads images) and "decisions in a batch".
 
 ### Model tools (`/tools/{tool}`, Workbench)
 
@@ -1202,74 +1206,51 @@ All of it is kept in this browser. It is reached from the account menu.
   `@antfly/design-system/console` with a `Link` built on the router's link, `navigate`
   from `useNavigate`, and `pathname` from `useLocation`. Every page is one of the
   templates from that package.
-- **Data.** Antfarm adopts TanStack Query for data in this rebuild. Each page reads
-  through query hooks over `@antfly/sdk` and passes `loading` and `error` to its
-  template; mutations invalidate the queries they change. Each noun has a data module,
-  `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
-  file, `src/hooks/use-{noun}.ts`. A page chooses its sentence by the HTTP status of a
-  refusal. Requests about tables, indexes, documents, artifacts, reprocess jobs,
-  privacy and search go through the SDK, whose refusals carry that status. Where the SDK
-  has no method for an endpoint (secrets), or its method does not keep the status
-  (users), the data module sends the request itself with `apiRequest`. A look-up a
-  person can cancel passes the query's abort signal to the SDK, so "Cancel request"
-  aborts the request on the network.
+- **Data.** Each page reads through TanStack Query hooks and passes `loading` and `error`
+  to its template; mutations invalidate the queries they change. Each noun has a data
+  module, `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a
+  hooks file, `src/hooks/use-{noun}.ts`. A page chooses its sentence by the HTTP status of
+  a refusal. Requests go through `@antfly/sdk`, whose refusals carry that status. Where
+  the SDK has no method for an endpoint (secrets), or its method does not keep the status
+  (users), the data module sends the request itself with `apiRequest`. A look-up a person
+  can cancel passes the query's abort signal on, so "Cancel request" aborts the request
+  on the network.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   every page names the table and itself, and the navigation names "Tables" before them.
-  For an instance screen that is not rebuilt yet, the navigation names the sidebar item.
 - **Workbench choices.** Every Workbench entry ends with the choices it declares, in the
   order of the grammar: how it runs, its steps, its layout, its first view, its views, what
-  it compares and its samples. "Raw" is the view the template adds. A built page that
-  differs from its line is brought to it when the workbench pages are rebuilt on the
-  frame.
+  it compares and its samples. "Raw" is the view the template adds.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
-  the identifying parts of a workbench request are kept in the address. The "selected
-  table" context is replaced by the `{table}` route parameter.
+  the identifying parts of a workbench request are kept in the address. A page under a
+  table reads the table from the `{table}` route parameter.
 - **Browser state.** Eval sets and the runtime profile stay in `localStorage`, behind the
-  same query hooks. Graph query keeps the record of its last write there. Preferences are kept by the providers that apply them: the theme, the
-  density, the default generator and the API addresses.
+  same query hooks. Graph query keeps the record of its last write there. Preferences are
+  kept by the providers that apply them: the theme, the density, the default generator and
+  the API addresses.
 - **Sign-in.** Where Antfarm handles sign-in, a request made with `apiRequest` carries the
   signed-in person's `Authorization` header and none of the browser's own credentials. A
   server with sign-in on answers a refusal with a Basic challenge, and without this the
-  browser would ask for a password in a prompt of its own. The client the screens share
+  browser would ask for a password in a prompt of its own. The client the pages share
   carries the session and sends every request the same way, the streamed requests of Ask
-  and Answer pipeline included, through the `fetch` option of `@antfly/sdk`. A screen
-  that sends a request of its own with `fetch` can still raise that prompt until its
-  slice rebuilds it.
-- **Runtime configuration.** `window.__ANTFARM_CONFIG__` gains two optional fields, the
-  instance name and the address of the instance in Antfly Cloud (section 2).
-- **Committed build.** `make generate` rebuilds the bundle in `zig/pkg/antfly/antfarm/`.
-  Each slice in section 8 regenerates it on the pinned toolchain before it lands.
-- **Tests.** Each slice keeps the Playwright suite passing against the built bundle and
-  moves the unit tests of the screens it replaces.
+  and Answer pipeline included, through the `fetch` option of `@antfly/sdk`.
+- **Runtime configuration.** `window.__ANTFARM_CONFIG__` holds the optional fields
+  `ANTFARM.md` lists, among them the instance name and its address in Antfly Cloud
+  (section 2).
+- **Committed build.** The bundle in `zig/pkg/antfly/antfarm/` is rebuilt on the pinned
+  toolchain with every change to Antfarm or a package it depends on, and CI checks that
+  it matches the sources.
+- **Tests.** Each page has unit tests beside it and a Playwright spec in `tests/` that
+  runs against the built bundle.
 
-## 8. Build order
+## 8. How the pages are organised
 
-Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
-mounted at its new route inside the new shell. A page with no present screen is mounted by the slice that builds it, and until
-then its address lands on Tables like any unknown address.
-
-| # | Slice | What lands |
-|---|---|---|
-| 1 | Shell | `ConsoleProvider` wired to `react-router-dom`; TanStack Query client; the instance sidebar and the table sidebar; breadcrumbs; the header; the palette pointed at real routes; every route in section 3 that has a present screen mounted; the redirects; the removed routes and palette entries gone. |
-| 2 | Secrets | The first noun end to end: Secrets, Add secret, Secret, Secret settings. It has a list, a create page, a detail page, a settings page and a confirmation, and nothing else depends on it. |
-| 3 | Users | Users, Create user, User, Permissions, Add permission, User settings. |
-| 4 | Sign in and Preferences | The Entry page with its form, and the Settings page that holds the theme, the density, the default generator and the API addresses. The account menu gains "Preferences". |
-| 5 | Tables | Tables, Create table, Overview, Table settings. The table sidebar becomes real here. |
-| 6 | Indexes | Indexes, Create index, Index, with the typed confirmation for "Drop index". |
-| 7 | Documents and artifacts | Upload documents, Add document, Artifacts, Artifact, Reprocess table. |
-| 8 | Privacy | Privacy, Privacy findings, Privacy settings with its preview. |
-| 9 | Search | Search, the first workbench, with its result views; then Search component. |
-| 10 | Ask | Ask as a conversation workbench; Answer pipeline. |
-| 11 | Time series and Graph index | Both table workbenches with a drawn result. |
-| 12 | Explorers | Embedding explorer, Reranking explorer, Chunking explorer. |
-| 13 | Eval sets | Eval sets, Eval set, Create, Import, Add eval item, Evaluate. |
-| 14 | SQL | The SQL workbench. |
-| 15 | Graphs | Graphs, Create graph, Graph, Graph settings with "Drop graph", Graph query. |
-| 16 | Models | Models, Model, Runtime profile and its settings. |
-| 17 | Connections | Connections, Connection. |
-| 18 | Model tools and gateway | The seven tools and Inference gateway. |
-| 19 | Cluster | Cluster, Nodes, Ranges. |
-| 20 | Cleanup | The dialogs and panels that the pages replaced, and the components that only the replaced screens used, are deleted. |
+The code follows the sidebar. Each noun of section 1 has its data module and hooks, and
+its pages in one folder of `src/pages/`: the table pages under `tables`, `indexes`,
+`documents`, `artifacts`, `privacy`, `search`, `ask`, `time-series`, `graph-index`,
+`evals` and `explorers`; the instance data under `sql` and `graphs`; the models under
+`models`, `runtime-profile`, `connections` and `tools`; the instance under `cluster`,
+`users` and `secrets`; and Sign in and Preferences at the top of `src/pages/`. The routes
+are in `src/App.tsx`, each spelled in `src/lib/routes.ts`.
 
 ## 9. What the API needs
 
@@ -1279,7 +1260,7 @@ Until each exists, the page works as described in the right-hand column.
 |---|---|
 | Document counts in the table list (`GET /db/v1/tables` returns none) | Tables runs one count query per table to fill the Documents column |
 | List the reprocess jobs of a table (a job can be started, read by ID, advanced and cancelled, and cannot be listed) | A reprocess job is reachable only through the address that holds its ID |
-| Read one connection by ID (`GET /db/v1/connections` is the only read) | Connection loads the list and picks one |
+| Read one connection by ID (`GET /db/v1/connections` and `GET /db/v1/connections/chatgpt/accounts` are the only reads) | Connection loads the list and picks one |
 | Read one model by name (`GET /ai/v1/models` is the only read) | Model loads the list and picks one |
 | Read one secret by key (`GET /db/v1/secrets` is the only read) | Secret loads the list and picks one |
 | Change one part of an index (an index can be created and dropped) | An index has no Settings page |
