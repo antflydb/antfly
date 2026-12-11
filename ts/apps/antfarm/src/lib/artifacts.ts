@@ -14,7 +14,7 @@ import type {
   DocumentArtifactTableReprocessResponse,
 } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
-import { tablePagePath, tablePath } from "@/lib/routes";
+import { artifactPath, tablePagePath } from "@/lib/routes";
 import { type HasPermission, type TablesApi, tableQueryKey } from "@/lib/tables";
 
 export type Artifact = DocumentArtifactManifest;
@@ -36,10 +36,7 @@ export function artifactsPath(table: string, key?: string, view?: string): strin
   return query ? `${path}?${query}` : path;
 }
 
-/** One artifact of one document. */
-export function artifactPath(table: string, key: string, artifact: string): string {
-  return `${tablePath(table)}/documents/${encodeURIComponent(key)}/artifacts/${encodeURIComponent(artifact)}`;
-}
+export { artifactPath };
 
 /** Reprocess table, with the job it shows when one is given. */
 export function reprocessTablePath(table: string, job?: { artifact: string; id: string }): string {

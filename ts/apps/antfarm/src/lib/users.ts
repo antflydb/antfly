@@ -14,7 +14,14 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
-import { USERS_PATH } from "@/lib/routes";
+import {
+  addPermissionPath,
+  CREATE_USER_PATH,
+  USERS_PATH,
+  userPath,
+  userPermissionsPath,
+  userSettingsPath,
+} from "@/lib/routes";
 
 export type User = components["schemas"]["User"];
 export type Permission = components["schemas"]["Permission"];
@@ -23,20 +30,14 @@ export type PermissionType = components["schemas"]["PermissionType"];
 
 // Addresses.
 
-export { USERS_PATH };
-export const CREATE_USER_PATH = `${USERS_PATH}/new`;
-
-export function userPath(username: string): string {
-  return `${USERS_PATH}/${encodeURIComponent(username)}`;
-}
-
-export function userSettingsPath(username: string): string {
-  return `${userPath(username)}/settings`;
-}
-
-export function addPermissionPath(username: string): string {
-  return `${userPath(username)}/permissions/new`;
-}
+export {
+  addPermissionPath,
+  CREATE_USER_PATH,
+  USERS_PATH,
+  userPath,
+  userPermissionsPath,
+  userSettingsPath,
+};
 
 // Requests. Users are kept by the sign-in API, beside the data API.
 

@@ -8,7 +8,7 @@
 import type { StatusValue } from "@antfly/design-system/console";
 import type { CreateIndexRequest, IndexConfig, IndexStatus } from "@antfly/sdk";
 import { isOutcomeUnknown, sharedRequestError, statusOfError } from "@/lib/api-request";
-import { tablePagePath } from "@/lib/routes";
+import { indexPath, tablePagePath } from "@/lib/routes";
 import { type TablesApi, tableQueryKey } from "@/lib/tables";
 
 export type Index = IndexStatus;
@@ -24,9 +24,7 @@ export function createIndexPath(table: string): string {
   return tablePagePath(table, "createIndex");
 }
 
-export function indexPath(table: string, index: string): string {
-  return `${indexesPath(table)}/${encodeURIComponent(index)}`;
-}
+export { indexPath };
 
 // Requests.
 

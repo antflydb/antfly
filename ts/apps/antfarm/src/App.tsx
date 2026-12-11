@@ -15,14 +15,16 @@ import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
 import { setDraftOwner } from "@/lib/drafts";
-import { CREATE_GRAPH_PATH } from "@/lib/graphs";
 import { createQueryClient } from "@/lib/query-client";
 import {
+  ADD_SECRET_PATH,
   CLUSTER_NODES_PATH,
   CLUSTER_PATH,
   CLUSTER_RANGES_PATH,
   CONNECTIONS_PATH,
+  CREATE_GRAPH_PATH,
   CREATE_TABLE_PATH,
+  CREATE_USER_PATH,
   GATEWAY_PATH,
   GRAPH_QUERY_PATH,
   GRAPHS_PATH,
@@ -30,17 +32,16 @@ import {
   MODELS_PATH,
   movedAddress,
   PREFERENCES_PATH,
+  ROUTES,
   RUNTIME_PROFILE_PATH,
   RUNTIME_PROFILE_SETTINGS_PATH,
   SECRETS_PATH,
   SQL_PATH,
-  TABLE_PAGES,
   TABLES_PATH,
   TOOLS,
+  tablePageRoute,
   USERS_PATH,
 } from "@/lib/routes";
-import { ADD_SECRET_PATH } from "@/lib/secrets";
-import { CREATE_USER_PATH } from "@/lib/users";
 import { isExternalAuthMode } from "@/runtime-config";
 import { ArtifactPage } from "./pages/artifacts/ArtifactPage";
 import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
@@ -169,136 +170,73 @@ function AppContent() {
                       <Route path={TABLES_PATH} element={<TablesPage />} />
                       <Route path={CREATE_TABLE_PATH} element={<CreateTablePage />} />
                       <Route
-                        path="/tables/:tableName"
+                        path={tablePageRoute("overview")}
                         element={
                           <Moved>
                             <TablePage />
                           </Moved>
                         }
                       />
+                      <Route path={tablePageRoute("settings")} element={<TableSettingsPage />} />
+                      <Route path={tablePageRoute("indexes")} element={<IndexesPage />} />
+                      <Route path={tablePageRoute("createIndex")} element={<CreateIndexPage />} />
+                      <Route path={ROUTES.index} element={<IndexPage />} />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.settings}`}
-                        element={<TableSettingsPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.indexes}`}
-                        element={<IndexesPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.createIndex}`}
-                        element={<CreateIndexPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.indexes}/:indexName`}
-                        element={<IndexPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.uploadDocuments}`}
+                        path={tablePageRoute("uploadDocuments")}
                         element={<UploadDocumentsPage />}
                       />
+                      <Route path={tablePageRoute("addDocument")} element={<AddDocumentPage />} />
+                      <Route path={tablePageRoute("artifacts")} element={<ArtifactsPage />} />
+                      <Route path={ROUTES.artifact} element={<ArtifactPage />} />
+                      <Route path={tablePageRoute("reprocess")} element={<ReprocessTablePage />} />
+                      <Route path={tablePageRoute("privacy")} element={<PrivacyPage />} />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.addDocument}`}
-                        element={<AddDocumentPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.artifacts}`}
-                        element={<ArtifactsPage />}
-                      />
-                      <Route
-                        path="/tables/:tableName/documents/:documentKey/artifacts/:artifactName"
-                        element={<ArtifactPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.reprocess}`}
-                        element={<ReprocessTablePage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.privacy}`}
-                        element={<PrivacyPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.privacyFindings}`}
+                        path={tablePageRoute("privacyFindings")}
                         element={<PrivacyFindingsPage />}
                       />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.privacySettings}`}
+                        path={tablePageRoute("privacySettings")}
                         element={<PrivacySettingsPage />}
                       />
+                      <Route path={tablePageRoute("search")} element={<SearchPage />} />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.search}`}
-                        element={<SearchPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.searchComponent}`}
+                        path={tablePageRoute("searchComponent")}
                         element={<SearchComponentPage />}
                       />
-                      <Route path={`/tables/:tableName/${TABLE_PAGES.ask}`} element={<AskPage />} />
+                      <Route path={tablePageRoute("ask")} element={<AskPage />} />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.answerPipeline}`}
+                        path={tablePageRoute("answerPipeline")}
                         element={<AnswerPipelinePage />}
                       />
+                      <Route path={tablePageRoute("timeSeries")} element={<TimeSeriesPage />} />
+                      <Route path={tablePageRoute("graphIndex")} element={<GraphIndexPage />} />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.timeSeries}`}
-                        element={<TimeSeriesPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.graphIndex}`}
-                        element={<GraphIndexPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.exploreEmbeddings}`}
+                        path={tablePageRoute("exploreEmbeddings")}
                         element={<EmbeddingExplorerPage />}
                       />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.exploreReranking}`}
+                        path={tablePageRoute("exploreReranking")}
                         element={<RerankingExplorerPage />}
                       />
                       <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.exploreChunking}`}
+                        path={tablePageRoute("exploreChunking")}
                         element={<ChunkingExplorerPage />}
                       />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}`}
-                        element={<EvalSetsPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/new`}
-                        element={<CreateEvalSetPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/import`}
-                        element={<ImportEvalSetPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName`}
-                        element={<EvalSetPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/items`}
-                        element={<EvalItemsPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/items/new`}
-                        element={<AddEvalItemPage />}
-                      />
-                      <Route
-                        path={`/tables/:tableName/${TABLE_PAGES.evals}/:setName/run`}
-                        element={<EvaluatePage />}
-                      />
+                      <Route path={tablePageRoute("evals")} element={<EvalSetsPage />} />
+                      <Route path={ROUTES.createEvalSet} element={<CreateEvalSetPage />} />
+                      <Route path={ROUTES.importEvalSet} element={<ImportEvalSetPage />} />
+                      <Route path={ROUTES.evalSet} element={<EvalSetPage />} />
+                      <Route path={ROUTES.evalItems} element={<EvalItemsPage />} />
+                      <Route path={ROUTES.addEvalItem} element={<AddEvalItemPage />} />
+                      <Route path={ROUTES.evaluate} element={<EvaluatePage />} />
                       <Route path={SQL_PATH} element={<SqlPage />} />
                       <Route path={GRAPHS_PATH} element={<GraphsPage />} />
                       <Route path={CREATE_GRAPH_PATH} element={<CreateGraphPage />} />
-                      <Route path={`${GRAPHS_PATH}/:graphName`} element={<GraphPage />} />
-                      <Route
-                        path={`${GRAPHS_PATH}/:graphName/settings`}
-                        element={<GraphSettingsPage />}
-                      />
+                      <Route path={ROUTES.graph} element={<GraphPage />} />
+                      <Route path={ROUTES.graphSettings} element={<GraphSettingsPage />} />
                       <Route path={GRAPH_QUERY_PATH} element={<GraphQueryPage />} />
                       <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
-                      <Route
-                        path={`${CONNECTIONS_PATH}/:connectionId`}
-                        element={<ConnectionPage />}
-                      />
+                      <Route path={ROUTES.connection} element={<ConnectionPage />} />
                       <Route path={CLUSTER_PATH} element={<ClusterPage />} />
                       <Route path={CLUSTER_NODES_PATH} element={<ClusterNodesPage />} />
                       <Route path={CLUSTER_RANGES_PATH} element={<ClusterRangesPage />} />
@@ -306,30 +244,18 @@ function AppContent() {
                         <>
                           <Route path={USERS_PATH} element={<UsersPage />} />
                           <Route path={CREATE_USER_PATH} element={<CreateUserPage />} />
-                          <Route path={`${USERS_PATH}/:username`} element={<UserPage />} />
-                          <Route
-                            path={`${USERS_PATH}/:username/permissions`}
-                            element={<UserPermissionsPage />}
-                          />
-                          <Route
-                            path={`${USERS_PATH}/:username/permissions/new`}
-                            element={<AddPermissionPage />}
-                          />
-                          <Route
-                            path={`${USERS_PATH}/:username/settings`}
-                            element={<UserSettingsPage />}
-                          />
+                          <Route path={ROUTES.user} element={<UserPage />} />
+                          <Route path={ROUTES.userPermissions} element={<UserPermissionsPage />} />
+                          <Route path={ROUTES.addPermission} element={<AddPermissionPage />} />
+                          <Route path={ROUTES.userSettings} element={<UserSettingsPage />} />
                         </>
                       )}
                       {showLocalAdminRoutes && (
                         <>
                           <Route path={SECRETS_PATH} element={<SecretsPage />} />
                           <Route path={ADD_SECRET_PATH} element={<AddSecretPage />} />
-                          <Route path={`${SECRETS_PATH}/:secretKey`} element={<SecretPage />} />
-                          <Route
-                            path={`${SECRETS_PATH}/:secretKey/settings`}
-                            element={<SecretSettingsPage />}
-                          />
+                          <Route path={ROUTES.secret} element={<SecretPage />} />
+                          <Route path={ROUTES.secretSettings} element={<SecretSettingsPage />} />
                         </>
                       )}
                     </>
@@ -338,7 +264,7 @@ function AppContent() {
                   {isProductEnabled("inference") && (
                     <>
                       <Route path={MODELS_PATH} element={<ModelsPage />} />
-                      <Route path={`${MODELS_PATH}/:modelId`} element={<ModelPage />} />
+                      <Route path={ROUTES.model} element={<ModelPage />} />
                       <Route path={RUNTIME_PROFILE_PATH} element={<RuntimeProfilePage />} />
                       <Route
                         path={RUNTIME_PROFILE_SETTINGS_PATH}

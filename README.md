@@ -99,7 +99,7 @@ See [LICENSING.md](LICENSING.md) for third-party notices and source ownership.
 - **Self-hosting examples** — deploy with [Docker Compose](devops/docker-compose) or [Kubernetes manifests](devops/minikube)
 - **MCP and A2A protocols** — [protocol adapters](zig/pkg/antfly/src/api/protocol_adapters.zig) let agents and LLMs use Antfly directly, and an [n8n guide](docs/guides/n8n.mdx) wires it into workflows
 - **Relational tables** — `storage_mode: relational` tables with typed packed rows, `relational` indexes, row query and mutate APIs, databases, a system catalog, and tablespaces
-- **Antfarm** — [web console](ts/apps/antfarm) for tables, documents and indexes, search, Ask and the answer pipeline, evals, graphs, SQL, models, the model tools (chunk, extract, rerank, knowledge graph, embed, read image, transcribe), connections, the cluster, users and secrets
+- **Antfarm** is a [web console](ts/apps/antfarm) for tables, documents and indexes, search, Ask and the answer pipeline, evals, graphs, SQL, models, the model tools (chunk, extract, rerank, knowledge graph, embed, read image, transcribe), connections, the cluster, users and secrets
 - **SQL and the Postgres wire protocol** — SQL lowered to native typed plans and an opt-in [`psql`-compatible server](zig/pkg/antfly/src/pgwire/README.md) with transactions, prepared statements, and cursors
 - **Lake tables** — query read-only [Parquet and Iceberg](zig/LAKES.md) data in object storage in place, with search indexes stored alongside it
 

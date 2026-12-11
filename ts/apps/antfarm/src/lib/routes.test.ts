@@ -1,5 +1,35 @@
+import { matchPath } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { movedAddress, parseTableRoute, tablePagePath, tablePageToOpen, tablePath } from "./routes";
+import {
+  ADD_SECRET_PATH,
+  addEvalItemPath,
+  addPermissionPath,
+  artifactPath,
+  CREATE_GRAPH_PATH,
+  CREATE_USER_PATH,
+  connectionPath,
+  createEvalSetPath,
+  evalItemsPath,
+  evalSetPath,
+  evaluatePath,
+  graphPath,
+  graphSettingsPath,
+  importEvalSetPath,
+  indexPath,
+  modelPath,
+  movedAddress,
+  parseTableRoute,
+  ROUTES,
+  secretPath,
+  secretSettingsPath,
+  tablePagePath,
+  tablePageRoute,
+  tablePageToOpen,
+  tablePath,
+  userPath,
+  userPermissionsPath,
+  userSettingsPath,
+} from "./routes";
 
 describe("addresses", () => {
   it("encodes a table name in its address and reads it back", () => {
@@ -17,6 +47,66 @@ describe("addresses", () => {
     expect(parseTableRoute("/tables/New")).toBeNull();
     expect(parseTableRoute("/secrets")).toBeNull();
     expect(parseTableRoute("/")).toBeNull();
+  });
+});
+
+describe("route patterns", () => {
+  it.each([
+    [ROUTES.index, "/tables/:tableName/indexes/:indexName", indexPath("my docs", "a/b")],
+    [
+      ROUTES.artifact,
+      "/tables/:tableName/documents/:documentKey/artifacts/:artifactName",
+      artifactPath("my docs", "a/b", "c d"),
+    ],
+    [ROUTES.createEvalSet, "/tables/:tableName/evals/new", createEvalSetPath("my docs")],
+    [ROUTES.importEvalSet, "/tables/:tableName/evals/import", importEvalSetPath("my docs")],
+    [ROUTES.evalSet, "/tables/:tableName/evals/:setName", evalSetPath("my docs", "a/b")],
+    [ROUTES.evalItems, "/tables/:tableName/evals/:setName/items", evalItemsPath("my docs", "a/b")],
+    [
+      ROUTES.addEvalItem,
+      "/tables/:tableName/evals/:setName/items/new",
+      addEvalItemPath("my docs", "a/b"),
+    ],
+    [ROUTES.evaluate, "/tables/:tableName/evals/:setName/run", evaluatePath("my docs", "a/b")],
+    [CREATE_GRAPH_PATH, "/graphs/new", CREATE_GRAPH_PATH],
+    [ROUTES.graph, "/graphs/:graphName", graphPath("a/b")],
+    [ROUTES.graphSettings, "/graphs/:graphName/settings", graphSettingsPath("a/b")],
+    [ROUTES.connection, "/connections/:connectionId", connectionPath("a/b")],
+    [CREATE_USER_PATH, "/users/new", CREATE_USER_PATH],
+    [ROUTES.user, "/users/:username", userPath("a/b")],
+    [ROUTES.userPermissions, "/users/:username/permissions", userPermissionsPath("a/b")],
+    [ROUTES.addPermission, "/users/:username/permissions/new", addPermissionPath("a/b")],
+    [ROUTES.userSettings, "/users/:username/settings", userSettingsPath("a/b")],
+    [ADD_SECRET_PATH, "/secrets/new", ADD_SECRET_PATH],
+    [ROUTES.secret, "/secrets/:secretKey", secretPath("a/b")],
+    [ROUTES.secretSettings, "/secrets/:secretKey/settings", secretSettingsPath("a/b")],
+    [ROUTES.model, "/models/:modelId", modelPath("a/b")],
+  ])("%s is spelled %s and matches the address its page is given", (pattern, spelled, address) => {
+    expect(pattern).toBe(spelled);
+    expect(matchPath(pattern, address)).not.toBeNull();
+  });
+
+  it("gives each page its parameters back", () => {
+    expect(matchPath(ROUTES.artifact, artifactPath("docs", "doc-1", "chunks"))?.params).toEqual({
+      tableName: "docs",
+      documentKey: "doc-1",
+      artifactName: "chunks",
+    });
+    expect(matchPath(ROUTES.addEvalItem, addEvalItemPath("docs", "golden"))?.params).toEqual({
+      tableName: "docs",
+      setName: "golden",
+    });
+    expect(matchPath(ROUTES.addPermission, addPermissionPath("ada"))?.params).toEqual({
+      username: "ada",
+    });
+  });
+
+  it("matches a table page at the address tablePagePath gives", () => {
+    expect(tablePageRoute("overview")).toBe("/tables/:tableName");
+    expect(tablePageRoute("answerPipeline")).toBe("/tables/:tableName/ask/pipeline");
+    expect(
+      matchPath(tablePageRoute("privacyFindings"), tablePagePath("my docs", "privacyFindings"))
+    ).not.toBeNull();
   });
 });
 

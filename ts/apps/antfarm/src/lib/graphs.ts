@@ -15,7 +15,13 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
-import { GRAPH_QUERY_PATH, GRAPHS_PATH } from "@/lib/routes";
+import {
+  CREATE_GRAPH_PATH,
+  GRAPH_QUERY_PATH,
+  GRAPHS_PATH,
+  graphPath,
+  graphSettingsPath,
+} from "@/lib/routes";
 import type { TablesApi } from "@/lib/tables";
 
 export type Graph = GraphCatalogEntry;
@@ -25,16 +31,7 @@ export type GraphRelationship = NonNullable<GraphDefinition["relationships"]>[nu
 
 // Addresses.
 
-export { GRAPH_QUERY_PATH, GRAPHS_PATH };
-export const CREATE_GRAPH_PATH = `${GRAPHS_PATH}/new`;
-
-export function graphPath(graph: string): string {
-  return `${GRAPHS_PATH}/${encodeURIComponent(graph)}`;
-}
-
-export function graphSettingsPath(graph: string): string {
-  return `${graphPath(graph)}/settings`;
-}
+export { CREATE_GRAPH_PATH, GRAPH_QUERY_PATH, GRAPHS_PATH, graphPath, graphSettingsPath };
 
 /** Graph query, with a graph chosen. */
 export function graphQueryPath(graph?: string): string {

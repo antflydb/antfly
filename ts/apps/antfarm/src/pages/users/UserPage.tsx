@@ -3,7 +3,7 @@ import {
   addPermissionPath,
   type Permission,
   type User,
-  userPath,
+  userPermissionsPath,
   userSettingsPath,
 } from "@/lib/users";
 import { usePermissionsTable } from "./permissions";
@@ -32,7 +32,7 @@ function UserDetail({
           title="Permissions"
           description="What this user may do, one resource to a row."
           add={{ label: "Add permission", href: addPermissionPath(user.username) }}
-          all={{ label: "All permissions", href: `${userPath(user.username)}/permissions` }}
+          all={{ label: "All permissions", href: userPermissionsPath(user.username) }}
           empty="This user has no permissions yet. A permission lets the user read or change a resource."
         >
           {table}

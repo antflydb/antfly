@@ -5,6 +5,8 @@
 //   VITE_PRODUCTS=antfly           - Antfly data-only build
 //   VITE_PRODUCTS=antfly,inference - Full antfarm (default)
 
+import { MODELS_PATH, TABLES_PATH } from "@/lib/routes";
+
 export type ProductId = "antfly" | "inference";
 
 export interface Product {
@@ -19,13 +21,13 @@ export const PRODUCTS: Record<ProductId, Product> = {
     id: "antfly",
     name: "Antfly",
     description: "Data and vector search",
-    defaultRoute: "/",
+    defaultRoute: TABLES_PATH,
   },
   inference: {
     id: "inference",
     name: "Antfly Inference",
     description: "Model runtimes and playgrounds",
-    defaultRoute: "/models",
+    defaultRoute: MODELS_PATH,
   },
 };
 

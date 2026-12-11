@@ -19,7 +19,7 @@ import {
 } from "@/lib/api-request";
 import { huggingFaceRepoId } from "@/lib/huggingface-model-ref";
 import { INFERENCE_MODEL_GROUP_TYPES, INFERENCE_MODEL_GROUPS } from "@/lib/inference-model-tasks";
-import { GATEWAY_PATH, MODELS_PATH, TOOLS } from "@/lib/routes";
+import { GATEWAY_PATH, MODELS_PATH, modelPath, TOOLS } from "@/lib/routes";
 
 export type ModelType =
   | "embedder"
@@ -161,11 +161,7 @@ export function modelTypeDescription(type: string): string | null {
 
 // Addresses.
 
-export { MODELS_PATH };
-
-export function modelPath(id: string): string {
-  return `${MODELS_PATH}/${encodeURIComponent(id)}`;
-}
+export { MODELS_PATH, modelPath };
 
 /**
  * Who publishes a model: the owner of its Hugging Face repository ("google"

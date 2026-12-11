@@ -24,7 +24,11 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 ## Routes and navigation
 
 - Every address is spelled in `src/lib/routes.ts`, which also holds the addresses that
-  lead to another page. Pages, links and tests take addresses from it.
+  lead to another page. Pages, links and tests take addresses from it. It has a function
+  that builds each address with an object's name in it (`userPath`, `evalSetPath`,
+  `artifactPath`), and the pattern the router matches for it (`ROUTES`, and
+  `tablePageRoute` for a page under a table). Every `<Route path>` in `src/App.tsx` is
+  one of these. A noun's data module re-exports the functions for its own addresses.
 - Under a table, every page publishes the table's crumb and its own through its
   template (`parents`), and the navigation names "Tables" before them.
 - The sidebar's groups and items are in `src/lib/navigation.ts`, with the pages of the
@@ -37,8 +41,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 
 ## Data
 
-- Each noun has a data module, `src/lib/{noun}.ts`, with its types, its addresses, its
-  requests and the sentences its pages show, and a hooks file, `src/hooks/use-{noun}.ts`,
+- Each noun has a data module, `src/lib/{noun}.ts`, with its types, its addresses
+  (re-exported from `routes.ts`), its requests and the sentences its pages show, and a hooks file, `src/hooks/use-{noun}.ts`,
   with its TanStack Query hooks. Pages call hooks and never call `fetch`. Secrets is the
   noun to copy from: `src/lib/secrets.ts`, `src/hooks/use-secrets.ts`,
   `src/pages/secrets/`. Users is the noun to copy from for a child noun and for a request
@@ -75,8 +79,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   models of the data API's own server alone.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
-  in a prompt of its own. The shared client of `@antfly/sdk` is made with `sessionFetch`
-  as its `fetch`, so its requests do the same. A request sent any other way must too.
+  in a prompt of its own. The shared client of `@antfly/sdk` is made with
+  `sessionFetchFor(apiUrl)` as its `fetch`, so its requests do the same. A request sent any other way must too.
 - Signing in is in `src/lib/sign-in.ts` and `src/components/auth-provider.tsx`. The
   session is kept in memory and is gone when the page is loaded again. The client the
   screens share (`useApi`) carries it.

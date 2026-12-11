@@ -12,23 +12,14 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
-import { SECRETS_PATH } from "@/lib/routes";
+import { ADD_SECRET_PATH, SECRETS_PATH, secretPath, secretSettingsPath } from "@/lib/routes";
 
 export type Secret = components["schemas"]["SecretEntry"];
 export type SecretList = components["schemas"]["SecretList"];
 
 // Addresses.
 
-export { SECRETS_PATH };
-export const ADD_SECRET_PATH = `${SECRETS_PATH}/new`;
-
-export function secretPath(key: string): string {
-  return `${SECRETS_PATH}/${encodeURIComponent(key)}`;
-}
-
-export function secretSettingsPath(key: string): string {
-  return `${secretPath(key)}/settings`;
-}
+export { ADD_SECRET_PATH, SECRETS_PATH, secretPath, secretSettingsPath };
 
 // Requests. The API never returns a value, only where one is set.
 

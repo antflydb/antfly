@@ -17,7 +17,15 @@ import {
 } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
 import { askFailureData } from "@/lib/ask";
-import { tablePagePath } from "@/lib/routes";
+import {
+  addEvalItemPath,
+  createEvalSetPath,
+  evalItemsPath,
+  evalSetPath,
+  evalSetsPath,
+  evaluatePath,
+  importEvalSetPath,
+} from "@/lib/routes";
 import type { TablesApi } from "@/lib/tables";
 
 // The nouns.
@@ -41,33 +49,15 @@ export interface EvalSet {
 
 // Addresses.
 
-export function evalSetsPath(table: string): string {
-  return tablePagePath(table, "evals");
-}
-
-export function createEvalSetPath(table: string): string {
-  return `${evalSetsPath(table)}/new`;
-}
-
-export function importEvalSetPath(table: string): string {
-  return `${evalSetsPath(table)}/import`;
-}
-
-export function evalSetPath(table: string, set: string): string {
-  return `${evalSetsPath(table)}/${encodeURIComponent(set)}`;
-}
-
-export function evalItemsPath(table: string, set: string): string {
-  return `${evalSetPath(table, set)}/items`;
-}
-
-export function addEvalItemPath(table: string, set: string): string {
-  return `${evalItemsPath(table, set)}/new`;
-}
-
-export function evaluatePath(table: string, set: string): string {
-  return `${evalSetPath(table, set)}/run`;
-}
+export {
+  addEvalItemPath,
+  createEvalSetPath,
+  evalItemsPath,
+  evalSetPath,
+  evalSetsPath,
+  evaluatePath,
+  importEvalSetPath,
+};
 
 // Storage.
 

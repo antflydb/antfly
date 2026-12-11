@@ -230,6 +230,20 @@ const client = new AntflyClient({
 });
 ```
 
+#### Custom Fetch
+
+Pass `fetch` to `AntflyClient` to send every request of that client, streamed
+requests included, with your own function in place of the global `fetch`. It
+receives what `fetch` receives, so it can set a credentials mode or add tracing.
+`InferenceClient` takes no `fetch` option.
+
+```typescript
+const client = new AntflyClient({
+  baseUrl: 'http://localhost:8080',
+  fetch: (input, init) => fetch(input, { ...init, credentials: 'omit' }),
+});
+```
+
 #### Update Authentication
 
 ```typescript
@@ -469,21 +483,6 @@ is still accepted as the key. `remember` derives the evidence id from an explici
 key when you omit `id`, so retries send the same body. Every helper takes `{ database, namespace, branch }`
 to set `X-Antfly-Database`, `X-Antfly-Namespace`, and `X-Antfly-Memory-Branch`.
 `brief`, `consolidate`, and `recall` are reads and send no key.
-
-### Integer precision
-
-### Custom fetch
-
-Pass `fetch` to `AntflyClient` to send every request of that client, streamed
-requests included, with your own function in place of the global `fetch`. It
-receives what `fetch` receives, so it can set a credentials mode or add tracing.
-
-```typescript
-const db = new AntflyClient({
-  baseUrl,
-  fetch: (input, init) => fetch(input, { ...init, credentials: "omit" }),
-});
-```
 
 ### Local request admission
 

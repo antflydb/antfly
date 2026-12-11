@@ -46,10 +46,68 @@ export function tablePagePath(table: string, page: TablePage): string {
   return rest ? `${tablePath(table)}/${rest}` : tablePath(table);
 }
 
+/** One index of a table. */
+export function indexPath(table: string, index: string): string {
+  return `${tablePagePath(table, "indexes")}/${encodeURIComponent(index)}`;
+}
+
+/** One artifact of a document. */
+export function artifactPath(table: string, key: string, artifact: string): string {
+  return `${tablePath(table)}/documents/${encodeURIComponent(key)}/artifacts/${encodeURIComponent(artifact)}`;
+}
+
+/** A table's eval sets. */
+export function evalSetsPath(table: string): string {
+  return tablePagePath(table, "evals");
+}
+
+export function createEvalSetPath(table: string): string {
+  return `${evalSetsPath(table)}/new`;
+}
+
+export function importEvalSetPath(table: string): string {
+  return `${evalSetsPath(table)}/import`;
+}
+
+/** One eval set. */
+export function evalSetPath(table: string, set: string): string {
+  return `${evalSetsPath(table)}/${encodeURIComponent(set)}`;
+}
+
+export function evalItemsPath(table: string, set: string): string {
+  return `${evalSetPath(table, set)}/items`;
+}
+
+export function addEvalItemPath(table: string, set: string): string {
+  return `${evalItemsPath(table, set)}/new`;
+}
+
+/** Evaluate: an eval set run against the table. */
+export function evaluatePath(table: string, set: string): string {
+  return `${evalSetPath(table, set)}/run`;
+}
+
 export const SQL_PATH = "/sql";
 export const GRAPHS_PATH = "/graphs";
+export const CREATE_GRAPH_PATH = "/graphs/new";
+
+/** One graph. */
+export function graphPath(graph: string): string {
+  return `${GRAPHS_PATH}/${encodeURIComponent(graph)}`;
+}
+
+export function graphSettingsPath(graph: string): string {
+  return `${graphPath(graph)}/settings`;
+}
+
 export const GRAPH_QUERY_PATH = "/graph-query";
 export const MODELS_PATH = "/models";
+
+/** One model, by its ID. */
+export function modelPath(id: string): string {
+  return `${MODELS_PATH}/${encodeURIComponent(id)}`;
+}
+
 export const RUNTIME_PROFILE_PATH = "/runtime-profile";
 export const RUNTIME_PROFILE_SETTINGS_PATH = "/runtime-profile/settings";
 export const GATEWAY_PATH = "/gateway";
@@ -63,7 +121,37 @@ export const CLUSTER_PATH = "/cluster";
 export const CLUSTER_NODES_PATH = "/cluster/nodes";
 export const CLUSTER_RANGES_PATH = "/cluster/ranges";
 export const USERS_PATH = "/users";
+export const CREATE_USER_PATH = "/users/new";
+
+/** One user, by username. */
+export function userPath(username: string): string {
+  return `${USERS_PATH}/${encodeURIComponent(username)}`;
+}
+
+export function userPermissionsPath(username: string): string {
+  return `${userPath(username)}/permissions`;
+}
+
+export function addPermissionPath(username: string): string {
+  return `${userPermissionsPath(username)}/new`;
+}
+
+export function userSettingsPath(username: string): string {
+  return `${userPath(username)}/settings`;
+}
+
 export const SECRETS_PATH = "/secrets";
+export const ADD_SECRET_PATH = "/secrets/new";
+
+/** One secret, by its key. */
+export function secretPath(key: string): string {
+  return `${SECRETS_PATH}/${encodeURIComponent(key)}`;
+}
+
+export function secretSettingsPath(key: string): string {
+  return `${secretPath(key)}/settings`;
+}
+
 export const LOGIN_PATH = "/login";
 /** Preferences: what this browser keeps about how Antfarm looks and where it sends requests. */
 export const PREFERENCES_PATH = "/preferences";
@@ -79,6 +167,42 @@ export const TOOLS = {
   embed: "/tools/embed",
   read: "/tools/read",
   transcribe: "/tools/transcribe",
+} as const;
+
+// What the router matches. Each pattern names the parameters its page reads.
+
+const TABLE_ROUTE = "/tables/:tableName";
+const EVAL_SET_ROUTE = `${TABLE_ROUTE}/${TABLE_PAGES.evals}/:setName`;
+const GRAPH_ROUTE = `${GRAPHS_PATH}/:graphName`;
+const USER_ROUTE = `${USERS_PATH}/:username`;
+const SECRET_ROUTE = `${SECRETS_PATH}/:secretKey`;
+
+/** The pattern of a page under a table. */
+export function tablePageRoute(page: TablePage): string {
+  const rest = TABLE_PAGES[page];
+  return rest ? `${TABLE_ROUTE}/${rest}` : TABLE_ROUTE;
+}
+
+/** The patterns of the pages that hold an object's name in their address. */
+export const ROUTES = {
+  index: `${TABLE_ROUTE}/${TABLE_PAGES.indexes}/:indexName`,
+  artifact: `${TABLE_ROUTE}/documents/:documentKey/artifacts/:artifactName`,
+  createEvalSet: `${TABLE_ROUTE}/${TABLE_PAGES.evals}/new`,
+  importEvalSet: `${TABLE_ROUTE}/${TABLE_PAGES.evals}/import`,
+  evalSet: EVAL_SET_ROUTE,
+  evalItems: `${EVAL_SET_ROUTE}/items`,
+  addEvalItem: `${EVAL_SET_ROUTE}/items/new`,
+  evaluate: `${EVAL_SET_ROUTE}/run`,
+  graph: GRAPH_ROUTE,
+  graphSettings: `${GRAPH_ROUTE}/settings`,
+  connection: `${CONNECTIONS_PATH}/:connectionId`,
+  user: USER_ROUTE,
+  userPermissions: `${USER_ROUTE}/permissions`,
+  addPermission: `${USER_ROUTE}/permissions/new`,
+  userSettings: `${USER_ROUTE}/settings`,
+  secret: SECRET_ROUTE,
+  secretSettings: `${SECRET_ROUTE}/settings`,
+  model: `${MODELS_PATH}/:modelId`,
 } as const;
 
 /** The table an address is under and what follows it, or null outside a table. */
