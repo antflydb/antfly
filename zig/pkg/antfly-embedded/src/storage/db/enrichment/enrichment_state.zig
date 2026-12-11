@@ -1475,15 +1475,6 @@ fn loadScopedRetriesTxn(alloc: Allocator, txn: anytype) !scoped_retries.State {
     return header.state;
 }
 
-fn saveScopedRetries(store: anytype, raw: []const u8) !void {
-    var runtime = try initRuntimeStore(std.heap.page_allocator, store);
-    defer runtime.deinit();
-    var txn = try runtime.store.beginWrite();
-    errdefer txn.abort();
-    try txn.put(scoped_retry_key, raw);
-    try txn.commit();
-}
-
 const scoped_retry_ticket_prefix = "\x00\x00__metadata__:enrichment_scoped_retry_ticket:v2:";
 fn scopedRetryTicketKey(slot: u8) [scoped_retry_ticket_prefix.len + 1]u8 {
     var key: [scoped_retry_ticket_prefix.len + 1]u8 = undefined;
@@ -1730,7 +1721,7 @@ test "durable enrichment scoped retry references cannot alias inline IDs and rej
     try std.testing.expectError(error.InvalidEnrichmentState, state.dueWithReferences(a, 10, resolver, 0));
 }
 
-test "durable enrichment scoped retry persists incremental records and migrates legacy clocks" {
+test "durable enrichment scoped retry persists incremental records and keeps retry clocks across reloads" {
     const a = std.testing.allocator;
     const backend_mod = @import("../../mem_backend.zig");
     var backend = backend_mod.Backend.init(a, .{});
@@ -1740,10 +1731,13 @@ test "durable enrichment scoped retry persists incremental records and migrates 
     const Guard = struct {
         pub fn validate(_: @This(), _: anytype) !void {}
     };
-    const old =
-        \\{"version":1,"scanned_sequence":100,"tickets":[{"document":"ZG9j","sequence":2,"source_digest":null,"deadline_ms":3601000,"revision":1,"budgets":[{"fingerprint":17,"logical_fingerprint":7,"failures":2,"waits":3,"deadline_ms":3601000,"revision":1}]}]}
-    ;
-    try saveScopedRetries(store, old);
+    // The JSON snapshot never shipped (#2021); start from the released
+    // binary format and keep the retry clocks across reloads.
+    var initial = try loadScopedRetries(a, store);
+    defer initial.deinit(a);
+    initial.scanned_sequence = 100;
+    try initial.park(a, .{ .doc_key = "doc", .sequence = 2 }, 3_601_000, .{ .fingerprint = 17, .logical_fingerprint = 7, .failures = 2, .waits = 3 }, null);
+    try saveScopedRetryState(a, store, &initial, Guard{});
     var migrated = try loadScopedRetries(a, store);
     defer migrated.deinit(a);
     try saveScopedRetryState(a, store, &migrated, Guard{});

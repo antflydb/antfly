@@ -26662,7 +26662,7 @@ fn createTestExperimentalPostingReadState(
         for (retained[0..initialized]) |*segment| segment.deinit(alloc);
     }
     for (segment_bytes, 0..) |bytes, i| {
-        const owned = try alloc.dupe(u8, bytes);
+        const owned = try posting_segment_store_mod.RetainedSegment.alignedHeapCopy(alloc, bytes);
         errdefer alloc.free(owned);
         readers[i] = try vectorindex_posting_segment.VerifiedReader.init(alloc, owned);
         retained[i] = .{ .heap = owned };

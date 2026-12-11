@@ -1739,7 +1739,7 @@ test "external lake execution GCS ambiguous creates authenticate existing conten
             };
             var server = try httpx.testing_mod.TestServer.start(a, io, &.{
                 // The server accepted the bytes but the success reply was lost.
-                .{ .method = .POST, .path = "/upload/storage/v1/b/bucket/o", .max_uses = 1, .assert_request = Check.create, .respond = .{ .delay_ns = if (idle_timeout) 150 * std.time.ns_per_ms else 0, .disconnect_before_response = true } },
+                .{ .method = .POST, .path = "/upload/storage/v1/b/bucket/o", .max_uses = 1, .assert_request = Check.create, .respond = .{ .delay_ns = if (idle_timeout) 400 * std.time.ns_per_ms else 0, .disconnect_before_response = true } },
                 .{ .method = .POST, .path = "/upload/storage/v1/b/bucket/o", .max_uses = 1, .assert_request = Check.create, .respond = .{ .status = 412 } },
                 .{ .path = metadata_path, .max_uses = 1, .respond = .{ .body = metadata } },
                 .{ .path = metadata_path, .assert_request = Check.read, .respond = .{ .status = 206, .headers = &.{ .{ .name = "Content-Range", .value = "bytes 0-6/7" }, .{ .name = "x-goog-generation", .value = "42" } }, .body = if (corrupt) "corrupt" else payload } },
@@ -1762,7 +1762,9 @@ test "external lake execution GCS ambiguous creates authenticate existing conten
                 .upload_endpoint = try std.fmt.allocPrint(transport_allocator, "{s}/upload/storage/v1", .{server.baseUrl()}),
                 .io = io,
                 .request_timeout_ms = if (idle_timeout) null else 3000,
-                .http_client_config = .{ .keep_alive = false, .timeouts = .{ .read_ms = 100 }, .retry_policy = .{ .initial_delay_ms = 1 } },
+                // The idle replay waits behind the stalled first request on this
+                // serial server: keep its timeout well above that remaining stall.
+                .http_client_config = .{ .keep_alive = false, .timeouts = .{ .read_ms = 300 }, .retry_policy = .{ .initial_delay_ms = 1 } },
             });
             var client = json.client();
             defer client.deinit();

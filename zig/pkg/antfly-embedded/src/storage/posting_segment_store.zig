@@ -54,7 +54,9 @@ pub fn checkpointWalPathAlloc(alloc: Allocator, root_dir: []const u8, generation
 }
 
 pub const RetainedSegment = union(enum) {
-    heap: []u8,
+    /// Nested containers (quantized and centroid directories) require u64
+    /// alignment, so heap payloads keep the alignment a mapping would have.
+    heap: []align(8) u8,
     mapped: @import("../segment_source.zig").MappedArtifact,
     shared: *Shared,
 
@@ -146,7 +148,13 @@ pub const RetainedSegment = union(enum) {
             std.debug.assert(previous > 0 and previous < std.math.maxInt(usize));
             return self;
         }
-        return .{ .heap = try alloc.dupe(u8, self.bytes()) };
+        return .{ .heap = try alignedHeapCopy(alloc, self.bytes()) };
+    }
+
+    pub fn alignedHeapCopy(alloc: Allocator, source: []const u8) ![]align(8) u8 {
+        const owned = try alloc.alignedAlloc(u8, .@"8", source.len);
+        @memcpy(owned, source);
+        return owned;
     }
 
     pub fn isMapped(self: RetainedSegment) bool {
@@ -197,7 +205,7 @@ pub const BatchRecord = struct {
 };
 
 fn testSharedSegmentOwnership(alloc: Allocator) !void {
-    var payload = RetainedSegment{ .heap = try alloc.dupe(u8, "immutable segment") };
+    var payload = RetainedSegment{ .heap = try RetainedSegment.alignedHeapCopy(alloc, "immutable segment") };
     var payload_owned = true;
     defer if (payload_owned) payload.deinit(alloc);
     const descriptor = posting_wal.Checkpoint.Segment{ .generation = 3, .checksum = 17, .admission_checksum = 23 };
@@ -237,7 +245,7 @@ test "storage.posting retired segment owns deletion storage past provider shutdo
     var native_owned = true;
     defer if (native_owned) native.deinit();
     try native.storage().writeFileAbsolute(path, "leased payload");
-    var payload = RetainedSegment{ .heap = try alloc.dupe(u8, "leased payload") };
+    var payload = RetainedSegment{ .heap = try RetainedSegment.alignedHeapCopy(alloc, "leased payload") };
     var payload_owned = true;
     defer if (payload_owned) payload.deinit(alloc);
     const descriptor = posting_wal.Checkpoint.Segment{ .generation = 1 };
@@ -1600,12 +1608,12 @@ pub const Store = struct {
         return false;
     }
 
-    pub fn readSegmentAlloc(self: *Store) ![]u8 {
+    pub fn readSegmentAlloc(self: *Store) ![]align(8) u8 {
         const checkpoint = self.checkpoint orelse return error.MissingPostingCheckpoint;
         return try self.readSegmentAllocFor(checkpoint.segment(0));
     }
 
-    fn readSegmentAllocFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) ![]u8 {
+    fn readSegmentAllocFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) ![]align(8) u8 {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
         const bytes = try self.readSegmentBytes(path);
@@ -1614,11 +1622,21 @@ pub const Store = struct {
         return bytes;
     }
 
-    fn readSegmentBytes(self: *Store, path: []const u8) ![]u8 {
-        return self.storage.readFileAlloc(self.alloc, path, boundedReadLimit(max_segment_bytes)) catch |err| switch (err) {
+    /// Read into u64-aligned memory: nested directory readers require it,
+    /// and a byte-aligned allocation would place them arbitrarily.
+    fn readSegmentBytes(self: *Store, path: []const u8) ![]align(8) u8 {
+        const size = self.storage.fileSize(path) catch |err| return switch (err) {
             error.FileNotFound => error.MissingPostingSegment,
             else => err,
         };
+        if (size > max_segment_bytes) return error.PostingSegmentTooLarge;
+        const owned = try self.alloc.alignedAlloc(u8, .@"8", @intCast(size));
+        errdefer self.alloc.free(owned);
+        self.storage.readFileRangeInto(self.alloc, path, 0, owned) catch |err| return switch (err) {
+            error.FileNotFound => error.MissingPostingSegment,
+            else => err,
+        };
+        return owned;
     }
 
     fn validateSegment(bytes: []const u8, descriptor: posting_wal.Checkpoint.Segment) !posting_segment.Reader {

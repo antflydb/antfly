@@ -22,6 +22,65 @@ const Cancellation = @import("antfly_cancellation").CancellationToken;
 const A = std.mem.Allocator;
 pub const Page = struct { complete: bool, visited: usize = 0 };
 
+/// Aliased cursors keep an expiry bucket's physical generations past the
+/// bucket's own expiry. The horizon only grows, in whole retention steps, so
+/// a steady stream of aliases rewrites it about once per step.
+pub const retention_file = ".retain";
+pub const retention_step_ms: u64 = std.time.ms_per_min;
+const Retention = struct { version: u16 = 1, retain_until_ms: u64 };
+
+/// The retention horizon recorded for an expiry bucket, or null without one.
+pub fn readRetention(a: A, io: std.Io, bucket: []const u8) !?u64 {
+    const path = try std.fs.path.join(a, &.{ bucket, retention_file });
+    defer a.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer a.free(bytes);
+    const parsed = std.json.parseFromSlice(Retention, a, bytes, .{}) catch return error.CatalogGenerationChanged;
+    defer parsed.deinit();
+    if (parsed.value.version != 1) return error.CatalogGenerationChanged;
+    return parsed.value.retain_until_ms;
+}
+
+/// Raise an expiry bucket's retention horizon to cover `until_ms`. Callers
+/// hold the namespace publication lock, which the collector also takes before
+/// retiring a bucket.
+pub fn extendRetention(a: A, io: std.Io, bucket: []const u8, until_ms: u64) !void {
+    if (try readRetention(a, io, bucket)) |current| if (current >= until_ms) return;
+    const horizon = (std.math.divCeil(u64, until_ms, retention_step_ms) catch unreachable) *| retention_step_ms;
+    const bytes = try std.json.Stringify.valueAlloc(a, Retention{ .retain_until_ms = horizon }, .{});
+    defer a.free(bytes);
+    const path = try std.fs.path.join(a, &.{ bucket, retention_file });
+    defer a.free(path);
+    try replaceFileDurable(a, io, path, bytes);
+}
+
+/// Atomically replace a small file: readers see the old or the new bytes.
+pub fn replaceFileDurable(a: A, io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const staging = try std.fmt.allocPrint(a, "{s}.staging", .{path});
+    defer a.free(staging);
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, staging, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try writer.interface.writeAll(bytes);
+        try writer.end();
+        try file.sync(io);
+    }
+    try std.Io.Dir.rename(.cwd(), staging, .cwd(), path, io);
+    try fs.syncDirPortable(io, std.fs.path.dirname(path).?);
+}
+
+/// A bucket whose retention still covers aliased cursors stays live. An
+/// unreadable horizon is kept too: retirement cannot prove it unreferenced.
+fn retainedBeyond(a: A, io: std.Io, bucket: []const u8, now: u64) bool {
+    const horizon = readRetention(a, io, bucket) catch return true;
+    return if (horizon) |value| value +| 30_000 >= now else false;
+}
+
 pub const Collector = struct {
     a: A,
     io: std.Io,
@@ -92,6 +151,14 @@ pub const Collector = struct {
                 if (!try lock.tryLock(self.io, .exclusive)) return .{ .complete = false, .visited = visited };
                 {
                     defer lock.unlock(self.io);
+                    const bucket = try std.fs.path.join(self.a, &.{ self.root, name });
+                    defer self.a.free(bucket);
+                    if (retainedBeyond(self.a, self.io, bucket, now)) {
+                        self.pending = null;
+                        self.a.free(name);
+                        visited += 1;
+                        continue;
+                    }
                     // Reader admission also holds the publication lock while
                     // acquiring this shared lease. Never retire an expiry tree
                     // whose files are still addressed by a lazy reader.

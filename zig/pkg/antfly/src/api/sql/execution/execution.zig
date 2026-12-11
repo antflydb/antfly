@@ -2829,8 +2829,11 @@ pub const Adapter = struct {
     }
 
     fn checkLakeRead(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table) !void {
-        // External snapshots cannot provide native serializable range proofs.
-        if ((self.range_reads != null and !self.accepted_lake_repeatable) or self.dynamic_snapshot != null) return error.UnsupportedSqlExecution;
+        // External snapshots cannot provide native serializable range proofs
+        // or join a pinned native cut. Repeatable accepted reads are the
+        // exception: the transaction retains each lake cut and validates it
+        // against the WAL head at commit, independent of the native cut.
+        if (!self.accepted_lake_repeatable and (self.range_reads != null or self.dynamic_snapshot != null)) return error.UnsupportedSqlExecution;
         if (try self.rowPolicyProof(alloc, table)) |proof| {
             if (self.policy_proofs == null) alloc.free(proof);
             return error.RowPolicyUnsupported;
@@ -3413,11 +3416,8 @@ pub const Adapter = struct {
         if (cohort.tables.len > @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort.max_tables) return error.SqlProgramLimitExceeded;
         if (self.revision) |revision| if (revision != cohort.revision) return error.CatalogGenerationChanged;
         self.revision = cohort.revision;
-        const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
-        const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
-        var targets: std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget) = .empty;
+        var native_tables: usize = 0;
         for (cohort.tables) |table| {
-            try self.context.ensureActive();
             // External reads retain their existing committed/accepted token
             // admission. They are never opened from this native root vector.
             if (table.external) {
@@ -3425,6 +3425,20 @@ pub const Adapter = struct {
                 continue;
             }
             if (exporting and table.sql_persistence != null) continue;
+            native_tables += 1;
+        }
+        // A database of only external tables has no native rows to pin; its
+        // cut rejects native scans exactly as a cohort that omits the table.
+        if (native_tables == 0) {
+            self.statistics_reads_started = true;
+            return @import("retained_snapshot.zig").Shared.create(self.server.alloc, EmptyNativeCohort.snapshot(), &self.server.txn_sessions.snapshot_retirement);
+        }
+        const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
+        const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
+        var targets: std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget) = .empty;
+        for (cohort.tables) |table| {
+            try self.context.ensureActive();
+            if (table.external or (exporting and table.sql_persistence != null)) continue;
             try targets.append(a, .{ .relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence), .table = table.table, .schema_version = table.schema_version, .table_id = table.id });
             try self.activateRangeTracking(a, writes, table.table);
         }
@@ -3436,6 +3450,28 @@ pub const Adapter = struct {
         };
         return shared;
     }
+
+    const EmptyNativeCohort = struct {
+        const Snapshot = @import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot;
+        const Scan = @import("antfly_local_sources").api_table_read_source.RelationalStatementScan;
+        var context: u8 = 0;
+        fn contains(_: *anyopaque, _: u64) bool {
+            return false;
+        }
+        fn open(_: *anyopaque, _: std.mem.Allocator, _: Scan) anyerror!@import("antfly_local_sources").api_table_read_source.RelationalReadView {
+            return error.SqlStatementSnapshotRequired;
+        }
+        fn openGuarded(_: *anyopaque, _: std.mem.Allocator, _: Scan) anyerror!Snapshot.GuardedRead {
+            return error.SqlStatementSnapshotRequired;
+        }
+        fn graphPage(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: Snapshot.GraphRead.Request) anyerror!Snapshot.GraphRead.Page {
+            return error.SqlStatementSnapshotRequired;
+        }
+        fn close(_: *anyopaque) void {}
+        fn snapshot() Snapshot {
+            return .{ .ptr = &context, .vtable = &.{ .contains_table = contains, .open = open, .open_guarded = openGuarded, .graph_page = graphPage, .close = close } };
+        }
+    };
 
     const FrozenCutRead = struct {
         const Read = @import("antfly_local_sources").api_table_read_source.RelationalReadView;

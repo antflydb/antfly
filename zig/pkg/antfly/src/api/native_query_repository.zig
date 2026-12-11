@@ -278,10 +278,12 @@ pub const Repository = struct {
         return .{ .io = io, .file = file };
     }
     fn linkGeneration(a: A, io: std.Io, source: []const u8, target: []const u8, request: cut.Request, namespace: Namespace, cancellation: Cancellation) !void {
-        return linkGenerationAs(a, io, source, target, request, request, namespace, cancellation);
+        return linkGenerationAs(a, io, source, target, request, request, namespace, request.expires_ms, cancellation);
     }
-    fn linkGenerationAs(a: A, io: std.Io, source: []const u8, target: []const u8, request: cut.Request, replacement: cut.Request, namespace: Namespace, cancellation: Cancellation) !void {
-        try cut.validate(a, io, source, request, namespace, cancellation);
+    /// `source_retained_until_ms` lets an alias recover from a physical
+    /// generation that is past its own expiry but still retained for it.
+    fn linkGenerationAs(a: A, io: std.Io, source: []const u8, target: []const u8, request: cut.Request, replacement: cut.Request, namespace: Namespace, source_retained_until_ms: u64, cancellation: Cancellation) !void {
+        _ = try cut.validateRetainedWithSourceProof(a, io, source, request, namespace, source_retained_until_ms, cancellation);
         const manifest_path = try std.fs.path.join(a, &.{ source, "query-cut.json" });
         defer a.free(manifest_path);
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, manifest_path, max_manifest_bytes);
@@ -306,7 +308,7 @@ pub const Repository = struct {
         // payload reads are needed, including for very large immutable files.
         const to_manifest = try std.fs.path.join(a, &.{ staging, "query-cut.json" });
         defer a.free(to_manifest);
-        try cut.validate(a, io, source, request, namespace, cancellation);
+        _ = try cut.validateRetainedWithSourceProof(a, io, source, request, namespace, source_retained_until_ms, cancellation);
         const rebound = if (request.expires_ms == replacement.expires_ms and std.mem.eql(u8, request.id, replacement.id)) bytes else try std.json.Stringify.valueAlloc(a, cut.Manifest{ .request = replacement, .namespace = namespace, .sequence = parsed.value.sequence, .files = parsed.value.files, .reuse_digest = parsed.value.reuse_digest }, .{});
         defer if (rebound.ptr != bytes.ptr) a.free(rebound);
         _ = try local.storage_db_native_backup.writeFileDurable(io, to_manifest, rebound);
@@ -377,8 +379,11 @@ pub const Repository = struct {
         return true;
     }
     fn linkedProof(a: A, io: std.Io, root: []const u8, request: cut.Request, namespace: Namespace, cancellation: Cancellation) !?port.ReuseProof {
-        const digest = (try cut.validateWithSourceProof(a, io, root, request, namespace, cancellation)) orelse return null;
-        const path = try std.fs.path.join(a, &.{ root, "query-cut.json" });
+        return linkedGenerationProof(a, io, .{ .root = root, .request = request, .retained_until_ms = request.expires_ms }, namespace, cancellation);
+    }
+    fn linkedGenerationProof(a: A, io: std.Io, generation: LinkedGeneration, namespace: Namespace, cancellation: Cancellation) !?port.ReuseProof {
+        const digest = (try cut.validateRetainedWithSourceProof(a, io, generation.root, generation.request, namespace, generation.retained_until_ms, cancellation)) orelse return null;
+        const path = try std.fs.path.join(a, &.{ generation.root, "query-cut.json" });
         defer a.free(path);
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes);
         defer a.free(bytes);
@@ -386,33 +391,99 @@ pub const Repository = struct {
         defer manifest.deinit();
         return .{ .sequence = manifest.value.sequence, .digest = digest, .manifest_checksum = manifestChecksum(bytes) };
     }
-    fn reuseLinked(self: *Repository, a: A, io: std.Io, previous: cut.Request, request: cut.Request, namespace: Namespace, proof: port.ReuseProof, cancellation: Cancellation) !?port.ReuseProof {
+    /// A logical cursor bound to an unchanged physical linked generation.
+    /// Reuse writes one of these instead of linking the generation's files
+    /// again; the physical bucket's retention horizon covers its expiry.
+    const LinkedAlias = struct {
+        version: u16 = 1,
+        kind: []const u8 = linked_alias_kind,
+        namespace: Namespace,
+        id: []const u8,
+        table_id: u64,
+        expires_ms: u64,
+        indexes: ?[]const []const u8 = null,
+        physical_id: []const u8,
+        physical_expires_ms: u64,
+        /// Hex Blake3 of the physical generation's committed manifest.
+        manifest_checksum: []const u8,
+    };
+    const linked_alias_kind = "native-query-alias-v1";
+    const LinkedGeneration = struct {
+        root: []const u8,
+        /// The physical generation's own request. Aliases share its files.
+        request: cut.Request,
+        /// The logical cursor's expiry, which the physical retention covers.
+        retained_until_ms: u64,
+    };
+    /// Resolve a logical request to the linked generation holding its files:
+    /// its own directory, or the physical generation its alias names. Aliases
+    /// always name a physical generation, never another alias.
+    fn resolveLinked(self: *Repository, a: A, io: std.Io, request: cut.Request, namespace: Namespace) !?LinkedGeneration {
+        const root = try self.linkedRoot(a, request, namespace);
+        if (std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ root, "query-cut.json" }), .{})) |_| {
+            return .{ .root = root, .request = request, .retained_until_ms = request.expires_ms };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        const bytes = local.storage_db_native_backup.readFileAlloc(a, io, try std.fmt.allocPrint(a, "{s}.alias", .{root}), max_manifest_bytes) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        const alias = std.json.parseFromSliceLeaky(LinkedAlias, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
+        var bound = request;
+        bound.indexes = alias.indexes;
+        if (alias.version != 1 or !std.mem.eql(u8, alias.kind, linked_alias_kind) or !alias.namespace.eql(namespace) or !std.mem.eql(u8, alias.id, request.id) or alias.table_id != request.table_id or alias.expires_ms != request.expires_ms or !bound.indexesEqual(request)) return error.CatalogGenerationChanged;
+        var physical = request;
+        physical.id = alias.physical_id;
+        physical.expires_ms = alias.physical_expires_ms;
+        // The physical id is untrusted input: validate it before it names a path.
+        var horizon = physical;
+        horizon.expires_ms = request.expires_ms;
+        horizon.validate(cut.nowMs()) catch return error.CatalogGenerationChanged;
+        const physical_root = try std.fmt.allocPrint(a, "{s}/{d:0>20}/{s}", .{ try self.linkedNamespace(a, namespace), physical.expires_ms, physical.id });
+        const manifest = local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ physical_root, "query-cut.json" }), max_manifest_bytes) catch |err| switch (err) {
+            error.FileNotFound => return error.CatalogGenerationChanged,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(manifestChecksum(manifest), .lower), alias.manifest_checksum)) return error.CatalogGenerationChanged;
+        const retained = (try linked_gc.readRetention(a, io, std.fs.path.dirname(physical_root).?)) orelse physical.expires_ms;
+        if (@max(retained, physical.expires_ms) < request.expires_ms) return error.CatalogGenerationChanged;
+        return .{ .root = physical_root, .request = physical, .retained_until_ms = request.expires_ms };
+    }
+    /// Bind a new logical cursor to the unchanged physical generation behind
+    /// `previous`: one small alias record and, at most once per retention
+    /// step, a longer horizon on the physical bucket. No files are linked and
+    /// no budget entry is added; the physical generation's entry stays until
+    /// its bucket is collected.
+    fn aliasLinked(self: *Repository, a: A, io: std.Io, previous: cut.Request, request: cut.Request, namespace: Namespace, proof: port.ReuseProof, cancellation: Cancellation) !?port.ReuseProof {
         var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
         defer guard.deinit();
-        const source = self.linkedRoot(a, previous, namespace) catch |err| switch (err) {
+        const source = (self.resolveLinked(a, io, previous, namespace) catch |err| switch (err) {
             error.CatalogGenerationChanged => return null,
             else => return err,
-        };
-        const held = linkedProof(a, io, source, previous, namespace, cancellation) catch |err| switch (err) {
+        }) orelse return null;
+        const held = (linkedGenerationProof(a, io, source, namespace, cancellation) catch |err| switch (err) {
             error.CatalogGenerationChanged, error.FileNotFound => return null,
             else => return err,
-        };
-        const current = held orelse return null;
-        if (!std.meta.eql(current, proof)) return null;
-        try self.reserveLocal(a, io, source, request, namespace, true, cancellation);
-        const target = try self.linkedRoot(a, request, namespace);
-        try fs.createDirPathPortable(io, std.fs.path.dirname(target).?);
-        cut.validate(a, io, target, request, namespace, cancellation) catch |err| switch (err) {
-            error.CatalogGenerationChanged => linkGenerationAs(a, io, source, target, previous, request, namespace, cancellation) catch |link_err| {
-                try cancellation.check();
-                // A source may expire during the bounded link operation. Its
-                // optional proof cannot revoke the caller's fresh request.
-                if (previous.expires_ms <= cut.nowMs()) return null;
-                return link_err;
-            },
-            else => return err,
-        };
-        return linkedProof(a, io, target, request, namespace, cancellation);
+        }) orelse return null;
+        if (!std.meta.eql(held, proof)) return null;
+        if (try self.resolveLinked(a, io, request, namespace)) |existing| {
+            // A retried reuse finds its own alias. Anything else is another binding.
+            if (!std.mem.eql(u8, existing.root, source.root)) return error.CatalogGenerationChanged;
+            return held;
+        }
+        // Retention first: a crash before the alias only over-retains.
+        try linked_gc.extendRetention(a, io, std.fs.path.dirname(source.root).?, request.expires_ms);
+        const alias_path = try std.fmt.allocPrint(a, "{s}.alias", .{try self.linkedRoot(a, request, namespace)});
+        var durable: objectstore.durable_directory.Cache = .{};
+        defer durable.deinit(a);
+        try durable.ensure(a, io, std.fs.path.dirname(alias_path).?);
+        const checksum = std.fmt.bytesToHex(held.manifest_checksum, .lower);
+        const bytes = try std.json.Stringify.valueAlloc(a, LinkedAlias{ .namespace = namespace, .id = request.id, .table_id = request.table_id, .expires_ms = request.expires_ms, .indexes = request.indexes, .physical_id = source.request.id, .physical_expires_ms = source.request.expires_ms, .manifest_checksum = &checksum }, .{});
+        try linked_gc.replaceFileDurable(a, io, alias_path, bytes);
+        try cancellation.check();
+        return held;
     }
     // Missing caches read retained files in place, even across filesystems.
     // A shared expiry lease protects lazy reads and any escaped page sources.
@@ -429,25 +500,37 @@ pub const Repository = struct {
         var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), control.token());
         var guarded = true;
         defer if (guarded) guard.deinit();
-        const physical = try self.linkedRoot(a, request, namespace);
-        cut.validate(a, io, physical, request, namespace, control.token()) catch |err| switch (err) {
-            error.CatalogGenerationChanged => {
-                guard.deinit();
-                guarded = false;
-                const fallback = try openRead(raw, executor, root, request, namespace, cancellation);
-                if (fallback != null or !request.create) return fallback;
-                // Missing publication is a normal create probe. A present but
-                // invalid immutable generation cannot be recaptured from live
-                // state under the same identity.
-                const manifest_path = try std.fs.path.join(a, &.{ physical, "query-cut.json" });
-                std.Io.Dir.cwd().access(io, manifest_path, .{}) catch |access_err| switch (access_err) {
-                    error.FileNotFound => return null,
+        const own = try self.linkedRoot(a, request, namespace);
+        const generation: ?LinkedGeneration = resolved: {
+            const found = (self.resolveLinked(a, io, request, namespace) catch |err| switch (err) {
+                error.CatalogGenerationChanged => break :resolved null,
+                else => return err,
+            }) orelse break :resolved null;
+            _ = cut.validateRetainedWithSourceProof(a, io, found.root, found.request, namespace, found.retained_until_ms, control.token()) catch |err| switch (err) {
+                error.CatalogGenerationChanged => break :resolved null,
+                else => return err,
+            };
+            break :resolved found;
+        };
+        if (generation == null) {
+            guard.deinit();
+            guarded = false;
+            const fallback = try openRead(raw, executor, root, request, namespace, cancellation);
+            if (fallback != null or !request.create) return fallback;
+            // Missing publication is a normal create probe. A present but
+            // invalid immutable generation or alias cannot be recaptured from
+            // live state under the same identity.
+            for ([_][]const u8{ try std.fs.path.join(a, &.{ own, "query-cut.json" }), try std.fmt.allocPrint(a, "{s}.alias", .{own}) }) |path| {
+                std.Io.Dir.cwd().access(io, path, .{}) catch |access_err| switch (access_err) {
+                    error.FileNotFound => continue,
                     else => return access_err,
                 };
                 return error.CatalogGenerationChanged;
-            },
-            else => return err,
-        };
+            }
+            return null;
+        }
+        // Reader leases pin the physical bucket, which aliases share.
+        const physical = generation.?.root;
         const lease_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(physical).?, ".lease" });
         const lease_file = try std.Io.Dir.cwd().createFile(io, lease_path, .{ .truncate = false });
         errdefer lease_file.close(io);
@@ -467,16 +550,24 @@ pub const Repository = struct {
         var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
         var guarded = true;
         defer if (guarded) guard.deinit();
-        const source = try self.linkedRoot(a, request, namespace);
-        cut.validate(a, io, source, request, namespace, cancellation) catch |err| switch (err) {
-            error.CatalogGenerationChanged => {
-                guard.deinit();
-                guarded = false;
-                return recover(raw, executor, root, request, namespace, cancellation);
-            },
-            else => return err,
+        const source: ?LinkedGeneration = resolved: {
+            const found = (self.resolveLinked(a, io, request, namespace) catch |err| switch (err) {
+                error.CatalogGenerationChanged => break :resolved null,
+                else => return err,
+            }) orelse break :resolved null;
+            _ = cut.validateRetainedWithSourceProof(a, io, found.root, found.request, namespace, found.retained_until_ms, cancellation) catch |err| switch (err) {
+                error.CatalogGenerationChanged => break :resolved null,
+                else => return err,
+            };
+            break :resolved found;
         };
-        try linkGeneration(a, io, source, root, request, namespace, cancellation);
+        const generation = source orelse {
+            guard.deinit();
+            guarded = false;
+            return recover(raw, executor, root, request, namespace, cancellation);
+        };
+        // The local cache binds the logical request, as a direct link would.
+        try linkGenerationAs(a, io, generation.root, root, generation.request, request, namespace, generation.retained_until_ms, cancellation);
     }
     fn canEvictLinked(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, sequence: u64, cancellation: Cancellation) !bool {
         var receiver = try executor.receive();
@@ -484,12 +575,15 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        const path = try self.linkedRoot(a, request, namespace);
-        cut.validate(a, receiver.io(), path, request, namespace, cancellation) catch |err| switch (err) {
+        const generation = (self.resolveLinked(a, receiver.io(), request, namespace) catch |err| switch (err) {
+            error.CatalogGenerationChanged => null,
+            else => return err,
+        }) orelse return canEvict(raw, executor, root, request, namespace, sequence, cancellation);
+        _ = cut.validateRetainedWithSourceProof(a, receiver.io(), generation.root, generation.request, namespace, generation.retained_until_ms, cancellation) catch |err| switch (err) {
             error.CatalogGenerationChanged => return canEvict(raw, executor, root, request, namespace, sequence, cancellation),
             else => return err,
         };
-        const bytes = try local.storage_db_native_backup.readFileAlloc(a, receiver.io(), try std.fs.path.join(a, &.{ path, "query-cut.json" }), max_manifest_bytes);
+        const bytes = try local.storage_db_native_backup.readFileAlloc(a, receiver.io(), try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
         const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         return manifest.sequence == sequence;
     }
@@ -583,6 +677,14 @@ pub const Repository = struct {
             state.deinit();
             return true;
         }
+        // Registered first so it runs after the state reset below. Productive
+        // passes that hit their bound keep the fast collection cadence.
+        var backlog = false;
+        defer if (backlog) state.pending.store(true, .release);
+        // The ledger gates new cursors. Release entries whose linked buckets
+        // are already gone on every pass, before deletion work can take the
+        // whole budget; otherwise steady traffic starves admission.
+        backlog = try self.releaseReclaimedBudget(state.io, namespace, now, budget, false, cancellation);
         const links = try self.collectLinked(state, namespace, now, budget, cancellation);
         if (!links.complete or links.visited == budget) return false;
         defer state.deinit();
@@ -601,7 +703,10 @@ pub const Repository = struct {
         var store = self.store.artifactStore();
         const cut_identity = try @import("native_retained_cut.zig").storeIdentity(self.a, self.store.locator);
         const descriptors = try @import("native_retained_cut.zig").collectBounded(&store, namespace.table_id, cut_identity, now, remaining_budget, cancellation);
-        if (descriptors == remaining_budget) return true;
+        if (descriptors == remaining_budget) {
+            backlog = true;
+            return true;
+        }
         var visitor: Visitor = .{ .store = &store, .repository = self, .deleted = descriptors };
         var uploads_complete = true;
         store.visitScopedUploads(try self.domain(self.a, namespace), .{ .ptr = &visitor, .visit = Visitor.visit, .fencing_cutoff = now -| 30_000, .max_entries = remaining_budget - descriptors }, cancellation) catch |err| switch (err) {
@@ -610,7 +715,10 @@ pub const Repository = struct {
             },
             else => return err,
         };
-        if (visitor.deleted >= remaining_budget) return true;
+        if (visitor.deleted >= remaining_budget) {
+            backlog = true;
+            return true;
+        }
         const remaining = remaining_budget - visitor.deleted;
         const prefix = try std.fmt.allocPrint(self.a, "{s}{s}native-query-generations/{d}/{d}/{d}/", .{ self.store.opened.prefix, if (self.store.opened.prefix.len == 0) "" else "/", namespace.table_id, namespace.shard_id, namespace.range_id });
         defer self.a.free(prefix);
@@ -634,16 +742,18 @@ pub const Repository = struct {
                 return err;
             };
         }
-        try self.releaseReclaimedBudget(state.io, namespace, now, remaining, uploads_complete, cancellation);
+        if (try self.releaseReclaimedBudget(state.io, namespace, now, remaining, uploads_complete, cancellation)) backlog = true;
         try cancellation.check();
         return true;
     }
-    fn releaseReclaimedBudget(self: *Repository, io: ?std.Io, namespace: Namespace, now: u64, max_entries: usize, uploads_complete: bool, cancellation: Cancellation) !void {
+    /// Returns whether the pass released entries and left expired ones
+    /// unvisited, so collection should come back soon.
+    fn releaseReclaimedBudget(self: *Repository, io: ?std.Io, namespace: Namespace, now: u64, max_entries: usize, uploads_complete: bool, cancellation: Cancellation) !bool {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
         const store = try self.budgetStore(a);
-        if (max_entries == 0) return;
+        if (max_entries == 0) return false;
         const scan = try store.scan(a, namespace, cancellation);
         var entries: std.ArrayList(retention_budget.Entry) = .empty;
         for (scan.entries) |entry| {
@@ -652,7 +762,7 @@ pub const Repository = struct {
             if (entry.expires_ms +| horizon >= now) continue;
             try entries.append(a, entry);
         }
-        if (entries.items.len == 0) return;
+        if (entries.items.len == 0) return false;
         std.mem.sort(retention_budget.Entry, entries.items, {}, struct {
             fn less(_: void, left: retention_budget.Entry, right: retention_budget.Entry) bool {
                 return std.mem.lessThan(u8, &left.id, &right.id);
@@ -702,6 +812,7 @@ pub const Repository = struct {
             }
         }
         if (last) |after| try store.releaseBatch(self.a, proven.items, .{ .namespace = namespace, .expected_after = scan.after, .after = after }, cancellation);
+        return proven.items.len != 0 and entries.items.len > max_entries;
     }
     fn ownerPrefix(self: *Repository, a: A) ![]u8 {
         return std.fmt.allocPrint(a, "{s}{s}native-query-owners/", .{ self.store.opened.prefix, if (self.store.opened.prefix.len == 0) "" else "/" });
@@ -1099,14 +1210,11 @@ pub const Repository = struct {
         // Creation is idempotent: a committed generation is authoritative,
         // even when its local cache/hint disappeared or live rows changed.
         if (self.store.opened.fs_client != null) {
-            const path = try std.fs.path.join(a, &.{ try self.linkedRoot(a, request, namespace), "query-cut.json" });
-            const existing = local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes) catch |err| switch (err) {
-                error.FileNotFound => null,
-                else => return err,
-            };
-            if (existing) |value| {
+            // A committed generation or an alias of one both bind the id.
+            if (try self.resolveLinked(a, io, request, namespace)) |generation| {
+                const value = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
                 const committed = std.json.parseFromSliceLeaky(cut.Manifest, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
-                try cut.validateManifestBinding(committed, request, namespace);
+                try cut.validateManifestBinding(committed, generation.request, namespace);
                 return true;
             }
         }
@@ -1211,7 +1319,7 @@ pub const Repository = struct {
         const a = arena.allocator();
         if (self.store.opened.fs_client != null) {
             var receiver = try executor.receive();
-            if (try self.reuseLinked(a, receiver.io(), previous, request, namespace, proof, cancellation)) |renewed| return renewed;
+            if (try self.aliasLinked(a, receiver.io(), previous, request, namespace, proof, cancellation)) |renewed| return renewed;
         }
         const bytes = self.readManifest(a, previous, namespace, cancellation) catch |err| switch (err) {
             error.CatalogGenerationChanged => return null,
@@ -1607,9 +1715,13 @@ test "external lake native linked renewal reuses immutable files without snapsho
     const path = try cut.pathAlloc(a, root, second.id);
     defer a.free(path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, path, .{}));
+    // The renewed cursor aliases the first generation; nothing is linked again.
     const retained = try repository.linkedRoot(a, second, namespace);
     defer a.free(retained);
-    try cut.validate(a, io, retained, second, namespace, .none);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, retained, .{}));
+    const physical = try repository.linkedRoot(a, first, namespace);
+    defer a.free(physical);
+    try cut.validate(a, io, physical, first, namespace, .none);
     var wrong = proof;
     wrong.digest = @splat(0);
     try std.testing.expect(try repository.capability().reuse(io, first, second, namespace, wrong, .none) == null);
@@ -1618,10 +1730,112 @@ test "external lake native linked renewal reuses immutable files without snapsho
     const value = (try reader.get(a, "doc")).?;
     defer a.free(value);
     try std.testing.expectEqualStrings("{\"amount\":1}", value);
-    const manifest_path = try std.fs.path.join(a, &.{ retained, "query-cut.json" });
+    const manifest_path = try std.fs.path.join(a, &.{ physical, "query-cut.json" });
     defer a.free(manifest_path);
     _ = try local.storage_db_native_backup.writeFileDurable(io, manifest_path, "{}");
     try std.testing.expectError(error.CatalogGenerationChanged, db.captureQueryCut(repeated, .none));
+}
+
+test "external lake native linked reuse aliases one physical generation without budget growth" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-linked-alias");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    var runtime = try local.storage_background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .manual, .filesystem_io = io });
+    defer runtime.deinit();
+    runtime.ptr().query_cut_repository = repository.capability();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try std.fs.path.join(scratch, &.{ directory.path(), "db" });
+    const namespace: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    var db = try local.storage_db_db.DB.open(a, root, .{ .backend_runtime = runtime.ptr(), .identity_namespace = namespace, .start_optional_runtimes = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"amount\":1}" }} });
+    const now = cut.nowMs();
+    const first: cut.Request = .{ .id = &@as([64]u8, @splat('a')), .table_id = 7, .expires_ms = now + 120000, .create = true };
+    const second: cut.Request = .{ .id = &@as([64]u8, @splat('b')), .table_id = 7, .expires_ms = now + 180000, .create = true };
+    const third: cut.Request = .{ .id = &@as([64]u8, @splat('c')), .table_id = 7, .expires_ms = now + 240000, .create = true };
+    try db.captureQueryCut(first, .none);
+    try db.captureQueryCut(second, .none);
+    try db.captureQueryCut(third, .none);
+    // Every renewal names the physical generation, never the previous alias.
+    const alias_bytes = try local.storage_db_native_backup.readFileAlloc(scratch, io, try std.fmt.allocPrint(scratch, "{s}.alias", .{try repository.linkedRoot(scratch, third, namespace)}), max_manifest_bytes);
+    const alias = try std.json.parseFromSliceLeaky(Repository.LinkedAlias, scratch, alias_bytes, .{});
+    try std.testing.expectEqualStrings(first.id, alias.physical_id);
+    try std.testing.expectEqual(first.expires_ms, alias.physical_expires_ms);
+    // One durable budget entry covers the physical generation and its aliases.
+    const budget = try repository.budgetStore(scratch);
+    try std.testing.expectEqual(@as(usize, 1), (try budget.scan(scratch, namespace, .none)).entries.len);
+    const physical = try repository.linkedRoot(scratch, first, namespace);
+    const bucket = std.fs.path.dirname(physical).?;
+    try std.testing.expect((try linked_gc.readRetention(scratch, io, bucket)).? >= third.expires_ms);
+
+    // A fresh adapter, as after a restart, resolves the alias from disk.
+    var restarted = try Repository.init(a, null, null, .standalone, directory.path());
+    defer restarted.deinit();
+    try std.testing.expect(try restarted.capability().reference(io, third, namespace, undefined, .none));
+    var lease = (try restarted.capability().openRead(io, try cut.pathAlloc(scratch, root, third.id), third, namespace, .none)).?;
+    lease.deinit();
+    {
+        var reader = try db.openQueryCut(.{ .id = third.id, .table_id = 7, .expires_ms = third.expires_ms }, .none);
+        defer reader.close();
+        const value = (try reader.get(a, "doc")).?;
+        defer a.free(value);
+        try std.testing.expectEqualStrings("{\"amount\":1}", value);
+    }
+
+    // Retention that no longer covers the alias makes it unreadable.
+    const retention_path = try std.fs.path.join(scratch, &.{ bucket, linked_gc.retention_file });
+    const retention = try local.storage_db_native_backup.readFileAlloc(scratch, io, retention_path, 1024);
+    try linked_gc.replaceFileDurable(scratch, io, retention_path, try std.fmt.allocPrint(scratch, "{{\"version\":1,\"retain_until_ms\":{d}}}", .{second.expires_ms}));
+    try std.testing.expect(try restarted.capability().reference(io, second, namespace, undefined, .none));
+    try std.testing.expectError(error.CatalogGenerationChanged, restarted.capability().reference(io, third, namespace, undefined, .none));
+    try linked_gc.replaceFileDurable(scratch, io, retention_path, retention);
+    // A tampered alias cannot redirect a cursor to other files.
+    const alias_path = try std.fmt.allocPrint(scratch, "{s}.alias", .{try repository.linkedRoot(scratch, third, namespace)});
+    var tampered = alias;
+    const zero_checksum = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+    tampered.manifest_checksum = &zero_checksum;
+    try linked_gc.replaceFileDurable(scratch, io, alias_path, try std.json.Stringify.valueAlloc(scratch, tampered, .{}));
+    try std.testing.expectError(error.CatalogGenerationChanged, restarted.capability().reference(io, third, namespace, undefined, .none));
+}
+
+test "external lake native linked collection keeps a physical generation until its aliases expire" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-linked-alias-gc");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    var runtime = try local.storage_background_runtime.BackendRuntimeHandle.init(a, .{ .backend = .manual, .filesystem_io = io });
+    defer runtime.deinit();
+    runtime.ptr().query_cut_repository = repository.capability();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try std.fs.path.join(scratch, &.{ directory.path(), "db" });
+    const namespace: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    var db = try local.storage_db_db.DB.open(a, root, .{ .backend_runtime = runtime.ptr(), .identity_namespace = namespace, .start_optional_runtimes = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"amount\":1}" }} });
+    const now = cut.nowMs();
+    const first: cut.Request = .{ .id = &@as([64]u8, @splat('a')), .table_id = 7, .expires_ms = now + 60000, .create = true };
+    const second: cut.Request = .{ .id = &@as([64]u8, @splat('b')), .table_id = 7, .expires_ms = now + 600000, .create = true };
+    try db.captureQueryCut(first, .none);
+    try db.captureQueryCut(second, .none);
+    const physical = try repository.linkedRoot(scratch, first, namespace);
+    const alias_bucket = std.fs.path.dirname(try repository.linkedRoot(scratch, second, namespace)).?;
+    const horizon = (try linked_gc.readRetention(scratch, io, std.fs.path.dirname(physical).?)).?;
+    // Past the physical bucket's own expiry, the alias still needs its files.
+    for (0..8) |_| try repository.collect(namespace, first.expires_ms + 31_000, .none);
+    try cut.validateManifestBinding(try std.json.parseFromSliceLeaky(cut.Manifest, scratch, try local.storage_db_native_backup.readFileAlloc(scratch, io, try std.fs.path.join(scratch, &.{ physical, "query-cut.json" }), max_manifest_bytes), .{}), first, namespace);
+    // Once the horizon passes, both buckets are retired.
+    for (0..8) |_| try repository.collect(namespace, horizon + 31_000, .none);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, std.fs.path.dirname(physical).?, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, alias_bucket, .{}));
 }
 
 test "external lake native reuse validates physical retention before extending cursors" {
@@ -2793,16 +3007,17 @@ test "external lake native time series capture remains immutable after preflight
         stage = "reject corrupt binding";
         db.local_execution.native_query_reuse = null;
         if (linked) {
+            // The reused request is an alias of the seed's physical generation.
             const retained_root = try repository.linkedRoot(a, request, namespace);
             defer a.free(retained_root);
-            const path = try std.fs.path.join(a, &.{ retained_root, "query-cut.json" });
+            const path = try std.fmt.allocPrint(a, "{s}.alias", .{retained_root});
             defer a.free(path);
             const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes);
             defer a.free(bytes);
-            var manifest = try std.json.parseFromSlice(cut.Manifest, a, bytes, .{});
-            defer manifest.deinit();
-            manifest.value.namespace.range_id += 1;
-            const corrupt = try std.json.Stringify.valueAlloc(a, manifest.value, .{});
+            var alias = try std.json.parseFromSlice(Repository.LinkedAlias, a, bytes, .{});
+            defer alias.deinit();
+            alias.value.namespace.range_id += 1;
+            const corrupt = try std.json.Stringify.valueAlloc(a, alias.value, .{});
             defer a.free(corrupt);
             _ = try local.storage_db_native_backup.writeFileDurable(io, path, corrupt);
         } else {
@@ -2821,6 +3036,32 @@ test "external lake native time series capture remains immutable after preflight
         try std.testing.expectError(error.CatalogGenerationChanged, db.captureQueryCut(request, .none));
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, cache, .{}));
     }
+}
+
+test "external lake native budget release is not starved by bounded collection work" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-budget-starvation");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const namespace: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const store = try repository.budgetStore(scratch);
+    const expires = cut.nowMs() + 1000;
+    // Three linked generations whose buckets are already collected.
+    for (0..3) |i| try store.reserve(a, .{ .id = @splat(@intCast('a' + i)), .namespace = namespace, .expires_ms = expires, .bytes = 1, .inventory = @splat(@intCast(i)), .linked = true }, .none);
+    var state = Repository.CollectionState.init(a, io);
+    defer state.deinit();
+    // One unit of work per pass. Link collection alone used to take it, so
+    // the ledger never shrank while traffic kept the other phases busy.
+    _ = try repository.collectBounded(&state, namespace, expires + 30_001, 1, .none);
+    try std.testing.expectEqual(@as(usize, 2), (try store.scan(scratch, namespace, .none)).entries.len);
+    try std.testing.expect(state.hasPending());
+    for (0..4) |_| _ = try repository.collectBounded(&state, namespace, expires + 30_001, 1, .none);
+    try std.testing.expectEqual(@as(usize, 0), (try store.scan(scratch, namespace, .none)).entries.len);
 }
 
 test "external lake native durable budget spans namespaces and survives owner restart and uncertain writes" {
@@ -2861,7 +3102,7 @@ test "external lake native durable budget spans namespaces and survives owner re
     // Expiry alone does not release storage capacity; maintenance must attest
     // that the physical generation and retired trash have both disappeared.
     const io = std.testing.io;
-    try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, true, .none);
+    _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, true, .none);
     try std.testing.expectEqual(@as(usize, 0), (try other.snapshot(scratch, .none)).len);
     try other.reserve(a, next, .none);
 }
@@ -2980,14 +3221,14 @@ test "external lake native budget reclamation advances past leased cohorts acros
     try std.testing.expect(try lease.tryLock(io, .shared));
     defer lease.unlock(io);
     // The entire first inspection budget is consumed by one leased cohort.
-    try repository.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
+    _ = try repository.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
     try std.testing.expectEqual(@as(usize, 5), (try store.snapshot(scratch, .none)).len);
     try std.testing.expectEqual(@as([64]u8, @splat('b')), (try store.scan(scratch, namespace, .none)).after.?);
     // A new adapter must resume from the persisted cursor, not begin at a/b.
     var reopened = try Repository.init(a, null, null, .standalone, directory.path());
     defer reopened.deinit();
     reopened.retained_limits = repository.retained_limits;
-    try reopened.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
+    _ = try reopened.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
     const remaining = try store.snapshot(scratch, .none);
     try std.testing.expectEqual(@as(usize, 3), remaining.len);
     for (remaining) |entry| try std.testing.expect(entry.id[0] == '0' or entry.id[0] == 'a' or entry.id[0] == 'b');
@@ -3019,7 +3260,7 @@ test "external lake native budget reclaims a batch with constant ledger IO" {
     defer fault.deinit();
     repository.store.opened.client = fault.client();
     defer repository.store.opened.client = backing;
-    try repository.releaseReclaimedBudget(std.testing.io, namespace, expires + 30_001, 128, true, .none);
+    _ = try repository.releaseReclaimedBudget(std.testing.io, namespace, expires + 30_001, 128, true, .none);
     // One scan snapshot, one fresh CAS read, and one conditional write for
     // the entire batch; physical filesystem checks do not fetch the ledger.
     try std.testing.expectEqual(@as(u64, 2), fault.get_attempts);
