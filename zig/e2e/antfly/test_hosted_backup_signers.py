@@ -411,9 +411,47 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             # launch requirement. Reads and completed backups remain usable.
             monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
             if coordinator == "metadata":
+                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                denied_destination = destination_name + "-without-verifier"
+                denied_dest_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{denied_dest_key}.json")
+
+                def admit_without_verifier():
+                    owner = metadata_url()
+                    if owner is None:
+                        return None
+                    response = requests.post(
+                        owner + denied_destination + "/restore",
+                        auth=auth,
+                        json={
+                            "backup_id": "signed",
+                            "location": repository.as_uri(),
+                            "connection": BACKUP_CONNECTION,
+                            "destination_primary_key_policy_id": denied_dest_key,
+                        },
+                        headers={"Idempotency-Key": "restore-without-verifier"},
+                        timeout=18,
+                    )
+                    assert response.status_code == 503, (
+                        response.text,
+                        cluster.debug_logs(),
+                    )
+                    if (
+                        "native restores require a configured backup manifest verifier"
+                        in response.text
+                    ):
+                        return response
+                    return None
+
+                assert wait_until(admit_without_verifier, timeout_s=45) is not None, (
+                    cluster.debug_logs()
+                )
+                assert wait_until(lambda: read(destination), timeout_s=30) == {
+                    "value": 7
+                }
             else:
                 cluster.data_procs[0].kill()
                 cluster.data_procs[0].wait(timeout=10)

@@ -665,6 +665,7 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
     policy_create_has_capacity: void,
+    native_restore_manifest_required: void,
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
