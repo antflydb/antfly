@@ -8512,6 +8512,20 @@ test "retained split matrix native lookup benchmark" {
     } else if (membership_mode.len != 0 and !cold_build) return error.InvalidMembershipMode;
     const require_control = std.c.getenv("ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL") != null;
     if (require_control and (adaptive or prefetch or hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
+    // Pin the immutable locations before eviction to isolate cold payload I/O
+    // from the page faults incurred while resolving metadata.
+    const payload_only = std.c.getenv("ANTFLY_BENCH_SPLIT_LOCATIONS_READY") != null;
+    if (payload_only and (require_control or cold_build)) return error.InvalidBenchmarkCombination;
+    const locations = if (payload_only) try alloc.alloc(LocatedValue, rows.len) else null;
+    defer if (locations) |values| alloc.free(values);
+    if (locations) |values| {
+        for (rows, values) |row, *location| {
+            const found = try refs.locateHashed(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null);
+            if (found != .vector) return error.MissingOracleMember;
+            if (found.vector != .block) return error.ExpectedMappedFixture;
+            location.* = found.vector;
+        }
+    }
     var waves: [2]bench.SplitWave = undefined;
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
@@ -8560,6 +8574,10 @@ test "retained split matrix native lookup benchmark" {
                 var reads: [64]Located = undefined;
                 const locating = readWindowClock({});
                 for (work[begin..][0..count], reads[0..count]) |w, *r| {
+                    if (locations) |values| {
+                        r.* = .{ .located = values[w.slot], .slot = w.slot };
+                        continue;
+                    }
                     const found = try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null);
                     if (found != .vector) return error.MissingOracleMember;
                     r.* = .{ .located = found.vector, .slot = w.slot };
@@ -8595,7 +8613,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("retained_split source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        std.debug.print("retained_split locations_ready={} source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ payload_only, hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
             waves[wave] = .{ .ns = elapsed, .io = .{ .reads = last.reads - first.reads, .bytes = last.bytes - first.bytes } };
