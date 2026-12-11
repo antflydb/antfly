@@ -56,10 +56,10 @@ does not compose its own layout.
 
 One noun, as a table.
 
-- Header: the plural noun as the title, or its collective name (Team), and at most one
-  button, which creates that noun. Other list-level actions (export, import) go in a menu
-  after it, behind a three-dot button. When there is only one such action it is a plain
-  button with its own name.
+- Header: the plural noun as the title, or its collective name (Team), and one solid
+  button, which creates that noun. Other list-level actions (export, import) come after
+  it: one is a plain button with its own name, and several sit in a menu behind a
+  three-dot button.
 - One row per object. The whole row opens the object's detail page. The first column is
   its name; status comes second.
 - Rows that have nothing more to show (requests, events, log lines) are records. They
@@ -87,12 +87,17 @@ One object. Every detail page has the same anatomy, in this order:
    outside product (a connection) shows that product's logo before its name. When the
    name is the identifier (a secret's key), the copy control sits beside the name and the
    identity line does not repeat it.
-2. **Facts.** Label and value rows. Read-only.
-3. **Related.** Lists of the things this object owns or uses, each a short table of ten
+2. **Alert.** Something about this object the person has to know before its facts (a
+   migration running, a feature off). Omitted when there is nothing to say.
+3. **Facts.** Label and value rows. Read-only.
+4. **Charts**, for a page that measures something over time (see below).
+5. **Related.** Lists of the things this object owns or uses, each a short table of ten
    rows at most. When there are more, an "All {nouns}" link opens the full list: the
    noun's own list page, or for a child noun a list page under this object's route.
-4. **Activity.** What happened to this object, newest first, with the same ten-row limit.
-5. **Danger.** Irreversible actions, last. An object that has a Settings page carries its
+6. **Logs.** A long read-only text that belongs to the object (an error log, the object
+   as the API holds it), in the mono face with a copy control.
+7. **Activity.** What happened to this object, newest first, with the same ten-row limit.
+8. **Danger.** Irreversible actions, last. An object that has a Settings page carries its
    danger section there, and its detail page has none.
 
 A page that measures something over time shows charts after its facts, in titled groups,
@@ -139,20 +144,27 @@ Making a new object that has something to fill in is a full page with its own UR
   the same values in a code editor. Switching back with JSON the form cannot show is
   refused in place, with the reason.
 - A noun with nothing to fill in (a backup) has no create page. The list's create button
-  opens the confirmation, and the new object appears in the list.
+  opens a confirmation that states what creating costs, and the new object appears in the
+  list. This is the one confirmation of an action that is not destructive, and it is used
+  only for a noun that costs money or time to make.
 
 ### Settings
 
 Changing how an existing object behaves.
 
 - A single column of titled sections. Each section is one form with its own Save button,
-  enabled only when something changed. A section holds its form and no links to other
-  pages.
+  enabled only when something changed. The button reads "Save", or "Save" and what the
+  section holds ("Save schema"). A section holds its form and no
+  links to other pages, except the step on another site described below.
 - A section may carry one other action after Save, as a plain button, that takes back what
   the section's form sets ("Clear target"). It acts on this page.
 - A section may hold a repeating group, as a create step may. The group is saved with
   the rest of the form, by the section's one Save button.
 - A section may carry the "Edit as JSON" switch, as a create page may.
+- A section may carry one action that fills its form from what the object already holds
+  ("Detect from data"), as a plain button among its fields with its own pending state.
+  It changes the form and saves nothing. What it did is said in one sentence under it,
+  and when it fails, an alert with a retry says why.
 - A section may carry one preview, after its fields and before Save, that shows what
   saving would do to a few existing objects. The preview changes nothing. A preview that
   is costly to work out is run by a plain button, and may take what it is run on in
@@ -161,7 +173,8 @@ Changing how an existing object behaves.
   values. When the step that would make it changeable is taken on another site (finishing
   a step at a provider), the section offers that step as a plain button under the values,
   one for each place it can be taken. The button leaves the console and returns to this
-  section. A property that can never be changed has no section; it is a fact on the detail
+  section. A page on another site that only tells or shows something (a provider's usage
+  page) is a link, never a button, and opens in a new tab. A property that can never be changed has no section; it is a fact on the detail
   page.
 - Settings live on the object's Settings page and nowhere else. Every noun with
   changeable properties has one, at `{detail}/settings`, reached by a "Settings" button
@@ -207,7 +220,8 @@ answering an invitation, or when they are asked to sign in another way.
   them. A change of state changes the title and the sentence, and is announced.
 - It has one solid button, the way on. At most one other action sits beside it, as an
   outline button. When the same action is offered for several things (one sign-in button
-  for each provider), those buttons take the place of the solid button.
+  for each provider), those buttons take the place of the solid button, as outline
+  buttons of equal weight; offered for one thing, the button is solid.
 - It can list the few things waiting for the person, such as invitations, as stacked rows
   with one link each. It shows the first twenty and says how many more there are. It has
   no filters or pages: an entry page is not a list.
@@ -241,7 +255,8 @@ its result looks like and which controls its request uses are its own.
 - Header: the name of what the page does as the title ("Search", "SQL"). It holds no
   solid button. A page that offers samples has "Load sample" here, and a page that can be
   put back to its start has "Reset request" here, named for what it resets. Both are plain
-  buttons, they keep these names, and they stand nowhere else. With several samples, "Load
+  buttons and keep these names. They stand nowhere else, except that the samples may also
+  be offered in the result before the first run. With several samples, "Load
   sample" opens a menu of them, each with its name and one line saying what it holds.
   Other actions are plain buttons, or sit in a menu behind a three-dot button, last, when
   there are several.
@@ -345,7 +360,9 @@ disconnect, disable, restore and restart always confirm. The dialog states the c
 and names the object. Deleting an object that holds data (a table, a backup) requires
 typing its name; removing a credential or a connection does not. A confirmation may also
 ask for proof of identity (a password, or a recent multi-factor sign-in) when the action
-changes who controls the account. The one other use of a dialog is showing a secret
+changes who controls the account. A confirmation also opens before creating a noun with
+nothing to fill in, when making it costs money or time (see Create). The one other use of
+a dialog is showing a secret
 exactly once, after it is created or rotated; that dialog closes only with "Done".
 
 Each verb is defined by what happens, and a noun takes the verb that matches what its
@@ -360,8 +377,9 @@ action does. If a noun's action changes, its verb changes with it.
 | Archive | It stops and is hidden by default, with its history kept |
 | Delete | Anything else is removed for good |
 
-There are no slide-out panels, no forms inside dialogs, no forms inside tables, and no
-inline editing on detail pages.
+There are no slide-out panels, no forms inside tables, and no inline editing on detail
+pages. A dialog holds no form; the one field a confirmation may hold is the typed name or
+the proof of identity above.
 
 ## Layout
 
@@ -412,9 +430,11 @@ breadcrumb shows the current page alone.
   control.
 - **Sentence case** for every heading, label and button.
 - **Buttons name the action and the noun** ("Create key", "Delete table"). Icon-only
-  buttons are not used for actions, with two exceptions: the three-dot button that opens a
-  menu, and the copy control beside a value. The buttons this document names in one word
-  ("Save", "Cancel", "Retry", "Done", "Settings") keep that word.
+  buttons are not used for actions, with three exceptions: the three-dot button that opens
+  a menu, the copy control beside a value, and the controls of the shell around every
+  page (the sidebar toggle, the theme toggle, the command palette button and a banner's
+  dismiss button). Each of them carries a name that says what it does. The buttons this
+  document names in one word ("Cancel", "Retry", "Done", "Settings") keep that word.
 - **Loading** is a skeleton in the shape of the content. **Errors** are an alert with a
   retry, in place of the content that failed. A workbench keeps its previous result on
   screen through both, and leaves the retry out when asking again could apply a request

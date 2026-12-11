@@ -523,7 +523,7 @@ describe("SettingsSection", () => {
         </SettingsSection>
       )
     );
-    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.submit(screen.getByRole("form"));
     expect(onSave).not.toHaveBeenCalled();
   });

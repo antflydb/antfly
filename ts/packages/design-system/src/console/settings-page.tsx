@@ -36,7 +36,7 @@ export interface SettingsSectionProps {
   dirty: boolean;
   saving?: boolean;
   onSave: () => void;
-  /** Names the action and the noun: "Save name". */
+  /** "Save" by default, or "Save" and what the section holds: "Save schema". */
   saveLabel?: string;
   /**
    * What saving costs or interrupts, stated before the button: one or two
@@ -189,7 +189,7 @@ export function SettingsSection({
   dirty,
   saving = false,
   onSave,
-  saveLabel = "Save changes",
+  saveLabel = "Save",
   note,
   saveUnavailableReason,
   saveDeniedReason,

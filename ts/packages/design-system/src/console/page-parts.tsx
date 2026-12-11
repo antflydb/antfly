@@ -19,8 +19,28 @@ import { Spinner } from "@/components/ui/spinner";
 import { ConsoleLink as Link } from "./provider";
 import { Unavailable } from "./unavailable";
 
-/** An action either goes somewhere or does something, never both. */
-type ActionTarget = { href: string; onSelect?: never } | { onSelect: () => void; href?: never };
+/**
+ * An action either goes somewhere or does something, never both. One that goes
+ * to another site is marked `external`: it opens in a new tab, and says so to
+ * assistive technology, so the console stays open where it was.
+ */
+type ActionTarget =
+  | { href: string; external?: boolean; onSelect?: never }
+  | { onSelect: () => void; href?: never; external?: never };
+
+/** A link to another site: a new tab, named as one for assistive technology. */
+function ExternalLink({
+  href,
+  children,
+  ...props
+}: { href: string; children: string } & Omit<React.ComponentProps<"a">, "href" | "children">) {
+  return (
+    <a href={href} target="_blank" rel="noreferrer" {...props}>
+      {children}
+      <span className="sr-only"> (opens in a new tab)</span>
+    </a>
+  );
+}
 
 /** A button in a page header or section. The label names the action and the noun. */
 export type PageAction = ActionTarget & {
@@ -151,6 +171,14 @@ export function ActionButton({
     );
   }
 
+  if (action.href !== undefined && action.external) {
+    return (
+      <Button asChild variant={buttonVariant} size={size} className={className}>
+        <ExternalLink href={action.href}>{action.label}</ExternalLink>
+      </Button>
+    );
+  }
+
   if (action.href !== undefined) {
     return (
       <Button asChild variant={buttonVariant} size={size} className={className}>
@@ -225,7 +253,11 @@ export function MoreMenu({
           if (item.href !== undefined) {
             return (
               <DropdownMenuItem key={item.label} asChild>
-                <Link href={item.href}>{item.label}</Link>
+                {item.external ? (
+                  <ExternalLink href={item.href}>{item.label}</ExternalLink>
+                ) : (
+                  <Link href={item.href}>{item.label}</Link>
+                )}
               </DropdownMenuItem>
             );
           }

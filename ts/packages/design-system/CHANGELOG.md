@@ -53,6 +53,9 @@
   is gone, at once or soon after the dialog closes (a deleted row's action), the focus
   moves to the page's heading, or to `ConsoleContent` when the page has none, and is not
   left on the body.
+- A page action or menu entry with `href` may be marked `external`. It is then a link that
+  opens in a new tab, and its name says so to assistive technology.
+- The Save button of a `SettingsSection` reads "Save" when no `saveLabel` is given.
 
 ### Alert
 

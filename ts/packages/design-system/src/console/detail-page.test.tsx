@@ -374,6 +374,31 @@ describe("DetailPage", () => {
     expect(screen.getByRole("link", { name: "Open query" })).toHaveAttribute("href", "/query");
     expect(screen.queryByRole("button", { name: "More actions" })).not.toBeInTheDocument();
   });
+
+  it("opens an action that goes to another site in a new tab, as a link that says so", async () => {
+    render(
+      <DetailPage
+        title="Production"
+        actions={[{ label: "Manage usage", href: "https://example.com/usage", external: true }]}
+        menu={[
+          { label: "Restart table", onSelect: vi.fn() },
+          { label: "View source", href: "https://example.com/source", external: true },
+        ]}
+      />
+    );
+    const usage = screen.getByRole("link", { name: /^Manage usage ?\(opens in a new tab\)$/ });
+    expect(usage).toHaveAttribute("href", "https://example.com/usage");
+    expect(usage).toHaveAttribute("target", "_blank");
+    expect(usage).toHaveAttribute("rel", "noreferrer");
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "More actions" }), { key: "Enter" });
+    const menu = await screen.findByRole("menu");
+    const source = within(menu).getByRole("menuitem", {
+      name: /^View source ?\(opens in a new tab\)$/,
+    });
+    expect(source).toHaveAttribute("href", "https://example.com/source");
+    expect(source).toHaveAttribute("target", "_blank");
+  });
 });
 
 describe("Log", () => {
