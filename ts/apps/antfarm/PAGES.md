@@ -234,6 +234,15 @@ query string (`index`, `model`, `connection`, `statement`).
 | `/data/playground/embed?table={table}` | `T/explore/embeddings` |
 | `/data/playground/rerank?table={table}` | `T/explore/reranking` |
 | `/data/playground/chunk?table={table}` | `T/explore/chunking` |
+| `/retrieval?table={table}`, `/retrieval/search?table={table}` | `T/search` |
+| `/retrieval/ask?table={table}` | `T/ask` |
+| `/retrieval/evaluate?table={table}` | `T/evals` |
+| `/retrieval/graph?table={table}` | `T/graph-index` |
+| `/ingest?table={table}`, `/ingest/upload?table={table}` | `T/documents/upload` |
+| `/ingest/manual?table={table}` | `T/documents/new` |
+| `/ingest/artifacts?table={table}` | `T/artifacts` |
+| `/ingest/reprocess?table={table}` | `T/reprocess/new` |
+| `/inference/playground/rewrite` | `/models` |
 | `/inference/models` | `/models` |
 | `/inference/gateway` | `/gateway` |
 | `/inference/playground/chunk` | `/tools/chunk` |
@@ -244,18 +253,10 @@ query string (`index`, `model`, `connection`, `statement`).
 | `/inference/playground/read` | `/tools/read` |
 | `/inference/playground/transcribe` | `/tools/transcribe` |
 
-A `/data/playground/*` address with no `table` in it redirects to Tables. An unknown
-`section` redirects to the table's Overview.
-
-### Removed
-
-| Route | Removed with it |
-|---|---|
-| `/inference/playground/rewrite` | The rewriter entry in the map from model type to tool, so a rewriter model has no "Open in" action |
-| `/retrieval`, `/retrieval/search`, `/retrieval/ask`, `/retrieval/evaluate`, `/retrieval/graph` | The palette entries "Search", "Ask Questions", "Evaluate Retrieval" and "Graph Retrieval" |
-| `/ingest`, `/ingest/upload`, `/ingest/manual`, `/ingest/artifacts`, `/ingest/reprocess` | The palette entries "Upload Data", "Manual Entry", "Artifacts" and "Reprocess" |
-
-These routes have no redirect. Like any unknown address, they land on Tables.
+An old address of a table page with no `table` in it redirects to Tables with
+`?open={page}`, and Tables asks for a table and opens that page for it. An unknown
+`/data/playground/*` address redirects to Tables. An unknown `section` redirects to the
+table's Overview.
 
 ## 4. Table pages
 
@@ -272,10 +273,14 @@ does not have, every page says "Table not found", with the way back to Tables.
 - **Columns:** Name (the description beneath), Status (Ready, Setup needed, Rebuilding,
   Empty), Documents, Indexes ("2 vector, 1 full-text"), Size. Name, Status, Documents and
   Size sort.
-- **Status:** Rebuilding while a schema change is applied. Empty with no documents. Setup
-  needed with documents and no index. Ready otherwise.
+- **Status:** Rebuilding while a schema change is applied, with the schema versions
+  beneath ("v1 to v2"). Empty with no documents. Setup needed with documents and no
+  index. Ready otherwise.
 - **Create:** "Create table".
-- **Filter:** by name, shown when the list is long enough to need it.
+- **Filter:** by name, shown when the list holds more than five tables.
+- **Opened from an old address** that named a table page and no table (`?open={page}`):
+  a status line above the list, "Choose a table to open its {page} page.", and each row
+  opens that page of its table. Any other address drops it.
 - **Empty:** "No tables yet. A table holds your documents and the indexes that search
   them."
 - The list has no row actions. "Drop table" is on Table settings.
@@ -290,8 +295,11 @@ Cancel returns to Tables. Success lands on the table's Overview.
    retention. The generated schema and indexes are shown as a code block.
 4. **Schema** (empty path). Document types, as a repeating group. Each holds its fields,
    as a repeating group (Field name, Type, Indexed as, Description, "Index this field"),
-   and the fields searched together. Default document type. "Detect from JSON" adds the
-   fields found in pasted documents or a chosen file. The step carries "Edit as JSON".
+   and the fields searched together. Each document type has "Import from JSON", which
+   replaces its fields with the fields of pasted documents. Default document type.
+   "Detect from JSON" adds the fields found in pasted documents or a chosen file, and
+   lists every field found: its document type, how many documents hold it, an example
+   value, and whether it was added or the form had it. The step carries "Edit as JSON".
 5. **Indexes** (empty path, optional). A repeating group of vector indexes: name, source,
    provider and model. Other kinds of index are created on Create index.
 6. **Advanced.** Number of shards.
@@ -302,16 +310,20 @@ Button: "Create table". The table, its schema and its indexes are created by one
 
 - **Header:** table name, with the copy control beside it; status. Primary action: "Upload
   documents". Action: "Settings". Menu: "Add document", "Create index", "Reprocess
-  table".
+  table". These pages change what the table holds, so they are actions of the table and
+  not sidebar items, which are places to go. The palette lists them too.
 - **Alert:** "Rebuilding from version {a} to {b}" while a migration runs.
-- **Facts:** Description, Documents, Size, Shards, Schema (document types and version),
-  Retrieval ("Ready", or what is missing: "Needs documents", "Needs an index").
+- **Facts:** Description, Documents, Size, Shards, Schema (document types and version).
+- **Related, Retrieval:** Search, Ask, Eval sets and Graph index, each a link with what it
+  is for, a status (Ready, Setup needed) and what it still needs ("Needs documents",
+  "Needs an index", "Needs a graph index").
 - **Related, Indexes:** Name, Status, Type, Indexed. "All indexes".
 
 ### Table settings (`T/settings`, Settings)
 
 - **Schema.** The same fields as the Schema step of Create table, and "Detect from data",
-  which reads up to 50 of the table's documents and adds the fields they hold. Save
+  which reads up to 50 of the table's documents, adds the fields they hold, and lists the
+  fields found as "Detect from JSON" does. Save
   replaces the schema. The section carries "Edit as JSON". What a schema holds that the
   form has no field for is kept when the form is saved, and a schema the form cannot show
   opens as JSON. For a person who may not change the table, the section keeps its form,
@@ -949,7 +961,8 @@ the server does not run models for the console, a run says so in its error.
   is shown under another), Status (Ready, Configured, Not downloaded), Type, Connection.
   All four sort.
 - **Filters:** Name (which also matches the connection's name for the model), Type,
-  Connection. They are kept in the address, and each type says how many models it
+  Connection, Provider (the owner of a Hugging Face model, or else the connection's
+  provider). They are kept in the address, and each type says how many models it
   holds. With one type chosen, the description says
   what a model of that type does.
 - **Empty:** "No models yet. Models come from this instance's connections and from
@@ -1191,6 +1204,9 @@ person who has signed in, the address passes on to the first page.
   password set in ANTFLY_BOOTSTRAP_ADMIN_PASSWORD." A server with sign-in on has no
   default password. It starts for the first time only when that variable is set.
 - A failed sign-in is an alert above the form, and the form stays as it was filled in.
+  When no server answers, the alert names the address it asked, says to start Antfly
+  with `./antfly standalone`, and in development says to restart Antfarm with
+  `ANTFARM_API_PROXY_TARGET` set to another server's address.
 
 ### Preferences (`/preferences`, Settings)
 
