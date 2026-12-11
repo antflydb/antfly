@@ -762,6 +762,14 @@ restore on the new decoder before relying on the durable requirement. A
 new recovery cluster seeded from metadata that predates that admission
 cannot infer the later policy. Provision its trusted active verifier policy
 independently before allowing restore traffic.
+
+The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed both
+the hosted metadata restart and signed cold-worker drills. After the
+active verifier was removed, an unsigned submission received the
+signature-required response without a job ID or an additional lease.
+The existing signed job resumed after its original verifier was
+enrolled as a retained policy under a newer active generation.
+
 When rotating the active recovery policy, set
 `ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES` to an absolute path
 for the trusted JSON file containing `version: 1` and `policy_files`, an
