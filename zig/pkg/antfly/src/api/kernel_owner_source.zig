@@ -16781,7 +16781,7 @@ test "privacy value-free lookup classification preserves row fences and closed r
     const Fake = struct {
         privacy_reads: usize = 0,
         lookups: usize = 0,
-        fn privacy(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) ![64]u8 {
+        fn privacy(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) ![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.privacy_reads += 1;
             return @splat('a');
@@ -16888,7 +16888,7 @@ test "privacy mutation preimage lookup preserves trusted original typed cells RL
         reads: usize = 0,
         fences: usize = 0,
         original: bool = false,
-        fn privacy(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) anyerror![64]u8 {
+        fn privacy(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) anyerror![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.fences += 1;
             return @splat('a');

@@ -25,6 +25,7 @@ const background_text_stats = @import("../storage/db/background_text_stats.zig")
 const distributed_stats_mod = @import("../search/distributed_stats.zig");
 const query_api = @import("query_response.zig");
 const distributed_graph = @import("graph.zig");
+const routing = @import("routing_budget.zig");
 const runtime_status = @import("runtime_status.zig");
 const runtime_callback_abi = @import("../runtime_callback_abi.zig");
 const metadata_api = @import("../metadata/catalog_route_contract.zig");
@@ -296,7 +297,7 @@ pub const TableReadSource = struct {
         open_cypher_statement: ?*const fn (*anyopaque, std.mem.Allocator, @import("../storage/cypher_read.zig").Statement) anyerror!@import("../storage/cypher_read.zig").Read = null,
         /// First-party routing binds each read to a linearizable policy
         /// observation. The fixed-size return owns its identity across hops.
-        privacy_policy_version: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?u64) anyerror![64]u8 = null,
+        privacy_policy_version: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, routing.RoutingBudget) anyerror![64]u8 = null,
         /// Optional owner-local dynamic read set. A distributed router must
         /// not implement this with independently captured shard snapshots.
         open_relational_snapshot_cohort: ?*const fn (*anyopaque, std.mem.Allocator, []const RelationalSnapshotTarget, read_gate.ReadConsistency, ?CancellationToken, ?u64) anyerror!RelationalStatementSnapshot = null,
@@ -673,33 +674,29 @@ pub const TableReadSource = struct {
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
-    /// This callback's deadline uses native MONOTONIC. Typed request wrappers
-    /// translate borrowed executor clocks before invoking it.
+    /// The deadline uses native MONOTONIC.
     pub fn privacyPolicyVersion(self: TableReadSource, a: std.mem.Allocator, table: []const u8, deadline: ?u64) ![64]u8 {
-        const capture = self.vtable.privacy_policy_version orelse return error.PrivacyReadFenceUnavailable;
-        return BoundaryAbi.call("privacy_policy_version", self.boundary_dispatch, capture, .{ self.ptr, a, table, deadline });
+        return self.privacyPolicyVersionWithBudget(a, table, .init(deadline));
     }
 
-    fn privacyFence(self: TableReadSource, a: std.mem.Allocator, table: []const u8, deadline: ?u64, expected: ?[64]u8) !?[64]u8 {
+    pub fn privacyPolicyVersionWithBudget(self: TableReadSource, a: std.mem.Allocator, table: []const u8, budget: routing.RoutingBudget) ![64]u8 {
+        const capture = self.vtable.privacy_policy_version orelse return error.PrivacyReadFenceUnavailable;
+        return BoundaryAbi.call("privacy_policy_version", self.boundary_dispatch, capture, .{ self.ptr, a, table, budget });
+    }
+
+    fn privacyFence(self: TableReadSource, a: std.mem.Allocator, table: []const u8, budget: routing.RoutingBudget, expected: ?[64]u8) !?[64]u8 {
         if (self.vtable.privacy_policy_version == null) return expected;
-        const current = try self.privacyPolicyVersion(a, table, deadline);
+        const current = try self.privacyPolicyVersionWithBudget(a, table, budget);
         if (expected) |prior| if (!std.mem.allEqual(u8, &prior, 0) and !std.mem.eql(u8, &prior, &current)) return error.IndexRebuilding;
         return current;
     }
 
     fn privacyFenceForRequest(self: TableReadSource, a: std.mem.Allocator, table: []const u8, request: anytype, expected: ?[64]u8) !?[64]u8 {
-        if (self.vtable.privacy_policy_version == null) return expected;
-        // The legacy policy callback accepts native MONOTONIC deadlines.
-        // Lookup ingress can carry an executor's awake clock, whose epoch
-        // differs on Darwin. Translate remaining time without losing the
-        // original clock on the request passed to the actual storage reader.
-        const budget = @import("routing_budget.zig").RouteBudget.fromRequest(request);
-        const deadline = (@import("routing_budget.zig").RoutingBudget{}).deadlineFrom(budget.clock);
-        return self.privacyFence(a, table, deadline, expected);
+        return self.privacyFence(a, table, routing.RouteBudget.fromRequest(request).clock, expected);
     }
 
     fn rejectProtectedOpaqueRead(self: TableReadSource, a: std.mem.Allocator, table: []const u8) !void {
-        if (try self.privacyFence(a, table, null, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
+        if (try self.privacyFence(a, table, .{}, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
     }
 
     pub fn openRelationalRead(self: TableReadSource, alloc: std.mem.Allocator, table_name: []const u8, from_key: []const u8, to_key: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?RelationalReadView {
@@ -788,7 +785,7 @@ pub const TableReadSource = struct {
         if (self.vtable.privacy_policy_version == null) return BoundaryAbi.call("open_cypher_statement", self.boundary_dispatch, open, .{ self.ptr, alloc, input });
         const tables = try alloc.dupe(@import("../storage/cypher_read.zig").Table, input.tables);
         defer alloc.free(tables);
-        for (tables) |*table| table.privacy_policy_version = try self.privacyFence(alloc, table.name, input.deadline_ns, table.privacy_policy_version);
+        for (tables) |*table| table.privacy_policy_version = try self.privacyFence(alloc, table.name, .init(input.deadline_ns), table.privacy_policy_version);
         var fenced = input;
         fenced.tables = tables;
         return BoundaryAbi.call("open_cypher_statement", self.boundary_dispatch, open, .{ self.ptr, alloc, fenced });
@@ -826,7 +823,7 @@ pub const TableReadSource = struct {
     ) !?LookupResponse {
         try @import("mutation_preimage.zig").requireOptions(alloc, opts);
         var original = opts;
-        original.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        original.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         original.privacy_original = true;
         return self.lookup(alloc, table_name, key, original, .read_index);
     }
@@ -1262,7 +1259,7 @@ pub const TableReadSource = struct {
         const bound = try @import("../storage/db/native_query_cut_contract.zig").bindBodyAlloc(alloc, input, group_id);
         defer if (bound) |bytes| alloc.free(bytes);
         const body = bound orelse input;
-        if (try self.privacyFence(alloc, table_name, null, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) {
+        if (try self.privacyFence(alloc, table_name, .{}, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) {
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -1881,7 +1878,7 @@ test "graph statements bind privacy versions before capturing owners" {
     const port = @import("../storage/cypher_read.zig");
     const Fixture = struct {
         opens: usize = 0,
-        fn version(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) ![64]u8 {
+        fn version(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: routing.RoutingBudget) ![64]u8 {
             return @splat('a');
         }
         fn open(raw: *anyopaque, _: std.mem.Allocator, input: port.Statement) !port.Read {

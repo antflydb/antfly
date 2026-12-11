@@ -4871,7 +4871,20 @@ pub const MetadataHttpClusterVopr = struct {
         return self.backend_runtimes[index].ptr();
     }
 
+    /// Give a suspended wire delivery time to complete before advancing
+    /// elections. Skip the round if a nested call would wait on itself.
+    fn waitForSerializedDrain(self: *MetadataHttpClusterVopr) !bool {
+        if (!self.virtual_network.serializedDrainBusy()) return true;
+        const io = self.backendRuntime(0).io() orelse return false;
+        for (0..4096) |_| {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            if (!self.virtual_network.serializedDrainBusy()) return true;
+        }
+        return false;
+    }
+
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
@@ -4907,6 +4920,7 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn stepAllExcept(self: *MetadataHttpClusterVopr, stalled_index: usize) anyerror!void {
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         std.debug.assert(stalled_index < self.cluster.nodes.len);
@@ -6877,6 +6891,7 @@ pub const MetadataAdminVoprSource = struct {
                 .routing_snapshot = routingSnapshot,
                 .linearizable_routing_snapshot = linearizableRoutingSnapshot,
                 .free_routing_snapshot = freeRoutingSnapshot,
+                .privacy_policy_binding = privacyPolicyBinding,
                 .validate_publication = validatePublication,
                 .validate_table_publication = validateTablePublication,
                 .free_admin_snapshot = freeAdminSnapshot,
@@ -6909,6 +6924,21 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
+    fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
+        try request.ensureActive();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const budget: api_table_catalog.RoutingBudget = .{
+            .deadline_ns = request.deadline_ns,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+        const target = try authoritativePublicApiRoutingNode(self.node, budget, null);
+        target.cluster.scheduler_gate.lock();
+        defer target.cluster.scheduler_gate.unlock();
+        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
+        return store.capturePrivacyPolicyBinding(target.cluster.alloc, target.cluster.metadata_group_id, table_name, budget);
+    }
+
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -6920,6 +6950,11 @@ pub const MetadataAdminVoprSource = struct {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
+            // Public lookups use this stamp for the row-policy proof.
+            .policy_publication_status => |table_id| blk: {
+                if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
+                break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
+            },
             .setting_mutate => return error.Forbidden,
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
@@ -7020,7 +7055,6 @@ pub const MetadataAdminVoprSource = struct {
             .relation_replace,
             .relation_schema_mutate,
             .policy_install_snapshot,
-            .policy_publication_status,
             .policy_publication_work,
             .policy_publication_begin,
             .policy_definition_mutate,
