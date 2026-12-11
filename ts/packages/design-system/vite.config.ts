@@ -32,6 +32,7 @@ export default defineConfig({
           "src/components/compound/status-screen.tsx"
         ),
         "templates/index": resolve(__dirname, "src/templates/index.ts"),
+        "console/index": resolve(__dirname, "src/console/index.ts"),
         "examples/index": resolve(__dirname, "src/examples/index.ts"),
       },
       formats: ["es"],

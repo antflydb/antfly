@@ -79,6 +79,10 @@
       "style": "./dist/charts.css",
       "default": "./dist/charts.css"
     },
+    "./console": {
+      "types": "./dist/console/index.d.ts",
+      "import": "./dist/console/index.js"
+    },
     "./templates": {
       "types": "./dist/templates/index.d.ts",
       "import": "./dist/templates/index.js"
