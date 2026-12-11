@@ -99,6 +99,10 @@ A page that measures something over time shows charts after its facts, in titled
 under one time range in the header. A chart states its unit and can show its values as a
 table, so nothing is readable only by sight.
 
+A page that reads itself again on a timer (cluster health) says how often in the header: a
+labelled select beside its refresh action, with the intervals it offers and "Off", kept in
+the address.
+
 Sections that have nothing to show are omitted, not shown empty. The exception is a list
 the page exists to fill (a group's members): when empty it says so in one sentence.
 

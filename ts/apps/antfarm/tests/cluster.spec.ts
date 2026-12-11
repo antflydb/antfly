@@ -59,11 +59,20 @@ test.describe("Cluster", () => {
     await expect(nodes.getByRole("row", { name: /10\.0\.0\.2:8080/ })).toContainText("Unhealthy");
     const ranges = content(page).getByRole("table", { name: "Ranges" });
     await expect(ranges.getByRole("row")).toHaveCount(11);
-    // The page has one refresh button and no interval chooser.
-    await expect(content(page).getByRole("combobox")).toHaveCount(0);
+    // "Refresh cluster" reads it now, and "Auto refresh" chooses how often it is read again.
     const before = api.reads.count;
     await content(page).getByRole("button", { name: "Refresh cluster" }).click();
     await expect.poll(() => api.reads.count).toBeGreaterThan(before);
+    const interval = content(page).getByRole("combobox", { name: "Auto refresh" });
+    await expect(interval).toHaveText("Every 10 seconds");
+    await interval.click();
+    await page.getByRole("option", { name: "Every 5 seconds" }).click();
+    await expect(page).toHaveURL(/\/cluster\?refresh=5$/);
+    const after = api.reads.count;
+    await expect.poll(() => api.reads.count, { timeout: 8000 }).toBeGreaterThan(after);
+    await interval.click();
+    await page.getByRole("option", { name: "Off" }).click();
+    await expect(page).toHaveURL(/\/cluster\?refresh=off$/);
     expect(api.errors).toEqual([]);
   });
 

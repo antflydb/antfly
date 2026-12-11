@@ -310,8 +310,41 @@ export function clusterQueryKey(apiUrl: string) {
   return [apiUrl, "cluster"] as const;
 }
 
-/** How often the pages read the cluster again. */
+/** How often the pages read the cluster again, unless the Cluster page's address chooses another interval. */
 export const CLUSTER_REFRESH_MS = 10_000;
+
+/** The address parameter of the interval the Cluster page reads itself again at. */
+export const REFRESH_PARAM = "refresh";
+
+/** The intervals the Cluster page offers, shortest first, each in seconds or null for none. */
+export const CLUSTER_REFRESH_OPTIONS: Array<{ value: string; seconds: number | null }> = [
+  { value: "5", seconds: 5 },
+  { value: "10", seconds: 10 },
+  { value: "30", seconds: 30 },
+  { value: "60", seconds: 60 },
+  { value: "off", seconds: null },
+];
+
+const DEFAULT_REFRESH = "10";
+
+/** The interval an address chooses, as one of the offered values. An unknown one is the default. */
+export function readClusterRefresh(params: URLSearchParams): string {
+  const asked = params.get(REFRESH_PARAM);
+  return CLUSTER_REFRESH_OPTIONS.some((option) => option.value === asked)
+    ? (asked as string)
+    : DEFAULT_REFRESH;
+}
+
+/** How often to read the cluster again at an interval, in milliseconds, or false for never. */
+export function clusterRefreshMs(value: string): number | false {
+  const seconds = CLUSTER_REFRESH_OPTIONS.find((option) => option.value === value)?.seconds;
+  return seconds ? seconds * 1000 : seconds === null ? false : CLUSTER_REFRESH_MS;
+}
+
+/** The Cluster page's address at an interval. The default leaves it out. */
+export function clusterRefreshHref(value: string): string {
+  return value === DEFAULT_REFRESH ? CLUSTER_PATH : `${CLUSTER_PATH}?${REFRESH_PARAM}=${value}`;
+}
 
 /**
  * Reads JSON and keeps a whole number too large for a JavaScript number as

@@ -10,10 +10,11 @@ import { isDenied } from "@/lib/api-request";
 import { CLUSTER_REFRESH_MS, type Cluster, clusterQueryKey, getCluster } from "@/lib/cluster";
 
 /**
- * The cluster, read again every 10 seconds while a page shows it. `refresh`
- * reads it now, and `isRefreshing` is true only for a read the person asked for.
+ * The cluster, read again every 10 seconds while a page shows it, or at the
+ * interval given, or never for false. `refresh` reads it now, and
+ * `isRefreshing` is true only for a read the person asked for.
  */
-export function useCluster(): {
+export function useCluster(interval: number | false = CLUSTER_REFRESH_MS): {
   cluster: Cluster | undefined;
   isLoading: boolean;
   /** True when loading failed for a reason other than a refusal. */
@@ -30,7 +31,7 @@ export function useCluster(): {
   const query = useQuery({
     queryKey: clusterQueryKey(connection.apiUrl),
     queryFn: ({ signal }) => getCluster(connection, signal),
-    refetchInterval: CLUSTER_REFRESH_MS,
+    refetchInterval: interval,
   });
   const denied = query.isError && isDenied(query.error);
   return {

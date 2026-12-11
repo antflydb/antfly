@@ -9,18 +9,25 @@ import {
   RecordsTable,
   Related,
 } from "@antfly/design-system/console";
+import { useSearchParams } from "react-router-dom";
 import { useCluster } from "@/hooks/use-cluster";
 import {
   CLUSTER_NODES_PATH,
   CLUSTER_RANGES_PATH,
   CLUSTER_READ_NOTICE,
+  CLUSTER_REFRESH_OPTIONS,
   clusterErrorMessage,
+  clusterRefreshHref,
+  clusterRefreshMs,
+  readClusterRefresh,
 } from "@/lib/cluster";
 import { nodeColumns, rangeColumns } from "./cluster-parts";
 
 /** Cluster: the health of this instance's cluster, its nodes and where its ranges are placed. */
 export function ClusterPage() {
-  const loaded = useCluster();
+  const [params] = useSearchParams();
+  const interval = readClusterRefresh(params);
+  const loaded = useCluster(clusterRefreshMs(interval));
   if (loaded.denied) return <DetailPage title="Cluster" notice={CLUSTER_READ_NOTICE} />;
   if (loaded.isLoading) return <DetailPageSkeleton />;
   const cluster = loaded.cluster;
@@ -39,6 +46,11 @@ export function ClusterPage() {
     <DetailPage
       title="Cluster"
       status={cluster.status}
+      refresh={{
+        value: interval,
+        options: CLUSTER_REFRESH_OPTIONS,
+        hrefFor: clusterRefreshHref,
+      }}
       actions={[
         { label: "Refresh cluster", onSelect: loaded.refresh, pending: loaded.isRefreshing },
       ]}

@@ -104,6 +104,29 @@ export interface PageRange {
   hrefFor: (value: string) => string;
 }
 
+/**
+ * How often a page that reads itself again does so. It sits in the header
+ * beside the page's refresh action. The value is kept in the address.
+ */
+export interface PageRefresh {
+  /** The interval the address asks for. */
+  value: string;
+  /**
+   * The intervals offered, shortest first, each by its length in seconds, or
+   * null for none. The template writes the words itself.
+   */
+  options: Array<{ value: string; seconds: number | null }>;
+  /** The address of this page at an interval. */
+  hrefFor: (value: string) => string;
+}
+
+/** An interval of a page that reads itself again, in words: "Every 10 seconds", "Every minute", "Off". */
+export function refreshIntervalLabel(seconds: number | null): string {
+  if (seconds === null) return "Off";
+  if (seconds % 60 === 0) return `Every ${countOf(seconds / 60, "minute", "minutes")}`;
+  return `Every ${countOf(seconds, "second", "seconds")}`;
+}
+
 function countOf(count: number, one: string, many: string): string {
   return count === 1 ? one : `${count} ${many}`;
 }
@@ -120,33 +143,72 @@ export function timeRangeLabel(minutes: number): string {
   return `Last ${countOf(minutes / (24 * 60), "day", "days")}`;
 }
 
-function RangeSelect({ range }: { range: PageRange }): React.JSX.Element {
+/** A labelled select in the page header, with its label beside it. Choosing a value opens its address. */
+function HeaderSelect({
+  label,
+  value,
+  options,
+  hrefFor,
+}: {
+  label: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  hrefFor: (value: string) => string;
+}): React.JSX.Element {
   const { navigate } = useConsole();
   const id = useId();
   return (
-    // design-system: allow field-wrapper because the range sits in the page header with its label beside it, and FormField puts the label over its control
+    // design-system: allow field-wrapper because a header select sits in the page header with its label beside it, and FormField puts the label over its control
     <div className="flex items-center gap-2">
       <Label htmlFor={id} className="whitespace-nowrap">
-        Time range
+        {label}
       </Label>
       <Select
-        value={range.value}
-        // A range is a place in the history, so Back returns to the one before.
-        // The page stays where it is scrolled to: only its charts change.
-        onValueChange={(value) => navigate(range.hrefFor(value))}
+        value={value}
+        // The value is a place in the history, so Back returns to the one before.
+        // The page stays where it is scrolled to.
+        onValueChange={(next) => navigate(hrefFor(next))}
       >
         <SelectTrigger id={id} className="w-44">
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="end">
-          {range.options.map((option) => (
+          {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
-              {timeRangeLabel(option.minutes)}
+              {option.label}
             </SelectItem>
           ))}
         </SelectContent>
       </Select>
     </div>
+  );
+}
+
+function RangeSelect({ range }: { range: PageRange }): React.JSX.Element {
+  return (
+    <HeaderSelect
+      label="Time range"
+      value={range.value}
+      options={range.options.map((option) => ({
+        value: option.value,
+        label: timeRangeLabel(option.minutes),
+      }))}
+      hrefFor={range.hrefFor}
+    />
+  );
+}
+
+function RefreshSelect({ refresh }: { refresh: PageRefresh }): React.JSX.Element {
+  return (
+    <HeaderSelect
+      label="Auto refresh"
+      value={refresh.value}
+      options={refresh.options.map((option) => ({
+        value: option.value,
+        label: refreshIntervalLabel(option.seconds),
+      }))}
+      hrefFor={refresh.hrefFor}
+    />
   );
 }
 
@@ -193,6 +255,11 @@ export interface DetailPageProps {
    */
   range?: PageRange;
   /**
+   * For a page that reads itself again on a timer: how often, as a labelled
+   * select in the header beside the page's refresh action.
+   */
+  refresh?: PageRefresh;
+  /**
    * Set when the person may not read this object. The one sentence is shown in
    * place of the page's content, under a title that names the noun and not the
    * object. The page has no status, identity or actions.
@@ -229,6 +296,7 @@ export function DetailPage({
   actions = [],
   menu,
   range,
+  refresh,
   notice,
   children,
 }: DetailPageProps): React.JSX.Element {
@@ -284,6 +352,7 @@ export function DetailPage({
         </div>
         <DashboardPageActions className="items-start">
           {range ? <RangeSelect range={range} /> : null}
+          {refresh ? <RefreshSelect refresh={refresh} /> : null}
           {actions.map((action) => (
             <ActionButton key={action.label} action={action} variant="outline" />
           ))}

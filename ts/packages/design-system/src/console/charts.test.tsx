@@ -11,6 +11,7 @@ import {
   Facts,
   RecordsTable,
   Related,
+  refreshIntervalLabel,
   timeRangeLabel,
 } from "./index";
 import { navigate, TestConsole } from "./test-support/console";
@@ -298,6 +299,56 @@ describe("DetailPage time range", () => {
 
     render(<DetailPage title="Metrics" range={range} notice="You may not see this." />);
     expect(screen.queryByRole("combobox")).toBeNull();
+  });
+});
+
+describe("DetailPage auto refresh", () => {
+  beforeEach(() => {
+    stubBrowser();
+  });
+
+  const refresh = {
+    value: "10",
+    options: [
+      { value: "5", seconds: 5 },
+      { value: "10", seconds: 10 },
+      { value: "60", seconds: 60 },
+      { value: "off", seconds: null },
+    ],
+    hrefFor: (value: string) => (value === "10" ? "/cluster" : `/cluster?refresh=${value}`),
+  };
+
+  it("writes the words of each interval itself", () => {
+    expect([5, 10, 60, 120, null].map(refreshIntervalLabel)).toEqual([
+      "Every 5 seconds",
+      "Every 10 seconds",
+      "Every minute",
+      "Every 2 minutes",
+      "Off",
+    ]);
+  });
+
+  it("is a labelled select beside the actions that puts the chosen interval in the address", () => {
+    render(
+      <TestConsole initial="/cluster">
+        <DetailPage
+          title="Cluster"
+          refresh={refresh}
+          actions={[{ label: "Refresh cluster", onSelect: () => {} }]}
+        />
+      </TestConsole>
+    );
+    const select = screen.getByRole("combobox", { name: "Auto refresh" });
+    expect(select).toHaveTextContent("Every 10 seconds");
+    fireEvent.click(select);
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Every 5 seconds",
+      "Every 10 seconds",
+      "Every minute",
+      "Off",
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: "Off" }));
+    expect(navigate).toHaveBeenCalledWith("/cluster?refresh=off");
   });
 });
 

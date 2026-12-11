@@ -100,13 +100,22 @@ describe("Cluster", () => {
     expect(screen.queryByRole("link", { name: "All ranges" })).toBeNull();
   });
 
-  it("has no interval chooser, and reads the cluster again when asked", async () => {
+  it("offers the refresh interval beside Refresh cluster, and reads the cluster again when asked", async () => {
     const api = fakeServer(() => ({ status: 200, body: clusterAnswer(["orders"]) }));
     renderConsole(routes, "/cluster");
     await screen.findByRole("table", { name: "Nodes" });
-    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Auto refresh" }).textContent).toBe(
+      "Every 10 seconds"
+    );
     fireEvent.click(screen.getByRole("button", { name: "Refresh cluster" }));
     await waitFor(() => expect(api.requests).toHaveLength(2));
+  });
+
+  it("reads the interval from the address", async () => {
+    fakeServer(() => ({ status: 200, body: clusterAnswer(["orders"]) }));
+    renderConsole(routes, "/cluster?refresh=off");
+    await screen.findByRole("table", { name: "Nodes" });
+    expect(screen.getByRole("combobox", { name: "Auto refresh" }).textContent).toBe("Off");
   });
 
   it("links to the full lists when a section has more than ten rows", async () => {

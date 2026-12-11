@@ -1087,7 +1087,9 @@ as a draft.
 ### Cluster (`/cluster`, Detail; Nodes and Ranges, Lists of records)
 
 - **Header:** "Cluster"; status (Healthy, Degraded, Unhealthy, Unknown). Action: "Refresh
-  cluster". The page also refreshes itself every 10 seconds.
+  cluster", with the "Auto refresh" select beside it (Every 5 seconds, Every 10 seconds,
+  Every 30 seconds, Every minute, Off). Every 10 seconds is the default; another choice is
+  kept in the address as `refresh`.
 - **Facts:** Data nodes, Tables, Ranges, Disk, Metadata leader, Metadata voters, and the
   server's message. Disk is left out when the server reports no size, the metadata facts
   on a standalone server, and the message when the server sends none.
