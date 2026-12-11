@@ -1695,6 +1695,9 @@ Source-vector `CURRENT` files, WAL extents and immutable shard blocks
 use the source payload store's derived key. Retirement checks bind
 their evidence to that store even when the parent envelope and shard
 number also appear in an exact-vector inventory entry.
+The source-vector checkpoint receipt, location directory and garbage
+collection deadline also have per-file retention evidence. Their
+original control names select the keys used to authenticate them.
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

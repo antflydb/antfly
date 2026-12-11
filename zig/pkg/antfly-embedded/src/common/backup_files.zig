@@ -320,6 +320,43 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     }, .{ .emit_null_optional_fields = false });
 }
 
+pub const DirectorySourceControl = struct {
+    pub const Name = @import("../storage/source_vector_control.zig").Name;
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    control_name: Name,
+};
+
+pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: DirectorySourceControl, max_input: u64) ![]u8 {
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const max_wire = request.control_name.maxPayloadBytes() + @import("../storage/protected_vector_wal.zig").manifest_overhead;
+    if (artifact.file_stat.size > max_wire) return error.BackupInputLimitExceeded;
+    var source = artifact.protection.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired;
+    defer source.deinit();
+    const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+    defer alloc.free(wire);
+    defer std.crypto.secureZero(u8, wire);
+    if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const name = @tagName(request.control_name);
+    const verified = try @import("../storage/source_vector_control.zig").inspect(&source, name, wire);
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_source_control",
+        .control_name = name,
+        .control_cipher = verified.suite.name(),
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+    }, .{});
+}
+
 pub const DirectoryManifestArtifact = struct {
     pub const Kind = enum { journal, checkpoint };
     path: []const u8,

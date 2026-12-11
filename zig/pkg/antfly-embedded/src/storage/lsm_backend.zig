@@ -12299,6 +12299,31 @@ fn implementationTests() type {
             const first = "historical payload";
             const second = "AES payload";
             const generation = 7;
+            const source_control = @import("source_vector_control.zig");
+            var source_owner = parent.deriveSourceVectors().?;
+            defer source_owner.deinit();
+            inline for (std.enums.values(source_control.Name)) |name| {
+                source_owner.setWriteSuite(if (name == .GC_DEADLINE) .xchacha20_poly1305 else .aes256_gcm);
+                const path = try std.fs.path.join(a, &.{ root, @tagName(name) });
+                defer a.free(path);
+                var buffer = try source_control.Buffer.init(a, &source_owner, 20);
+                defer buffer.deinit();
+                @memset(buffer.bytes, 0x51);
+                try buffer.publish(storage, path, &source_owner);
+                var request: backups.DirectorySourceControl = .{ .path = path, .envelope = envelope, .owner = managed.owner, .keyring = ring_path, .control_name = name };
+                const report = try backups.verifyDirectorySourceControl(a, io, request, 4096);
+                defer a.free(report);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualStrings(@tagName(name), parsed.value.object.get("control_name").?.string);
+                try std.testing.expectEqualStrings(source_owner.write_suite.name(), parsed.value.object.get("control_cipher").?.string);
+                request.control_name = if (name == .SOURCE_CHECKPOINT) .SOURCE_DIRECTORY else .SOURCE_CHECKPOINT;
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectorySourceControl(a, io, request, 4096));
+                request.control_name = name;
+                buffer.wire[buffer.wire.len - 1] ^= 1;
+                try tmp.dir.writeFile(io, .{ .sub_path = @tagName(name), .data = buffer.wire });
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectorySourceControl(a, io, request, 4096));
+            }
             inline for ([_]backups.DirectoryIndexWal.Kind{ .exact_vector, .source_vector, .hbc_posting }) |kind| {
                 const is_posting = kind == .hbc_posting;
                 const magic = if (is_posting) frames.posting_frame_magic else frames.frame_magic;

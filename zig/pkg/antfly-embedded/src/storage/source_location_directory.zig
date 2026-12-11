@@ -17,7 +17,9 @@
 //! remain authoritative. Queries never allocate while holding this mutex.
 const std = @import("std");
 const lsm = @import("lsm_backend/mod.zig");
-const Control = @import("source_vector_control.zig").Buffer;
+const source_control = @import("source_vector_control.zig");
+const Control = source_control.Buffer;
+const max_directory_bytes = source_control.Name.SOURCE_DIRECTORY.maxPayloadBytes();
 
 pub const Directory = struct {
     pub const Location = struct { generation: u64, shard: u32 };
@@ -114,7 +116,7 @@ pub const Directory = struct {
         const path = try std.fs.path.join(self.alloc, &.{ root, "SOURCE_DIRECTORY" });
         defer self.alloc.free(path);
         const owner = if (self.owner) |*scope| scope else null;
-        var data = try Control.read(self.alloc, storage, path, owner, 256 * 1024 * 1024);
+        var data = try Control.read(self.alloc, storage, path, owner, max_directory_bytes);
         defer data.deinit();
         const bytes = data.bytes;
         if (bytes.len < 48 or !std.mem.eql(u8, bytes[0..8], "AFVSDR01") or (bytes.len - 48) % 44 != 0) return error.InvalidSourceDirectory;
@@ -133,7 +135,7 @@ pub const Directory = struct {
         defer self.mutex.unlock();
         const owner = if (self.owner) |*scope| scope else null;
         const size = try std.math.add(usize, 48, try std.math.mul(usize, self.entries.count(), 44));
-        if (size > 256 * 1024 * 1024) return error.SourceDirectoryTooLarge;
+        if (size > max_directory_bytes) return error.SourceDirectoryTooLarge;
         var data = try Control.init(self.alloc, owner, size);
         defer data.deinit();
         const bytes = data.bytes;

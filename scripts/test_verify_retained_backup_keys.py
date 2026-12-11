@@ -510,6 +510,79 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert "run_cipher_counts" not in result
 
 
+@pytest.mark.parametrize(
+    "name", ["SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE"]
+)
+@pytest.mark.parametrize("same_name", [True, False])
+def test_directory_source_control_requires_original_name(
+    tmp_path, monkeypatch, capsys, name, same_name
+):
+    control, envelope, keyring = (
+        tmp_path / name for name in ("retained", "directory.key", "keys")
+    )
+    for path in (control, envelope, keyring):
+        path.write_bytes(b"ciphertext")
+    inventory = tmp_path / "inventory.json"
+    copy = dict(
+        ref="source",
+        path=control.name,
+        format="directory_source_control",
+        owner="primary",
+        envelope=envelope.name,
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        control_name=name,
+    )
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-source-control",
+            control,
+            envelope,
+            "primary",
+            str(keyring),
+            name,
+            "--max-input-bytes",
+            "200",
+        ]
+        report = dict(
+            format=copy["format"],
+            size_bytes=10,
+            store_id="cc" * 16,
+            wrapping_key_id="wrapping",
+            sha256=copy["sha256"],
+            envelope_sha256=copy["envelope_sha256"],
+            control_cipher="aes256-gcm",
+            control_name=name
+            if same_name
+            else next(
+                other for other in retention.SOURCE_CONTROL_NAMES if other != name
+            ),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert retention.main(
+        [
+            str(inventory),
+            "--directory-keyring",
+            str(keyring),
+            "--retiring-archive-cipher",
+            "aes256-gcm",
+            "--max-input-bytes",
+            "200",
+        ]
+    ) == (1 if same_name else 2)
+    report = json.loads(capsys.readouterr().out)["copies"][0]
+    if same_name:
+        assert report["status"] == "uses_retiring_archive_cipher"
+        assert report["control_name"] == name
+    else:
+        assert report["reason"] == "invalid_identity"
+
+
 @pytest.mark.parametrize("kind", ["exact_vector", "source_vector", "hbc_posting"])
 @pytest.mark.parametrize(
     ("mode", "failure"),

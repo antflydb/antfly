@@ -308,6 +308,14 @@ The verifier authenticates every frame at its
 logical offset and requires the entire file to end at the supplied
 commit length. A torn or extra tail fails verification.
 
+For a retained source-vector maintenance control, run
+`antfly storage verify-directory-source-control <file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE>`.
+Use the original control name even if the backup stores the file under a
+different path. Record a `directory_source_control` inventory entry with
+`owner`, `envelope`, both reported digests and `control_name`. The
+verifier authenticates the entire encrypted control under its original
+name and reports the cipher without returning the payload.
+
 For each retained live manifest journal or live manifest checkpoint, run
 `antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
 A journal's sequence is the first edit sequence from its retained segment

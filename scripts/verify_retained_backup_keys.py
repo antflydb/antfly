@@ -52,6 +52,7 @@ INDEX_ARTIFACT_KINDS = (
     "lsm_run",
 )
 INDEX_LSM_SCOPES = ("text_catalog", "text_wal", "sparse", "hbc_compatibility")
+SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
 
 
 def unique_fields(pairs):
@@ -89,6 +90,7 @@ def inventory(raw):
             "directory_wal_segment",
             "directory_index_wal",
             "directory_index_control",
+            "directory_source_control",
             "directory_manifest_artifact",
             "directory_index_artifact",
             "managed_afe",
@@ -127,6 +129,7 @@ def inventory(raw):
             "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
             "directory_index_wal": ("owner", "envelope", "envelope_sha256"),
             "directory_index_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_source_control": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
             "native_repository": ("policy", "signature_set")
@@ -169,6 +172,13 @@ def inventory(raw):
                 raise ValueError(
                     f"invalid index WAL identity or envelope digest at index {i}"
                 )
+        if fmt == "directory_source_control" and (
+            copy.get("control_name") not in SOURCE_CONTROL_NAMES
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid source control identity or envelope digest at index {i}"
+            )
         if fmt == "directory_manifest_artifact" and (
             copy.get("kind") not in ("journal", "checkpoint")
             or type(copy.get("manifest_id")) is not int
@@ -805,9 +815,15 @@ def verify_directory_artifact(
 ):
     is_index_wal = copy["format"] == "directory_index_wal"
     is_index_control = copy["format"] == "directory_index_control"
+    is_source_control = copy["format"] == "directory_source_control"
     is_wal = copy["format"] == "directory_wal_segment" or is_index_wal
     is_index = copy["format"] == "directory_index_artifact"
-    if is_index_control:
+    if is_source_control:
+        command_name, position_fields = (
+            "verify-directory-source-control",
+            ("control_name",),
+        )
+    elif is_index_control:
         command_name, position_fields = "verify-directory-index-control", ("kind",)
     elif is_index_wal:
         command_name, position_fields = (
@@ -903,29 +919,27 @@ def verify_directory_artifact(
             )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
-        if is_index_control:
+        if is_index_control or is_source_control:
             suite = report["control_cipher"]
             if suite not in WAL_CIPHERS.values():
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
-            active = report["active_extent"]
-            sealed = report["sealed_extents"]
-            if (
-                not valid_wal_extent(active, 0)
-                or not isinstance(sealed, list)
-                or not all(valid_wal_extent(extent, 1) for extent in sealed)
-            ):
-                return {"status": "unverified", "reason": "invalid_identity"}
-            generations = [extent["generation"] for extent in sealed]
-            if list(sorted(set(generations))) != generations or (
-                generations and generations[-1] >= active["generation"]
-            ):
-                return {"status": "unverified", "reason": "invalid_identity"}
             counts = {suite: 1}
-            details = {
-                "control_cipher": suite,
-                "active_extent": active,
-                "sealed_extents": sealed,
-            }
+            details = {"control_cipher": suite}
+            if is_index_control:
+                active = report["active_extent"]
+                sealed = report["sealed_extents"]
+                if (
+                    not valid_wal_extent(active, 0)
+                    or not isinstance(sealed, list)
+                    or not all(valid_wal_extent(extent, 1) for extent in sealed)
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                generations = [extent["generation"] for extent in sealed]
+                if list(sorted(set(generations))) != generations or (
+                    generations and generations[-1] >= active["generation"]
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details.update(active_extent=active, sealed_extents=sealed)
         elif is_index:
             suite = report["index_cipher"]
             if suite not in RUN_CIPHERS.values():
@@ -945,11 +959,11 @@ def verify_directory_artifact(
             or report["size_bytes"] != initial.st_size
             or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
             or (is_index_wal and not initial.st_size)
-            or (is_index_control and not initial.st_size)
+            or ((is_index_control or is_source_control) and not initial.st_size)
             or (is_index and not initial.st_size)
             or (
                 not is_wal
-                and copy["kind"] == "checkpoint"
+                and copy.get("kind") == "checkpoint"
                 and sum(counts.values()) != 1
             )
         ):
@@ -1011,6 +1025,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_wal_segment": args.directory_keyring,
             "directory_index_wal": args.directory_keyring,
             "directory_index_control": args.directory_keyring,
+            "directory_source_control": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             "afe": args.archive_keyring,
@@ -1027,6 +1042,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "directory_wal_segment",
         "directory_index_wal",
         "directory_index_control",
+        "directory_source_control",
         "directory_manifest_artifact",
         "directory_index_artifact",
     ):

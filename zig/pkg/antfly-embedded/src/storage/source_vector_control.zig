@@ -23,6 +23,30 @@ const publication = @import("generation_publication.zig");
 const magic = "AFSC";
 const Allocator = std.mem.Allocator;
 
+pub const Name = enum {
+    SOURCE_CHECKPOINT,
+    SOURCE_DIRECTORY,
+    GC_DEADLINE,
+
+    pub fn maxPayloadBytes(self: Name) usize {
+        return switch (self) {
+            .SOURCE_CHECKPOINT => 4096,
+            .SOURCE_DIRECTORY => 256 * 1024 * 1024,
+            .GC_DEADLINE => 20,
+        };
+    }
+};
+
+fn controlScope(owner: *const wal.Protection, basename: []const u8) wal.Protection {
+    return owner.deriveIndex(basename, "antfly/directory/source-vector-control/v1");
+}
+
+pub fn inspect(owner: *const wal.Protection, basename: []const u8, wire: []u8) !frames.VerifiedControl {
+    var key = controlScope(owner, basename);
+    defer key.deinit();
+    return frames.inspectControl(&key, wire, magic);
+}
+
 pub const Buffer = struct {
     a: Allocator,
     wire: []u8,
@@ -43,18 +67,14 @@ pub const Buffer = struct {
             a.free(wire);
         }
         if (wire.len > limit + extra) return error.StreamTooLong;
-        const bytes = if (owner) |parent| blk: {
-            var key = parent.deriveIndex(std.fs.path.basename(path), "antfly/directory/source-vector-control/v1");
-            defer key.deinit();
-            break :blk try frames.openControl(&key, wire, magic);
-        } else wire;
+        const bytes = if (owner) |parent| (try inspect(parent, std.fs.path.basename(path), wire)).payload else wire;
         return .{ .a = a, .wire = wire, .bytes = bytes, .encrypted = owner != null };
     }
 
     pub fn publish(self: *Buffer, storage: Storage, path: []const u8, owner: ?*const wal.Protection) !void {
         if (self.encrypted != (owner != null)) return error.InvalidSourceControl;
         if (owner) |parent| {
-            var key = parent.deriveIndex(std.fs.path.basename(path), "antfly/directory/source-vector-control/v1");
+            var key = controlScope(parent, std.fs.path.basename(path));
             defer key.deinit();
             try wal.seal(&key, .{ .lane = .main, .segment = 0, .offset = 0 }, std.mem.readInt(u32, magic, .little), 0, self.wire);
         }

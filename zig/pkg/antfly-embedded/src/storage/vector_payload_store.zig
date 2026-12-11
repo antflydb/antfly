@@ -19,7 +19,8 @@
 const std = @import("std");
 const payload = @import("artifact_payload.zig");
 const native = @import("vector_block_store.zig");
-const SourceControl = @import("source_vector_control.zig").Buffer;
+const source_control = @import("source_vector_control.zig");
+const SourceControl = source_control.Buffer;
 const lsm = @import("lsm_backend/mod.zig");
 const codec = @import("db/enrichment/artifact_codec.zig");
 const erased = @import("backend_erased.zig");
@@ -694,7 +695,7 @@ pub const Store = struct {
         if (!self.checkpoint_receipts) return false;
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "SOURCE_CHECKPOINT" });
         defer self.alloc.free(path);
-        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), 4096) catch return false;
+        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), source_control.Name.SOURCE_CHECKPOINT.maxPayloadBytes()) catch return false;
         defer data.deinit();
         const bytes = data.bytes;
         if (bytes.len < 40 or !std.mem.eql(u8, bytes[0..8], "AFVSCP01")) return false;
@@ -3145,7 +3146,7 @@ pub const Store = struct {
     fn loadGarbageDeadline(self: *Store) !void {
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "GC_DEADLINE" });
         defer self.alloc.free(path);
-        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), 20) catch |err| switch (err) {
+        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), source_control.Name.GC_DEADLINE.maxPayloadBytes()) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
