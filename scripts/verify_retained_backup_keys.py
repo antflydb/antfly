@@ -43,6 +43,12 @@ MANIFEST_CIPHERS = {
     "aes256_gcm_frames": "aes256-gcm",
     "chacha20_poly1305_frames": "chacha20-poly1305",
 }
+INDEX_ARTIFACT_KINDS = (
+    "text_segment",
+    "leann_graph",
+    "exact_vector_block",
+    "hbc_posting_segment",
+)
 
 
 def unique_fields(pairs):
@@ -78,6 +84,7 @@ def inventory(raw):
             "directory_primary_checkpoint",
             "directory_wal_segment",
             "directory_manifest_artifact",
+            "directory_index_artifact",
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -99,6 +106,7 @@ def inventory(raw):
             "directory_primary_checkpoint": ("owner",),
             "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -126,6 +134,29 @@ def inventory(raw):
             raise ValueError(
                 f"invalid manifest identity or envelope digest at index {i}"
             )
+        if fmt == "directory_index_artifact":
+            if (
+                copy.get("kind") not in INDEX_ARTIFACT_KINDS
+                or type(copy.get("artifact_id")) is not int
+                or not 0 <= copy["artifact_id"] < 2**64
+                or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+            ):
+                raise ValueError(
+                    f"invalid index artifact identity or envelope digest at index {i}"
+                )
+            if copy["kind"] == "exact_vector_block":
+                if (
+                    "index_name" in copy
+                    or type(copy.get("shard")) is not int
+                    or not 0 <= copy["shard"] < 2**32
+                ):
+                    raise ValueError(f"invalid vector shard at index {i}")
+            elif (
+                "shard" in copy
+                or not isinstance(copy.get("index_name"), str)
+                or not copy["index_name"]
+            ):
+                raise ValueError(f"invalid index name at index {i}")
         if fmt == "managed_afe":
             tables = copy.get("tables")
             if (
@@ -656,12 +687,23 @@ def verify_directory_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
     is_wal = copy["format"] == "directory_wal_segment"
-    position_fields = (
-        ("lane", "segment") if is_wal else ("kind", "manifest_id", "sequence")
-    )
-    command_name = (
-        "verify-directory-wal-segment" if is_wal else "verify-directory-manifest"
-    )
+    is_index = copy["format"] == "directory_index_artifact"
+    if is_wal:
+        command_name, position_fields = (
+            "verify-directory-wal-segment",
+            ("lane", "segment"),
+        )
+    elif is_index:
+        selector = "shard" if copy["kind"] == "exact_vector_block" else "index_name"
+        command_name, position_fields = (
+            "verify-directory-index-artifact",
+            ("kind", "artifact_id", selector),
+        )
+    else:
+        command_name, position_fields = (
+            "verify-directory-manifest",
+            ("kind", "manifest_id", "sequence"),
+        )
     envelope = args.inventory.parent / copy["envelope"]
     try:
         observed = [recovery_generation(Path(keyring))]
@@ -713,14 +755,25 @@ def verify_directory_artifact(
             )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
-        names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
-        counts = {suite: report[name] for name, suite in names.items()}
+        if is_index:
+            suite = report["index_cipher"]
+            if suite not in RUN_CIPHERS.values():
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            counts = {suite: 1}
+            details = {"index_cipher": suite}
+        else:
+            names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
+            counts = {suite: report[name] for name, suite in names.items()}
+            details = {
+                ("wal_cipher_counts" if is_wal else "manifest_cipher_counts"): counts
+            }
         if any(type(count) is not int or count < 0 for count in counts.values()):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         if (
             type(report["size_bytes"]) is not int
             or report["size_bytes"] != initial.st_size
             or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
+            or (is_index and not initial.st_size)
             or (
                 not is_wal
                 and copy["kind"] == "checkpoint"
@@ -739,7 +792,7 @@ def verify_directory_artifact(
         "object_id": object_id,
         **{field: report[field] for field in position_fields},
         "envelope_sha256": report["envelope_sha256"],
-        ("wal_cipher_counts" if is_wal else "manifest_cipher_counts"): counts,
+        **details,
     }
 
 
@@ -783,6 +836,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_primary_checkpoint": args.directory_keyring,
             "directory_wal_segment": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
+            "directory_index_artifact": args.directory_keyring,
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
@@ -793,7 +847,11 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return verify_directory_checkpoint(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
-    if fmt in ("directory_wal_segment", "directory_manifest_artifact"):
+    if fmt in (
+        "directory_wal_segment",
+        "directory_manifest_artifact",
+        "directory_index_artifact",
+    ):
         return verify_directory_artifact(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
@@ -1089,6 +1147,10 @@ def main(argv=None):
             "kind",
             "manifest_id",
             "sequence",
+            "index_cipher",
+            "artifact_id",
+            "index_name",
+            "shard",
             "envelope_sha256",
             "destruction_receipt",
             "destruction_receipt_sha256",

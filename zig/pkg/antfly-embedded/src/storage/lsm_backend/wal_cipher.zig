@@ -74,8 +74,12 @@ pub const Protection = struct {
     pub fn setWriteSuite(self: *Protection, suite: Suite) void {
         self.write_suite = self.required_write_suite orelse suite;
         if (self.runs) |*runs| {
-            runs.write_suite = if (self.write_suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
+            runs.write_suite = self.runWriteSuite();
         }
+    }
+
+    pub fn runWriteSuite(self: *const Protection) @import("run_cipher.zig").Suite {
+        return if (self.write_suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
     }
 
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {

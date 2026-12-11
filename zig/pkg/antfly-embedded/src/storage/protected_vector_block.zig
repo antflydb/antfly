@@ -24,7 +24,7 @@ const MappedArtifact = @import("../segment_source.zig").MappedArtifact;
 const Allocator = std.mem.Allocator;
 pub const physicalSize = cipher.physicalSize;
 
-fn shardScope(owner: *const lsm.WalProtection, shard: u32) lsm.WalProtection {
+pub fn shardScope(owner: *const lsm.WalProtection, shard: u32) lsm.WalProtection {
     var id: [4]u8 = undefined;
     std.mem.writeInt(u32, &id, shard, .little);
     return owner.deriveIndex(&id, "antfly/directory/exact-vector-block/v1");

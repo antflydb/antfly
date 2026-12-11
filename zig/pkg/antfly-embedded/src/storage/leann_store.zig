@@ -179,7 +179,7 @@ pub const LeannStore = struct {
             self.owned_storage = try lsm_backend.NativeStorage.init(alloc, .threaded);
             self.opts.storage = self.owned_storage.?.storage();
             self.opts.directory_index = null;
-            self.graph_protection = .{ .io = io, .key = owner.parent.controlTag("antfly/directory/leann-graph/v1", owner.name) };
+            self.graph_protection = directoryGraphProtection(owner.parent, io, owner.name);
         }
         if (opts.replicated) {
             const state = try alloc.create(replicated_mod.ReplicatedState);
@@ -1456,6 +1456,14 @@ pub const LeannStore = struct {
         if (r.bufferedLen() != 0) return error.InvalidLeannStore;
     }
 };
+
+pub fn directoryGraphProtection(owner: *const lsm_backend.WalProtection, io: std.Io, name: []const u8) graph_cipher.Protection {
+    return .{
+        .io = io,
+        .key = owner.controlTag("antfly/directory/leann-graph/v1", name),
+        .write_suite = owner.runWriteSuite(),
+    };
+}
 
 /// HBC request filters, applied to graph and buffer candidates.
 /// Adapts a request filter to graph node ids.

@@ -1646,6 +1646,8 @@ manifest and each run page while hashing the ciphertext. The retention
 audit compares the resulting digest to the trusted catalog entry and
 reports how many immutable runs use each cipher. This works with
 checkpoints containing both AES-GCM and earlier ChaCha20 runs.
+The macOS arm64 package with SHA-256 prefix `bb3fa117fcd0` built the
+checkpoint verifier and exposed it in the packaged storage CLI.
 [Retained checkpoint audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 After an in-place profile change, audit every retained main and changefeed
@@ -1661,6 +1663,15 @@ sequence to each authenticated edit and reports its actual cipher.
 Checkpoint evidence binds the published ID and sequence to the
 authenticated page cipher. Keep the ciphertext and key-envelope
 digests in the retention catalog for each retained artifact.
+
+The required AES-GCM writer profile also applies to new protected
+full-text segments, LEANN graph files, exact-vector blocks and HBC posting
+segments. Their independent retention evidence binds the artifact ID and
+its logical index name or shard to the ciphertext and owner envelope.
+Readers can still authenticate older protected pages under their original
+cipher. A native test verified AES-GCM output and rejected a mismatched
+index name or shard in all four formats.
+[Retained index artifact audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

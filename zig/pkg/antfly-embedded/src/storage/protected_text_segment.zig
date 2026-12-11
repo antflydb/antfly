@@ -23,6 +23,19 @@ const cipher = @import("lsm_backend/run_cipher.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
 const RunFile = @import("lite/artifact_spool.zig").RunFile;
 pub const Protection = cipher.Protection;
+const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
+
+pub fn directoryMainScope(owner: *const DirectoryProtection, index_name: []const u8) DirectoryProtection {
+    return owner.deriveIndex(index_name, "antfly/directory/text-main/v1");
+}
+
+pub fn directorySegmentProtection(main: *const DirectoryProtection) Protection {
+    return .{
+        .io = main.io,
+        .key = main.controlTag("antfly/directory/text-segments/key/v1", &main.runs.?.key),
+        .write_suite = main.runWriteSuite(),
+    };
+}
 const Source = sources.Source;
 
 const Pinned = struct {

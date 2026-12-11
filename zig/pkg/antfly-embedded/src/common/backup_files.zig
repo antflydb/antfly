@@ -212,6 +212,83 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     }, .{});
 }
 
+pub const DirectoryIndexArtifact = struct {
+    pub const Kind = enum { text_segment, leann_graph, exact_vector_block, hbc_posting_segment };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    artifact_id: u64,
+    index_name: ?[]const u8 = null,
+    shard: ?u32 = null,
+};
+
+fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal.Protection) !@import("../storage/lsm_backend/run_cipher.zig").Protection {
+    const expected_format: @import("directory_key.zig").IndexFormat = switch (request.kind) {
+        .text_segment => .text,
+        .leann_graph => .leann,
+        .exact_vector_block => .vector_blocks,
+        .hbc_posting_segment => .posting_segments,
+    };
+    if (!parent.index_format.includes(expected_format)) return error.LsmDirectoryIndexProtectionRequired;
+    if (request.kind == .exact_vector_block) {
+        const shard = request.shard orelse return error.InvalidArgument;
+        if (request.index_name != null) return error.InvalidArgument;
+        var scope = @import("../storage/protected_vector_block.zig").shardScope(parent, shard);
+        defer scope.deinit();
+        return scope.runs.?;
+    }
+    const name = request.index_name orelse return error.InvalidArgument;
+    if (name.len == 0 or request.shard != null) return error.InvalidArgument;
+    return switch (request.kind) {
+        .text_segment => block: {
+            const text = @import("../storage/protected_text_segment.zig");
+            var scope = text.directoryMainScope(parent, name);
+            defer scope.deinit();
+            break :block text.directorySegmentProtection(&scope);
+        },
+        .leann_graph => if (request.artifact_id <= 1)
+            @import("../storage/leann_store.zig").directoryGraphProtection(parent, parent.io, name)
+        else
+            error.InvalidArgument,
+        .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
+        .exact_vector_block => unreachable,
+    };
+}
+
+pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: DirectoryIndexArtifact, max_input: u64) ![]u8 {
+    const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    var protection = try indexProtection(request, &artifact.protection);
+    defer protection.deinit();
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = artifact.file.reader(io, &buffer);
+    const size = artifact.file_stat.size;
+    const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, size);
+    const scan = try alloc.alloc(u8, sorted_run.batch_bytes);
+    defer alloc.free(scan);
+    const verified = try sorted_run.Reader.verifyCiphertext(source, &protection, request.artifact_id, scan);
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_artifact",
+        .kind = @tagName(request.kind),
+        .artifact_id = request.artifact_id,
+        .index_name = request.index_name,
+        .shard = request.shard,
+        .size_bytes = size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .index_cipher = switch (verified.suite) {
+            .aes_256_gcm => "aes256-gcm",
+            .chacha20_poly1305 => "chacha20-poly1305",
+        },
+    }, .{ .emit_null_optional_fields = false });
+}
+
 fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);

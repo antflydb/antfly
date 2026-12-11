@@ -677,6 +677,96 @@ def test_directory_manifest_audit_covers_both_formats(
 
 
 @pytest.mark.parametrize(
+    ("kind", "cipher", "valid_selector", "exit_code"),
+    [
+        ("text_segment", "chacha20-poly1305", True, 1),
+        ("leann_graph", "aes256-gcm", True, 0),
+        ("exact_vector_block", "chacha20-poly1305", True, 1),
+        ("hbc_posting_segment", "aes256-gcm", True, 0),
+        ("exact_vector_block", "aes256-gcm", False, 2),
+        ("text_segment", "aes256-gcm", False, 2),
+    ],
+)
+def test_directory_index_audit_requires_the_format_specific_scope(
+    tmp_path, monkeypatch, capsys, kind, cipher, valid_selector, exit_code
+):
+    artifact, envelope, keyring = (
+        tmp_path / name for name in ("artifact", "directory.key", "keyring")
+    )
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    vector = kind == "exact_vector_block"
+    identity = 0 if kind == "leann_graph" else 4
+    selector = "shard" if vector else "index_name"
+    expected_selector = 7 if vector else "profiles"
+    selector_report = (
+        expected_selector if valid_selector else (8 if vector else "visits")
+    )
+    manifest = {
+        "ref": "index:4",
+        "path": artifact.name,
+        "format": "directory_index_artifact",
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        "owner": "primary",
+        "kind": kind,
+        "artifact_id": identity,
+        selector: expected_selector,
+    }
+    inventory.write_text(json.dumps({"version": 1, "copies": [manifest]}))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-index-artifact",
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            kind,
+            str(identity),
+            str(expected_selector),
+        ]
+        report = dict(
+            format="directory_index_artifact",
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            kind=kind,
+            artifact_id=identity,
+            sha256="aa" * 32,
+            envelope_sha256="bb" * 32,
+            index_cipher=cipher,
+            **{selector: selector_report},
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "chacha20-poly1305",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if exit_code == 2:
+        assert result["reason"] == "invalid_identity"
+        assert "index_cipher" not in result
+    else:
+        assert result["index_cipher"] == cipher
+        assert result[selector] == expected_selector
+        assert result["matched_archive_ciphers"] == ([cipher] if exit_code == 1 else [])
+
+
+@pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
         ("complete", 1, "requires_key"),

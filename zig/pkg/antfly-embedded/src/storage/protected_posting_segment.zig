@@ -48,7 +48,9 @@ pub const Scope = struct {
     pub fn derive(self: Scope) Protection {
         var key = self.parent.controlTag("antfly/directory/hbc-posting-segment/v1", &self.name_hash);
         defer std.crypto.secureZero(u8, &key);
-        return .initForStore(self.parent.io, &key, self.parent.scope_id);
+        var protection: Protection = .initForStore(self.parent.io, &key, self.parent.scope_id);
+        protection.write_suite = self.parent.runWriteSuite();
+        return protection;
     }
 };
 

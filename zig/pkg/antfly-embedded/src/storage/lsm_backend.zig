@@ -11997,6 +11997,107 @@ fn implementationTests() type {
             try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, Backend.open(a, historical, .{ .directory_key = enrollment }));
         }
 
+        test "managed directory index artifact audit verifies the format-specific scope and pinned AES writer" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const keys = @import("../common/directory_key.zig");
+            const backups = @import("../common/backup_files.zig");
+            const text = @import("protected_text_segment.zig");
+            const graph = @import("leann_store.zig");
+            const postings = @import("protected_posting_segment.zig");
+            const vectors = @import("protected_vector_block.zig");
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
+                \\{"active":"index-key","keys":[{"id":"index-key","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            const ring_path = try tmp.dir.realPathFileAlloc(io, "keyring.json", a);
+            defer a.free(ring_path);
+            var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+            const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-owner" };
+            var material = try keys.Material.create(io);
+            defer material.deinit();
+            material.index_format = .posting_segments;
+            material.required_wal_cipher = .aes256_gcm;
+            const wrapped = try material.wrap(a, io, managed);
+            defer a.free(wrapped);
+            try tmp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const envelope = try tmp.dir.realPathFileAlloc(io, keys.basename, a);
+            defer a.free(envelope);
+            var owner = WalProtection.initForManaged(io, &material);
+            defer owner.deinit();
+            var native = try NativeStorage.init(a, .threaded);
+            defer native.deinit();
+            const storage = native.storage();
+            const payload: [9001]u8 = @splat(0x31);
+            const cases = [_]struct {
+                kind: backups.DirectoryIndexArtifact.Kind,
+                name: []const u8,
+                id: u64,
+            }{
+                .{ .kind = .text_segment, .name = "text.segment", .id = 17 },
+                .{ .kind = .leann_graph, .name = "leann.store", .id = 0 },
+                .{ .kind = .exact_vector_block, .name = "vector.afvb", .id = 20 },
+                .{ .kind = .hbc_posting_segment, .name = "posting.afps", .id = 51 },
+            };
+            for (cases) |case| {
+                const path = try std.fs.path.join(a, &.{ root, case.name });
+                defer a.free(path);
+                switch (case.kind) {
+                    .text_segment => {
+                        var main = text.directoryMainScope(&owner, "profiles");
+                        defer main.deinit();
+                        var key = text.directorySegmentProtection(&main);
+                        defer key.deinit();
+                        var published = try text.publish(a, storage, path, &key, case.id, &payload);
+                        published.close();
+                    },
+                    .leann_graph => {
+                        var store = try graph.LeannStore.open(a, io, root, .{
+                            .dims = 16,
+                            .metric = .l2_squared,
+                            .directory_index = .{ .parent = &owner, .name = "profiles" },
+                        });
+                        defer store.deinit();
+                        const Item = struct { vector_id: u64, vector: []const f32, metadata: []const u8 };
+                        const item: Item = .{ .vector_id = 1, .vector = &@as([16]f32, @splat(1)), .metadata = "private" };
+                        try store.apply(&[_]Item{item}, &.{});
+                        try store.sync();
+                    },
+                    .exact_vector_block => {
+                        var sink = try vectors.Sink.init(a, storage, path, &owner, case.id, 5, .normal);
+                        defer sink.deinit();
+                        try sink.appendSlice(&payload);
+                        try sink.finish();
+                    },
+                    .hbc_posting_segment => {
+                        var key = postings.Scope.init(&owner, "profiles").derive();
+                        defer key.deinit();
+                        try postings.publish(a, storage, path, &key, case.id, &payload, payload.len);
+                    },
+                }
+                var request: backups.DirectoryIndexArtifact = .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = managed.owner,
+                    .keyring = ring_path,
+                    .kind = case.kind,
+                    .artifact_id = case.id,
+                    .index_name = if (case.kind == .exact_vector_block) null else "profiles",
+                    .shard = if (case.kind == .exact_vector_block) 5 else null,
+                };
+                const report = try backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024);
+                defer a.free(report);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("index_cipher").?.string);
+                if (request.shard != null) request.shard = 6 else request.index_name = "another-index";
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
+            }
+        }
+
         test "managed directory key enrollment reopens after crash and rotates only the envelope" {
             const a = std.testing.allocator;
             const io = std.testing.io;

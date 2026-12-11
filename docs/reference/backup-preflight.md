@@ -120,8 +120,8 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
-`directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`
-or `native_repository`), and the lowercase
+`directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
+`directory_index_artifact` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -284,8 +284,22 @@ sequence. It hashes the original ciphertext and reports frame counts by
 cipher. Use a `directory_manifest_artifact` entry with both verified
 digests and its enrolled `owner`, `envelope` path, `kind`, numeric
 `manifest_id` and numeric `sequence`. Include historical files that
-remain on the retained copy after a rollover. Track separately stored
-indexes and other artifacts in the retention inventory.
+remain on the retained copy after a rollover.
+
+For a retained full-text segment, LEANN graph, exact-vector block or HBC
+posting segment, run `antfly storage verify-directory-index-artifact` with
+the artifact path, `directory.key`, owner, keyring, kind, artifact ID and
+index name or shard. Use the kind `text_segment`, `leann_graph`,
+`exact_vector_block` or `hbc_posting_segment`, respectively. Use the
+segment ID for full-text, the generation ID for vector blocks and HBC
+postings, and zero for a standalone LEANN graph or one for a replicated
+LEANN graph. The verifier uses the writer's key derivation and
+authenticates every page. Store its two digests in a
+`directory_index_artifact` entry with `owner`, `envelope`, `kind`,
+`artifact_id` and `index_name` or `shard`. Retain the logical name from
+the catalog for named indexes and the numeric shard for exact-vector
+blocks. Audit index WAL, index catalogs and other artifact formats
+according to their own storage paths.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

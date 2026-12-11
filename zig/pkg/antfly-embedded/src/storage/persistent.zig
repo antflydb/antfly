@@ -1675,7 +1675,7 @@ pub const PersistentIndex = struct {
                 opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
                 return error.InvalidProtectedSegmentConfiguration;
             const owned = try alloc.create(TextScopes);
-            owned.* = .{ .main = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-main/v1"), .wal = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-wal/v1") };
+            owned.* = .{ .main = protected_text.directoryMainScope(owner.parent, owner.index_name), .wal = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-wal/v1") };
             opts.main_lsm_options.wal_protection = &owned.main;
             opts.wal_lsm_options.wal_protection = &owned.wal;
             break :blk owned;
@@ -1732,8 +1732,7 @@ pub const PersistentIndex = struct {
         errdefer if (segment_files) |*store| store.close();
 
         if (scopes) |owned| {
-            const main = &owned.main;
-            segment_files.?.protection = .{ .io = main.io, .key = main.controlTag("antfly/directory/text-segments/key/v1", &main.runs.?.key) };
+            segment_files.?.protection = protected_text.directorySegmentProtection(&owned.main);
         }
 
         // Open WAL
