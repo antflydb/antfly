@@ -268,6 +268,8 @@ Parts a page or a shell uses beside its template:
 - **`HeaderBreadcrumb`** draws the breadcrumb of a console's header. Give it the crumbs
   the navigation knows for the current address (`base`), and it adds the crumbs the
   page published through its template. At phone width it shows the current page alone.
+- **`DetailPage`'s `titleCopy`** puts the copy control beside the title, for an object
+  whose name is its identifier. Such a page passes no identity line for the name.
 
 ### Connect your router
 

@@ -18,7 +18,8 @@ export function SecretPage() {
   return (
     <DetailPage
       title={secret.key}
-      identity={[{ label: "Key", value: secret.key, copy: true }]}
+      // The key is the secret's name and its identifier, so it is copied from the title.
+      titleCopy={{ label: "key" }}
       // Only a secret this server stores can be changed here.
       actions={
         secretIsStoredHere(secret)

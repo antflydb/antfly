@@ -28,7 +28,7 @@ import {
 } from "@/components/ui/table";
 import { type PageCrumb, usePublishPageBreadcrumb } from "./breadcrumb";
 import { chartsAnnouncement } from "./charts";
-import { CodeValue, CopyValue } from "./copy-value";
+import { CodeValue, CopyControl, CopyValue } from "./copy-value";
 import { type DateInput, formatDateTimeSeconds, midSentence } from "./format";
 import { PageError, type PageErrorProps } from "./page-error";
 import {
@@ -153,6 +153,12 @@ export interface DetailPageProps {
   /** The object's name, or the concept for a page that exists once. */
   title: string;
   /**
+   * Set when the name is the identifier (a secret's key, a username): the copy
+   * control sits beside the name, and the identity line does not repeat it.
+   * `label` names the value for assistive technology: "Copy {label}".
+   */
+  titleCopy?: { label: string };
+  /**
    * For a child noun: the parent object, then the child's list under it, each
    * with its page. They come before this object in the breadcrumb.
    */
@@ -212,6 +218,7 @@ const DETAIL_SECTIONS = [
  */
 export function DetailPage({
   title,
+  titleCopy,
   parents,
   logo,
   status,
@@ -245,7 +252,14 @@ export function DetailPage({
         <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {logo}
-            <DashboardPageTitle>{title}</DashboardPageTitle>
+            {titleCopy ? (
+              <span className="inline-flex max-w-full min-w-0 items-center gap-1.5">
+                <DashboardPageTitle className="min-w-0 break-words">{title}</DashboardPageTitle>
+                <CopyControl value={title} label={titleCopy.label} />
+              </span>
+            ) : (
+              <DashboardPageTitle>{title}</DashboardPageTitle>
+            )}
             {status ? <StatusLabel {...status} /> : null}
           </div>
           {identityParts.length > 0 ? (

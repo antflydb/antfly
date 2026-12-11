@@ -76,7 +76,9 @@ One object. Every detail page has the same anatomy, in this order:
 1. **Header.** Name, status, one line of identity (ID or slug, copyable), and actions on
    the right: at most one primary, the rest in a menu behind a three-dot button, last. A single
    leftover action is a plain button and not a menu. An object that belongs to an
-   outside product (a connection) shows that product's logo before its name.
+   outside product (a connection) shows that product's logo before its name. When the name
+   is the identifier (a secret's key), the copy control sits beside the name and the
+   identity line does not repeat it.
 2. **Facts.** Label and value rows. Read-only.
 3. **Related.** Lists of the things this object owns or uses, each a short table of ten
    rows at most. When there are more, an "All {nouns}" link opens the full list: the

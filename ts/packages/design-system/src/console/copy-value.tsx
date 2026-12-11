@@ -37,13 +37,12 @@ export function useCopy(value: string): { copied: boolean; copy: () => Promise<v
   return { copied, copy };
 }
 
-/** A value in the mono face with its copy control. */
-export function CopyValue({ value, label }: CopyValueProps): React.JSX.Element {
+/** The copy control alone, for a value the page already shows beside it. */
+export function CopyControl({ value, label }: CopyValueProps): React.JSX.Element {
   const { copied, copy } = useCopy(value);
 
   return (
-    <span className="inline-flex max-w-full min-w-0 items-center gap-1">
-      <code className="min-w-0 truncate font-mono text-sm">{value}</code>
+    <>
       <Button
         type="button"
         variant="ghost"
@@ -57,6 +56,16 @@ export function CopyValue({ value, label }: CopyValueProps): React.JSX.Element {
       <span role="status" className="sr-only">
         {copied ? `Copied ${label}` : ""}
       </span>
+    </>
+  );
+}
+
+/** A value in the mono face with its copy control. */
+export function CopyValue({ value, label }: CopyValueProps): React.JSX.Element {
+  return (
+    <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+      <code className="min-w-0 truncate font-mono text-sm">{value}</code>
+      <CopyControl value={value} label={label} />
     </span>
   );
 }
