@@ -21,7 +21,8 @@ const cipher = @import("lsm_backend/wal_cipher.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
 const vector_wal = @import("antfly_vectorindex").vector_block_wal;
 const Allocator = std.mem.Allocator;
-const frame_magic = "AFVE";
+pub const frame_magic = "AFVE";
+pub const posting_frame_magic = "AFPE";
 const chunk_bytes = 64 * 1024;
 const buffer_bytes = chunk_bytes + cipher.overhead;
 
@@ -36,21 +37,50 @@ pub const ReadMode = union(enum) {
 };
 
 pub const ReadResult = struct { bytes: []u8, wire_bytes: u64 };
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const Verification = struct {
+    sha256: [32]u8,
+    aes256_gcm_records: u64,
+    xchacha20_poly1305_records: u64,
+};
+
+const Audit = struct {
+    hash: Sha256 = Sha256.init(.{}),
+    aes: u64 = 0,
+    xchacha: u64 = 0,
+};
+
+pub fn vectorScope(parent: *const cipher.Protection) cipher.Protection {
+    return parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
+}
 
 pub fn read(a: Allocator, parent: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool) !ReadResult {
-    var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
+    var scope = vectorScope(parent);
     defer scope.deinit();
     return readScoped(a, &scope, path, generation, mode, collect, frame_magic);
 }
 
 pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8) !ReadResult {
-    const limit = switch (mode) {
-        inline else => |value| value,
-    };
     const file = try std.Io.Dir.cwd().openFile(scope.io, path, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(scope.io);
     const stat = try file.stat(scope.io);
     if (stat.kind != .file) return error.UnsupportedFileType;
+    return readScopedFile(a, scope, file, stat.size, generation, mode, collect, magic, null);
+}
+
+/// Verify a complete immutable extent without materializing its plaintext.
+pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8) !Verification {
+    var audit: Audit = .{};
+    const result = try readScopedFile(a, scope, file, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
+    defer a.free(result.bytes);
+    return .{ .sha256 = audit.hash.finalResult(), .aes256_gcm_records = audit.aes, .xchacha20_poly1305_records = audit.xchacha };
+}
+
+fn readScopedFile(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, file_size: u64, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8, audit: ?*Audit) !ReadResult {
+    const limit = switch (mode) {
+        inline else => |value| value,
+    };
     var payload: std.ArrayList(u8) = .empty;
     errdefer {
         std.crypto.secureZero(u8, payload.items);
@@ -62,8 +92,8 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
     defer std.crypto.secureZero(u8, buffer[0..used]);
     var logical: usize = 0;
     var physical: u64 = 0;
-    while (physical < stat.size and (mode == .recover or logical < limit)) {
-        const n: usize = @intCast(@min(cipher.header_len, stat.size - physical));
+    while (physical < file_size and (mode == .recover or logical < limit)) {
+        const n: usize = @intCast(@min(cipher.header_len, file_size - physical));
         if (try file.readPositionalAll(scope.io, buffer[0..n], physical) != n) return error.EndOfStream;
         const prefix = @min(n, magic.len);
         if (!std.mem.eql(u8, buffer[0..prefix], magic[0..prefix])) return error.InvalidVectorWalMagic;
@@ -72,19 +102,24 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
         defer header.deinit();
         if (header.len == 0 or header.len > chunk_bytes or header.sequence != logical) return error.InvalidVectorWalExtent;
         const size = header.len + cipher.overhead;
-        if (size > stat.size - physical) break;
+        if (size > file_size - physical) break;
         if (header.len > limit - logical) return error.VectorWalTooLarge;
         used = @max(used, size);
         const tail = buffer[cipher.header_len..size];
         if (try file.readPositionalAll(scope.io, tail, physical + cipher.header_len) != tail.len) return error.EndOfStream;
+        if (audit) |report| report.hash.update(buffer[0..size]);
         const frame = (try header.openBody(buffer[0..size])) orelse return error.EndOfStream;
+        if (audit) |report| switch (header.suite()) {
+            .aes256_gcm => report.aes += 1,
+            .xchacha20_poly1305 => report.xchacha += 1,
+        };
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;
         physical += size;
     }
     if (mode != .recover and logical != limit) return error.InvalidVectorWalExtent;
-    if (mode == .exact and physical != stat.size) return error.InvalidVectorWalExtent;
-    if (mode == .recover and physical != stat.size) {
+    if (mode == .exact and physical != file_size) return error.InvalidVectorWalExtent;
+    if (mode == .recover and physical != file_size) {
         if (collect) try payload.append(a, 0);
     }
     return .{ .bytes = try payload.toOwnedSlice(a), .wire_bytes = physical };
@@ -127,7 +162,7 @@ fn writeTransaction(scope: *const cipher.Protection, generation: u64, offset: u6
 }
 
 pub fn append(a: Allocator, storage: storage_io.Storage, path: []const u8, parent: *const cipher.Protection, generation: u64, offset: u64, bytes: []const u8, sync: bool, may_have_appended: *bool) !void {
-    var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
+    var scope = vectorScope(parent);
     defer scope.deinit();
     return appendScoped(a, storage, path, &scope, generation, offset, bytes, sync, may_have_appended, frame_magic);
 }
@@ -138,7 +173,7 @@ pub fn appendScoped(a: Allocator, storage: storage_io.Storage, path: []const u8,
 }
 
 pub fn replace(a: Allocator, storage: storage_io.Storage, path: []const u8, parent: *const cipher.Protection, generation: u64, bytes: []const u8) !void {
-    var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
+    var scope = vectorScope(parent);
     defer scope.deinit();
     return replaceScoped(a, storage, path, &scope, generation, bytes, frame_magic, vector_wal.committedTransactionLen);
 }

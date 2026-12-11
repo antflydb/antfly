@@ -32,7 +32,7 @@ const posting_wal = vectorindex.posting_wal;
 
 const protected = @import("protected_posting_segment.zig");
 const frames = @import("protected_vector_wal.zig");
-const frame_magic = "AFPE";
+const frame_magic = frames.posting_frame_magic;
 pub const DirectoryScope = protected.Scope;
 const current_name = "CURRENT";
 pub const authority_name = "AUTHORITY";

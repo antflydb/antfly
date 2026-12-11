@@ -284,6 +284,18 @@ than the checkpoint as long as their ciphertext is still present on the
 copy. Segment evidence covers the physical log files named in the
 inventory.
 
+For a nonempty exact-vector or native HBC posting WAL extent, run
+`antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> <generation> <committed-bytes>`.
+Add `--index-name N` for an HBC posting extent. Use the physical WAL
+generation and that extent's committed plaintext byte count from the
+retained checkpoint. For an active extent, subtract the bytes in
+sealed extents from the total committed byte count. Record a
+`directory_index_wal` inventory entry with `kind`, `generation`,
+`committed_bytes`, `owner`, `envelope`, both reported digests and, for
+HBC, `index_name`. The verifier authenticates every frame at its
+logical offset and requires the entire file to end at the supplied
+commit length. A torn or extra tail fails verification.
+
 For each retained live manifest journal or live manifest checkpoint, run
 `antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
 A journal's sequence is the first edit sequence from its retained segment

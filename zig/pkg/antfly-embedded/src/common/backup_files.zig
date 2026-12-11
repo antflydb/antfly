@@ -182,6 +182,56 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
     }, .{ .emit_null_optional_fields = false });
 }
 
+pub const DirectoryIndexWal = struct {
+    pub const Kind = enum { exact_vector, hbc_posting };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    generation: u64,
+    committed_bytes: usize,
+    index_name: ?[]const u8 = null,
+};
+
+pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryIndexWal, max_input: u64) ![]u8 {
+    if (request.generation == 0 or request.committed_bytes == 0) return error.InvalidArgument;
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const frames = @import("../storage/protected_vector_wal.zig");
+    const verified = switch (request.kind) {
+        .exact_vector => block: {
+            if (request.index_name != null) return error.InvalidArgument;
+            if (!artifact.protection.index_format.includes(.vector_wal)) return error.LsmDirectoryIndexProtectionRequired;
+            var scope = frames.vectorScope(&artifact.protection);
+            defer scope.deinit();
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.frame_magic);
+        },
+        .hbc_posting => block: {
+            const name = request.index_name orelse return error.InvalidArgument;
+            if (name.len == 0) return error.InvalidArgument;
+            var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            defer scope.deinit();
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.posting_frame_magic);
+        },
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_wal",
+        .kind = request.kind,
+        .generation = request.generation,
+        .committed_bytes = request.committed_bytes,
+        .index_name = request.index_name,
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .aes256_gcm_records = verified.aes256_gcm_records,
+        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
+    }, .{ .emit_null_optional_fields = false });
+}
+
 pub const DirectoryManifestArtifact = struct {
     pub const Kind = enum { journal, checkpoint };
     path: []const u8,

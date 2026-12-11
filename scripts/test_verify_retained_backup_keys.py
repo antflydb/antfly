@@ -520,14 +520,23 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         ("wrong_position", 2, "unverified"),
     ],
 )
+@pytest.mark.parametrize("kind", [None, "exact_vector", "hbc_posting"])
 def test_directory_wal_retirement_requires_exact_envelope_and_segment(
-    tmp_path, monkeypatch, capsys, mode, exit_code, status
+    tmp_path, monkeypatch, capsys, mode, exit_code, status, kind
 ):
     segment = tmp_path / "segment.log"
     envelope = tmp_path / "directory.key"
     keyring = tmp_path / "keyring"
     for path in (segment, envelope, keyring):
         path.write_bytes(b"retained")
+    format_name = "directory_index_wal" if kind else "directory_wal_segment"
+    identity = (
+        {"kind": kind, "generation": 4, "committed_bytes": 3}
+        if kind
+        else {"lane": "changefeed", "segment": 4}
+    )
+    if kind == "hbc_posting":
+        identity["index_name"] = "profiles"
     manifest = tmp_path / "inventory.json"
     manifest.write_text(
         json.dumps(
@@ -537,13 +546,12 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
                     {
                         "ref": "frozen-wal",
                         "path": segment.name,
-                        "format": "directory_wal_segment",
+                        "format": format_name,
                         "envelope": envelope.name,
                         "sha256": "aa" * 32,
                         "envelope_sha256": "bb" * 32,
                         "owner": "primary",
-                        "lane": "changefeed",
-                        "segment": 4,
+                        **identity,
                     }
                 ],
             }
@@ -551,32 +559,33 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
     )
 
     def scan(command, **kwargs):
-        assert command[1:] == [
+        expected = [
             "storage",
-            "verify-directory-wal-segment",
+            "verify-directory-index-wal" if kind else "verify-directory-wal-segment",
             segment,
             envelope,
             "primary",
             str(keyring),
-            "changefeed",
-            "4",
-            "--max-input-bytes",
-            "100",
         ]
+        expected.extend((kind, "4", "3") if kind else ("changefeed", "4"))
+        if kind == "hbc_posting":
+            expected.extend(("--index-name", "profiles"))
+        assert command[1:] == expected + ["--max-input-bytes", "100"]
         if mode == "changed_segment":
             segment.write_bytes(b"different contents")
         report = dict(
-            format="directory_wal_segment",
+            format=format_name,
             size_bytes=8,
             store_id="cc" * 16,
             wrapping_key_id="key",
-            lane="changefeed",
-            segment=5 if mode == "wrong_position" else 4,
             sha256="aa" * 32,
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
             aes256_gcm_records=1,
             xchacha20_poly1305_records=int(mode != "aes_only"),
+            **identity,
         )
+        if mode == "wrong_position":
+            report["committed_bytes" if kind else "segment"] += 1
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)

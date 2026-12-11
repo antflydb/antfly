@@ -1682,8 +1682,10 @@ retained WAL segments and sealed checkpoints for the full-text catalog
 and update store, sparse indexes, and the HBC compatibility LSM. The
 sealed checkpoint audit binds the parent envelope, index identity,
 manifest and all authenticated run ciphertext to the inventory digest.
-The native HBC posting log and exact-vector log use separate transaction
-framing.
+The native HBC posting and exact-vector WAL verifier authenticates every
+frame in a retained extent at its logical offset. It reports cipher
+counts and requires the physical extent to end at the recorded commit
+length, including when formats coexist after a change of writer cipher.
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

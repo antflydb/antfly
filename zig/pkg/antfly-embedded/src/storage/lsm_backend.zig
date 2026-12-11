@@ -12257,6 +12257,81 @@ fn implementationTests() type {
             }
         }
 
+        test "managed directory index WAL audit authenticates complete mixed-cipher extents" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const keys = @import("../common/directory_key.zig");
+            const backups = @import("../common/backup_files.zig");
+            const frames = @import("protected_vector_wal.zig");
+            const posting = @import("protected_posting_segment.zig");
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
+                \\{"active":"index-wal","keys":[{"id":"index-wal","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            const ring_path = try tmp.dir.realPathFileAlloc(io, "keyring.json", a);
+            defer a.free(ring_path);
+            var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+            const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-wal" };
+            var material = try keys.Material.create(io);
+            defer material.deinit();
+            material.index_format = .posting_wal;
+            const wrapped = try material.wrap(a, io, managed);
+            defer a.free(wrapped);
+            try tmp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+            const envelope = try tmp.dir.realPathFileAlloc(io, keys.basename, a);
+            defer a.free(envelope);
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            var parent = WalProtection.initForManaged(io, &material);
+            defer parent.deinit();
+            var native = try NativeStorage.init(a, .threaded);
+            defer native.deinit();
+            const storage = native.storage();
+            const first = "historical payload";
+            const second = "AES payload";
+            const generation = 7;
+            inline for ([_]backups.DirectoryIndexWal.Kind{ .exact_vector, .hbc_posting }) |kind| {
+                const is_posting = kind == .hbc_posting;
+                const magic = if (is_posting) frames.posting_frame_magic else frames.frame_magic;
+                const filename = @tagName(kind) ++ ".log";
+                const path = try std.fs.path.join(a, &.{ root, filename });
+                defer a.free(path);
+                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner().? else frames.vectorScope(&parent);
+                defer scope.deinit();
+                var appended = false;
+                try frames.appendScoped(a, storage, path, &scope, generation, 0, first, true, &appended, magic);
+                scope.setWriteSuite(.aes256_gcm);
+                try frames.appendScoped(a, storage, path, &scope, generation, first.len, second, true, &appended, magic);
+
+                var request: backups.DirectoryIndexWal = .{ .path = path, .envelope = envelope, .owner = managed.owner, .keyring = ring_path, .kind = kind, .generation = generation, .committed_bytes = first.len + second.len, .index_name = if (is_posting) "profiles" else null };
+                const report = try backups.verifyDirectoryIndexWal(a, io, request, 4096);
+                defer a.free(report);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+                defer parsed.deinit();
+                const wire = try tmp.dir.readFileAlloc(io, filename, a, .limited(4096));
+                defer a.free(wire);
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
+                try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_records").?.integer);
+                try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+                request.generation += 1;
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexWal(a, io, request, 4096));
+                request.generation = generation;
+                request.committed_bytes = first.len;
+                try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
+                request.committed_bytes += second.len;
+                if (is_posting) {
+                    request.index_name = "wrong-index";
+                    try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexWal(a, io, request, 4096));
+                    request.index_name = "profiles";
+                }
+                try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = wire[0 .. wire.len - 1] });
+                try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
+            }
+        }
+
         test "managed directory key enrollment reopens after crash and rotates only the envelope" {
             const a = std.testing.allocator;
             const io = std.testing.io;
