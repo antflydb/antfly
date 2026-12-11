@@ -206,9 +206,7 @@ function OperationProgress({
       <p className="text-sm text-foreground">
         {progress.label}: {percent}%
       </p>
-      {/* The design system's bar keeps the value for its fill and does not pass it on, so the
-          amount is stated here. Without it the bar reads as having no known amount. */}
-      <Progress value={percent} aria-valuenow={percent} aria-label={progress.label} />
+      <Progress value={percent} aria-label={progress.label} />
     </div>
   );
 }
