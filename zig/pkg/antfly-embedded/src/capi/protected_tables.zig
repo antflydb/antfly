@@ -184,10 +184,15 @@ fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVer
     return error.FileNotFound;
 }
 
-pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: [32]u8, secret: []const u8) !bool {
+pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: ?[32]u8, secret: []const u8) !bool {
     const retired = try findRetiredGeneration(protection, version);
-    const recorded = retired.keys.file_envelope_sha256 orelse return error.InvalidProtectedFieldPolicy;
-    if (!std.crypto.timing_safe.eql([32]u8, recorded, digest)) return error.SourceFileChanged;
+    if (retired.cancelled_rewrap) {
+        if (digest != null) return error.InvalidArgument;
+    } else {
+        const recorded = retired.keys.file_envelope_sha256 orelse return error.InvalidProtectedFieldPolicy;
+        const submitted = digest orelse return error.InvalidArgument;
+        if (!std.crypto.timing_safe.eql([32]u8, recorded, submitted)) return error.SourceFileChanged;
+    }
     return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
 }
 
@@ -239,7 +244,11 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     };
     defer owner.close();
     const opened = switch (owner) {
-        inline else => |table| try table.verifyGenerationKeyDependencies(secret, keys),
+        inline else => |table| verified: {
+            const stat = try table.verifyGenerationKeyDependencies(secret, keys);
+            if (file.cancelled_rewrap) try table.fieldRekeyFence(secret, file.version orelse return error.InvalidProtectedFieldPolicy, .verify);
+            break :verified stat;
+        },
     };
     const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (!native.sameRetiredFile(initial, opened) or !native.sameRetiredFile(opened, observed)) return error.SourceFileChanged;
@@ -290,7 +299,7 @@ pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Prot
     try files.append(a, try generationEntry(a, &seen, active, .active));
     if (protection.retired_generations) |history| {
         for (history.files) |retired|
-            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, if (retired.cancelled_rekey != null) .cancelled else .retired));
+            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, if (retired.cancelled_rekey != null or retired.cancelled_rewrap) .cancelled else .retired));
     }
     if (protection.field_rekey) |job| {
         if (job.rows_copied == null) try files.append(a, try generationEntry(a, &seen, job.successor.file_id, .pending));

@@ -695,7 +695,9 @@ envelope with its cutover digest when present. Python exposes this as
 
 `antfly_db_protected_reclaim_retired_file` removes one idle, recorded
 predecessor. Supply the same suffix, operator secret and the raw 32-byte
-file envelope digest recorded at cutover. It returns a JSON boolean.
+file envelope digest recorded at cutover. Only a cancelled file rewrap
+accepts an empty digest. That case authenticates the recorded wrappers
+and the reservation fence in the staged file. It returns a JSON boolean.
 `true` means the file was removed. `false` means the recorded path was
 already absent and its directory has been synced. Release the response
 with `antfly_buffer_free`. Python exposes
@@ -704,7 +706,8 @@ with `antfly_buffer_free`. Python exposes
 `antfly_db_protected_rewrap_key` takes a JSON request with `scope` set to
 `file` or `field` and a staged `key_id`. Retry a pending file rewrap with
 the same key ID after reopening the directory. Use optional `cancel: true`
-for file scope before the reserved successor path exists. The response
+for file scope before catalog cutover. If a staged successor exists, the
+catalog records it as cancelled for authenticated reclamation. The response
 is a JSON boolean. `true` means the request completed a rotation or
 cancellation. `false` means the wrapping key is already active or there is
 no reservation to cancel. Release the response with `antfly_buffer_free`.

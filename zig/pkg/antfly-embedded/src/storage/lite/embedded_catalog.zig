@@ -51,9 +51,11 @@ pub const RetiredGeneration = struct {
     version: ?[16]u8,
     keys: @import("protected_documents.zig").GenerationKeyDependencies,
     cancelled_rekey: ?struct { operation_id: [16]u8, source_file_id: [16]u8 } = null,
+    cancelled_rewrap: bool = false,
 
     pub fn jsonStringify(self: RetiredGeneration, writer: anytype) !void {
         if (self.cancelled_rekey) |cancelled| return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rekey = cancelled });
+        if (self.cancelled_rewrap) return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rewrap = true });
         return writer.write(.{ .version = self.version, .keys = self.keys });
     }
 };
@@ -303,6 +305,8 @@ fn validateRetiredGenerations(a: A, protection: Protection, history: RetiredGene
         if (retired.version) |version| if (std.mem.allEqual(u8, &version, 0)) return error.InvalidEmbeddedTableCatalog;
         if (std.mem.allEqual(u8, &retired.keys.file_id, 0)) return error.InvalidEmbeddedTableCatalog;
         if ((try versions.getOrPut(a, retired.version orelse @splat(0))).found_existing) return error.InvalidEmbeddedTableCatalog;
+        if (retired.cancelled_rewrap and (retired.version == null or retired.keys.file_envelope_sha256 != null or retired.cancelled_rekey != null))
+            return error.InvalidEmbeddedTableCatalog;
         if (retired.cancelled_rekey) |cancelled| {
             if (!std.meta.eql(retired.version, @as(?[16]u8, retired.keys.file_id)) or
                 std.mem.allEqual(u8, &cancelled.operation_id, 0) or std.mem.allEqual(u8, &cancelled.source_file_id, 0) or

@@ -253,11 +253,13 @@ class ProtectedTable:
         suffix = b"" if version is None else encode_text(version)
         protected_call(self._root, "protected_verify_retired_file", self._name, operator_secret, suffix)
 
-    def reclaim_retired_file(self, version: str | None, *, envelope_sha256: bytes, operator_secret: bytes) -> bool:
-        """Remove an idle predecessor identified by its cutover digest."""
+    def reclaim_retired_file(
+        self, version: str | None, *, envelope_sha256: bytes | None = None, operator_secret: bytes
+    ) -> bool:
+        """Remove an idle predecessor by digest or a cancelled file rewrap by suffix."""
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
-        if not isinstance(envelope_sha256, bytes) or len(envelope_sha256) != 32:
+        if envelope_sha256 is not None and (not isinstance(envelope_sha256, bytes) or len(envelope_sha256) != 32):
             raise ValueError("envelope_sha256 must be 32 bytes")
         suffix = b"" if version is None else encode_text(version)
         (result,) = protected_call(
@@ -266,7 +268,7 @@ class ProtectedTable:
             self._name,
             operator_secret,
             suffix,
-            envelope_sha256,
+            b"" if envelope_sha256 is None else envelope_sha256,
             outputs=1,
         )
         return decode_json_response(result, False)
@@ -304,7 +306,7 @@ class ProtectedTable:
         return decode_json_response(result, False)
 
     def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes, cancel: bool = False) -> bool:
-        """Rotate a wrapping key or cancel a file rewrap before its successor exists.
+        """Rotate a wrapping key or cancel a file rewrap before cutover.
 
         Retry an interrupted file rewrap with the same key ID. A completed
         retry returns False once the file or field already uses that key.

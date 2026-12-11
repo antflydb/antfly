@@ -21,6 +21,7 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import ssl
 import subprocess
 import threading
@@ -415,9 +416,10 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
         assert db.lookup("patient")["version"] == 2
 
 
-@pytest.mark.parametrize("failure", ["before-copy", "staged", "published"])
+@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published"])
 def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
-    cancel = failure == "before-copy"
+    before_copy = failure == "before-copy"
+    cancel_staged = failure == "cancel-staged"
     published = failure == "published"
     ring, calls, denied, _, _, _ = kms
     file_keys = ring("writer", WRITER)
@@ -464,7 +466,7 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
                     return len(rejected) >= (2 if published else 1)
             return False
 
-        if cancel:
+        if before_copy:
             denied.add(RECOVERY)
         else:
             kms_reject.append(reject_staged_open)
@@ -476,10 +478,10 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
         generations = table.file_inventory(operator_secret=secret)["file_generations"]
         assert {item["version"]: (item["role"], item["presence"]) for item in generations} == {
             None: ("retired" if published else "active", "file"),
-            suffix: ("active" if published else "pending", "missing" if cancel else "file"),
+            suffix: ("active" if published else "pending", "missing" if before_copy else "file"),
         }
         candidate = files / f"{policy['table_id']}-{suffix}.aflite"
-        if not cancel:
+        if not before_copy:
             assert rejected and all(entry == candidate for entry in rejected)
             inode = candidate.stat().st_ino
         kms_reject.clear()
@@ -494,14 +496,18 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
             table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
         with pytest.raises(af.errors.AntflyError):
             table.rewrap_key("file", BACKUP, operator_secret=secret)
-        if cancel:
+        if before_copy or cancel_staged:
+            denied.add(RECOVERY)
+            calls.clear()
             assert table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
-            assert not candidate.exists()
+            assert not any(key_id == RECOVERY for _, key_id in calls)
+            assert candidate.exists() == cancel_staged
             assert "file_rotation" not in table.policy()
             assert not table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
         else:
-            with pytest.raises(af.errors.AntflyError):
-                table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+            if published:
+                with pytest.raises(af.errors.AntflyError):
+                    table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
             before = calls.count(("TrentService.Encrypt", RECOVERY))
             assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
             assert calls.count(("TrentService.Encrypt", RECOVERY)) == before
@@ -511,3 +517,35 @@ def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path,
         assert "file_rewrap" not in table.policy()
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
         assert table.get(read, "two", decrypt=True) == (value, None)
+
+    if cancel_staged:
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+                "version": suffix,
+                "role": "cancelled",
+                "presence": "file",
+            }
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert candidate.stat().st_ino == inode
+            denied.remove(RECOVERY)
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
+            active_suffix = bytes(table.policy()["file_rotation"]["version"]).hex()
+            active = files / f"{policy['table_id']}-{active_suffix}.aflite"
+            preserved = candidate.with_suffix(".kept")
+            candidate.rename(preserved)
+            shutil.copyfile(active, candidate)
+            # This file has the same scoped file ID and wrapping keys.
+            # It has no fence for the cancelled reservation.
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(suffix, operator_secret=secret)
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(None, operator_secret=secret)
+            preserved.replace(candidate)
+            table.verify_retired_file(suffix, operator_secret=secret)
+            assert table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert not table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert not candidate.exists()
+            assert table.get(read, "two", decrypt=True) == (value, None)

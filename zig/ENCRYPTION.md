@@ -3084,16 +3084,25 @@ ID. The operator can inspect the reserved suffix through `file_inventory`.
 A completed staged copy is authenticated and reused. If the catalog already
 selected the successor, a retry finishes releasing its fence. A completed
 operation returns `true`. A subsequent request for the same active key
-returns `false`. Before the reserved successor file exists, use
-`cancel=True` with the reserved key ID to clear the reservation and resume
-writes to the original generation.
+returns `false`. Use `cancel=True` with the reserved key ID before
+catalog cutover to resume writes to the original generation. Retry an
+interrupted cancellation with the same key ID. If the staged file exists, the signed inventory records it as cancelled even
+when the successor wrapping key is unavailable. After recovering the
+required wrapping keys, call `table.reclaim_retired_file` with the
+cancelled suffix and omit the envelope digest. Reclamation checks the
+file identity, wrappers and authenticated reservation fence, then
+removes the file only when it has no open readers or writer.
 
 The macOS arm64 embedded library with SHA-256 prefix `777a70702514`
 passed cold-reopen tests with KMS failures before copying, after staging
 and after catalog publication. The pre-copy case cancelled with the
 successor key still unavailable. The staged case reused the same inode
 without another KMS Encrypt request. Both cutover cases recovered the
-original row and accepted writes after retry.
+original row and accepted writes after retry. Library SHA-256 prefix
+`386ee4d3cfc7` also cancelled after staging while KMS denied the successor
+key. Cold reopen recovered the cancellation record, and reclamation
+rejected a replacement with matching key identifiers before accepting
+the original staged file once KMS access was restored.
 
 Retain both keys through an ambiguous publication and retry after reopening.
 The same catalog commit records the predecessor's file suffix, file ID,

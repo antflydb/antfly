@@ -527,12 +527,24 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
         candidate.file_rotation = job.successor;
         const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, .{ .id = id, .name = name, .protection = candidate });
         defer handle.alloc.free(path);
-        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_|
-            return error.FileBusy
-        else |err| if (err != error.FileNotFound) return err;
-        try fileRewrapFence(owner, secret, job.successor.version, .release);
         var cleared = record.value;
         cleared.file_rewrap = null;
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {
+            var keys = switch (owner) {
+                inline else => |table| try table.generationKeyDependencies(scratch.allocator(), secret),
+            };
+            keys.file_wrapping_key_id = job.successor.wrapping_key_id;
+            keys.file_envelope_sha256 = null;
+            try cleared.appendRetiredFile(scratch.allocator(), record.value.retired_generations, .{
+                .version = job.successor.version,
+                .keys = keys,
+                .cancelled_rewrap = true,
+            }, secret);
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+            try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
+        }
+        try fileRewrapFence(owner, secret, job.successor.version, .release);
         try replaceProtection(handle, id, cleared);
         return true;
     }

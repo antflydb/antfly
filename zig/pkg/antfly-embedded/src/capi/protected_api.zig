@@ -259,12 +259,12 @@ fn reclaimRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suf
     if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
-    if (digest.len != 32) return error.InvalidArgument;
+    if (digest.len != 0 and digest.len != 32) return error.InvalidArgument;
     const version = try protected.decodeGenerationVersion(suffix);
     try catalog.loadCatalog(root);
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
-    const removed = try protected.reclaimRetiredGeneration(root, id, record.value, version, digest[0..32].*, secret);
+    const removed = try protected.reclaimRetiredGeneration(root, id, record.value, version, if (digest.len == 0) null else digest[0..32].*, secret);
     out.* = try api.stringifyJson(removed);
 }
 
