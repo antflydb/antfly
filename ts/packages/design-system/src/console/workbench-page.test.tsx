@@ -1860,6 +1860,20 @@ describe("WorkbenchResult raw view", () => {
     expect(screen.getByRole("button", { name: "Copy SQL" })).toBeVisible();
   });
 
+  it("draws the request and the response taller in the stacked layout", async () => {
+    const user = userEvent.setup();
+    const block = () =>
+      screen.getByRole("group", { name: "Request" }).getAttribute("class") ?? "";
+    render(page({}, { raw }));
+    await user.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(block()).toContain("max-h-64");
+    cleanup();
+    render(page({ layout: "stacked" }, { raw }));
+    await user.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(block()).toContain("max-h-[32rem]");
+    expect(block()).not.toContain("max-h-64");
+  });
+
   it("has no control before the first run while the form holds no request", () => {
     render(page({}, { raw: { request: "" } }));
     expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();

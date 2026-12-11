@@ -4,6 +4,7 @@ import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
+import { cn } from "@/lib/utils";
 import { midSentence } from "./format";
 
 export interface CopyValueProps {
@@ -83,6 +84,11 @@ export interface CodeValueProps {
    * would misspell it: "JSON". The button then reads "Copy JSON".
    */
   copyName?: string;
+  /**
+   * True for a block a person reads at length, as a workbench's request and
+   * response are: it is twice as tall before it scrolls.
+   */
+  tall?: boolean;
 }
 
 /**
@@ -96,6 +102,7 @@ export function CodeValue({
   label,
   labelledBy,
   copyName,
+  tall = false,
 }: CodeValueProps): React.JSX.Element {
   const { copied, copy } = useCopy(value);
   const name = copyName ?? midSentence(label);
@@ -108,7 +115,7 @@ export function CodeValue({
           aria-label={labelledBy ? undefined : label}
           aria-labelledby={labelledBy}
           wrap
-          className="max-h-64 px-3 py-2 break-all"
+          className={cn(tall ? "max-h-[32rem]" : "max-h-64", "px-3 py-2 break-all")}
         >
           {value}
         </CodeBlockContent>

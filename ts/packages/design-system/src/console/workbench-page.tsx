@@ -777,7 +777,12 @@ export function WorkbenchResult({
           <p id={requestId} className="text-sm font-medium text-foreground">
             Request
           </p>
-          <CodeValue value={rawRequest} label="Request" labelledBy={requestId} />
+          <CodeValue
+            value={rawRequest}
+            label="Request"
+            labelledBy={requestId}
+            tall={layout === "stacked"}
+          />
         </div>
       ) : (
         <p className="text-sm text-muted-foreground">
@@ -807,7 +812,12 @@ export function WorkbenchResult({
           <p id={responseId} className="text-sm font-medium text-foreground">
             Response
           </p>
-          <CodeValue value={rawResponse} label="Response" labelledBy={responseId} />
+          <CodeValue
+            value={rawResponse}
+            label="Response"
+            labelledBy={responseId}
+            tall={layout === "stacked"}
+          />
         </div>
       ) : null}
     </div>

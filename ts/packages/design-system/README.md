@@ -580,7 +580,8 @@ The frame's own parts:
 - **`raw`** takes the request as it is sent and, after a run, the response. Give the
   request whenever the form holds one, so "Raw" can be chosen before the first run. A page
   with `views` reads `raw` from the address as it reads its own views. Without `views`
-  the control offers "Result" and "Raw" and keeps the choice on the page.
+  the control offers "Result" and "Raw" and keeps the choice on the page. In the stacked
+  layout both are drawn as tall code blocks (`CodeValue`'s `tall`).
   `raw.equivalents` shows the same request written another way (a query's SQL) after it.
 - **The previous result** is kept by the template. A page gives `children` when it has a
   result and leaves them out when it has none. While the request runs, and under a
