@@ -3503,7 +3503,29 @@ pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?Met
 }
 
 pub const QkvHeadResult = struct { q: MetalTensor, k: MetalTensor, v: MetalTensor };
-const HeadBufferView = extern struct { handle: ?*anyopaque, offset: usize, bytes: usize };
+pub const HeadBufferView = extern struct {
+    handle: ?*anyopaque,
+    offset: usize,
+    bytes: usize,
+
+    pub fn from(tensor: MetalTensor) HeadBufferView {
+        return .{ .handle = tensor.deviceHandle(), .offset = tensor.deviceByteOffset(), .bytes = tensor.deviceByteLen() };
+    }
+};
+pub const PrefillSplitHeads = extern struct {
+    query: HeadBufferView,
+    query_weight: HeadBufferView,
+    key_weight: HeadBufferView,
+    query_output: HeadBufferView,
+    rotary_width: u32,
+    position: u32,
+    theta: f32,
+    freq_scale: f32,
+    eps: f32,
+    query_scale: f32,
+};
+pub extern fn antfly_metal_prefill_heads_pages_available(runtime: ?*RawMetalDecodeRuntime) bool;
+pub extern fn antfly_metal_append_prefill_split_heads(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, total: usize, rows: usize, kv_heads: usize, width: usize, position_offset: usize, table: [*]const u32, blocks: usize, page: usize, heads: *const PrefillSplitHeads) c_int;
 extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
 

@@ -664,6 +664,23 @@ pub const MetalKvStorage = struct {
         return true;
     }
 
+    pub fn tryWritePrefillHeads(storage: *storage_runtime.KvStorageRuntime, runtime: *metal_runtime.RawMetalDecodeRuntime, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: *const metal_runtime.PrefillSplitHeads) !bool {
+        const hook = storage.device_write_hook orelse return false;
+        if (hook.vtable != &hook_vtable or storage.storage.config.store_cpu_bytes) return false;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.runtime != runtime or self.format != .f16 or
+            !metal_runtime.antfly_metal_prefill_heads_pages_available(runtime)) return false;
+        if (self.slot_map.get(.{ .sequence_id = write.sequence_id, .layer_index = @intCast(write.layer_index) })) |binding| {
+            if (binding.selected_positions != null or binding.compactable_global) return false;
+        }
+        const enriched = try storage.prepareDeviceSuffixWrite(write);
+        if (enriched.logical_blocks == null or enriched.sequence_owned_global) return false;
+        const ring = try requestedRingPageCount(enriched.page_size_tokens, enriched.sliding_window, enriched.max_inflight_tokens, enriched.allow_swa_ring);
+        if (ring != 0 and ring * enriched.page_size_tokens < write.suffix_token_count) return false;
+        try self.writeLayerKvSuffixImpl(enriched, k, v, heads);
+        return true;
+    }
+
     fn writeLayerKvSuffix(
         ctx: *anyopaque,
         write: storage_runtime.KvSuffixWrite,
@@ -671,6 +688,10 @@ pub const MetalKvStorage = struct {
         v: storage_runtime.DeviceKvRef,
     ) anyerror!void {
         const self: *MetalKvStorage = @ptrCast(@alignCast(ctx));
+        return self.writeLayerKvSuffixImpl(write, k, v, null);
+    }
+
+    fn writeLayerKvSuffixImpl(self: *MetalKvStorage, write: storage_runtime.KvSuffixWrite, k: storage_runtime.DeviceKvRef, v: storage_runtime.DeviceKvRef, heads: ?*const metal_runtime.PrefillSplitHeads) !void {
         try self.requirePreparedLayout(write.layer_index, write.num_kv_heads, write.head_dim);
         const num_kv_heads: u32 = write.num_kv_heads;
         const head_dim: u32 = write.head_dim;
@@ -818,6 +839,12 @@ pub const MetalKvStorage = struct {
             const skipped_bytes = (write.suffix_token_count - suffix_count) * v_row_stride * @sizeOf(f32);
             const key_offset = std.math.add(usize, k.byte_offset, skipped_bytes) catch break :paged -9999;
             const value_offset = std.math.add(usize, v.byte_offset, skipped_bytes) catch break :paged -9999;
+            if (heads) |transform| {
+                if (skipped_bytes != 0 or self.format != .f16) return error.InvalidKvShape;
+                const status = metal_runtime.antfly_metal_append_prefill_split_heads(self.runtime, slot, k.handle, key_offset, v.handle, value_offset, write.total_token_count, suffix_count, num_kv_heads, head_dim, write.position_offset, block_offsets.ptr, block_offsets.len, write.page_size_tokens, transform);
+                if (status != 0) return error.MetalQkvHeadEncodeFailed;
+                break :paged 0;
+            }
             break :paged metal_runtime.antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
                 self.runtime,
                 slot,

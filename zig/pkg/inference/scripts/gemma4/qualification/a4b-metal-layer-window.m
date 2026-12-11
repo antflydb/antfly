@@ -25,7 +25,7 @@
 static atomic_uint commits;
 static char function_key;
 static id<MTLCounterSet> timestamps;
-static bool sublayers, pinned, globalWindows;
+static bool sublayers, pinned, globalWindows, fourRowOutput;
 typedef void (^Binding)(id<MTLComputeCommandEncoder>);
 @interface LayerWindow : NSProxy {
 @public
@@ -141,7 +141,7 @@ typedef void (^Binding)(id<MTLComputeCommandEncoder>);
                           : @"antfly_paged_attention_kv_decode_gqa_split_stage";
       else if (count == attention + 2)
         expected = pinned ? @"kernel_mul_mv_q4_0_f32"
-                          : @"antfly_q4_0_linear_1x_reduce";
+                          : (fourRowOutput ? @"antfly_q4_0_linear_1x_reduce_small" : @"antfly_q4_0_linear_1x_reduce");
       else if (count == attention + 3)
         expected = pinned ? (i == 4 ? @"kernel_get_rows_f32"
                                     : @"kernel_rms_norm_mul_add_f32_4")
@@ -290,6 +290,7 @@ static id wrap(id<MTLCommandBuffer> cb, MTLDispatchType type) {
 }
 __attribute__((constructor)) static void install(void) {
   @autoreleasepool {
+    fourRowOutput = getenv("A4B_FOUR_ROW_OUTPUT") != NULL;
     globalWindows = getenv("A4B_GLOBAL_WINDOWS") != NULL;
     pinned = getenv("A4B_LAYER_PINNED") != NULL;
     sublayers = getenv("A4B_LAYER_SUBLAYERS") != NULL;
