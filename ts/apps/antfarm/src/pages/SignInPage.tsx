@@ -3,6 +3,7 @@ import { EntryPage, EntryShell, FormField, HiddenValueField } from "@antfly/desi
 import { useEffect, useId, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { getDefaultRoute } from "@/config/products";
+import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
 import { returnAddress, SIGN_IN_HINT, SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
 
@@ -18,6 +19,7 @@ function useReturnAddress(): string {
 export function SignInPage() {
   const navigate = useNavigate();
   const { login, authEnabled, isAuthenticated } = useAuth();
+  const { apiUrl } = useApiConfig();
   const returnTo = useReturnAddress();
   const usernameId = useId();
   const usernameRef = useRef<HTMLInputElement>(null);
@@ -49,7 +51,14 @@ export function SignInPage() {
       await login(username.trim(), password);
       navigate(returnTo, { replace: true });
     } catch (cause) {
-      setError(signInErrorMessage(cause));
+      setError(
+        signInErrorMessage(cause, {
+          apiUrl,
+          proxyTarget: import.meta.env.DEV
+            ? (import.meta.env.VITE_ANTFARM_API_PROXY_TARGET as string | undefined)
+            : undefined,
+        })
+      );
       setPending(false);
     }
   };

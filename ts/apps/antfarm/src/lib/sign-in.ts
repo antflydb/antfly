@@ -93,10 +93,48 @@ export function returnAddress(
 /** What Sign in says when the username or the password was left empty. */
 export const SIGN_IN_NEEDS = "Enter your username and your password.";
 
+/**
+ * Where sign-in asks, for the sentence that says it could not be reached:
+ * the data API address, and in development the server Antfarm forwards a
+ * relative address to.
+ */
+export interface SignInTarget {
+  apiUrl: string;
+  proxyTarget?: string;
+}
+
+/** True when the dev server forwards the address sign-in asks to another server. */
+function proxied({ apiUrl, proxyTarget }: SignInTarget): boolean {
+  const path = `${apiRoot(apiUrl)}/auth/v1`;
+  return Boolean(proxyTarget) && path.startsWith("/") && !path.startsWith("//");
+}
+
+/** The address sign-in asked, as a person would type it into a browser. */
+export function signInAddress(target: SignInTarget): string {
+  const { apiUrl, proxyTarget } = target;
+  const path = `${apiRoot(apiUrl)}/auth/v1`;
+  if (proxyTarget && proxied(target)) {
+    return `${proxyTarget.replace(/\/+$/, "")}${path}`;
+  }
+  try {
+    return new URL(path, typeof window === "undefined" ? "http://localhost/" : window.location.href)
+      .href;
+  } catch {
+    return path;
+  }
+}
+
 /** What to say when signing in is refused. Text from the server is never shown. */
-export function signInErrorMessage(error: unknown): string {
+export function signInErrorMessage(error: unknown, target?: SignInTarget): string {
   if (error instanceof ApiRequestError && error.status === null) {
-    return "The server could not be reached. Check that Antfly is running, then try again.";
+    if (!target) {
+      return "The server could not be reached. Check that Antfly is running, then try again.";
+    }
+    const address = signInAddress(target);
+    const start = "Start Antfly with ./antfly standalone, then try again.";
+    return proxied(target)
+      ? `No Antfly server answered at ${address}. ${start} To use a server at another address, restart Antfarm with ANTFARM_API_PROXY_TARGET set to it.`
+      : `No Antfly server answered at ${address}. ${start}`;
   }
   switch (statusOfError(error)) {
     case 401:

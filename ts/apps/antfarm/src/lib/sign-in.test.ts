@@ -24,6 +24,24 @@ describe("signing in", () => {
     );
   });
 
+  it("names the address it asked, and how to start a server or point the proxy at one", () => {
+    const unreachable = new ApiRequestError("unreachable", null);
+    expect(
+      signInErrorMessage(unreachable, {
+        apiUrl: "/db/v1",
+        proxyTarget: "http://127.0.0.1:8080",
+      })
+    ).toBe(
+      "No Antfly server answered at http://127.0.0.1:8080/auth/v1. Start Antfly with ./antfly standalone, then try again. To use a server at another address, restart Antfarm with ANTFARM_API_PROXY_TARGET set to it."
+    );
+    expect(signInErrorMessage(unreachable, { apiUrl: "http://db.example:9000/db/v1" })).toBe(
+      "No Antfly server answered at http://db.example:9000/auth/v1. Start Antfly with ./antfly standalone, then try again."
+    );
+    expect(signInErrorMessage(unreachable, { apiUrl: "/db/v1" })).toContain(
+      `${window.location.origin}/auth/v1`
+    );
+  });
+
   it("says the server could not be reached when no answer came", () => {
     expect(signInErrorMessage(new ApiRequestError("unreachable", null))).toContain(
       "could not be reached"

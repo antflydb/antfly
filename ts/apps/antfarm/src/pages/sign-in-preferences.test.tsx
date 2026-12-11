@@ -216,7 +216,10 @@ describe("Sign in", () => {
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "s3cret" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("could not be reached");
+    const alert = (await screen.findByRole("alert")).textContent ?? "";
+    expect(alert).toContain("No Antfly server answered at ");
+    expect(alert).toContain("/auth/v1");
+    expect(alert).toContain("./antfly standalone");
   });
 
   it("asks for what is missing without asking the server", () => {
