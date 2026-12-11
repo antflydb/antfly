@@ -110,6 +110,16 @@ fn inspectRetained(init: std.process.Init, plan_path: []const u8, packed_path: [
 }
 
 pub fn main(init: std.process.Init) !void {
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    const posting = @import("retained_projection.zig");
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--build-posting-plane")) {
+        if (argv.len != 6) return error.InvalidArgument;
+        return posting.build(init, argv[2], argv[3], argv[4], argv[5]);
+    }
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--measure-posting-plane")) {
+        if (argv.len != 9) return error.InvalidArgument;
+        return posting.measure(init, argv[2], argv[3], argv[4], argv[5], try std.fmt.parseInt(usize, argv[6], 10), std.meta.stringToEnum(posting.Placement, argv[7]) orelse return error.InvalidPlacement, std.meta.stringToEnum(posting.Advice, argv[8]) orelse return error.InvalidAdvice);
+    }
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.skip();
     if (args.next()) |arg| if (std.mem.eql(u8, arg, "--retained")) {

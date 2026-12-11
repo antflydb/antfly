@@ -20,6 +20,7 @@ import json
 import os
 import random
 import struct
+from contextlib import nullcontext
 from pathlib import Path
 
 COUNTS = (521, 376, 899, 871, 737, 854, 612, 896)
@@ -27,23 +28,40 @@ UNIQUE = 5307
 VECTOR = struct.Struct("<768f")
 
 
-def generate(path, seed):
+def generate(path, seed, *, packed_copy=False):
     rng = random.Random(seed)
     path.mkdir(parents=True, exist_ok=False)
     positions = list(range(UNIQUE))
     rng.shuffle(positions)
     native = path / "vectors.f32"
+    packed = path / "packed.f32" if packed_copy else native
     rows = []
-    with native.open("xb") as f:
+    with (
+        native.open("xb") as f,
+        packed.open("xb") if packed_copy else nullcontext() as out,
+    ):
         for member, pos in enumerate(positions):
             offset = pos * 16384 + rng.randrange(1024) * 4
             f.seek(offset)
-            f.write(VECTOR.pack(*(rng.uniform(-1, 1) for _ in range(768))))
+            data = VECTOR.pack(*(rng.uniform(-1, 1) for _ in range(768)))
+            f.write(data)
+            packed_offset = offset
+            if out is not None:
+                packed_offset = out.tell()
+                out.write(data)
             rows.append(
-                {"id": member, "file": 1, "offset": offset, "packed_offset": offset}
+                {
+                    "id": member,
+                    "file": 1,
+                    "offset": offset,
+                    "packed_offset": packed_offset,
+                }
             )
         f.flush()
         os.fsync(f.fileno())
+        if out is not None:
+            out.flush()
+            os.fsync(out.fileno())
     cursor = 0
     queries = []
     for ordinal, count in enumerate(COUNTS):
@@ -61,7 +79,7 @@ def generate(path, seed):
             }
         )
     assert cursor == UNIQUE
-    paths = [str(native.resolve())] * 2
+    paths = [str(packed.resolve()), str(native.resolve())]
     for name, sample in (
         ("broad", queries),
         ("sparse", [dict(q, rows=q["rows"][:1]) for q in queries]),
@@ -75,5 +93,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=2067)
+    parser.add_argument(
+        "--packed-copy",
+        action="store_true",
+        help="also write densely packed identical vectors for certified rerank analysis",
+    )
     args = parser.parse_args()
-    generate(args.output, args.seed)
+    generate(args.output, args.seed, packed_copy=args.packed_copy)
