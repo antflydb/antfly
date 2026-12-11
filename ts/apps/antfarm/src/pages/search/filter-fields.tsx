@@ -62,8 +62,11 @@ export function FieldChips({
   offer: FieldOffer;
   /** The name of the list: "Fields of the schema". */
   label: string;
-  /** What each button does, before the field's name: "Add field". */
-  actionLabel: string;
+  /**
+   * What each button does, before the field's name: "Add field". Or the whole
+   * name of a button, from its field.
+   */
+  actionLabel: string | ((field: { name: string; label: string }) => string);
   onPick: (field: string) => void;
 }) {
   if (offer.fields.length === 0) return null;
@@ -76,7 +79,11 @@ export function FieldChips({
             variant="outline"
             size="sm"
             className="font-mono"
-            aria-label={`${actionLabel} ${field.name}`}
+            aria-label={
+              typeof actionLabel === "function"
+                ? actionLabel(field)
+                : `${actionLabel} ${field.name}`
+            }
             title={offer.types[field.name] ?? "No type named"}
             onClick={() => onPick(field.name)}
           >

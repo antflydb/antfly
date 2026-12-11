@@ -1,7 +1,7 @@
 import { Antfly, Autosuggest, Facet, QueryBox, Results } from "@antfly/components";
 import {
-  Button,
   Checkbox,
+  HighlightedCodeBlock,
   Input,
   Label,
   MultiSelect,
@@ -15,7 +15,6 @@ import {
   SelectValue,
 } from "@antfly/design-system";
 import {
-  CodeValue,
   FormField,
   RepeatingGroup,
   WorkbenchPage,
@@ -24,7 +23,7 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import type { QueryHit } from "@antfly/sdk";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useApiConnection } from "@/hooks/use-api-connection";
 import { useIndexes } from "@/hooks/use-indexes";
@@ -58,9 +57,10 @@ import {
 } from "@/lib/search-component";
 import type { Table } from "@/lib/tables";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
-import { RowField } from "./filter-fields";
+import { FieldChips, type FieldOffer, RowField } from "./filter-fields";
 
-const RUN = "Build component";
+/** The run of the pages that stand in for this one while it cannot be used. */
+const STANDING_RUN = { on: "change" as const, request: "" };
 
 function Check({
   label,
@@ -112,12 +112,15 @@ function FieldList({
   help: string;
   value: string;
   onChange: (value: string) => void;
-  offered: Array<{ name: string; label: string }>;
+  offered: FieldOffer;
 }) {
   const id = useId();
   const helpId = useId();
   const named = splitFields(value);
-  const rest = offered.filter((field) => !named.includes(field.name));
+  const rest: FieldOffer = {
+    ...offered,
+    fields: offered.fields.filter((field) => !named.includes(field.name)),
+  };
   return (
     <FormField label={label} htmlFor={id}>
       <Input
@@ -133,23 +136,12 @@ function FieldList({
       <p id={helpId} className="text-xs text-muted-foreground">
         {help}
       </p>
-      {rest.length > 0 ? (
-        <ul aria-label={`Fields of the schema for ${label}`} className="flex flex-wrap gap-2">
-          {rest.map((field) => (
-            <li key={field.name}>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                aria-label={`Add ${field.label} to ${label}`}
-                onClick={() => onChange(addField(value, field.name))}
-              >
-                {field.label}
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <FieldChips
+        offer={rest}
+        label={`Fields of the schema for ${label}`}
+        actionLabel={(field) => `Add ${field.label} to ${label}`}
+        onPick={(field) => onChange(addField(value, field))}
+      />
     </FormField>
   );
 }
@@ -250,7 +242,16 @@ function ComponentFields({
   const sizeId = useId();
   const returnableListId = useId();
   const searchableListId = useId();
-  const returnable = fields.returnable.map((name) => ({ name, label: name }));
+  const searchable: FieldOffer = {
+    listId: searchableListId,
+    fields: fields.searchable,
+    types: fields.types,
+  };
+  const returnable: FieldOffer = {
+    listId: returnableListId,
+    fields: fields.returnable.map((name) => ({ name, label: name })),
+    types: fields.types,
+  };
   const firstIndex = indexes[0]?.name;
 
   return (
@@ -314,7 +315,7 @@ function ComponentFields({
           help="The fields a query is matched against. Separate field names with commas."
           value={form.searchFields}
           onChange={(searchFields) => set({ searchFields })}
-          offered={fields.searchable}
+          offered={searchable}
         />
       )}
 
@@ -357,7 +358,7 @@ function ComponentFields({
               }
               value={form.autosuggestFields}
               onChange={(autosuggestFields) => set({ autosuggestFields })}
-              offered={fields.searchable}
+              offered={searchable}
             />
             <NumberField
               label="Most suggestions"
@@ -515,6 +516,14 @@ function ComponentFields({
                       />
                     )}
                   </RowField>
+                  {facet.field === "" ? (
+                    <FieldChips
+                      offer={searchable}
+                      label="Fields a facet can list"
+                      actionLabel="Facet on field"
+                      onPick={(field) => setFacet({ field })}
+                    />
+                  ) : null}
                 </>
               );
             }}
@@ -584,10 +593,14 @@ function ResultItem({
 function ComponentPreview({
   spec,
   authorization,
+  typed,
 }: {
   spec: ComponentSpec;
   authorization?: string;
+  /** What the person typed into the query box, kept when the component is built again. */
+  typed: MutableRefObject<string>;
 }) {
+  const [initialQuery] = useState(() => typed.current);
   const headers = useMemo(
     () => (authorization ? { Authorization: authorization } : undefined),
     [authorization]
@@ -613,7 +626,14 @@ function ComponentPreview({
             </div>
           ) : null}
           <div className="flex min-w-0 flex-1 flex-col gap-6">
-            <QueryBox id="querybox" mode="live">
+            <QueryBox
+              id="querybox"
+              mode="live"
+              initialValue={initialQuery}
+              onInputChange={(value) => {
+                typed.current = value;
+              }}
+            >
               {autosuggest ? (
                 autosuggest.vectorIndexes ? (
                   <Autosuggest
@@ -680,11 +700,26 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
   // The component is given the address of the API whole, so the code works outside this console.
   const at = { url: new URL(connection.apiUrl, window.location.origin).href, table: table.name };
   const spec = built && !componentProblem(built) ? componentSpec(built, at) : null;
+  const code = spec ? componentCode(spec) : null;
+  const typed = useRef("");
 
+  // The form runs as it changes: the address takes each component the form can build.
   const build = () => {
     if (needs) return;
-    written.current = componentParam(form);
-    navigate(searchComponentPath(table.name, form, view), { preventScrollReset: true });
+    const param = componentParam(form);
+    if (param === held) return;
+    written.current = param;
+    navigate(searchComponentPath(table.name, form, view), {
+      replace: true,
+      preventScrollReset: true,
+    });
+  };
+
+  const reset = () => {
+    typed.current = "";
+    setForm(emptyComponentForm());
+    written.current = "";
+    navigate(searchComponentPath(table.name), { preventScrollReset: true });
   };
 
   return (
@@ -692,7 +727,8 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
       title="Search component"
       description={COMPONENT_DESCRIPTION}
       parents={[tableCrumb(table.name)]}
-      run={{ label: RUN, needs }}
+      reset={{ label: "Reset component", onSelect: reset }}
+      run={{ on: "change", request: componentParam(form), needs }}
       onRun={build}
       onCancel={() => {}}
     >
@@ -709,6 +745,20 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
               : `A text search of ${table.name}.`
             : undefined
         }
+        ran={
+          spec
+            ? {
+                more: [
+                  { label: "Search", value: spec.semantic ? "Semantic" : "Text" },
+                  {
+                    label: spec.semantic ? "Vector indexes" : "Search fields",
+                    value: (spec.semantic ? spec.vectorIndexes : spec.searchFields).join(", "),
+                  },
+                  { label: "Facets", value: String(spec.facets.length) },
+                ],
+              }
+            : undefined
+        }
         views={{
           value: view,
           options: COMPONENT_VIEWS,
@@ -716,16 +766,29 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
             searchComponentPath(
               table.name,
               built ?? undefined,
-              value === "code" ? "code" : "preview"
+              value === "code" || value === "raw" ? value : "preview"
             ),
         }}
+        raw={{ request: spec ? JSON.stringify(spec, null, 2) : null }}
+        copy={code ? { label: "Copy code", value: code } : undefined}
       >
-        {spec ? (
+        {spec && code ? (
           view === "code" ? (
-            <CodeValue value={componentCode(spec)} label="React code" copyName="code" />
+            <HighlightedCodeBlock
+              role="group"
+              aria-label="React code"
+              code={code}
+              language="tsx"
+              copyable={false}
+            />
           ) : (
-            // A component that was built again starts from an empty query box.
-            <ComponentPreview key={held} spec={spec} authorization={connection.authorization} />
+            // A component built again starts with what was typed into its query box.
+            <ComponentPreview
+              key={held}
+              spec={spec}
+              authorization={connection.authorization}
+              typed={typed}
+            />
           )
         ) : undefined}
       </WorkbenchResult>
@@ -743,7 +806,7 @@ function SearchComponentOf({ table }: { table: Table }) {
         title="Search component"
         description={COMPONENT_DESCRIPTION}
         parents={[tableCrumb(table.name)]}
-        run={{ label: RUN }}
+        run={STANDING_RUN}
         onRun={() => {}}
         onCancel={() => {}}
         loadError={{
@@ -770,7 +833,7 @@ export function SearchComponentPage() {
         title="Search component"
         parents={[tableCrumb(page.name)]}
         notice={page.notice}
-        run={{ label: RUN }}
+        run={STANDING_RUN}
         onRun={() => {}}
         onCancel={() => {}}
       >

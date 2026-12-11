@@ -525,11 +525,17 @@ them.
   Result limit; Autosuggest (source, fields, most suggestions, fewest characters); Result
   display (pages, result fields, title field, thumbnails); Facets, a repeating group of
   title and field.
-- **Run:** "Build component". It is held until the form names a field to search or a
-  vector index.
-- **Address:** the component that was built (`component`) and the view (`view`).
-- **Result:** Views: Preview (the working component, which searches the table as a
-  person types), Code (the React code, with copy).
+- **Fields of the schema** are offered as buttons under each list of fields and under an
+  empty facet field, each with its type on hover.
+- **Run:** none. The component is built again whenever a field changes and the form names
+  a field to search or a vector index. Until it does, the line in place of the run says
+  what is needed, and the component built last stays. What was typed into the working
+  component's query box is kept when it is built again. The header holds "Reset
+  component".
+- **Address:** the component built last (`component`) and the view (`view`).
+- **Result:** the facts of the component (Search, its fields or vector indexes, Facets).
+  Views: Preview (the working component, which searches the table as a person types),
+  Code (the React code), Raw (the component as it is built). "Copy code" is the action.
 - **Choices:** runs: when a field changes / steps: one run / layout: beside / first view:
   Preview (the working component) / views: Preview, Code, Raw / comparing: none / samples:
   none.

@@ -328,10 +328,11 @@ export const COMPONENT_VIEWS = [
   { value: "code", label: "Code" },
 ];
 
-export type ComponentView = "preview" | "code";
+export type ComponentView = "preview" | "code" | "raw";
 
 export function readComponentView(params: URLSearchParams): ComponentView {
-  return params.get("view") === "code" ? "code" : "preview";
+  const view = params.get("view");
+  return view === "code" || view === "raw" ? view : "preview";
 }
 
 /** The form as the address holds it. */
@@ -404,4 +405,5 @@ export function searchComponentPath(
 export const COMPONENT_DESCRIPTION =
   "Build a search box for this table with @antfly/components, try it, and copy its React code.";
 
-export const COMPONENT_BEFORE = "Build the component to try it and to see its React code.";
+export const COMPONENT_BEFORE =
+  "Name a field to search, or choose a vector index, and the component is shown here to try, with its React code.";

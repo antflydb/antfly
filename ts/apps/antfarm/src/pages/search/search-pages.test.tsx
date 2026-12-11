@@ -25,15 +25,32 @@ vi.mock("@/components/playground/GeneratorSelector", () => ({
   GeneratorSelector: () => <p>Generator</p>,
 }));
 // The working component searches on its own. Here each part stands as its name and what it was given.
-vi.mock("@antfly/components", () => {
+// The query box is a field that starts at what it was given and says what is typed into it.
+vi.mock("@antfly/components", async () => {
+  const { Input } =
+    await vi.importActual<typeof import("@antfly/design-system")>("@antfly/design-system");
   const part = (name: string) => (props: Record<string, unknown>) => (
     <div data-part={name} data-props={JSON.stringify({ ...props, children: undefined })}>
       {props.children as React.ReactNode}
     </div>
   );
+  const QueryBox = (props: {
+    initialValue?: string;
+    onInputChange?: (value: string) => void;
+    children?: React.ReactNode;
+  }) => (
+    <div data-part="QueryBox" data-props={JSON.stringify({ initialValue: props.initialValue })}>
+      <Input
+        aria-label="Preview query"
+        defaultValue={props.initialValue}
+        onChange={(event) => props.onInputChange?.(event.target.value)}
+      />
+      {props.children}
+    </div>
+  );
   return {
     Antfly: part("Antfly"),
-    QueryBox: part("QueryBox"),
+    QueryBox,
     Autosuggest: part("Autosuggest"),
     Facet: part("Facet"),
     Results: part("Results"),
@@ -572,43 +589,45 @@ describe("Search", () => {
 });
 
 describe("Search component", () => {
-  async function build() {
-    return screen.findByRole("button", { name: "Build component" });
+  function part(name: string): HTMLElement | null {
+    return document.querySelector(`[data-part="${name}"]`);
+  }
+  function props(name: string): Record<string, unknown> {
+    return JSON.parse((part(name) as HTMLElement).dataset.props ?? "{}");
   }
 
-  it("builds a text search component, keeps it in the address, and shows its code", async () => {
+  it("runs as the form changes, keeps the component in the address, and shows its code", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search/component");
-    const button = (await build()) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
+    await screen.findByRole("heading", { level: 1, name: "Search component" });
+    // There is no build step: the page runs when a field changes.
+    expect(screen.queryByRole("button", { name: "Build component" })).toBeNull();
     expect(screen.getByText("Enter a field to search.")).toBeTruthy();
-    expect(
-      screen.getByText("Build the component to try it and to see its React code.")
-    ).toBeTruthy();
+    expect(screen.getByText(/the component is shown here to try/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Add title to Search fields" }));
+    const add = screen.getByRole("button", { name: "Add title to Search fields" });
+    // The field's type is shown on hover.
+    expect(add.getAttribute("title")).toBe("string");
+    fireEvent.click(add);
     expect((screen.getByLabelText("Search fields") as HTMLInputElement).value).toBe("title");
-    fireEvent.click(screen.getByRole("button", { name: "Add facet" }));
-    fireEvent.change(screen.getByLabelText("Facet title"), { target: { value: "Words" } });
-    fireEvent.change(screen.getByLabelText("Facet field"), { target: { value: "words" } });
-    fireEvent.click(button);
-
-    const preview = await waitFor(() => {
-      const found = document.querySelector('[data-part="Antfly"]');
-      if (!found) throw new Error("no preview");
-      return found as HTMLElement;
-    });
-    expect(JSON.parse(preview.dataset.props ?? "{}")).toMatchObject({
+    await waitFor(() => expect(part("Antfly")).toBeTruthy());
+    expect(props("Antfly")).toMatchObject({
       url: `${window.location.origin}/db/v1`,
       table: "docs",
     });
-    const results = document.querySelector('[data-part="Results"]') as HTMLElement;
-    expect(JSON.parse(results.dataset.props ?? "{}")).toMatchObject({
-      fields: ["title"],
-      itemsPerPage: 10,
-    });
-    expect(document.querySelectorAll('[data-part="Facet"]')).toHaveLength(1);
     expect(address()).toContain("/tables/docs/search/component?component=");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add facet" }));
+    fireEvent.change(screen.getByLabelText("Facet title"), { target: { value: "Words" } });
+    fireEvent.click(screen.getByRole("button", { name: "Facet on field words" }));
+    await waitFor(() => expect(document.querySelectorAll('[data-part="Facet"]')).toHaveLength(1));
+    expect(props("Results")).toMatchObject({ fields: ["title"], itemsPerPage: 10 });
+    // The facts of the component stand above it.
+    const facts = screen
+      .getByText("Search fields", { selector: "dt" })
+      .closest("dl") as HTMLElement;
+    expect(facts.textContent).toContain("Text");
+    expect(facts.textContent).toContain("Facets1");
 
     fireEvent.click(screen.getByRole("radio", { name: "Code" }));
     const code = await screen.findByRole("group", { name: "React code" });
@@ -616,6 +635,64 @@ describe("Search component", () => {
     expect(code.textContent).toContain('placeholder="Filter Words..."');
     expect(address()).toContain("view=code");
     expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
+
+    // The code stays while the form cannot build a component, and follows it again once it can.
+    fireEvent.change(screen.getByLabelText("Search fields"), { target: { value: "" } });
+    expect(screen.getByText("Enter a field to search.")).toBeTruthy();
+    expect(screen.getByRole("group", { name: "React code" }).textContent).toContain(
+      'fields={["title"]}'
+    );
+    fireEvent.change(screen.getByLabelText("Search fields"), { target: { value: "words" } });
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "React code" }).textContent).toContain(
+        'fields={["words"]}'
+      )
+    );
+  });
+
+  it("keeps what was typed into the preview when the form changes", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search/component?component=${encodeURIComponent(JSON.stringify({ searchFields: "title" }))}`
+    );
+    // The address takes the whole component the form builds from it.
+    await waitFor(() => expect(address()).toContain("showFacets"));
+    const query = await screen.findByLabelText("Preview query");
+    fireEvent.change(query, { target: { value: "cold river" } });
+    fireEvent.change(screen.getByLabelText("Search fields"), { target: { value: "title, words" } });
+    await waitFor(() => expect(props("Results")).toMatchObject({ fields: ["title", "words"] }));
+    // The component was built again, and its query box starts at what was typed.
+    expect(screen.getByLabelText("Preview query")).not.toBe(query);
+    expect((screen.getByLabelText("Preview query") as HTMLInputElement).value).toBe("cold river");
+  });
+
+  it("shows the component as it is built in the Raw view", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const component = JSON.stringify({ searchFields: "title" });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search/component?component=${encodeURIComponent(component)}&view=raw`
+    );
+    const request = await screen.findByRole("group", { name: "Request" });
+    expect(JSON.parse(request.textContent ?? "")).toMatchObject({
+      table: "docs",
+      searchFields: ["title"],
+    });
+  });
+
+  it("resets the component to an empty form", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const component = JSON.stringify({ searchFields: "title" });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search/component?component=${encodeURIComponent(component)}`
+    );
+    await waitFor(() => expect(part("Antfly")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Reset component" }));
+    await waitFor(() => expect(address()).toBe("/tables/docs/search/component"));
+    expect((screen.getByLabelText("Search fields") as HTMLInputElement).value).toBe("");
+    expect(part("Antfly")).toBeNull();
   });
 
   it("restores the component from the address", async () => {
@@ -643,7 +720,7 @@ describe("Search component", () => {
       ROUTES,
       `/tables/docs/search/component?component=${encodeURIComponent(component)}`
     );
-    await build();
+    await screen.findByRole("heading", { level: 1, name: "Search component" });
     expect(screen.getByText(/This table has no vector index/)).toBeTruthy();
     expect(screen.getByText("Choose a vector index to search.")).toBeTruthy();
   });

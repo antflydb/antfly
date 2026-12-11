@@ -335,37 +335,44 @@ test("Search fits a phone", async ({ page }) => {
   expect(await overflow()).toBe(0);
 });
 
-test("a search component is built, tried and copied as code", async ({ page }) => {
+test("a search component follows the form, is tried and copied as code", async ({ page }) => {
   const api = await install(page);
   await page.goto("/tables/docs/search/component");
   await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Search component/);
-  await expect(content(page).getByRole("button", { name: "Build component" })).toBeDisabled();
+  // The page runs when a field changes: there is no build button.
+  await expect(content(page).getByRole("button", { name: "Build component" })).toHaveCount(0);
   await expect(content(page).getByText("Enter a field to search.")).toBeVisible();
 
   await content(page).getByRole("button", { name: "Add title to Search fields" }).click();
-  await content(page).getByRole("button", { name: "Add facet" }).click();
-  await content(page).getByLabel("Facet title").fill("Category");
-  await content(page).getByLabel("Facet field").fill("category");
-  await content(page).getByLabel("Title field").fill("title");
-  await content(page).getByRole("button", { name: "Build component" }).click();
-
   const preview = content(page).locator('[data-slot="component-preview"]');
   await expect(preview).toBeVisible();
+  await expect(page).toHaveURL(/component=/);
   // The working component searches the table as a person types.
   await expect(preview.getByText("Cold river").first()).toBeVisible();
-  // The first field filters the facet, and the second is the query box.
-  await preview.getByRole("textbox").nth(1).fill("river");
+  await preview.getByRole("textbox").first().fill("river");
   await expect
     .poll(() => api.componentQueries.some((query) => JSON.stringify(query).includes("river")))
     .toBe(true);
   expect(api.componentQueries[0]).toMatchObject({ table: "docs", fields: ["title"] });
-  await expect(page).toHaveURL(/component=/);
+
+  // A change to the form builds the component again, with the query that was typed.
+  await content(page).getByRole("button", { name: "Add facet" }).click();
+  await content(page).getByLabel("Facet title").fill("Category");
+  await content(page).getByRole("button", { name: "Facet on field category" }).click();
+  await content(page).getByLabel("Title field").fill("title");
+  await expect(preview.getByRole("textbox").nth(1)).toHaveValue("river");
 
   await content(page).getByRole("radio", { name: "Code" }).click();
   const code = content(page).getByRole("group", { name: "React code" });
   await expect(code).toContainText('fields={["title"]}');
   await expect(code).toContainText('placeholder="Filter Category..."');
   await expect(content(page).getByRole("button", { name: "Copy code" })).toBeVisible();
+
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(content(page).getByRole("group", { name: "Request" })).toContainText(
+    '"table": "docs"'
+  );
+  await content(page).getByRole("radio", { name: "Code" }).click();
 
   await page.reload();
   await expect(content(page).getByRole("group", { name: "React code" })).toContainText(
