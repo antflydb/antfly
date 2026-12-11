@@ -5,6 +5,8 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { isProductEnabled } from "@/config/products";
 import { TableContext } from "@/contexts/table-context";
 import { useApi } from "@/hooks/use-api-config";
+import { switchTablePath } from "@/lib/navigation";
+import { parseTableRoute, TABLES_PATH } from "@/lib/routes";
 import { normalizeTablesResponse } from "@/lib/table-utils";
 
 export function TableProvider({ children }: { children: ReactNode }) {
@@ -44,63 +46,17 @@ export function TableProvider({ children }: { children: ReactNode }) {
     setSelectedIndexState(searchParams.get("index") || "");
   }, [searchParams]);
 
-  // Internal state for selected table. URL is synced to/from this.
-  const [selectedTable, setSelectedTableState] = useState(() => {
-    const pathMatch = location.pathname.match(/^\/tables\/([^/]+)/);
-    if (pathMatch) return decodeURIComponent(pathMatch[1]);
-    return searchParams.get("table") || "";
-  });
+  // The table is the one the address is under. Outside a table there is none.
+  const selectedTable = parseTableRoute(location.pathname)?.table ?? "";
 
-  // Track previous pathname to detect navigation
-  const prevPathnameRef = useRef(location.pathname);
-
-  // Sync URL → state when URL changes (browser nav, link clicks)
-  useEffect(() => {
-    const pathMatch = location.pathname.match(/^\/tables\/([^/]+)/);
-    const pathTable = pathMatch ? decodeURIComponent(pathMatch[1]) : undefined;
-    const queryTable = searchParams.get("table");
-    const urlTable = pathTable || queryTable || "";
-    if (urlTable) {
-      setSelectedTableState(urlTable);
-    }
-  }, [location.pathname, searchParams]);
-
-  // Sync state → URL on non-table pages so the selection persists in the URL
-  useEffect(() => {
-    if (location.pathname.startsWith("/tables/")) return;
-    const currentQueryTable = searchParams.get("table");
-    if (selectedTable && currentQueryTable !== selectedTable) {
-      setSearchParams(
-        (prev) => {
-          prev.set("table", selectedTable);
-          return prev;
-        },
-        { replace: true }
-      );
-    }
-    prevPathnameRef.current = location.pathname;
-  }, [location.pathname, selectedTable, searchParams, setSearchParams]);
-
-  // setSelectedTable: update state + URL
+  // Choosing a table opens the same page under it.
+  const pathnameRef = useRef(location.pathname);
+  pathnameRef.current = location.pathname;
   const setSelectedTable = useCallback(
     (name: string) => {
-      setSelectedTableState(name);
-      const isOnTablePage = location.pathname.startsWith("/tables/");
-      if (isOnTablePage) {
-        navigate(name ? `/tables/${encodeURIComponent(name)}?section=overview` : "/");
-      } else {
-        setSearchParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            if (name) next.set("table", name);
-            else next.delete("table");
-            return next;
-          },
-          { replace: true }
-        );
-      }
+      navigate(name ? switchTablePath(pathnameRef.current, name) : TABLES_PATH);
     },
-    [location.pathname, navigate, setSearchParams]
+    [navigate]
   );
 
   const tableRequestId = useRef(0);
@@ -127,11 +83,12 @@ export function TableProvider({ children }: { children: ReactNode }) {
     };
   }, [refreshTables]);
 
-  // Keep the selection valid after endpoint changes or table deletion.
+  // An address under a table that is gone, after a deletion or a change of
+  // endpoint, moves to a table that exists, or to Tables when there is none.
   useEffect(() => {
-    if (isLoadingTables || tables.some((table) => table.name === selectedTable)) return;
-    const fallback = tables[0]?.name ?? "";
-    if (fallback !== selectedTable) setSelectedTable(fallback);
+    if (!selectedTable || isLoadingTables) return;
+    if (tables.some((table) => table.name === selectedTable)) return;
+    setSelectedTable(tables[0]?.name ?? "");
   }, [isLoadingTables, tables, selectedTable, setSelectedTable]);
 
   // Discard responses from the previous table or API endpoint.

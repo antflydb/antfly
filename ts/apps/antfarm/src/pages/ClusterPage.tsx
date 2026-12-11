@@ -28,6 +28,7 @@ import {
   type StoreInfo,
   useClusterStatus,
 } from "@/hooks/use-cluster-status";
+import { CREATE_TABLE_PATH, tablePath } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 // --- Utilities ---
@@ -467,7 +468,7 @@ const ClusterPage: React.FC = () => {
                       <div className="flex items-center gap-2">
                         <Database className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
                         <Link
-                          to={`/tables/${encodeURIComponent(table.name)}?section=overview`}
+                          to={tablePath(table.name)}
                           className="font-medium hover:underline text-foreground"
                         >
                           {table.name}
@@ -507,7 +508,7 @@ const ClusterPage: React.FC = () => {
             <Database className="w-8 h-8 text-muted-foreground" />
             <p className="text-muted-foreground">No tables yet</p>
             <Button variant="outline" size="sm" asChild>
-              <Link to="/create">Create a table</Link>
+              <Link to={CREATE_TABLE_PATH}>Create a table</Link>
             </Button>
           </div>
         )

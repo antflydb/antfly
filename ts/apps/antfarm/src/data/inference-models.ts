@@ -1,6 +1,8 @@
 // Antfly Inference Model Type Definitions
 // Types and helper functions for working with Antfly inference model directory entries
 
+import { TOOLS } from "@/lib/routes";
+
 export type ModelType =
   | "embedder"
   | "reranker"
@@ -256,13 +258,12 @@ export function getDownloadCommand(model: InferenceModel, quantization?: Quantiz
 
 // Map model types to their playground routes
 export const MODEL_TYPE_PLAYGROUND: Partial<Record<ModelType, string>> = {
-  embedder: "/inference/playground/embed",
-  chunker: "/inference/playground/chunk",
-  extractor: "/inference/playground/extract",
-  rewriter: "/inference/playground/rewrite",
-  reranker: "/inference/playground/rerank",
-  reader: "/inference/playground/read",
-  transcriber: "/inference/playground/transcribe",
+  embedder: TOOLS.embed,
+  chunker: TOOLS.chunk,
+  extractor: TOOLS.extract,
+  reranker: TOOLS.rerank,
+  reader: TOOLS.read,
+  transcriber: TOOLS.transcribe,
 };
 
 // Detailed model type information for educational banners

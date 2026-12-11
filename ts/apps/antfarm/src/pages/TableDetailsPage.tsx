@@ -6,12 +6,6 @@ import {
   Alert,
   AlertDescription,
   Badge,
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbLink,
-  BreadcrumbList,
-  BreadcrumbPage,
-  BreadcrumbSeparator,
   Button,
   Card,
   CardContent,
@@ -60,7 +54,8 @@ import { queryResultTotalHits } from "@antfly/sdk";
 import { ReloadIcon } from "@radix-ui/react-icons";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
+import { type TablePage, tablePagePath } from "@/lib/routes";
 import type { TableSchema } from "../api";
 import AggregationResults from "../components/AggregationResults";
 import AIQueryAssistant from "../components/AIQueryAssistant";
@@ -746,8 +741,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
         ? "0"
         : "Unknown"
       : Intl.NumberFormat().format(documentCount);
-  const tableSectionPath = (section: string) =>
-    `/tables/${encodeURIComponent(tableName || "")}?section=${encodeURIComponent(section)}`;
+  const tableSectionPath = (page: TablePage) => tablePagePath(tableName || "", page);
 
   const handleFieldInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setFieldInput(event.target.value);
@@ -875,26 +869,6 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
 
   return (
     <DashboardPage>
-      <Breadcrumb>
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to="/">Tables</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to={tableSectionPath("overview")}>{tableName}</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbPage>{sectionLabels[currentSection] ?? currentSection}</BreadcrumbPage>
-          </BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
-
       <DashboardPageHeader>
         <div>
           <DashboardPageTitle>{tableName}</DashboardPageTitle>
@@ -998,19 +972,16 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
             </div>
 
             <DashboardToolbar className="flex-row flex-wrap items-center gap-2 md:items-center">
-              <Button onClick={() => navigate(tableSectionPath("bulk"))}>Upload data</Button>
+              <Button onClick={() => navigate(tableSectionPath("uploadDocuments"))}>
+                Upload data
+              </Button>
               <Button variant="outline" onClick={handleOpenCreateDialog}>
                 Create index
               </Button>
-              <Button variant="outline" onClick={() => navigate(tableSectionPath("semantic"))}>
+              <Button variant="outline" onClick={() => navigate(tableSectionPath("search"))}>
                 Search
               </Button>
-              <Button
-                variant="outline"
-                onClick={() =>
-                  navigate(`/data/playground/chat?table=${encodeURIComponent(tableName || "")}`)
-                }
-              >
+              <Button variant="outline" onClick={() => navigate(tableSectionPath("ask"))}>
                 Ask
               </Button>
             </DashboardToolbar>
@@ -1026,7 +997,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate(tableSectionPath("schema"))}
+                      onClick={() => navigate(tableSectionPath("settings"))}
                     >
                       {schemaCount > 0 ? "View schema" : "Define schema"}
                     </Button>
@@ -1036,7 +1007,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate(tableSectionPath("bulk"))}
+                      onClick={() => navigate(tableSectionPath("uploadDocuments"))}
                     >
                       {hasData ? "Upload more" : "Upload data"}
                     </Button>
@@ -1056,7 +1027,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate(tableSectionPath("semantic"))}
+                      onClick={() => navigate(tableSectionPath("search"))}
                       disabled={!isRetrievalReady}
                     >
                       Search
@@ -1091,7 +1062,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate(tableSectionPath("semantic"))}
+                      onClick={() => navigate(tableSectionPath("search"))}
                       disabled={!isRetrievalReady}
                     >
                       Search
@@ -1102,11 +1073,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() =>
-                        navigate(
-                          `/data/playground/chat?table=${encodeURIComponent(tableName || "")}`
-                        )
-                      }
+                      onClick={() => navigate(tableSectionPath("ask"))}
                       disabled={!isRetrievalReady}
                     >
                       Ask
@@ -1117,11 +1084,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() =>
-                        navigate(
-                          `/data/playground/evals?table=${encodeURIComponent(tableName || "")}`
-                        )
-                      }
+                      onClick={() => navigate(tableSectionPath("evals"))}
                       disabled={!isRetrievalReady}
                     >
                       Evaluate
@@ -1132,7 +1095,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate(tableSectionPath("graph"))}
+                      onClick={() => navigate(tableSectionPath("graphIndex"))}
                       disabled={!hasGraphCapability}
                     >
                       {hasGraphCapability ? "Graph" : "Needs graph index"}

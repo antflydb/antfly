@@ -12,6 +12,7 @@ import {
 import { timeSeriesTable } from "@antfly/sdk";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { tablePagePath } from "@/lib/routes";
 import { useApi } from "../../hooks/use-api-config";
 import { useTable } from "../../hooks/use-table";
 import JsonViewer from "../JsonViewer";
@@ -19,7 +20,7 @@ import JsonViewer from "../JsonViewer";
 export function TimeSeriesPreset() {
   const api = useApi();
   const navigate = useNavigate();
-  const { refreshTables, setSelectedTable } = useTable();
+  const { refreshTables } = useTable();
   const [name, setName] = useState("readings");
   const [timestamp, setTimestamp] = useState("observed_at");
   const [dimension, setDimension] = useState("device_id");
@@ -47,9 +48,8 @@ export function TimeSeriesPreset() {
     setError(undefined);
     try {
       await api.tables.create(name, preset.config);
-      setSelectedTable(name);
       await refreshTables();
-      navigate(`/tables/${encodeURIComponent(name)}?section=time-series`);
+      navigate(tablePagePath(name, "timeSeries"));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {

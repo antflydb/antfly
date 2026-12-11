@@ -39,7 +39,7 @@ function Consumer() {
 function setup() {
   api.tables.list.mockResolvedValue([{ name: "docs" }, { name: "other" }]);
   return render(
-    <MemoryRouter initialEntries={["/data/playground/chat?table=docs&index=second"]}>
+    <MemoryRouter initialEntries={["/tables/docs/ask?index=second"]}>
       <TableProvider>
         <Consumer />
       </TableProvider>
@@ -66,7 +66,7 @@ describe("table request context", () => {
     api.tables.list.mockResolvedValue([]);
     api.indexes.list.mockResolvedValue([]);
     render(
-      <MemoryRouter initialEntries={["/tables/deleted?section=overview"]}>
+      <MemoryRouter initialEntries={["/tables/deleted/search"]}>
         <TableProvider>
           <Consumer />
         </TableProvider>
@@ -75,6 +75,36 @@ describe("table request context", () => {
     await waitFor(() => expect(state().pathname).toBe("/"));
     expect(state().table).toBe("");
     expect(state().search).not.toContain("table=");
+  });
+
+  it("moves to a table that exists, on the same page, when the one in the address is gone", async () => {
+    api.indexes.list.mockResolvedValue([]);
+    api.tables.list.mockResolvedValue([{ name: "docs" }]);
+    render(
+      <MemoryRouter initialEntries={["/tables/deleted/search"]}>
+        <TableProvider>
+          <Consumer />
+        </TableProvider>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(state().pathname).toBe("/tables/docs/search"));
+    expect(state().table).toBe("docs");
+  });
+
+  it("selects no table and leaves the address alone outside a table", async () => {
+    api.indexes.list.mockResolvedValue([]);
+    api.tables.list.mockResolvedValue([{ name: "docs" }]);
+    render(
+      <MemoryRouter initialEntries={["/secrets"]}>
+        <TableProvider>
+          <Consumer />
+        </TableProvider>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(api.tables.list).toHaveBeenCalled());
+    await waitFor(() => expect(state().loading).toBe(false));
+    expect(state()).toMatchObject({ pathname: "/secrets", search: "", table: "" });
+    expect(api.indexes.list).not.toHaveBeenCalled();
   });
 
   it("discards a slow response after switching tables and selects a compatible index", async () => {
@@ -92,7 +122,7 @@ describe("table request context", () => {
     await waitFor(() => expect(state().index).toBe("other-embedding"));
     await act(async () => resolveOld([index("stale")]));
     expect(state().indexes).toEqual(["other-embedding"]);
-    expect(state().search).toContain("table=other");
+    expect(state().pathname).toBe("/tables/other/ask");
     expect(state().search).toContain("index=other-embedding");
     expect(api.indexes.list).toHaveBeenCalledTimes(2);
   });

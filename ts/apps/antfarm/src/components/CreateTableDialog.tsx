@@ -30,7 +30,7 @@ const CreateTableDialog: React.FC<CreateTableDialogProps> = ({
   theme,
 }) => {
   const api = useApi();
-  const { refreshTables, setSelectedTable } = useTable();
+  const { refreshTables } = useTable();
   const [createError, setCreateError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -53,7 +53,6 @@ const CreateTableDialog: React.FC<CreateTableDialogProps> = ({
         const { indexName, request } = createIndexArguments(index);
         await api.indexes.create(data.name, indexName, request);
       }
-      setSelectedTable(data.name);
       await refreshTables();
       onTableCreated();
       onClose();

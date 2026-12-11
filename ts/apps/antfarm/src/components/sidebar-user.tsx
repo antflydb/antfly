@@ -14,10 +14,11 @@ import {
   Skeleton,
   useSidebar,
 } from "@antfly/design-system";
-import { ChevronsUpDown, LogOut, Settings } from "lucide-react";
+import { ChevronsUpDown, LogOut } from "lucide-react";
 import * as React from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/hooks/use-auth";
+import { LOGIN_PATH } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 function getInitials(name: string): string {
@@ -61,7 +62,7 @@ export function SidebarUser(): React.JSX.Element | null {
     setIsSigningOut(true);
     try {
       await logout();
-      navigate("/login");
+      navigate(LOGIN_PATH);
     } catch (error) {
       console.error("Failed to logout:", error);
       setIsSigningOut(false);
@@ -120,14 +121,6 @@ export function SidebarUser(): React.JSX.Element | null {
                 </div>
               </div>
             </DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onClick={() => navigate("/settings")}
-              className="flex items-center gap-2"
-            >
-              <Settings className="h-4 w-4" />
-              Settings
-            </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem
               onClick={handleLogout}

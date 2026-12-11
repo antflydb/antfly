@@ -77,7 +77,6 @@ export async function semanticSearch(
         action: cmd.action,
         icon: cmd.icon,
         product: cmd.product,
-        adminOnly: cmd.adminOnly,
       },
       score: cosineSimilarity(queryVec, cmd.embedding),
     }));
@@ -105,6 +104,5 @@ export function getAllCommandItems(): CommandMetadata[] {
     action: cmd.action,
     icon: cmd.icon,
     product: cmd.product,
-    adminOnly: cmd.adminOnly,
   }));
 }

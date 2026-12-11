@@ -1,0 +1,160 @@
+/**
+ * Every address in Antfarm, and where each old address leads. Pages, the
+ * sidebar, the breadcrumb and the command palette take addresses from here,
+ * so a route is spelled in one place. Addresses are paths inside the app: the
+ * router adds the base path.
+ */
+
+/** Tables: the list, and the home of the app. */
+export const TABLES_PATH = "/";
+export const CREATE_TABLE_PATH = "/tables/new";
+
+/** A table's Overview. The pages of a table are under it. */
+export function tablePath(table: string): string {
+  return `/tables/${encodeURIComponent(table)}`;
+}
+
+/** The pages under a table, by the part of the address that follows the table. */
+export const TABLE_PAGES = {
+  overview: "",
+  settings: "settings",
+  uploadDocuments: "documents/upload",
+  addDocument: "documents/new",
+  artifacts: "artifacts",
+  reprocess: "reprocess/new",
+  indexes: "indexes",
+  createIndex: "indexes/new",
+  privacy: "privacy",
+  search: "search",
+  searchComponent: "search/component",
+  ask: "ask",
+  answerPipeline: "ask/pipeline",
+  timeSeries: "time-series",
+  graphIndex: "graph-index",
+  evals: "evals",
+  exploreEmbeddings: "explore/embeddings",
+  exploreReranking: "explore/reranking",
+  exploreChunking: "explore/chunking",
+} as const;
+
+export type TablePage = keyof typeof TABLE_PAGES;
+
+export function tablePagePath(table: string, page: TablePage): string {
+  const rest = TABLE_PAGES[page];
+  return rest ? `${tablePath(table)}/${rest}` : tablePath(table);
+}
+
+export const SQL_PATH = "/sql";
+export const GRAPHS_PATH = "/graphs";
+export const GRAPH_QUERY_PATH = "/graph-query";
+export const MODELS_PATH = "/models";
+export const RUNTIME_PROFILE_PATH = "/runtime-profile";
+export const GATEWAY_PATH = "/gateway";
+export const CONNECTIONS_PATH = "/connections";
+export const CLUSTER_PATH = "/cluster";
+export const USERS_PATH = "/users";
+export const SECRETS_PATH = "/secrets";
+export const LOGIN_PATH = "/login";
+
+/** The model tools, by the last part of their address. */
+export const TOOLS = {
+  chunk: "/tools/chunk",
+  extract: "/tools/extract",
+  rerank: "/tools/rerank",
+  knowledgeGraph: "/tools/knowledge-graph",
+  embed: "/tools/embed",
+  read: "/tools/read",
+  transcribe: "/tools/transcribe",
+} as const;
+
+/** The table an address is under and what follows it, or null outside a table. */
+export function parseTableRoute(pathname: string): { table: string; rest: string } | null {
+  const match = pathname.match(/^\/tables\/([^/]+)(?:\/(.*))?$/);
+  if (!match?.[1] || match[1] === "new") return null;
+  let table: string;
+  try {
+    table = decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+  return { table, rest: (match[2] ?? "").replace(/\/+$/, "") };
+}
+
+// Old addresses.
+
+/** `/tables/{table}?section=` named a table's pages before they had addresses of their own. */
+const SECTION_PAGES: Record<string, TablePage> = {
+  overview: "overview",
+  indexes: "indexes",
+  schema: "settings",
+  semantic: "search",
+  faceted: "searchComponent",
+  graph: "graphIndex",
+  "time-series": "timeSeries",
+  bulk: "uploadDocuments",
+  "document-builder": "addDocument",
+  artifacts: "artifacts",
+  privacy: "privacy",
+  reprocess: "reprocess",
+};
+
+/** `/data/playground/{tool}?table=` named the pages that now sit under a table. */
+const DATA_PLAYGROUND_PAGES: Record<string, TablePage> = {
+  chat: "ask",
+  rag: "answerPipeline",
+  evals: "evals",
+  embed: "exploreEmbeddings",
+  rerank: "exploreReranking",
+  chunk: "exploreChunking",
+};
+
+/** Old instance addresses that moved without changing what they need. */
+const MOVED: Record<string, string> = {
+  "/create": CREATE_TABLE_PATH,
+  "/inference/models": MODELS_PATH,
+  "/inference/gateway": GATEWAY_PATH,
+  "/inference/playground/chunk": TOOLS.chunk,
+  "/inference/playground/extract": TOOLS.extract,
+  "/inference/playground/rerank": TOOLS.rerank,
+  "/inference/playground/kg": TOOLS.knowledgeGraph,
+  "/inference/playground/embed": TOOLS.embed,
+  "/inference/playground/read": TOOLS.read,
+  "/inference/playground/transcribe": TOOLS.transcribe,
+};
+
+function withSearch(path: string, params: URLSearchParams): string {
+  const search = params.toString();
+  return search ? `${path}?${search}` : path;
+}
+
+/**
+ * Where an old address leads now, with the rest of its query string kept, or
+ * null for an address that is not an old one. `search` is the query string,
+ * with or without its question mark.
+ */
+export function movedAddress(pathname: string, search: string): string | null {
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  const params = new URLSearchParams(search);
+
+  const moved = MOVED[path];
+  if (moved) return withSearch(moved, params);
+
+  const playground = path.match(/^\/data\/playground\/([^/]+)$/);
+  if (playground) {
+    const page = DATA_PLAYGROUND_PAGES[playground[1] ?? ""];
+    const table = params.get("table");
+    // Without a table there is nothing to open the page under.
+    if (!page || !table) return TABLES_PATH;
+    params.delete("table");
+    return withSearch(tablePagePath(table, page), params);
+  }
+
+  const route = parseTableRoute(path);
+  if (route && route.rest === "" && params.has("section")) {
+    const page = SECTION_PAGES[params.get("section") ?? ""] ?? "overview";
+    params.delete("section");
+    return withSearch(tablePagePath(route.table, page), params);
+  }
+
+  return null;
+}

@@ -24,21 +24,20 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 }
 
 const routes = [
-  ["/inference/models", "Models & Instances"],
-  ["/inference/playground/chunk", "Chunking Playground"],
-  ["/inference/playground/extract", "Extraction Playground"],
-  ["/inference/playground/rewrite", "Rewrite"],
-  ["/inference/playground/rerank", "Reranking Playground"],
-  ["/inference/playground/kg", "Knowledge Graph Playground"],
-  ["/inference/playground/embed", "Embedding Playground"],
-  ["/inference/playground/read", "Reader Playground"],
-  ["/inference/playground/transcribe", "Transcribe Playground"],
-  ["/data/playground/chat", "Ask your data"],
-  ["/data/playground/rag", "Answer pipeline"],
-  ["/data/playground/evals", "Evaluate answers"],
-  ["/data/playground/embed", "Embedding Explorer"],
-  ["/data/playground/rerank", "Reranking Explorer"],
-  ["/data/playground/chunk", "Chunking Playground"],
+  ["/models", "Models & Instances"],
+  ["/tools/chunk", "Chunking Playground"],
+  ["/tools/extract", "Extraction Playground"],
+  ["/tools/rerank", "Reranking Playground"],
+  ["/tools/knowledge-graph", "Knowledge Graph Playground"],
+  ["/tools/embed", "Embedding Playground"],
+  ["/tools/read", "Reader Playground"],
+  ["/tools/transcribe", "Transcribe Playground"],
+  ["/tables/docs/ask", "Ask your data"],
+  ["/tables/docs/ask/pipeline", "Answer pipeline"],
+  ["/tables/docs/evals", "Evaluate answers"],
+  ["/tables/docs/explore/embeddings", "Embedding Explorer"],
+  ["/tables/docs/explore/reranking", "Reranking Explorer"],
+  ["/tables/docs/explore/chunking", "Chunking Playground"],
 ] as const;
 
 const connections = {
@@ -242,7 +241,7 @@ test.describe("AI workflow routes", () => {
 
   for (const [path, heading] of routes) {
     test(`${path} renders its workflow and reset action`, async ({ page }) => {
-      await page.goto(`${path}?table=docs&index=semantic`);
+      await page.goto(`${path}?index=semantic`);
       await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
       expect(await visibleStandaloneSemicolons(page), `${path} rendered stray semicolons`).toEqual(
         []
@@ -256,14 +255,14 @@ test.describe("AI workflow routes", () => {
 
   test("captures light, dark, and mobile workflow layouts", async ({ page }, testInfo) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.goto("/inference/playground/extract");
+    await page.goto("/tools/extract");
     await expect(page.getByRole("heading", { name: "Extraction Playground" })).toBeVisible();
     await testInfo.attach("ai-workflow-light", {
       body: await page.screenshot({ fullPage: true }),
       contentType: "image/png",
     });
 
-    const themeButton = page.getByTitle(/Switch to (Light|Dark|System) Mode/);
+    const themeButton = page.getByTitle(/Switch to (light|dark|system) theme/);
     while (
       !(await page.locator("html").evaluate((element) => element.classList.contains("dark")))
     ) {
@@ -301,7 +300,7 @@ test.describe("AI workflow routes", () => {
   });
 
   test("evaluation table changes keep controls usable", async ({ page }) => {
-    await page.goto("/data/playground/evals?table=docs&index=semantic");
+    await page.goto("/tables/docs/evals?index=semantic");
     await page.getByRole("button", { name: "Load Sample" }).click();
     await expect(page.getByText("Eval Set Items (3)")).toBeVisible();
     await expect(page.getByText("What is the capital of France?")).toBeVisible();
@@ -311,14 +310,14 @@ test.describe("AI workflow routes", () => {
 
     await page.getByLabel("Table").click();
     await page.getByRole("option", { name: "archive" }).click();
-    await expect(page).toHaveURL(/table=archive/);
+    await expect(page).toHaveURL(/\/tables\/archive\/evals/);
     await expect(page.getByRole("button", { name: "Run Evals" })).toBeEnabled();
   });
 
   test("AI workflows do not overflow a narrow viewport", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     for (const [path, heading] of routes) {
-      await page.goto(`${path}?table=docs&index=semantic`);
+      await page.goto(`${path}?index=semantic`);
       await expect(page.getByRole("heading", { name: heading, exact: true }).first()).toBeVisible();
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - document.documentElement.clientWidth
@@ -358,7 +357,7 @@ test.describe("AI workflow routes", () => {
       await route.fulfill({ json: { outcome: "unloaded" } });
     });
 
-    await page.goto("/inference/models");
+    await page.goto("/models");
     await page.getByRole("button", { name: "View details for mock-embed", exact: true }).click();
     await page.getByRole("button", { name: "Load model" }).click();
     await expect(page.getByRole("button", { name: "Unload" })).toBeVisible();
@@ -389,7 +388,7 @@ test.describe("AI workflow routes", () => {
         },
       })
     );
-    await page.goto("/inference/models");
+    await page.goto("/models");
     await page.getByRole("button", { name: "View details for mock-embed", exact: true }).click();
     const details = page.getByRole("dialog");
     await expect(details.getByText("Loading", { exact: true })).toHaveCount(2);
@@ -397,7 +396,7 @@ test.describe("AI workflow routes", () => {
   });
 
   test("built-in chunking does not offer model lifecycle actions", async ({ page }) => {
-    await page.goto("/inference/models");
+    await page.goto("/models");
     await page.getByRole("button", { name: "View details for fixed" }).click();
     await expect(page.getByText("Built-in · Available")).toBeVisible();
     await expect(page.getByRole("button", { name: "Load model" })).toHaveCount(0);
@@ -406,13 +405,13 @@ test.describe("AI workflow routes", () => {
 
   test("direct playgrounds honor second-model and connection deep links", async ({ page }) => {
     const deepLinks = [
-      ["/inference/playground/chunk", "mock-semantic-chunker-second"],
-      ["/inference/playground/extract", "mock-extractor-second"],
-      ["/inference/playground/rerank", "mock-rerank-second"],
-      ["/inference/playground/kg", "mock-extractor-second"],
-      ["/inference/playground/embed", "mock-embed-second"],
-      ["/inference/playground/read", "mock-reader-second"],
-      ["/inference/playground/transcribe", "mock-transcriber-second"],
+      ["/tools/chunk", "mock-semantic-chunker-second"],
+      ["/tools/extract", "mock-extractor-second"],
+      ["/tools/rerank", "mock-rerank-second"],
+      ["/tools/knowledge-graph", "mock-extractor-second"],
+      ["/tools/embed", "mock-embed-second"],
+      ["/tools/read", "mock-reader-second"],
+      ["/tools/transcribe", "mock-transcriber-second"],
     ] as const;
 
     for (const [path, model] of deepLinks) {
@@ -434,7 +433,7 @@ test.describe("AI workflow routes", () => {
     });
     try {
       await page.goto(
-        "/inference/playground/chunk?model=mock-semantic-chunker-second&connection=local-inference&table=docs&index=semantic"
+        "/tools/chunk?model=mock-semantic-chunker-second&connection=local-inference&table=docs&index=semantic"
       );
       await expect(page.getByRole("heading", { name: "Chunking Playground" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Chunk", exact: true })).toBeDisabled();
@@ -449,10 +448,10 @@ test.describe("AI workflow routes", () => {
   });
 
   test("Models opens the selected model in its connection-aware playground", async ({ page }) => {
-    await page.goto("/inference/models");
+    await page.goto("/models");
     await page.getByRole("button", { name: "View details for mock-reader-second" }).click();
     await page.getByRole("button", { name: "Open in Playground" }).click();
-    await expect(page).toHaveURL(/\/inference\/playground\/read/);
+    await expect(page).toHaveURL(/\/tools\/read/);
     const url = new URL(page.url());
     expect(url.searchParams.get("model")).toBe("mock-reader-second");
     expect(url.searchParams.get("connection")).toBe("local-inference");
@@ -479,7 +478,7 @@ test.describe("AI workflow routes", () => {
       await page.route("https://huggingface.co/api/models/**", (route) =>
         route.fulfill({ json: { downloads: 0, likes: 0 } })
       );
-      await page.goto("/inference/models");
+      await page.goto("/models");
       await page.getByRole("button", { name: "View details for acme/chat" }).click();
       if (provider === "antfly") {
         await expect(
@@ -522,7 +521,7 @@ test.describe("AI workflow routes", () => {
         },
       });
     });
-    await page.goto("/inference/playground/read?model=apple-vision-ocr");
+    await page.goto("/tools/read?model=apple-vision-ocr");
     await expect(page.getByLabel("Recognition")).toBeVisible();
     await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
     await expect(page.getByLabel("Max Tokens", { exact: true })).toHaveCount(0);
@@ -547,9 +546,7 @@ test.describe("AI workflow routes", () => {
     await page.route("**/ai/v1/_antfarm/readers", (route) =>
       route.fulfill({ json: { apple_ocr: { available: true } } })
     );
-    await page.goto(
-      "/inference/playground/read?connection=remote-inference&model=apple-vision-ocr"
-    );
+    await page.goto("/tools/read?connection=remote-inference&model=apple-vision-ocr");
     await expect(page.getByLabel("Inference connection")).toHaveValue("remote-inference");
     await expect(page.getByLabel("Reader", { exact: true })).toBeEnabled();
     await page.getByLabel("Reader", { exact: true }).click();
@@ -566,7 +563,7 @@ test.describe("AI workflow routes", () => {
     await page.route("**/ai/v1/_antfarm/readers", (route) =>
       route.fulfill({ json: { apple_ocr: { available: false } } })
     );
-    await page.goto("/inference/playground/read");
+    await page.goto("/tools/read");
     await page.getByLabel("Reader", { exact: true }).click();
     await expect(page.getByRole("option", { name: "Apple Vision OCR" })).toHaveCount(0);
     await expect(page.getByRole("option", { name: "mock-reader", exact: true })).toBeVisible();
@@ -589,7 +586,7 @@ test.describe("AI workflow routes", () => {
       });
     });
 
-    await page.goto("/inference/playground/read");
+    await page.goto("/tools/read");
     const imageInput = page.locator('input[type="file"][accept="image/*"]');
     const png = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -639,7 +636,7 @@ test.describe("AI workflow routes", () => {
       });
     });
 
-    await page.goto("/inference/playground/transcribe");
+    await page.goto("/tools/transcribe");
     await page.getByRole("button", { name: "File" }).click();
     await page.locator('input[type="file"][accept="audio/*"]').setInputFiles({
       name: "long.wav",
@@ -689,7 +686,7 @@ test.describe("AI workflow routes", () => {
         },
       });
     });
-    await page.goto("/inference/playground/transcribe");
+    await page.goto("/tools/transcribe");
     await expect(page.getByLabel("Audio Reader Model")).toContainText("gemma-audio");
     await expect(page.getByLabel("Language")).toBeDisabled();
     await page.getByRole("button", { name: "File", exact: true }).click();
@@ -742,7 +739,7 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/inference/playground/embed");
+    await page.goto("/tools/embed");
     await page.getByLabel("Query").fill("query");
     await page.getByPlaceholder("Enter document text...").fill("document");
     await page.getByRole("button", { name: "Embed & Compare" }).click();
@@ -783,7 +780,7 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/inference/playground/embed?model=mock-embed&connection=local-inference");
+    await page.goto("/tools/embed?model=mock-embed&connection=local-inference");
     await page.getByLabel("Query").fill("keep this query");
     await page.getByPlaceholder("Enter document text...").fill("keep this document");
     await page.getByRole("button", { name: "Embed & Compare" }).click();
@@ -824,7 +821,7 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/data/playground/embed?table=docs&index=semantic");
+    await page.goto("/tables/docs/explore/embeddings?index=semantic");
     const query = page.getByLabel("Semantic Query");
     await query.fill("keep this semantic query");
     await page.getByRole("button", { name: "Search & Analyze" }).click();
@@ -841,7 +838,7 @@ test.describe("AI workflow routes", () => {
 
   test("chat keeps partial streamed text when stopped", async ({ page }) => {
     await installOpenRetrievalStream(page, "partial chat answer");
-    await page.goto("/data/playground/chat?table=docs&index=semantic");
+    await page.goto("/tables/docs/ask?index=semantic");
     await page.getByPlaceholder("Ask a question...").fill("What happened?");
     await page.getByRole("button", { name: "Submit" }).click();
     await expect(page.getByText("partial chat answer")).toBeVisible();
@@ -852,7 +849,7 @@ test.describe("AI workflow routes", () => {
 
   test("RAG keeps partial streamed text when stopped", async ({ page }) => {
     await installOpenRetrievalStream(page, "partial RAG answer");
-    await page.goto("/data/playground/rag?table=docs&index=semantic");
+    await page.goto("/tables/docs/ask/pipeline?index=semantic");
     await page.getByPlaceholder("Enter your question...").fill("What happened?");
     await page.getByRole("button", { name: "Run Query" }).click();
     await expect(page.getByText("partial RAG answer")).toBeVisible();
@@ -864,7 +861,7 @@ test.describe("AI workflow routes", () => {
   for (const setting of ["result limit", "system prompt"] as const) {
     test(`RAG ${setting} changes cancel the stream and reset the pipeline`, async ({ page }) => {
       await installOpenRetrievalStream(page, "partial old settings answer");
-      await page.goto("/data/playground/rag?table=docs&index=semantic");
+      await page.goto("/tables/docs/ask/pipeline?index=semantic");
       await page.getByPlaceholder("Enter your question...").fill("What happened?");
       await page.getByRole("button", { name: "Run Query", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
@@ -909,7 +906,7 @@ test.describe("AI workflow routes", () => {
         });
       };
     });
-    await page.goto("/data/playground/evals?table=docs&index=semantic");
+    await page.goto("/tables/docs/evals?index=semantic");
     await page.getByRole("button", { name: "Load Sample" }).click();
     await page.getByRole("button", { name: "Run Evals" }).click();
     await expect(page.getByRole("button", { name: "Stop evaluation" })).toBeVisible();
@@ -920,7 +917,7 @@ test.describe("AI workflow routes", () => {
 
     await page.getByLabel("Table").click();
     await page.getByRole("option", { name: "archive" }).click();
-    await expect(page).toHaveURL(/table=archive/);
+    await expect(page).toHaveURL(/\/tables\/archive\/evals/);
     await expect(page.getByRole("button", { name: "Run Evals" })).toBeEnabled();
   });
 });

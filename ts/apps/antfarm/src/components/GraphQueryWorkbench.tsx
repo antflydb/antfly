@@ -10,6 +10,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AuthContext } from "@/contexts/auth-context";
 import { useApi } from "@/hooks/use-api-config";
+import { SQL_PATH, TABLES_PATH, tablePagePath } from "@/lib/routes";
 import { graphEdgeLanes, graphIdentity as identity } from "./graph-edge-lanes";
 
 function byteOffsetToUtf16(text: string, offset: number): number {
@@ -507,14 +508,14 @@ export default function GraphQueryWorkbench({
       const statement = name
         ? `SELECT g.node FROM GRAPH_TABLE("${name}" MATCH (n) COLUMNS (n AS node)) AS g LIMIT 25`
         : "SELECT 1";
-      navigate(`/sql?${new URLSearchParams({ statement })}`);
+      navigate(`${SQL_PATH}?${new URLSearchParams({ statement })}`);
     } else if (language === "json") {
       const mapping = graph?.definition.relationships?.[0];
       const label =
         graph?.definition.labels.find((entry) => entry.name === mapping?.source_label) ??
         graph?.definition.labels[0];
       const table = typeof label?.table === "string" ? label.table : label?.table.table;
-      navigate(table ? `/tables/${encodeURIComponent(table)}?section=graph` : "/retrieval/graph");
+      navigate(table ? tablePagePath(table, "graphIndex") : TABLES_PATH);
     }
   }
   return (

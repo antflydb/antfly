@@ -10,6 +10,7 @@ import type { IndexConfig } from "@antfly/sdk";
 import type React from "react";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { TABLES_PATH } from "@/lib/routes";
 import type { TableSchema } from "../api";
 import TableSchemaForm from "../components/schema-builder/TableSchemaForm";
 import { TimeSeriesPreset } from "../components/table/TimeSeriesPreset";
@@ -22,7 +23,7 @@ const CreateTablePage: React.FC = () => {
   const theme = localStorage.getItem("theme") || "light";
   const navigate = useNavigate();
   const api = useApi();
-  const { refreshTables, setSelectedTable } = useTable();
+  const { refreshTables } = useTable();
   const [createError, setCreateError] = useState<string | null>(null);
 
   const handleCreateTable = async (data: {
@@ -39,9 +40,8 @@ const CreateTablePage: React.FC = () => {
         const { indexName, request } = createIndexArguments(index);
         await api.indexes.create(data.name, indexName, request);
       }
-      setSelectedTable(data.name);
       await refreshTables();
-      navigate("/");
+      navigate(TABLES_PATH);
     } catch (error) {
       console.error("Failed to create table:", error);
       setCreateError(createTableErrorMessage(error));

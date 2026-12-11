@@ -16,7 +16,6 @@ export interface CommandDefinition {
   action?: CommandAction;
   icon: string;
   product?: ProductId;
-  adminOnly?: boolean;
   semantic: boolean;
 }
 

@@ -19,6 +19,7 @@ import {
   type ModelType,
 } from "@/data/inference-models";
 import { useInferenceRegistry } from "@/hooks/use-inference-registry";
+import { MODELS_PATH } from "@/lib/routes";
 
 function CopyCommandButton({ command }: { command: string }) {
   const [copied, setCopied] = useState(false);
@@ -136,7 +137,7 @@ export function NoModelsGuide({
 
           <div className="mt-3">
             <Button variant="link" size="sm" className="h-auto p-0 text-xs" asChild>
-              <Link to="/inference/models">
+              <Link to={MODELS_PATH}>
                 Browse all models
                 <ExternalLink className="h-3 w-3 ml-1" />
               </Link>

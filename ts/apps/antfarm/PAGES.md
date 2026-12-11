@@ -73,10 +73,10 @@ sign-in is off or handled outside Antfarm.
 
 **Breadcrumbs** name the sidebar item, the table, the page and the object, by name.
 
-**Command palette** (⌘K). It lists the sidebar items of the instance, and inside a table
-the sidebar items of that table plus "Upload documents", "Add document" and "Create
-index". It also holds "Toggle theme" and matches a typed phrase to the closest pages.
-Every entry is a link to a page's own route.
+**Command palette** (⌘K). It lists the sidebar items of the instance and "Create table",
+and inside a table the sidebar items of that table plus "Upload documents", "Add
+document" and "Create index". It also holds "Toggle theme" and matches a typed phrase to
+the closest pages. Every entry is a link to a page's own route.
 
 **Connection status.** When the server cannot be reached, the shell shows one alert under
 the header, with "Retry".
@@ -688,11 +688,15 @@ All of it is kept in this browser.
 ## 8. Build order
 
 Each slice leaves the app working. Until a noun is rebuilt, its present screen stays
-mounted at its new route inside the new shell.
+mounted at its new route inside the new shell. A page whose content is part of another
+present screen opens that screen: Graph query opens Graphs, Runtime profile opens Models,
+and Create index opens Indexes. A page with no present screen (Preferences, an index's own
+page) is mounted by the slice that builds it, and until then its address lands on Tables
+like any unknown address.
 
 | # | Slice | What lands |
 |---|---|---|
-| 1 | Shell | `ConsoleProvider` wired to `react-router-dom`; TanStack Query client; the instance sidebar and the table sidebar; breadcrumbs; the header; the palette pointed at real routes; every route in section 3 mounted; the redirects; the removed routes and palette entries gone. |
+| 1 | Shell | `ConsoleProvider` wired to `react-router-dom`; TanStack Query client; the instance sidebar and the table sidebar; breadcrumbs; the header; the palette pointed at real routes; every route in section 3 that has a present screen mounted; the redirects; the removed routes and palette entries gone. |
 | 2 | Secrets | The first noun end to end: Secrets, Add secret, Secret, Secret settings. It has a list, a create page, a detail page, a settings page and a confirmation, and nothing else depends on it. |
 | 3 | Users | Users, Create user, User, Add permission, User settings. |
 | 4 | Sign in and Preferences | The Entry page with its form, and the Settings page that replaces the API settings dialog and the header's density and generator controls. Sign in needs the grammar and `EntryPage` to accept a form on a self-run instance's sign-in page; that change lands in the design system first. |

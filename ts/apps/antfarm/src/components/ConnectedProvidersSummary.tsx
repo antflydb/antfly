@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { isProductEnabled } from "@/config/products";
 import { providerTypeLabel } from "@/data/connected-providers";
 import { useConnectedModels } from "@/hooks/use-connections";
+import { CONNECTIONS_PATH } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 function modelCount(connection: Connection): number {
@@ -45,7 +46,7 @@ export function ConnectedProvidersSummary() {
           <button
             key={connection.id}
             type="button"
-            onClick={() => navigate("/connections")}
+            onClick={() => navigate(CONNECTIONS_PATH)}
             title={`${providerTypeLabel(connection.inference?.provider ?? "")}${
               connection.error ? ` — ${connection.error}` : ""
             }`}
@@ -68,7 +69,7 @@ export function ConnectedProvidersSummary() {
       })}
       <button
         type="button"
-        onClick={() => navigate("/connections")}
+        onClick={() => navigate(CONNECTIONS_PATH)}
         className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
       >
         View all

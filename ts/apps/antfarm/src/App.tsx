@@ -1,20 +1,38 @@
-import { SidebarInset, SidebarProvider } from "@antfly/design-system";
-import { useEffect, useState } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { ApiConfigProvider } from "@/components/api-config-provider";
-import { AppHeader } from "@/components/app-header";
 import { AuthProvider } from "@/components/auth-provider";
 import { ChatGPTProvider } from "@/components/chatgpt-provider";
 import { CommandPaletteProvider } from "@/components/command-palette-provider";
-import { ConnectionStatusBanner } from "@/components/connection-status-banner";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { GeneratorPreferenceProvider } from "@/components/generator-preference-provider";
+import { AppShell } from "@/components/layout/app-shell";
+import { Console } from "@/components/layout/console";
 import { PrivateRoute } from "@/components/private-route";
-import { AppSidebar } from "@/components/sidebar";
 import { TableProvider } from "@/components/table-provider";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
-import { useTable } from "@/hooks/use-table";
+import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
+import { createQueryClient } from "@/lib/query-client";
+import {
+  CLUSTER_PATH,
+  CONNECTIONS_PATH,
+  CREATE_TABLE_PATH,
+  GATEWAY_PATH,
+  GRAPH_QUERY_PATH,
+  GRAPHS_PATH,
+  LOGIN_PATH,
+  MODELS_PATH,
+  movedAddress,
+  RUNTIME_PROFILE_PATH,
+  SECRETS_PATH,
+  SQL_PATH,
+  TABLE_PAGES,
+  TABLES_PATH,
+  TOOLS,
+  USERS_PATH,
+} from "@/lib/routes";
 import { isExternalAuthMode } from "@/runtime-config";
 import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
 import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
@@ -35,7 +53,6 @@ import ModelsPage from "./pages/ModelsPage";
 import RagPlaygroundPage from "./pages/RagPlaygroundPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
-import RewritingUnavailablePage from "./pages/RewritingUnavailablePage";
 import { SecretsPage } from "./pages/SecretsPage";
 import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
 import TableDetailsPage from "./pages/TableDetailsPage";
@@ -43,20 +60,7 @@ import TablesListPage from "./pages/TablesListPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
 import { UsersPage } from "./pages/UsersPage";
 
-const tableSections = new Set([
-  "overview",
-  "indexes",
-  "schema",
-  "semantic",
-  "graph",
-  "faceted",
-  "time-series",
-  "bulk",
-  "document-builder",
-  "artifacts",
-  "privacy",
-  "reprocess",
-]);
+const ADMIN = { resource: "*", resourceType: "*", permissionType: "admin" } as const;
 
 function SQLWorkbenchRoute() {
   const location = useLocation();
@@ -67,219 +71,150 @@ function SQLWorkbenchRoute() {
   );
 }
 
-function TableSectionRedirect({ section, fallback = "/" }: { section: string; fallback?: string }) {
-  const { selectedTable, tables, isLoadingTables } = useTable();
-  const tableName = selectedTable || tables[0]?.name;
+/**
+ * The pages of a table that the table screen draws as sections, by the part of
+ * the address that follows the table. They share one screen, so moving between
+ * them keeps what was typed.
+ */
+const TABLE_SECTIONS: Record<string, string> = {
+  [TABLE_PAGES.overview]: "overview",
+  [TABLE_PAGES.settings]: "schema",
+  [TABLE_PAGES.uploadDocuments]: "bulk",
+  [TABLE_PAGES.addDocument]: "document-builder",
+  [TABLE_PAGES.artifacts]: "artifacts",
+  [TABLE_PAGES.reprocess]: "reprocess",
+  [TABLE_PAGES.indexes]: "indexes",
+  [TABLE_PAGES.createIndex]: "indexes",
+  [TABLE_PAGES.privacy]: "privacy",
+  [TABLE_PAGES.search]: "semantic",
+  [TABLE_PAGES.searchComponent]: "faceted",
+  [TABLE_PAGES.timeSeries]: "time-series",
+  [TABLE_PAGES.graphIndex]: "graph",
+};
 
-  if (tableName) {
-    return (
-      <Navigate
-        to={`/tables/${encodeURIComponent(tableName)}?section=${encodeURIComponent(section)}`}
-        replace
-      />
-    );
-  }
+/** The pages of a table that have a screen of their own. */
+const TABLE_SCREENS: Record<string, () => ReactNode> = {
+  [TABLE_PAGES.ask]: () => <ChatPlaygroundPage />,
+  [TABLE_PAGES.answerPipeline]: () => <RagPlaygroundPage />,
+  [TABLE_PAGES.evals]: () => <EvalsPlaygroundPage />,
+  [TABLE_PAGES.exploreEmbeddings]: () => <AntflyEmbeddingPlaygroundPage />,
+  [TABLE_PAGES.exploreReranking]: () => <AntflyRerankingPlaygroundPage />,
+  [TABLE_PAGES.exploreChunking]: () => <AntflyChunkingPlaygroundPage />,
+};
 
-  if (isLoadingTables) {
-    return <div className="py-10 text-sm text-muted-foreground">Loading tables...</div>;
-  }
-
-  if (!tableName) {
-    return <Navigate to={fallback} replace />;
-  }
-
-  return null;
+/** Every page under `/tables/{table}`. */
+function TableRoute() {
+  const rest = (useParams()["*"] ?? "").replace(/\/+$/, "");
+  const section = TABLE_SECTIONS[rest];
+  if (section) return <TableDetailsPage currentSection={section} />;
+  const screen = TABLE_SCREENS[rest];
+  if (screen) return screen();
+  return <Navigate to={getDefaultRoute()} replace />;
 }
 
-function SelectedTableRoute({ route }: { route: string }) {
-  const { selectedTable, tables, isLoadingTables } = useTable();
-  const tableName = selectedTable || tables[0]?.name;
+/** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
+function UnknownRoute() {
+  const location = useLocation();
+  return (
+    <Navigate to={movedAddress(location.pathname, location.search) ?? getDefaultRoute()} replace />
+  );
+}
 
-  if (!tableName && isLoadingTables) {
-    return <div className="py-10 text-sm text-muted-foreground">Loading tables...</div>;
-  }
+/** Sends an old address on before the page under it is drawn. */
+function Moved({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  const moved = movedAddress(location.pathname, location.search);
+  return moved ? <Navigate to={moved} replace /> : children;
+}
 
-  const suffix = tableName ? `?table=${encodeURIComponent(tableName)}` : "";
-  return <Navigate to={`${route}${suffix}`} replace />;
+/** What one account loaded is never shown to the next: signing in or out empties the query cache. */
+function QueriesOfOneAccount({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const username = useAuth().user?.username ?? null;
+  const loadedFor = useRef(username);
+  useEffect(() => {
+    if (loadedFor.current === username) return;
+    loadedFor.current = username;
+    queryClient.clear();
+  }, [username, queryClient]);
+  return children;
 }
 
 function AppContent() {
-  const [currentSection, setCurrentSection] = useState("overview");
-  const location = useLocation();
   const showLocalAdminRoutes = !isExternalAuthMode();
-
-  useEffect(() => {
-    const isTableRoute = location.pathname.startsWith("/tables/");
-    if (!isTableRoute) return;
-
-    const section = new URLSearchParams(location.search).get("section");
-    if (section && tableSections.has(section)) {
-      setCurrentSection(section);
-    } else {
-      setCurrentSection("overview");
-    }
-  }, [location.pathname, location.search]);
 
   return (
     <Routes>
-      <Route path="/login" element={<LoginPage />} />
+      <Route path={LOGIN_PATH} element={<LoginPage />} />
       <Route
         path="/*"
         element={
           <PrivateRoute>
-            <SidebarProvider className="af-dashboard">
-              <AppSidebar currentSection={currentSection} onSectionChange={setCurrentSection} />
-              <SidebarInset>
-                <AppHeader />
-                <ConnectionStatusBanner />
-                <div className="af-app-content flex-1 px-4 pt-4 pb-6 sm:px-6">
-                  <Routes>
-                    {/* Antfly routes */}
-                    {isProductEnabled("antfly") && (
-                      <>
-                        <Route path="/" element={<TablesListPage />} />
-                        <Route path="/create" element={<CreateTablePage />} />
-                        <Route path="/sql" element={<SQLWorkbenchRoute />} />
-                        <Route path="/graphs" element={<GraphCatalogPage />} />
+            <Console>
+              <AppShell>
+                <Routes>
+                  {isProductEnabled("antfly") && (
+                    <>
+                      <Route path={TABLES_PATH} element={<TablesListPage />} />
+                      <Route path={CREATE_TABLE_PATH} element={<CreateTablePage />} />
+                      <Route
+                        path="/tables/:tableName/*"
+                        element={
+                          <Moved>
+                            <TableRoute />
+                          </Moved>
+                        }
+                      />
+                      <Route path={SQL_PATH} element={<SQLWorkbenchRoute />} />
+                      <Route path={GRAPHS_PATH} element={<GraphCatalogPage />} />
+                      <Route path={GRAPH_QUERY_PATH} element={<GraphCatalogPage />} />
+                      <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
+                      <Route path={CLUSTER_PATH} element={<ClusterPage />} />
+                      {showLocalAdminRoutes && (
                         <Route
-                          path="/tables/:tableName"
-                          element={<TableDetailsPage currentSection={currentSection} />}
+                          path={USERS_PATH}
+                          element={
+                            <PrivateRoute requiredPermission={ADMIN}>
+                              <UsersPage />
+                            </PrivateRoute>
+                          }
                         />
+                      )}
+                      {showLocalAdminRoutes && (
                         <Route
-                          path="/retrieval"
-                          element={<TableSectionRedirect section="semantic" />}
+                          path={SECRETS_PATH}
+                          element={
+                            <PrivateRoute requiredPermission={ADMIN}>
+                              <SecretsPage />
+                            </PrivateRoute>
+                          }
                         />
-                        <Route
-                          path="/retrieval/search"
-                          element={<TableSectionRedirect section="semantic" />}
-                        />
-                        <Route
-                          path="/retrieval/ask"
-                          element={<SelectedTableRoute route="/data/playground/chat" />}
-                        />
-                        <Route
-                          path="/retrieval/evaluate"
-                          element={<SelectedTableRoute route="/data/playground/evals" />}
-                        />
-                        <Route
-                          path="/retrieval/graph"
-                          element={<TableSectionRedirect section="graph" />}
-                        />
-                        <Route path="/ingest" element={<TableSectionRedirect section="bulk" />} />
-                        <Route
-                          path="/ingest/upload"
-                          element={<TableSectionRedirect section="bulk" />}
-                        />
-                        <Route
-                          path="/ingest/manual"
-                          element={<TableSectionRedirect section="document-builder" />}
-                        />
-                        <Route
-                          path="/ingest/artifacts"
-                          element={<TableSectionRedirect section="artifacts" />}
-                        />
-                        <Route
-                          path="/ingest/reprocess"
-                          element={<TableSectionRedirect section="reprocess" />}
-                        />
-                        {showLocalAdminRoutes && (
-                          <Route
-                            path="/users"
-                            element={
-                              <PrivateRoute
-                                requiredPermission={{
-                                  resource: "*",
-                                  resourceType: "*",
-                                  permissionType: "admin",
-                                }}
-                              >
-                                <UsersPage />
-                              </PrivateRoute>
-                            }
-                          />
-                        )}
-                        {showLocalAdminRoutes && (
-                          <Route
-                            path="/secrets"
-                            element={
-                              <PrivateRoute
-                                requiredPermission={{
-                                  resource: "*",
-                                  resourceType: "*",
-                                  permissionType: "admin",
-                                }}
-                              >
-                                <SecretsPage />
-                              </PrivateRoute>
-                            }
-                          />
-                        )}
-                        <Route path="/cluster" element={<ClusterPage />} />
-                        <Route path="/connections" element={<ConnectionsPage />} />
-                        <Route path="/data/playground/evals" element={<EvalsPlaygroundPage />} />
-                        <Route path="/data/playground/rag" element={<RagPlaygroundPage />} />
-                        <Route path="/data/playground/chat" element={<ChatPlaygroundPage />} />
-                        <Route
-                          path="/data/playground/embed"
-                          element={<AntflyEmbeddingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/data/playground/rerank"
-                          element={<AntflyRerankingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/data/playground/chunk"
-                          element={<AntflyChunkingPlaygroundPage />}
-                        />
-                      </>
-                    )}
+                      )}
+                    </>
+                  )}
 
-                    {/* Inference routes */}
-                    {isProductEnabled("inference") && (
-                      <>
-                        <Route path="/inference/models" element={<ModelsPage />} />
-                        <Route path="/inference/gateway" element={<InferenceGatewayPage />} />
-                        <Route
-                          path="/inference/playground/chunk"
-                          element={<ChunkingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/extract"
-                          element={<ExtractionPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/rewrite"
-                          element={<RewritingUnavailablePage />}
-                        />
-                        <Route
-                          path="/inference/playground/rerank"
-                          element={<RerankingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/kg"
-                          element={<KnowledgeGraphPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/embed"
-                          element={<EmbeddingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/read"
-                          element={<ReaderPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/transcribe"
-                          element={<TranscribePlaygroundPage />}
-                        />
-                      </>
-                    )}
+                  {isProductEnabled("inference") && (
+                    <>
+                      <Route path={MODELS_PATH} element={<ModelsPage />} />
+                      <Route path={RUNTIME_PROFILE_PATH} element={<ModelsPage />} />
+                      <Route path={GATEWAY_PATH} element={<InferenceGatewayPage />} />
+                      <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
+                      <Route path={TOOLS.extract} element={<ExtractionPlaygroundPage />} />
+                      <Route path={TOOLS.rerank} element={<RerankingPlaygroundPage />} />
+                      <Route
+                        path={TOOLS.knowledgeGraph}
+                        element={<KnowledgeGraphPlaygroundPage />}
+                      />
+                      <Route path={TOOLS.embed} element={<EmbeddingPlaygroundPage />} />
+                      <Route path={TOOLS.read} element={<ReaderPlaygroundPage />} />
+                      <Route path={TOOLS.transcribe} element={<TranscribePlaygroundPage />} />
+                    </>
+                  )}
 
-                    {/* Default redirect based on enabled products */}
-                    <Route path="*" element={<Navigate to={getDefaultRoute()} replace />} />
-                  </Routes>
-                </div>
-              </SidebarInset>
-            </SidebarProvider>
+                  <Route path="*" element={<UnknownRoute />} />
+                </Routes>
+              </AppShell>
+            </Console>
           </PrivateRoute>
         }
       />
@@ -288,22 +223,27 @@ function AppContent() {
 }
 
 function App() {
+  const [queryClient] = useState(createQueryClient);
   return (
     <ThemeProvider>
       <ErrorBoundary>
-        <ApiConfigProvider>
-          <AuthProvider>
-            <ChatGPTProvider>
-              <GeneratorPreferenceProvider>
-                <TableProvider>
-                  <CommandPaletteProvider>
-                    <AppContent />
-                  </CommandPaletteProvider>
-                </TableProvider>
-              </GeneratorPreferenceProvider>
-            </ChatGPTProvider>
-          </AuthProvider>
-        </ApiConfigProvider>
+        <QueryClientProvider client={queryClient}>
+          <ApiConfigProvider>
+            <AuthProvider>
+              <QueriesOfOneAccount>
+                <ChatGPTProvider>
+                  <GeneratorPreferenceProvider>
+                    <TableProvider>
+                      <CommandPaletteProvider>
+                        <AppContent />
+                      </CommandPaletteProvider>
+                    </TableProvider>
+                  </GeneratorPreferenceProvider>
+                </ChatGPTProvider>
+              </QueriesOfOneAccount>
+            </AuthProvider>
+          </ApiConfigProvider>
+        </QueryClientProvider>
       </ErrorBoundary>
     </ThemeProvider>
   );

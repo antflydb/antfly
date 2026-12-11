@@ -28,6 +28,7 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { NoTablesState } from "@/components/branded-empty-state";
+import { CREATE_TABLE_PATH, tablePath } from "@/lib/routes";
 import { normalizeTablesResponse } from "@/lib/table-utils";
 import { useApi } from "../hooks/use-api-config";
 
@@ -141,10 +142,7 @@ const TablesListPage: React.FC = () => {
         accessorKey: "name",
         header: "Name",
         cell: ({ row }) => (
-          <Link
-            to={`/tables/${encodeURIComponent(row.original.name)}?section=overview`}
-            className="font-medium hover:underline"
-          >
+          <Link to={tablePath(row.original.name)} className="font-medium hover:underline">
             {row.original.name}
           </Link>
         ),
@@ -253,7 +251,7 @@ const TablesListPage: React.FC = () => {
       )}
 
       {!isLoading && tables.length === 0 ? (
-        <NoTablesState onCreate={() => navigate("/create")} />
+        <NoTablesState onCreate={() => navigate(CREATE_TABLE_PATH)} />
       ) : (
         <DataTable
           label="Tables"

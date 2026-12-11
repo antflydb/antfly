@@ -88,6 +88,7 @@ import {
   useModelInstancesForModel,
 } from "@/hooks/use-model-instances";
 import { huggingFaceRepoId } from "@/lib/huggingface-model-ref";
+import { GATEWAY_PATH } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 // Icon mapping for model types
@@ -922,9 +923,7 @@ const ModelDetailSheet: React.FC<{
           {/* Open in Playground button */}
           {model.connectionId === "named-inference" ? (
             <Button
-              onClick={() =>
-                navigate(`/inference/gateway?model=${encodeURIComponent(model.source)}`)
-              }
+              onClick={() => navigate(`${GATEWAY_PATH}?model=${encodeURIComponent(model.source)}`)}
             >
               Try in gateway
             </Button>

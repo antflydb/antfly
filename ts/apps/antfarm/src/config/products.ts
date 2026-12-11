@@ -25,7 +25,7 @@ export const PRODUCTS: Record<ProductId, Product> = {
     id: "inference",
     name: "Antfly Inference",
     description: "Model runtimes and playgrounds",
-    defaultRoute: "/inference/models",
+    defaultRoute: "/models",
   },
 };
 

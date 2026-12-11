@@ -9,6 +9,7 @@ import {
 } from "@antfly/design-system";
 import type { ReactNode } from "react";
 import { Navigate, useLocation } from "react-router-dom";
+import { LOGIN_PATH } from "@/lib/routes";
 import { useAuth } from "../hooks/use-auth";
 
 interface PrivateRouteProps {
@@ -44,7 +45,7 @@ export function PrivateRoute({ children, requiredPermission }: PrivateRouteProps
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location }} replace />;
+    return <Navigate to={LOGIN_PATH} state={{ from: location }} replace />;
   }
 
   if (
