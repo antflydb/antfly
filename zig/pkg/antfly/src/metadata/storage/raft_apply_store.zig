@@ -28823,8 +28823,24 @@ pub const RaftApplyStore = struct {
         const entry = try managed_file.validateStored(a, group, address, raw);
         if (!std.meta.eql(entry.plan.identity, request.identity)) return error.StoreRootEnrollmentChanged;
         const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group, authority, entry.plan, store, true);
+        var ticket_entry: managed_file.Entry = .{ .plan = entry.plan, .installed = entry.installed };
+        if (request.rotation_sequence) |sequence| {
+            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_rotation_version);
+            _ = try entry.pendingRotation(sequence);
+            const report = try managedFileReportTxn(a, txn, entry.plan, store);
+            const current: managed_file.Placement = .{
+                .identity = request.identity,
+                .group = entry.plan.group,
+                .replica_id = entry.plan.replica_id,
+                .reporter_incarnation = request.reporter,
+                .root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged,
+            };
+            const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+            _ = try entry.installed.?.verify(a, current, registration, entry.plan.policy_id, entry.plan.policy_digest, entry.plan.expected);
+            ticket_entry.rotation = entry.rotation;
+        }
         return .{
-            .file = .{ .authority = authority, .entry = .{ .plan = entry.plan, .installed = entry.installed }, .reporter = request.reporter },
+            .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter },
             .cohort_json = cohort_bytes,
         };
     }
@@ -96770,6 +96786,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
     const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
     const checkpoint_term = try first_host.replica.wal.store.storage().term(checkpoint_index);
+    var rotation_manifest: []const u8 = undefined;
     var rotation_checkpoint_digest: [32]u8 = undefined;
     try std.testing.expectError(error.AppliedSnapshotIndexMismatch, first_host.replica.pinCohortCheckpoint(.{ .term = checkpoint_term + 1, .index = checkpoint_index }));
     {
@@ -96787,7 +96804,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "relational-owner-checkpoint.afe", .{}));
         var checkpoint = try cohort_checkpoint.materialize(a, io, secret, archive_path, transfer_keys);
         defer checkpoint.deinit(a, io);
-        std.crypto.hash.sha2.Sha256.hash(checkpoint.sealed_manifest, &rotation_checkpoint_digest, .{});
+        rotation_manifest = try scratch.dupe(u8, checkpoint.sealed_manifest);
+        std.crypto.hash.sha2.Sha256.hash(rotation_manifest, &rotation_checkpoint_digest, .{});
         const expected_cut: checkpoint_wire.CohortCut = .{
             .group = second_group,
             .term = checkpoint_term,
@@ -97861,6 +97879,70 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try rotation.rotation.requireWrappingKeys("next-disk", "next-field");
     try std.testing.expectError(error.Forbidden, rotation.rotation.requireWrappingKeys("next-disk", "previous-field"));
 
+    const rotation_reader = native_nodes[0];
+    const rotation_request = try rotation_reader.managedFileRotationRequest(scratch, io, file_authority, second_group, rotation_ticket.file.reporter, rotation.rotation.sequence);
+    var forged_request = rotation_request;
+    forged_request.rotation_sequence = rotation.rotation.sequence + 1;
+    try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, forged_request));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedRaftBootstrapTicketJson(scratch, group, rotation_request));
+
+    const RotationCatalog = struct {
+        fn call(ptr: *anyopaque, alloc: std.mem.Allocator, ctx: local.api_operation.RequestContext, cmd: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
+            try ctx.ensureActive();
+            const metadata_store: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return switch (cmd) {
+                .managed_file_provision_ticket => |signed| metadata_store.managedFileProvisionTicketJson(alloc, signed.metadata_group, signed),
+                else => error.InvalidCatalogMutation,
+            };
+        }
+    };
+    const rotation_owner = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
+        .create_if_missing = false,
+        .read_only_existing = true,
+    });
+    defer rotation_owner.deinit();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rotation_owner.selected.keyring.path, .data =
+        \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"id":"next-disk","key":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}]}
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fields.path, .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"next-field","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
+    var rotation_transfer = try cfgs[0].snapshot_key_registry.resolve(a, io, .{ .bytes = second_pending.primary_policy }, second.group);
+    defer rotation_transfer.deinit(a);
+    const candidate_path = try std.fs.path.join(scratch, &.{ root_parent, "authorized-rotation.aflite" });
+    const stage_input: provisioner.Node.RotationStage = .{
+        .sequence = rotation.rotation.sequence,
+        .cut = .{ .group = second_group, .term = checkpoint_term, .index = checkpoint_index, .donor = voter_ids[0], .cohort = second.cohort_digest.? },
+        .sealed_manifest = rotation_manifest,
+        .primary_path = archive_path,
+        .destination = candidate_path,
+        .transfer_keys = .{ .scope = rotation_transfer.scope, .keyring_path = rotation_transfer.keyring_path },
+        .file_key_id = "next-disk",
+        .field_key_id = "next-field",
+    };
+    const rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &store, .call = RotationCatalog.call };
+    var wrong_stage = stage_input;
+    wrong_stage.field_key_id = "field";
+    try std.testing.expectError(error.Forbidden, rotation_reader.stageManagedFileRotation(rotation_owner, secret, rotation_catalog, .{}, wrong_stage));
+    wrong_stage = stage_input;
+    wrong_stage.sealed_manifest = stage_input.sealed_manifest[1..];
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.stageManagedFileRotation(rotation_owner, secret, rotation_catalog, .{}, wrong_stage));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, candidate_path, .{}));
+    try rotation_reader.stageManagedFileRotation(rotation_owner, secret, rotation_catalog, .{}, stage_input);
+    {
+        const candidate_owner = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
+            .checkpoint_path = candidate_path,
+            .create_if_missing = false,
+            .read_only_existing = true,
+        });
+        defer candidate_owner.deinit();
+        const dependencies = try candidate_owner.selected.owner.relational.generationKeyDependencies(scratch, secret);
+        try std.testing.expectEqual(rotation.plan.expected.file_id, dependencies.file_id);
+        try std.testing.expectEqualStrings(stage_input.file_key_id, dependencies.file_wrapping_key_id);
+        try std.testing.expectEqualStrings(stage_input.field_key_id, dependencies.field_wrapping_key_id);
+        try std.testing.expectEqual(receipt, (try candidate_owner.appliedReceipt()).?);
+    }
+
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(serving_snapshot);
     {
@@ -97874,6 +97956,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings(rotation_status, try receiver.managedTableFileControlJson(scratch, group, .{ .observe = reserve_rotation }));
         const cancellation = try std.json.Stringify.valueAlloc(scratch, cancel_rotation, .{});
         try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
+        const recovered_rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &receiver, .call = RotationCatalog.call };
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, rotation_reader.stageManagedFileRotation(rotation_owner, secret, recovered_rotation_catalog, .{}, stage_input));
         const cancelled_status = try receiver.managedTableFileControlJson(scratch, group, .{ .observe = cancel_rotation });
         try std.testing.expectEqual(.rotation_cancelled, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, cancelled_status, .{})).phase);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(scratch, group, .{ .preflight = reserve_rotation }));

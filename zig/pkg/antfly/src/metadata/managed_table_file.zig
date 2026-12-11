@@ -243,13 +243,26 @@ pub const TicketRequest = struct {
     range_group: u64,
     reporter: u64,
     signature: [64]u8 = @splat(0),
+    rotation_sequence: ?u64 = null,
+
+    pub fn jsonStringify(self: TicketRequest, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(TicketRequest).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "rotation_sequence") or self.rotation_sequence != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 
     fn digest(self: TicketRequest, purpose: TicketPurpose) ![32]u8 {
         if (self.metadata_group == 0 or self.reporter == 0 or
             !local.common_group_ids.isDataGroupId(self.range_group)) return error.StoreRootEnrollmentChanged;
+        if (self.rotation_sequence) |seq| if (purpose != .provision or seq == 0) return error.StoreRootEnrollmentChanged;
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(switch (purpose) {
-            .provision => "antfly/managed-table/provision-ticket/v1",
+            .provision => if (self.rotation_sequence != null) "antfly/managed-table/rotation-ticket/v1" else "antfly/managed-table/provision-ticket/v1",
             .attest_cohort => "antfly/managed-table/replica-cohort-attestation/v1",
             .offer_file => "antfly/managed-table/file-reservation-assignment/v1",
             .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
@@ -260,6 +273,11 @@ pub const TicketRequest = struct {
         std.mem.writeInt(u64, ids[8..16], self.range_group, .big);
         std.mem.writeInt(u64, ids[16..24], self.reporter, .big);
         hash.update(&ids);
+        if (self.rotation_sequence) |seq| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, seq, .big);
+            hash.update(&encoded);
+        }
         var result: [32]u8 = undefined;
         hash.final(&result);
         return result;
@@ -570,6 +588,13 @@ pub const Entry = struct {
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
         if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
+    }
+
+    pub fn pendingRotation(self: Entry, sequence: u64) !Rotation {
+        try self.validateRotation();
+        const state = self.rotation orelse return error.StoreRootEnrollmentChanged;
+        if (state.cancelled or state.request.sequence != sequence) return error.StoreRootEnrollmentChanged;
+        return state.request;
     }
 
     /// The bounded journal retains the sequence even after cancellation.

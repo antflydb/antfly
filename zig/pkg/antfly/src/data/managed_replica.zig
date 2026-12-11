@@ -148,11 +148,69 @@ pub const Node = struct {
     }
 
     pub fn managedFileTicketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
-        return self.ticketRequest(a, io, authority, group, reporter, .provision);
+        return self.ticketRequest(a, io, authority, group, reporter, .provision, null);
+    }
+
+    pub fn managedFileRotationRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, sequence: u64) !managed_file.TicketRequest {
+        return self.ticketRequest(a, io, authority, group, reporter, .provision, sequence);
+    }
+
+    pub const RotationStage = struct {
+        sequence: u64,
+        cut: checkpoint_wire.CohortCut,
+        sealed_manifest: []const u8,
+        primary_path: []const u8,
+        destination: []const u8,
+        transfer_keys: policy.SnapshotKeyring,
+        file_key_id: []const u8,
+        field_key_id: []const u8,
+    };
+
+    /// Resolve the authorization from the live metadata owner before staging
+    /// an encrypted candidate under the target wrappers.
+    pub fn stageManagedFileRotation(self: Node, owner: *ManagedFileOwner, operator_secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext, input: RotationStage) !void {
+        try context.ensureActive();
+        const a = owner.fields.alloc;
+        const io = owner.fields.io;
+        const group = owner.plan.group;
+        const request = try self.managedFileRotationRequest(a, io, .{
+            .metadata_group_id = group.metadata_group_id,
+            .metadata_incarnation = group.metadata_incarnation,
+        }, group.group_id, owner.reporter, input.sequence);
+        if (!std.meta.eql(request.identity, owner.plan.identity)) return error.StoreRootEnrollmentChanged;
+        const encoded = try catalog.call(catalog.ptr, a, context, .{ .managed_file_provision_ticket = request });
+        defer a.free(encoded);
+        if (encoded.len > managed_file.max_ticket_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        const ticket = parsed.value;
+        try ticket.validate(a);
+        if (ticket.reporter != request.reporter or !std.meta.eql(ticket.entry.plan, owner.plan)) return error.StoreRootEnrollmentChanged;
+        const rotation = try ticket.entry.pendingRotation(input.sequence);
+        try rotation.requireWrappingKeys(input.file_key_id, input.field_key_id);
+        var manifest_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &manifest_digest, .{});
+        if (input.cut.term != rotation.cut_term or input.cut.index != rotation.cut_index or
+            !std.crypto.timing_safe.eql([32]u8, manifest_digest, rotation.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+
+        var transfer = try owner.checkpointKeyring(null, input.cut, input.transfer_keys);
+        const authority: checkpoint_wire.Authority = .{ .scope = input.transfer_keys.scope, .provider = transfer.provider() };
+        const manifest = try authority.openCohortManifest(a, input.cut, input.sealed_manifest);
+        var file_keys = owner.selected.keyring;
+        file_keys.wrapping_key_id = input.file_key_id;
+        var field_keys = owner.fields;
+        field_keys.wrapping_key_id = input.field_key_id;
+        try context.ensureActive();
+        try owner.stageCheckpointWithKeys(operator_secret, input.destination, input.primary_path, manifest.primary, manifest.primary_receipt, manifest.cut, input.transfer_keys, .{
+            .file = file_keys.provider(),
+            .field = field_keys.provider(),
+            .file_key_id = input.file_key_id,
+            .field_key_id = input.field_key_id,
+        });
     }
 
     pub fn managedRaftBootstrapRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
-        return self.ticketRequest(a, io, authority, group, reporter, .bootstrap);
+        return self.ticketRequest(a, io, authority, group, reporter, .bootstrap, null);
     }
 
     pub fn attestManagedCohort(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: @import("../metadata/managed_replica_cohort.zig").Scope, catalog: ManagedFileCatalog, context: RequestContext) !@import("../metadata/managed_replica_cohort.zig").Replica {
@@ -160,7 +218,7 @@ pub const Node = struct {
         try context.ensureActive();
         if (expected.range.metadata_group_id != authority.metadata_group_id or
             !std.mem.eql(u8, &expected.range.metadata_incarnation, &authority.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
-        const request = try self.ticketRequest(a, io, authority, expected.range.group_id, reporter, .attest_cohort);
+        const request = try self.ticketRequest(a, io, authority, expected.range.group_id, reporter, .attest_cohort, null);
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_cohort_attestation_scope = request });
         defer a.free(bytes);
         if (bytes.len > cohort.max_attestation_bytes) return error.CatalogCommandTooLarge;
@@ -176,7 +234,7 @@ pub const Node = struct {
         const range = expected.scope.range;
         if (range.metadata_group_id != authority.metadata_group_id or
             !std.mem.eql(u8, &range.metadata_incarnation, &authority.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
-        const request = try self.ticketRequest(a, io, authority, range.group_id, reporter, .offer_file);
+        const request = try self.ticketRequest(a, io, authority, range.group_id, reporter, .offer_file, null);
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_offer_assignment = request });
         defer a.free(bytes);
         if (bytes.len > managed_file.max_offer_bytes) return error.CatalogCommandTooLarge;
@@ -191,7 +249,7 @@ pub const Node = struct {
         return parsed.value.offer(a, secret, root);
     }
 
-    fn ticketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, purpose: managed_file.TicketPurpose) !managed_file.TicketRequest {
+    fn ticketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, purpose: managed_file.TicketPurpose, rotation_sequence: ?u64) !managed_file.TicketRequest {
         var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
         const request: managed_file.TicketRequest = .{
@@ -199,6 +257,7 @@ pub const Node = struct {
             .metadata_group = authority.metadata_group_id,
             .range_group = group,
             .reporter = reporter,
+            .rotation_sequence = rotation_sequence,
         };
         return request.sign(root, purpose);
     }
@@ -679,6 +738,10 @@ pub const ManagedFileOwner = struct {
     }
 
     pub fn stageCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !void {
+        try self.stageCheckpointWithKeys(operator_secret, destination, primary_path, primary, receipt, cut, keys, null);
+    }
+
+    fn stageCheckpointWithKeys(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring, wrapping: ?local.storage_lite_protected_documents.ReplicaCheckpointKeys) !void {
         const expected = if (receipt) |item| item.position else null;
         var keyring = try self.checkpointKeyring(expected, cut, keys);
         const authority: checkpoint_wire.Authority = .{ .scope = keys.scope, .provider = keyring.provider() };
@@ -698,8 +761,15 @@ pub const ManagedFileOwner = struct {
                 },
             } else null,
         } else null;
+        const transfer_id = try authority.cohortPrimaryIdentity(cut, &identity);
         switch (self.selected.owner) {
-            inline else => |owner| try owner.stageReplicaCheckpoint(operator_secret, proof, authority.provider, try authority.cohortPrimaryIdentity(cut, &identity), &reader.interface, storage.snapshot_payload_store.max_payload_bytes, destination),
+            inline else => |owner| {
+                if (wrapping) |pins| {
+                    try owner.stageReplicaCheckpointWithKeys(operator_secret, proof, authority.provider, transfer_id, &reader.interface, storage.snapshot_payload_store.max_payload_bytes, destination, pins);
+                } else {
+                    try owner.stageReplicaCheckpoint(operator_secret, proof, authority.provider, transfer_id, &reader.interface, storage.snapshot_payload_store.max_payload_bytes, destination);
+                }
+            },
         }
     }
 

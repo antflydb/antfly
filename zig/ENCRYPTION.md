@@ -3200,12 +3200,20 @@ arm64 the Raft recovery test runner with SHA-256 prefix `4105be679df3`
 checked the decoder floor, an incorrect predecessor proof and conflicting
 checkpoint, restored the reservation from a snapshot of a published
 cohort, and rejected replay after cancellation.
-Fleet-wide rotation still requires the replica installer to consume this
-authorization, fence the retiring owner and publish the matching Raft
-projection together with the new primary. The macOS arm64 native test
-runner with SHA-256
-prefix `11ab5b1a7f5d` reopened the staged relational primary using only
-the successor wrappers. It verified fresh file and field data keys,
+The replica owner requests a read of the reservation by sequence using a
+signature from its enrolled store root. Metadata rechecks the live reporter
+and installation before returning the exact pending authorization. The
+owner checks the reserved manifest digest and both named wrapping keys
+before importing the authenticated checkpoint into a private candidate.
+Ordinary provisioning and bootstrap requests retain their original wire
+format. The macOS arm64 Raft recovery test runner with SHA-256 prefix
+`591ea31c569b` staged from the authorized checkpoint, cold-opened the
+candidate with both successor wrappers and checked its committed receipt.
+A changed key, manifest, signed sequence or cancelled reservation prevented
+staging. Fleet-wide rotation still requires fencing the retiring owner and
+publishing the matching Raft projection with the successor. The macOS arm64
+native test runner with SHA-256 prefix `11ab5b1a7f5d` reopened the staged
+relational primary using only the successor wrappers. It verified fresh file and field data keys,
 the original enrollment, row version and committed operation result.
 A mismatched successor key ID left the destination absent.
 [Native checkpoint qualification](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
