@@ -3230,9 +3230,16 @@ rotation at the same checkpoint only for the same cut and manifest.
 Cold startup uses the recorded sequence to locate the generation and
 checks its authenticated wrappers before admitting the primary. A later
 selection must retain a valid rotation sequence and wrapping digest.
-Live cutover still needs to fence the retiring owner, bind selection to
-current metadata authorization, and carry the selected wrapping policy
-forward when receiving a later checkpoint.
+Metadata decoder 308 supports a cutover decision signed by the enrolled
+replica owner using its existing Ed25519 store-root identity. The proof
+binds the live reporter, installed replica,
+reservation sequence, cut, sealed manifest, and successor wrapping digest.
+The metadata transaction checks the live installation and accepts either
+cancellation or cutover for that reservation. It accepts an exact retry
+of the committed decision. Live rotation still needs the owner fence,
+recovery of an interrupted cutover, and custody of the selected wrappers
+when receiving later checkpoints. Add ML-DSA verification of the cutover
+proof as part of the store-root proof migration.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
 IDs and committed receipt. It rejected a cut behind the captured commit
@@ -3260,6 +3267,13 @@ returned the selected cut and receipt and rejected a substituted primary
 under the old wrapping keys. The record rejected dropping the rotation
 policy or changing its digest under the same sequence. The exported
 storage kernel applied the same digest check to an already opened primary.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `d64acde67253`
+checked the cutover decoder floor, a changed signature, altered wrapping
+digest, and a stale reporter. It applied cutover and cancellation in both
+orders and verified that the first decision survived the later command.
+It also observed an exact retry and restored the committed decision and
+signed lookup from a metadata snapshot.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

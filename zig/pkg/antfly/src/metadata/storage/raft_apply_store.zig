@@ -28634,8 +28634,8 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const command = try std.json.parseFromSliceLeaky(managed_file.Command, a, bytes, .{});
-        if (command.changesRotation())
-            _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_file_rotation_version);
+        if (command.rotationProtocolVersion()) |version|
+            _ = try self.requireTopologyActivationTxn(txn, group_id, version);
         const plan = command.plan();
         if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
         var buf: [256]u8 = undefined;
@@ -28649,7 +28649,7 @@ pub const RaftApplyStore = struct {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
             _ = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
-            if (command == .authorize_rotation) {
+            if (command.requiresLiveInstallation()) {
                 // Provisioning tickets omit serving state. Check the durable
                 // enrollment after validating the exact range and placement.
                 const enrollment = (try stagingGet(txn, try authority.pending.key(&buf))) orelse return error.StoreRootEnrollmentChanged;
@@ -28657,7 +28657,7 @@ pub const RaftApplyStore = struct {
             }
         } else try self.requireStandardManagedFilePlacementTxn(a, txn, group_id, plan, store);
         var current: managed_file.Placement = .{ .identity = plan.identity, .group = plan.group, .replica_id = plan.replica_id, .reporter_incarnation = store.reporter_incarnation, .root_generation = 0 };
-        if (command == .acknowledge or command == .authorize_rotation) {
+        if (command == .acknowledge or command.requiresLiveInstallation()) {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         }
@@ -28666,7 +28666,7 @@ pub const RaftApplyStore = struct {
             if (!std.meta.eql(installed, command.acknowledge.installed)) return error.MetadataMutationOutcomeUnknown;
             return plan;
         }
-        if (observe and command.changesRotation()) {
+        if (observe and command.rotationProtocolVersion() != null) {
             try managed_file.observeRotation(a, txn, command, current, registration);
         } else try managed_file.apply(a, txn, command, current, registration);
         return plan;
@@ -28825,8 +28825,11 @@ pub const RaftApplyStore = struct {
         const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group, authority, entry.plan, store, true);
         var ticket_entry: managed_file.Entry = .{ .plan = entry.plan, .installed = entry.installed };
         if (request.rotation_sequence) |sequence| {
-            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_rotation_version);
-            _ = try entry.pendingRotation(sequence);
+            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, if (entry.hasRotationCutover())
+                topology_protocol.managed_file_rotation_cutover_version
+            else
+                topology_protocol.managed_file_rotation_version);
+            _ = try entry.pendingRotation(a, sequence);
             const report = try managedFileReportTxn(a, txn, entry.plan, store);
             const current: managed_file.Placement = .{
                 .identity = request.identity,
@@ -29089,7 +29092,9 @@ pub const RaftApplyStore = struct {
         if (plan.cohort_digest != null) {
             const selected = (try requireManagedCohortFilePlan(a, reader, plan)).replica;
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
-            return .{ .entry = entry, .version = if (entry.rotation != null)
+            return .{ .entry = entry, .version = if (entry.hasRotationCutover())
+                topology_protocol.managed_file_rotation_cutover_version
+            else if (entry.rotation != null)
                 topology_protocol.managed_file_rotation_version
             else if (resumed)
                 topology_protocol.managed_file_provision_ticket_version
@@ -29150,6 +29155,7 @@ pub const RaftApplyStore = struct {
             .acknowledge => .installed,
             .authorize_rotation => .rotation_authorized,
             .cancel_rotation => .rotation_cancelled,
+            .commit_rotation => .rotation_committed,
         } }, .{});
     }
 
@@ -98099,6 +98105,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
 
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(serving_snapshot);
+    var cutover_root = try local.storage_db_root_signing_identity.load(a, io, rotation_reader.replica_root_dir);
+    defer std.crypto.secureZero(u8, &cutover_root.seed);
+    const cutover_proof = try managed_file.RotationCutover.sign(a, rotation, rotation_ticket.file.reporter, cutover_root);
+    const commit_cutover: managed_file.Command = .{ .commit_rotation = .{ .intent = rotation, .proof = cutover_proof } };
+    const commit_bytes = try std.json.Stringify.valueAlloc(scratch, commit_cutover, .{});
+    const cancellation = try std.json.Stringify.valueAlloc(scratch, cancel_rotation, .{});
     {
         var receiver = try RaftApplyStore.init(a, .{ .root_dir = sealed_root });
         defer receiver.deinit();
@@ -98108,8 +98120,16 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings(fresh_json, (try receiver.managedTablePointRouteJson(scratch, group, serving_point)).?);
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
         try std.testing.expectEqualStrings(rotation_status, try receiver.managedTableFileControlJson(scratch, group, .{ .observe = reserve_rotation }));
-        const cancellation = try std.json.Stringify.valueAlloc(scratch, cancel_rotation, .{});
         try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
+        const cutover_floor = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+            .version = topology_protocol.managed_file_rotation_cutover_version,
+            .incarnation = cluster,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        try receiver.applyStandaloneCommand(group, .{ .activate_topology_protocol = cutover_floor });
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(a, group, .{ .preflight = commit_cutover }));
+        try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
         const recovered_rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &receiver, .call = RotationCatalog.call };
         try std.testing.expectError(error.StoreRootEnrollmentChanged, rotation_reader.stageManagedFileRotation(a, io, rotation_owner, rotation_ticket.file, secret, recovered_rotation_catalog, .{}, stage_input));
         var cancelled_publication = rotation_publication;
@@ -98122,6 +98142,44 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         next_rotation.rotation.sequence += 1;
         _ = try receiver.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = next_rotation } });
     }
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = commit_cutover }));
+    const cutover_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_rotation_cutover_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = cutover_activation });
+    var bad_commit = commit_cutover;
+    bad_commit.commit_rotation.proof.signature[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
+    bad_commit = commit_cutover;
+    bad_commit.commit_rotation.intent.rotation.wrapping_sha256[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
+    bad_commit = commit_cutover;
+    bad_commit.commit_rotation.proof = try managed_file.RotationCutover.sign(a, rotation, rotation_ticket.file.reporter + 1, cutover_root);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
+    _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = commit_cutover });
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = commit_cutover }));
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
+    const committed_status = try store.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover });
+    try std.testing.expectEqual(.rotation_committed, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = cancel_rotation }));
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
+    try std.testing.expectEqualStrings(committed_status, try store.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover }));
+    const cutover_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(cutover_snapshot);
+    const cutover_snapshot_root = try std.fmt.allocPrint(scratch, "{s}-rotation-cutover", .{root});
+    var recovered_cutover = try RaftApplyStore.init(a, .{ .root_dir = cutover_snapshot_root });
+    defer recovered_cutover.deinit();
+    try std.testing.expect(try recovered_cutover.snapshotBuilder().installSnapshot(a, group, 32, cutover_snapshot));
+    try std.testing.expectEqualStrings(committed_status, try recovered_cutover.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover }));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, recovered_cutover.managedTableFileControlJson(a, group, .{ .preflight = cancel_rotation }));
+    const cutover_ticket_bytes = try recovered_cutover.managedFileProvisionTicketJson(scratch, group, rotation_request);
+    const cutover_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, cutover_ticket_bytes, .{});
+    try std.testing.expect(cutover_ticket.entry.hasRotationCutover());
+    try std.testing.expectEqual(rotation.rotation, try cutover_ticket.entry.pendingRotation(a, rotation.rotation.sequence));
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {

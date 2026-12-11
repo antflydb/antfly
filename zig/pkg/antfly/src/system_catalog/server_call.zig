@@ -560,7 +560,7 @@ pub const Call = union(enum) {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
             .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
-            .managed_table_file => |command| command == .acknowledge,
+            .managed_table_file => |command| !command.requiresAdmin(),
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
             .mutate, .sql_catalog_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,

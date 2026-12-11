@@ -4645,7 +4645,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.managed_file_provision_ticket_version,
             };
             defer parsed.deinit();
-            if (parsed.value.changesRotation()) return metadata_topology_protocol.managed_file_rotation_version;
+            if (parsed.value.rotationProtocolVersion()) |version| return version;
             return if (parsed.value.plan().cohort_digest != null)
                 metadata_topology_protocol.managed_file_provision_ticket_version
             else
@@ -6093,9 +6093,11 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     defer a.free(bytes);
     try @import("managed_table_file.zig").validateCommand(a, bytes);
     if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
-    // Only the administrator opening a reservation can advance the voter
-    // floor. A store acknowledgment must find that activation already durable.
-    if (command.changesRotation()) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_rotation_version);
+    // An administrative request may advance the voter floor. Store-issued
+    // acknowledgments and cutover decisions require an active decoder.
+    if (command.rotationProtocolVersion()) |version| {
+        if (context.setting_admin) try ensureDurableDecoderActivation(service, context, version);
+    }
     if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
         metadata_topology_protocol.managed_file_work_page_version
     else

@@ -62,7 +62,7 @@ fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: manage
     const ticket = parsed.value;
     try ticket.validate(a);
     if (ticket.reporter != reporter or !std.meta.eql(ticket.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
-    const rotation = try ticket.entry.pendingRotation(sequence);
+    const rotation = try ticket.entry.pendingRotation(a, sequence);
     if (ticket.entry.installed.?.root.reporter_incarnation != reporter) return error.StoreRootEnrollmentChanged;
     try rotation.requireWrappingKeys(wrapping.file, wrapping.field);
     if (selection.cut.term != rotation.cut_term or selection.cut.index != rotation.cut_index or

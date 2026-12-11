@@ -523,20 +523,66 @@ pub const Rotation = struct {
 };
 
 pub const RotationCommand = struct { plan: Plan, rotation: Rotation };
-const RotationState = struct { request: Rotation, cancelled: bool = false };
+pub const RotationCutover = struct {
+    reporter: u64,
+    signature: [64]u8,
+
+    fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
+        const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
+        defer a.free(encoded);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/rotation-cutover/v1\x00");
+        hash.update(encoded);
+        return hash.finalResult();
+    }
+
+    pub fn sign(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, root: local.storage_db_root_signing_identity.State) !RotationCutover {
+        try intent.plan.validate();
+        try intent.rotation.validate(intent.plan);
+        if (reporter == 0 or root.root_incarnation != intent.plan.identity.root_incarnation or
+            !std.mem.eql(u8, &root.public_key, &intent.plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
+        return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
+    }
+
+    fn verify(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64) !void {
+        if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
+        local.storage_db_root_signing_identity.verify(intent.plan.identity.public_key, &try digest(a, intent, reporter), self.signature) catch return error.Forbidden;
+    }
+};
+
+const RotationState = struct {
+    request: Rotation,
+    cancelled: bool = false,
+    cutover: ?RotationCutover = null,
+
+    pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.cutover) |cutover| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = cutover });
+        return stream.write(.{ .request = self.request, .cancelled = self.cancelled });
+    }
+};
 
 pub const Command = union(enum) {
     reserve: Plan,
     acknowledge: struct { plan: Plan, installed: Acknowledgment },
     authorize_rotation: RotationCommand,
     cancel_rotation: RotationCommand,
+    commit_rotation: struct { intent: RotationCommand, proof: RotationCutover },
 
-    pub fn changesRotation(self: Command) bool {
-        return self == .authorize_rotation or self == .cancel_rotation;
+    pub fn rotationProtocolVersion(self: Command) ?u16 {
+        const protocol = @import("topology_protocol.zig");
+        return switch (self) {
+            .authorize_rotation, .cancel_rotation => protocol.managed_file_rotation_version,
+            .commit_rotation => protocol.managed_file_rotation_cutover_version,
+            else => null,
+        };
     }
 
     pub fn requiresAdmin(self: Command) bool {
-        return self != .acknowledge;
+        return self != .acknowledge and self != .commit_rotation;
+    }
+
+    pub fn requiresLiveInstallation(self: Command) bool {
+        return self == .authorize_rotation or self == .commit_rotation;
     }
 
     pub fn plan(self: Command) Plan {
@@ -544,12 +590,22 @@ pub const Command = union(enum) {
             .reserve => |value| value,
             .acknowledge => |ack| ack.plan,
             .authorize_rotation, .cancel_rotation => |rotation| rotation.plan,
+            .commit_rotation => |commit| commit.intent.plan,
+        };
+    }
+
+    fn rotationState(self: Command) ?RotationState {
+        return switch (self) {
+            .authorize_rotation => |intent| .{ .request = intent.rotation },
+            .cancel_rotation => |intent| .{ .request = intent.rotation, .cancelled = true },
+            .commit_rotation => |commit| .{ .request = commit.intent.rotation, .cutover = commit.proof },
+            else => null,
         };
     }
 };
 
 pub const Control = union(enum) { preflight: Command, observe: Command };
-pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled } };
+pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_committed } };
 
 pub const max_command_bytes = 16 * 1024;
 
@@ -559,10 +615,7 @@ pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     defer parsed.deinit();
     const plan = parsed.value.plan();
     try plan.validate();
-    switch (parsed.value) {
-        .authorize_rotation, .cancel_rotation => |request| try request.rotation.validate(plan),
-        else => {},
-    }
+    if (parsed.value.rotationState()) |state| try state.request.validate(plan);
 }
 
 pub const Entry = struct {
@@ -575,27 +628,36 @@ pub const Entry = struct {
         return stream.write(.{ .plan = self.plan, .installed = self.installed });
     }
 
-    fn validateRotation(self: Entry) !void {
+    fn validateRotation(self: Entry, a: std.mem.Allocator) !void {
         const rotation = self.rotation orelse return;
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
         if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
+        if (rotation.cutover) |proof| {
+            if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, installed.root.reporter_incarnation);
+        }
     }
 
-    pub fn pendingRotation(self: Entry, sequence: u64) !Rotation {
-        try self.validateRotation();
+    pub fn pendingRotation(self: Entry, a: std.mem.Allocator, sequence: u64) !Rotation {
+        try self.validateRotation(a);
         const state = self.rotation orelse return error.StoreRootEnrollmentChanged;
         if (state.cancelled or state.request.sequence != sequence) return error.StoreRootEnrollmentChanged;
         return state.request;
     }
 
-    /// The bounded journal retains the sequence even after cancellation.
+    pub fn hasRotationCutover(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        return state.cutover != null;
+    }
+
+    /// Only a pending reservation can be cancelled or committed to cutover.
     pub fn requireRotationTransition(self: Entry, previous: Entry) !void {
         if (std.meta.eql(self.rotation, previous.rotation)) return;
         const next = self.rotation orelse return error.StoreRootEnrollmentChanged;
-        if (next.cancelled) {
+        if (next.cancelled or next.cutover != null) {
             const prior = previous.rotation orelse return error.StoreRootEnrollmentChanged;
-            if (prior.cancelled or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
+            if (prior.cancelled or prior.cutover != null or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
         } else {
             if (previous.rotation) |prior| {
                 if (!prior.cancelled or prior.request.sequence == std.math.maxInt(u64) or next.request.sequence != prior.request.sequence + 1)
@@ -622,7 +684,7 @@ pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, byt
         try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
         try ack.root.verify(ack.file.installedDigest());
     }
-    try entry.validateRotation();
+    try entry.validateRotation(a);
     return entry;
 }
 
@@ -651,16 +713,12 @@ pub fn requireInstalled(a: std.mem.Allocator, txn: anytype, plan: Plan, current:
 
 pub fn observeRotation(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
     const plan = command.plan();
-    const request = switch (command) {
-        .authorize_rotation, .cancel_rotation => |intent| intent.rotation,
-        else => unreachable,
-    };
-    if (command == .authorize_rotation) {
+    const expected = command.rotationState().?;
+    if (command.requiresLiveInstallation()) {
         _ = try requireInstalled(a, txn, plan, current, observed_registration);
     } else try plan.requirePlacement(current, a, observed_registration);
     const saved = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
     defer saved.deinit();
-    const expected: RotationState = .{ .request = request, .cancelled = command == .cancel_rotation };
     if (!std.meta.eql(saved.value.rotation, @as(?RotationState, expected))) return error.MetadataMutationOutcomeUnknown;
 }
 
@@ -681,14 +739,14 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
             if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
             next.installed = ack.installed;
         },
-        .authorize_rotation, .cancel_rotation => |request| {
+        .authorize_rotation, .cancel_rotation, .commit_rotation => {
             const installed = next.installed orelse return error.StoreRootEnrollmentChanged;
-            if (command == .authorize_rotation)
+            if (command.requiresLiveInstallation())
                 _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
-            const state: RotationState = .{ .request = request.rotation, .cancelled = command == .cancel_rotation };
+            const state = command.rotationState().?;
             if (std.meta.eql(next.rotation, @as(?RotationState, state))) return;
             next.rotation = state;
-            try next.validateRotation();
+            try next.validateRotation(a);
             try next.requireRotationTransition(previous.?.value);
         },
     }
