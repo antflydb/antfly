@@ -400,6 +400,97 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
 
 
 @pytest.mark.parametrize(
+    ("retiring", "mode", "exit_code", "status"),
+    [
+        ("chacha20-poly1305", "complete", 1, "uses_retiring_archive_cipher"),
+        ("xchacha20-poly1305", "complete", 0, "verified"),
+        ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
+        ("aes256-gcm", "changed_run", 2, "unverified"),
+        ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
+        ("aes256-gcm", "different_digest", 2, "unverified"),
+    ],
+)
+def test_directory_primary_checkpoint_audits_manifest_and_runs(
+    tmp_path, monkeypatch, capsys, retiring, mode, exit_code, status
+):
+    source = tmp_path / "checkpoint"
+    runs = source / "runs"
+    runs.mkdir(parents=True)
+    run = runs / "1.tbl"
+    for item in (source / "directory.key", source / "manifest.bin", run):
+        item.write_bytes(b"ciphertext")
+    ring = tmp_path / "keyring"
+    ring.touch()
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "cut1",
+                        "path": source.name,
+                        "format": "directory_primary_checkpoint",
+                        "owner": "primary",
+                        "sha256": "ab" * 32,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-checkpoint",
+            source,
+            "primary",
+            str(ring),
+            "--max-input-bytes",
+            "100",
+        ]
+        if mode == "changed_run":
+            run.write_bytes(b"different bytes")
+        report = dict(
+            format="directory_primary_checkpoint",
+            manifest_cipher="aes256-gcm",
+            size_bytes=30,
+            store_id="cd" * 16,
+            wrapping_key_id="key",
+            sha256=("ff" if mode == "different_digest" else "ab") * 32,
+            aes256_gcm_runs=0,
+            chacha20_poly1305_runs=int(mode != "missing_run_evidence"),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(ring),
+                "--retiring-archive-cipher",
+                retiring,
+                "--max-input-bytes",
+                "100",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode == "complete":
+        assert result["manifest_cipher"] == "aes256-gcm"
+        assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
+        assert result["matched_archive_ciphers"] == (
+            [retiring] if exit_code == 1 else []
+        )
+    else:
+        assert "run_cipher_counts" not in result
+
+
+@pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
         ("complete", 1, "requires_key"),

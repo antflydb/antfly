@@ -1484,6 +1484,15 @@ Coordinators check the suite declaration as each shard transfer starts and
 require a matching ciphertext digest before publication. When a producer
 uses the previous suite, the coordinator can stop the transfer and try
 another eligible replica from the same route.
+
+The macOS arm64 package with SHA-256 prefix `a70ef1368259` passed
+the hosted mixed-writer drill. AES-enrolled metadata refused a backup
+while its data voters still wrote XChaCha20-Poly1305. After the voters
+restarted under the new policy, the coordinator published a dual-signed
+backup with authenticated AES-GCM catalog and shard objects. Recovery
+under the new writer policy still accepted the historical signed backup.
+[Packaged mixed-writer test](e2e/antfly/test_hosted_backup_signers.py)
+
 Older writers need their repository write permissions withdrawn before cutover.
 The policy covers AFE payloads. Lite pages, directory primaries and external
 key wrapping have their own cipher controls.
@@ -1631,6 +1640,13 @@ the retention window. The selected cipher covers the formats driven by
 the directory WAL profile described above. The envelope's requirement
 records writer policy. A retained directory's cipher inventory still
 requires evidence from its actual files.
+
+The sealed primary checkpoint verifier authenticates the encrypted
+manifest and each run page while hashing the ciphertext. The retention
+audit compares the resulting digest to the trusted catalog entry and
+reports how many immutable runs use each cipher. This works with
+checkpoints containing both AES-GCM and earlier ChaCha20 runs.
+[Retained checkpoint audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

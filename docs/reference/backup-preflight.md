@@ -119,8 +119,9 @@ Export the list of surviving versions from your retention catalog, including
 off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
-inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key` or
-`native_repository`), and the lowercase `sha256` recorded when the copy
+inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
+`directory_primary_checkpoint` or `native_repository`), and the lowercase
+`sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
 `directory.key`, also supply the directory's enrolled `owner` from the
@@ -243,6 +244,19 @@ also return exit 2. The envelope verifier reports `required_wal_cipher`
 when the directory enrolled an exact writer suite. A directory can contain
 WAL records written under different suites after a restart. Establish the
 historical contents of a retained directory from its files.
+
+For a sealed native primary checkpoint, use a
+`directory_primary_checkpoint` inventory entry with its enrolled `owner`
+and the checkpoint's digest. At retention time, capture that digest from
+`antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring>`.
+It covers the encrypted envelope, manifest and the exact contents of
+every run in authenticated manifest order. Audits reopen the retained
+cut with its historical keyring. They authenticate the manifest and all
+pages in each run, and report the manifest cipher and a count of runs per
+cipher. Use `--retiring-archive-cipher chacha20-poly1305` to check older
+ChaCha20 runs. The primary checkpoint format covers one sealed LSM
+primary. Account for WAL, independently stored indexes and other
+artifacts separately.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

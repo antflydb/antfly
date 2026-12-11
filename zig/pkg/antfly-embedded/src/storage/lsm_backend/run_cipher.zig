@@ -31,6 +31,7 @@ const prefix_len = 20;
 pub const block_len = 4096;
 pub const batch_blocks = (256 * 1024) / block_len;
 const stride = block_len + tag_len;
+pub const batch_bytes = batch_blocks * stride;
 const footer_len = 48 + prefix_len + tag_len;
 const magic = "AFSR";
 const footer_slot = std.math.maxInt(u64);
@@ -255,9 +256,13 @@ pub const Reader = struct {
     length: u64,
 
     pub fn open(source: Source, protection: *const Protection, id: u64) !Reader {
-        if (source.len() < footer_len) return error.InvalidTableFile;
         var footer: [footer_len]u8 = undefined;
-        try source.readInto(source.len() - footer_len, &footer);
+        return openWithFooter(source, protection, id, &footer);
+    }
+
+    fn openWithFooter(source: Source, protection: *const Protection, id: u64, footer: *[footer_len]u8) !Reader {
+        if (source.len() < footer_len) return error.InvalidTableFile;
+        try source.readInto(source.len() - footer_len, footer);
         if (!std.mem.eql(u8, footer[0..4], magic)) return error.InvalidTableFile;
         if (footer[4] != 1 or
             std.mem.readInt(u16, footer[6..8], .little) != block_len) return error.UnsupportedVersion;
@@ -267,6 +272,42 @@ pub const Reader = struct {
         try self.suite.decrypt(&self.prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), self.key);
         if (try physicalSize(self.length) != source.len()) return error.InvalidTableFile;
         return self;
+    }
+
+    pub const VerifiedCiphertext = struct { suite: Suite, sha256: [32]u8 };
+
+    /// Authenticate every page and hash the exact ciphertext in one pass.
+    /// The footer is fetched first for key derivation and hashed last.
+    pub fn verifyCiphertext(source: Source, protection: *const Protection, id: u64, buffer: []u8) !VerifiedCiphertext {
+        const batch_size = buffer.len - buffer.len % stride;
+        if (batch_size == 0) return error.InvalidArgument;
+        var footer: [footer_len]u8 = undefined;
+        var reader = try openWithFooter(source, protection, id, &footer);
+        defer reader.deinit();
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var plain: [block_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &plain);
+        const body_bytes = source.len() - footer_len;
+        var offset: u64 = 0;
+        while (offset < body_bytes) {
+            const n: usize = @intCast(@min(batch_size, body_bytes - offset));
+            const batch = buffer[0..n];
+            try source.readInto(offset, batch);
+            digest.update(batch);
+            var page_offset: usize = 0;
+            while (page_offset < batch.len) {
+                const wire_size = @min(stride, batch.len - page_offset);
+                if (wire_size <= tag_len) return error.InvalidTableFile;
+                const wire = batch[page_offset..][0..wire_size];
+                const size = wire_size - tag_len;
+                const slot = (offset + page_offset) / stride;
+                try reader.suite.decrypt(plain[0..size], wire[0..size], wire[size..][0..tag_len].*, "", nonce(slot), reader.key);
+                page_offset += wire_size;
+            }
+            offset += n;
+        }
+        digest.update(&footer);
+        return .{ .suite = reader.suite, .sha256 = digest.finalResult() };
     }
 
     pub fn deinit(self: *Reader) void {

@@ -27,6 +27,9 @@ const generation = @import("generation_lifecycle.zig");
 const Cancellation = @import("antfly_cancellation").CancellationToken;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const FileStat = std.Io.File.Stat;
+const statsEqual = @import("../../api/backups.zig").localArtifactStatsEqual;
 
 fn readControl(a: Allocator, io: std.Io, dir: Dir, name: []const u8, limit: usize) ![]u8 {
     const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
@@ -42,6 +45,10 @@ fn readControl(a: Allocator, io: std.Io, dir: Dir, name: []const u8, limit: usiz
 fn loadManifest(a: Allocator, io: std.Io, source: Dir, protection: *const wal.Protection) !manifest.BorrowedManifest {
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
+    return decodeManifest(a, protection, encoded);
+}
+
+fn decodeManifest(a: Allocator, protection: *const wal.Protection, encoded: []const u8) !manifest.BorrowedManifest {
     if (!checkpoint.isManagedVersion(checkpoint.version(encoded))) return error.InvalidNativeCheckpoint;
     const raw = try checkpoint.open(a, protection, encoded);
     errdefer {
@@ -66,22 +73,32 @@ fn checkSourceLayout(io: std.Io, source: Dir) !void {
     }
 }
 
-fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const manifest.BorrowedManifest, old: *const cipher.Protection, fresh: *const cipher.Protection, cancellation: Cancellation) !void {
-    try target.createDir(io, "runs", .default_dir);
+const RunDirectory = struct { dir: Dir, stat: FileStat };
+
+fn openRunDirectory(io: std.Io, source: Dir, expected: usize, cancellation: Cancellation) !?RunDirectory {
     const inputs = source.openDir(io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |err| {
-        if (err == error.FileNotFound and parsed.runs.len == 0) return;
+        if (err == error.FileNotFound and expected == 0) return null;
         return err;
     };
-    defer inputs.close(io);
+    errdefer inputs.close(io);
+    const initial = try inputs.stat(io);
     var it = inputs.iterate();
     var count: usize = 0;
     while (try it.next(io)) |entry| {
         try cancellation.check();
-        if (entry.kind != .file or count == parsed.runs.len) return error.InvalidNativeCheckpoint;
+        if (entry.kind != .file or count == expected) return error.InvalidNativeCheckpoint;
         count += 1;
     }
-    if (count != parsed.runs.len) return error.InvalidNativeCheckpoint;
-    if (count == 0) return;
+    if (count != expected) return error.InvalidNativeCheckpoint;
+    return .{ .dir = inputs, .stat = initial };
+}
+
+fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const manifest.BorrowedManifest, old: *const cipher.Protection, fresh: *const cipher.Protection, cancellation: Cancellation) !void {
+    try target.createDir(io, "runs", .default_dir);
+    const opened = (try openRunDirectory(io, source, parsed.runs.len, cancellation)) orelse return;
+    const inputs = opened.dir;
+    defer inputs.close(io);
+    if (parsed.runs.len == 0) return;
     const outputs = try target.openDir(io, "runs", .{});
     defer outputs.close(io);
     const writer = try a.create(cipher.Writer);
@@ -110,6 +127,113 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
         try writer.reencrypt(&reader, &dest.interface, fresh, run.id, cancellation);
         try dest.end();
     }
+}
+
+const Verification = struct {
+    format: []const u8 = "directory_primary_checkpoint",
+    sha256: [64]u8,
+    store_id: [32]u8,
+    wrapping_key_id: []const u8,
+    size_bytes: u64,
+    manifest_cipher: []const u8,
+    aes256_gcm_runs: usize = 0,
+    chacha20_poly1305_runs: usize = 0,
+};
+
+fn statUnchanged(io: std.Io, directory: Dir, name: []const u8, before: FileStat) !void {
+    const after = directory.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return error.SourceFileChanged,
+        else => return err,
+    };
+    if (!statsEqual(before, after)) return error.SourceFileChanged;
+}
+
+/// Verify one immutable primary cut. The digest covers both encrypted
+/// controls and every physical run, in the authenticated manifest's order.
+pub fn verifyCheckpoint(a: Allocator, io: std.Io, path: []const u8, managed: keys.Managed, max_input_bytes: u64) ![]u8 {
+    const source = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer source.close(io);
+    const root_stat = try source.stat(io);
+    try checkSourceLayout(io, source);
+    const key_stat = try source.statFile(io, keys.basename, .{ .follow_symlinks = false });
+    const manifest_stat = try source.statFile(io, "manifest.bin", .{ .follow_symlinks = false });
+    const cost = std.math.add(u64, key_stat.size, manifest_stat.size) catch return error.BackupInputLimitExceeded;
+    if (cost > max_input_bytes) return error.BackupInputLimitExceeded;
+    const wrapped = try readControl(a, io, source, keys.basename, keys.max_envelope_bytes);
+    defer a.free(wrapped);
+    const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
+    defer a.free(encoded);
+    if (wrapped.len != key_stat.size or encoded.len != manifest_stat.size) return error.SourceFileChanged;
+    var material = try keys.open(a, managed, wrapped);
+    defer material.deinit();
+    var scope = wal.Protection.initForManaged(managed.io, &material);
+    defer scope.deinit();
+    var parsed = try decodeManifest(a, &scope, encoded);
+    defer {
+        std.crypto.secureZero(u8, parsed.raw);
+        parsed.deinit(a);
+    }
+    if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
+    var result: Verification = .{
+        .sha256 = undefined,
+        .store_id = std.fmt.bytesToHex(material.store_id, .lower),
+        .wrapping_key_id = (try @import("../../common/secret_record.zig").decode(wrapped)).key_id,
+        .size_bytes = cost,
+        .manifest_cipher = if (checkpoint.version(encoded) == checkpoint.managed_directory_version) "xchacha20-poly1305" else "aes256-gcm",
+    };
+    var hash = Sha256.init(.{});
+    hash.update("antfly/directory-primary-checkpoint/digest/v1\x00");
+    for ([_][]const u8{ wrapped, encoded }) |control| {
+        var digest: [32]u8 = undefined;
+        Sha256.hash(control, &digest, .{});
+        hash.update(&digest);
+    }
+    if (try openRunDirectory(io, source, parsed.runs.len, .none)) |opened| {
+        const runs = opened.dir;
+        defer runs.close(io);
+        const buffer = try a.alloc(u8, cipher.batch_bytes);
+        defer a.free(buffer);
+        const stats = try a.alloc(FileStat, parsed.runs.len);
+        defer a.free(stats);
+        var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer ids.deinit(a);
+        for (parsed.runs, stats) |run, *stat| {
+            if (run.id == 0 or run.id >= parsed.next_run_id) return error.InvalidNativeCheckpoint;
+            if ((try ids.getOrPut(a, run.id)).found_existing) return error.InvalidNativeCheckpoint;
+            var name_buf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{d}.tbl", .{run.id});
+            const file = try runs.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
+            defer file.close(io);
+            stat.* = try file.stat(io);
+            if (stat.kind != .file or stat.size == 0) return error.InvalidNativeCheckpoint;
+            try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
+            if (stat.size > max_input_bytes - result.size_bytes) return error.BackupInputLimitExceeded;
+            result.size_bytes += stat.size;
+            var file_buffer: [4096]u8 = undefined;
+            var file_reader = file.reader(io, &file_buffer);
+            const wire = @import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size);
+            const verified = try cipher.Reader.verifyCiphertext(wire, &scope.runs.?, run.id, buffer);
+            switch (verified.suite) {
+                .aes_256_gcm => result.aes256_gcm_runs += 1,
+                .chacha20_poly1305 => result.chacha20_poly1305_runs += 1,
+            }
+            var id_bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &id_bytes, run.id, .little);
+            hash.update(&id_bytes);
+            hash.update(&verified.sha256);
+        }
+        for (parsed.runs, stats) |run, stat| {
+            var name_buf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{d}.tbl", .{run.id});
+            try statUnchanged(io, runs, name, stat);
+        }
+        try statUnchanged(io, source, "runs", opened.stat);
+    }
+    try statUnchanged(io, source, keys.basename, key_stat);
+    try statUnchanged(io, source, "manifest.bin", manifest_stat);
+    try statUnchanged(io, .cwd(), path, root_stat);
+    result.sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    return std.json.Stringify.valueAlloc(a, result, .{});
 }
 
 /// Populate an empty private directory. Its enclosing generation owner must

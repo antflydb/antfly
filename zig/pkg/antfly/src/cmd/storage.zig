@@ -34,13 +34,29 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
-    if (std.mem.eql(u8, kind, "verify-directory-key")) {
+    const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
+    if (verify_checkpoint or std.mem.eql(u8, kind, "verify-directory-key")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const owner = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
-        if (iterator.next() != null or path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
+        if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
         const local = @import("antfly_local_sources");
-        const json = try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, owner, keyring);
+        const json = if (verify_checkpoint) checkpoint: {
+            const limit = if (iterator.next()) |arg| limit: {
+                if (!std.mem.eql(u8, arg, "--max-input-bytes")) return error.InvalidArguments;
+                break :limit std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            } else local.common_backup_files.default_input_limit;
+            if (iterator.next() != null or limit == 0) return error.InvalidArguments;
+            var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
+            break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, .{
+                .io = init.io,
+                .owner = owner,
+                .provider = ring.provider(),
+            }, limit);
+        } else envelope: {
+            if (iterator.next() != null) return error.InvalidArguments;
+            break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, owner, keyring);
+        };
         defer init.gpa.free(json);
         var buffer: [2048]u8 = undefined;
         var stdout = std.Io.File.stdout().writer(init.io, &buffer);
@@ -230,6 +246,7 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
 
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

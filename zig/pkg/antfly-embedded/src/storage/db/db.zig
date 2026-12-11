@@ -105509,6 +105509,15 @@ test "db republish managed primary preserves pending intents versions and opaque
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
     try native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none);
     try std.testing.expectError(error.PathAlreadyExists, native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none));
+    const checkpoint_report = try native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, old, 16 * 1024 * 1024);
+    defer a.free(checkpoint_report);
+    const evidence = try std.json.parseFromSlice(std.json.Value, a, checkpoint_report, .{});
+    defer evidence.deinit();
+    try std.testing.expectEqualStrings("aes256-gcm", evidence.value.object.get("manifest_cipher").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(run_count)), evidence.value.object.get("aes256_gcm_runs").?.integer);
+    try std.testing.expectEqual(@as(usize, 64), evidence.value.object.get("sha256").?.string.len);
+    try std.testing.expectError(error.BackupInputLimitExceeded, native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, old, 1));
+    try std.testing.expectError(error.CorruptInput, native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, new, 16 * 1024 * 1024));
 
     const src_run = try std.fmt.allocPrint(a, "snapshot/runs/{d}.tbl", .{run_id});
     defer a.free(src_run);
@@ -105553,6 +105562,7 @@ test "db republish managed primary preserves pending intents versions and opaque
     try tmp.dir.deleteDir(io, "failed");
     input[0] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = src_run, .data = input });
+    try std.testing.expectError(error.AuthenticationFailed, native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, old, 16 * 1024 * 1024));
     try std.testing.expectError(error.AuthenticationFailed, native_backup.republishManagedPrimary(a, io, sealed, old, failed, new, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
     var siblings = tmp.dir.iterate();

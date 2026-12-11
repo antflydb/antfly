@@ -31,6 +31,10 @@ from pathlib import Path
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
+RUN_CIPHERS = {
+    "aes256_gcm_runs": "aes256-gcm",
+    "chacha20_poly1305_runs": "chacha20-poly1305",
+}
 
 
 def unique_fields(pairs):
@@ -63,6 +67,7 @@ def inventory(raw):
             "aflite",
             "afe",
             "directory_key",
+            "directory_primary_checkpoint",
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -81,6 +86,7 @@ def inventory(raw):
             raise ValueError(f"invalid recovery profile at index {i}")
         required = {
             "directory_key": ("owner",),
+            "directory_primary_checkpoint": ("owner",),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -530,6 +536,90 @@ def managed_dependencies(copy, args, source, deadline, profile):
     return results, observed
 
 
+def verify_directory_checkpoint(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    try:
+        observed = [recovery_generation(Path(keyring))]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        observed.append((source, file_generation(root)))
+        paths = [source / "directory.key", source / "manifest.bin"]
+        runs = source / "runs"
+        try:
+            run_directory = runs.lstat()
+        except FileNotFoundError:
+            observed.append((runs, None))
+        else:
+            if not stat.S_ISDIR(run_directory.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            observed.append((runs, file_generation(run_directory)))
+            paths.extend(runs.iterdir())
+        total = 0
+        for path in paths:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            total += info.st_size
+            if args.max_input_bytes is not None and total > args.max_input_bytes:
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            observed.append((path, file_generation(info)))
+        command = [
+            args.antfly,
+            "storage",
+            "verify-directory-checkpoint",
+            source,
+            copy["owner"],
+            keyring,
+        ]
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != "directory_primary_checkpoint":
+            return {"status": "unverified", "reason": "unexpected_format"}
+        if report["sha256"] != copy["sha256"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        object_id, key = report["store_id"], report["wrapping_key_id"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(object_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", object_id)
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        manifest_cipher = report["manifest_cipher"]
+        counts = {suite: report[name] for name, suite in RUN_CIPHERS.items()}
+        if manifest_cipher not in ARCHIVE_CIPHERS or any(
+            type(count) is not int or count < 0 for count in counts.values()
+        ):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
+        if (
+            type(report["size_bytes"]) is not int
+            or report["size_bytes"] != total
+            or sum(counts.values()) != len(paths) - 2
+        ):
+            return {"status": "unverified", "reason": "incomplete_scan"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args,
+            [key],
+            [manifest_cipher, *(suite for suite, count in counts.items() if count)],
+        ),
+        "wrapping_key_id": key,
+        "object_id": object_id,
+        "manifest_cipher": manifest_cipher,
+        "run_cipher_counts": counts,
+    }
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
@@ -567,12 +657,17 @@ def verify(copy, args, verified_sources, blob_reports=None):
         keyring = {
             "aflite": args.file_keyring,
             "directory_key": args.directory_keyring,
+            "directory_primary_checkpoint": args.directory_keyring,
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt == "directory_primary_checkpoint":
+        return verify_directory_checkpoint(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
     command = [args.antfly]
     if fmt == "directory_key":
         command.extend(
@@ -712,9 +807,9 @@ def main(argv=None):
         "--retiring-archive-cipher",
         dest="retiring_archive_ciphers",
         action="append",
-        choices=ARCHIVE_CIPHERS,
+        choices=(*ARCHIVE_CIPHERS, "chacha20-poly1305"),
         default=[],
-        help="authenticated AFE or Lite payload cipher to retire (repeat for each cipher)",
+        help="authenticated backup payload cipher to retire (repeat for each cipher)",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(
@@ -856,6 +951,8 @@ def main(argv=None):
             "tables",
             "archive_cipher",
             "matched_archive_ciphers",
+            "manifest_cipher",
+            "run_cipher_counts",
             "destruction_receipt",
             "destruction_receipt_sha256",
             "destruction_confirmed_at",
