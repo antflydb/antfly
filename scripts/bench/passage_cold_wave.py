@@ -29,7 +29,10 @@ def wave(path, oracle=None, width=8):
         raise ValueError("expected one or eight callers")
     if len(ids) != width or len(set(ids)) != width:
         raise ValueError(f"{path.name} requires {width} distinct cold ordinals")
-    if oracle is not None and set(oracle) != {str(i) for i in ids}:
+    expected = {str(i) for i in ids}
+    if oracle is not None and (
+        not expected.issubset(oracle) or (width == 8 and set(oracle) != expected)
+    ):
         raise ValueError("oracle and cold wave ordinals differ")
     if oracle is not None and any(
         not isinstance(digest, str)

@@ -5355,7 +5355,12 @@ test "typed doc values coverage retries a failed immutable chunk read" {
         .read_into = Backend.read,
         .close = Backend.close,
     } }));
-    const segment = &writer.snapshot().segments[0];
+    // Admission can cache this tiny fixture's only payload page. Bind an
+    // independent query reader so its first chunk must reach the backend.
+    const physical = &writer.snapshot().segments[0];
+    var segment = physical.*;
+    segment.reader = try physical.reader.bindSource(alloc, physical.data.source());
+    defer segment.reader.deinit();
     const control: CoverageValidation = .{ .join_initialization = true };
     backend.fail = true;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", control));
