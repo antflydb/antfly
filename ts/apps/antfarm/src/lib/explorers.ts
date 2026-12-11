@@ -323,7 +323,6 @@ export const RERANKING_VIEWS = [
   { value: "orders", label: "Orders" },
   { value: "table", label: "Table" },
 ] as const;
-export type RerankingView = (typeof RERANKING_VIEWS)[number]["value"] | typeof RAW_VIEW;
 
 /** What the address names the second step with, once it has run. */
 const RERANK_STEP = "rerank";
@@ -582,7 +581,6 @@ export const CHUNKING_VIEWS = [
   { value: "table", label: "Table" },
   { value: "configuration", label: "Configuration" },
 ] as const;
-export type ChunkingView = (typeof CHUNKING_VIEWS)[number]["value"] | typeof RAW_VIEW;
 
 /** What the address names the second step with, once it has run. */
 const CHUNK_STEP = "chunk";

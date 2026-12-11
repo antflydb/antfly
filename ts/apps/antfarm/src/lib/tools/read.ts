@@ -413,4 +413,3 @@ export const READ_VIEWS = [
   { value: "fields", label: "Fields" },
   { value: "regions", label: "Regions" },
 ] as const;
-export type ReadView = (typeof READ_VIEWS)[number]["value"];

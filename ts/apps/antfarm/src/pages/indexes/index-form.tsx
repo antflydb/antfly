@@ -39,8 +39,6 @@ import { indexEmbedderConfigFromForm } from "@/lib/create-index";
  * fields of each step, and the index configuration the values make.
  */
 
-export type ArtifactSourcesCapabilityState = "available" | "upgrade_pending" | "unsupported";
-
 export const indexFormSchema = z
   .object({
     name: z.string().trim().min(1, "Index name is required."),

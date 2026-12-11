@@ -1,5 +1,4 @@
 import type { ProductId } from "@/config/products";
-import rawCommandDefinitions from "@/data/command-definitions.json";
 import rawCommandIndex from "@/data/command-index.json";
 
 export type CommandType = "navigation" | "action";
@@ -32,5 +31,4 @@ export interface CommandIndexData {
   commands: SemanticCommand[];
 }
 
-export const commandDefinitions = rawCommandDefinitions as CommandDefinition[];
 export const commandIndex = rawCommandIndex as CommandIndexData;

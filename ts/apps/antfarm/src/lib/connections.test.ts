@@ -8,7 +8,6 @@ import {
   connectionErrorMessage,
   connectionKindLabel,
   connectionStatus,
-  connectionsPath,
   formatLag,
   listConnections,
   listDirectModels,
@@ -214,11 +213,6 @@ describe("what a connection reads as", () => {
     expect(formatLag(420)).toBe("420 ms");
     expect(formatLag(4200)).toBe("4.2 seconds");
     expect(formatLag(90_000)).toBe("1.5 minutes");
-  });
-
-  it("keeps the kind of the list in its address", () => {
-    expect(connectionsPath()).toBe("/connections");
-    expect(connectionsPath("cdc")).toBe("/connections?kind=cdc");
   });
 });
 

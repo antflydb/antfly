@@ -390,8 +390,6 @@ export function clusterRangesPath(filters: { table?: string; node?: string } = {
 
 // Sentences.
 
-export const CLUSTER_DESCRIPTION =
-  "The nodes that hold this instance's data, and where the ranges of each table are placed.";
 export const CLUSTER_READ_NOTICE =
   "Your account may not read the status of this cluster. Ask an administrator to review your permissions.";
 export const NODES_DESCRIPTION = "Every node that holds data in this cluster.";

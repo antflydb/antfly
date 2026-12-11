@@ -91,20 +91,3 @@ export async function semanticSearch(
     return [];
   }
 }
-
-/**
- * Gets all command items (for reference/debugging).
- */
-export function getAllCommandItems(): CommandMetadata[] {
-  return commandIndex.commands.map((cmd) => ({
-    id: cmd.id,
-    type: cmd.type,
-    group: cmd.group,
-    label: cmd.label,
-    description: cmd.description,
-    href: cmd.href,
-    action: cmd.action,
-    icon: cmd.icon,
-    product: cmd.product,
-  }));
-}

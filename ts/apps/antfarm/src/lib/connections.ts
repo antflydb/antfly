@@ -30,11 +30,6 @@ export type { ChatGPTAccount, Connection };
 
 export { CONNECTIONS_PATH, connectionPath };
 
-/** Connections narrowed to one kind, which the address holds. */
-export function connectionsPath(kind?: string): string {
-  return kind ? `${CONNECTIONS_PATH}?kind=${encodeURIComponent(kind)}` : CONNECTIONS_PATH;
-}
-
 // Requests.
 
 /** How long a list of connections is shown before it is asked again. */

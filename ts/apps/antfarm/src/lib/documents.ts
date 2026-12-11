@@ -6,20 +6,9 @@
 
 import type { TableSchema } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
-import { tablePagePath } from "@/lib/routes";
 import type { HasPermission, TablesApi } from "@/lib/tables";
 
 export type Document = Record<string, unknown>;
-
-// Addresses.
-
-export function uploadDocumentsPath(table: string): string {
-  return tablePagePath(table, "uploadDocuments");
-}
-
-export function addDocumentPath(table: string): string {
-  return tablePagePath(table, "addDocument");
-}
 
 // Reading a file of documents.
 

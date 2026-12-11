@@ -100,11 +100,6 @@ function useConnectionsList(includeModels: boolean, enabled = true): Connections
   };
 }
 
-/** Every connection of this instance. */
-export function useConnections(): ConnectionsState {
-  return useConnectionsList(false);
-}
-
 /** Every connection of this instance, with the models each inference provider lists. */
 export function useConnectionsWithModels(): ConnectionsState {
   return useConnectionsList(true);
