@@ -255,7 +255,11 @@ test("Knowledge graph sends a model that finds untyped entities the type ENTITY"
     operations: { extract: (body, route) => route.fulfill({ json: extract(body) }) },
   });
   await page.goto("/playground/knowledge-graph");
-  await expect(content(page).getByText(/finds entities without types/)).toBeVisible();
+  await expect(
+    content(page)
+      .getByRole("group", { name: "Entity labels", exact: true })
+      .getByText(/finds entities without types/)
+  ).toBeVisible();
   await content(page)
     .getByRole("textbox", { name: "New relation label" })
     .fill("person::works_for::organization");
