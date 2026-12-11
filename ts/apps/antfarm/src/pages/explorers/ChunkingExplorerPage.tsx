@@ -561,7 +561,7 @@ function ChunkingExplorer({ table, indexes }: { table: string; indexes: Explorer
                     ? [{ label: "Text", value: textSize(ran.text) }]
                     : [{ label: "Documents", value: `${result.documents.length}` }],
               }
-            : found && !nothing
+            : found
               ? {
                   count: { label: "Documents", value: `${found.documents.length}` },
                   time: formatSearchTime(found.took),

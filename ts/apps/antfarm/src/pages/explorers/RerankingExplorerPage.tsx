@@ -246,7 +246,7 @@ function RerankingExplorer({ table, indexes }: { table: string; indexes: Explore
             : undefined
         }
         ran={
-          shown && searchRows
+          searchRows
             ? {
                 count: { label: "Documents", value: `${searchRows.length}` },
                 ...(answer ? { model: answer.model, time: formatSearchTime(answer.took) } : {}),
