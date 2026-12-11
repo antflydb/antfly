@@ -411,7 +411,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     None if leader is None else cluster.metadata_public_urls[leader - 1]
                 )
 
-            def admit_restore():
+            last_restore_response = None
+
+            def request_restore():
+                nonlocal last_restore_response
                 owner = metadata_url()
                 if owner is None:
                     return None
@@ -427,16 +430,47 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     headers={"Idempotency-Key": "restore-published-signatures"},
                     timeout=18,
                 )
+                last_restore_response = (response.status_code, response.text)
                 if response.status_code == 503:
                     return None
-                assert response.status_code == 202, (
-                    response.text,
-                    cluster.debug_logs(),
-                )
-                return response.json()
+                return response.status_code, response.json()
 
-            job = wait_until(admit_restore, timeout_s=65)
-            assert job is not None, cluster.debug_logs()
+            signature_set = (
+                repository / "attestations" / "v1" / "1" / ref["manifest_sha256"]
+            )
+            original_signatures = signature_set.read_bytes()
+            magic = b"AFMS\x01"
+            assert original_signatures.startswith(magic)
+            assert len(original_signatures) == len(magic) + 4627 + 29792
+            # Change one signature at a time without changing the length or
+            # header so each request reaches cryptographic verification.
+            try:
+                for algorithm, offset in (
+                    ("ML-DSA-87", len(magic)),
+                    ("SLH-DSA-SHA2-256s", len(original_signatures) - 1),
+                ):
+                    damaged = bytearray(original_signatures)
+                    damaged[offset] ^= 1
+                    signature_set.write_bytes(damaged)
+                    rejected = wait_until(request_restore, timeout_s=65)
+                    assert rejected is not None, (
+                        algorithm,
+                        last_restore_response,
+                        cluster.debug_logs(),
+                    )
+                    status, body = rejected
+                    assert status == 400, (algorithm, body)
+                    assert body["error"] == "backup generation failed verification"
+                    assert "job_id" not in body
+            finally:
+                signature_set.write_bytes(original_signatures)
+
+            # The same destination and idempotency key remain available after
+            # both rejections. Cold recovery still needs neither live signer.
+            admitted = wait_until(request_restore, timeout_s=65)
+            assert admitted is not None, (last_restore_response, cluster.debug_logs())
+            status, job = admitted
+            assert status == 202, (job, cluster.debug_logs())
 
             last_restore = job
 

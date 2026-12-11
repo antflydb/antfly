@@ -678,6 +678,12 @@ The packaged signer test runs these outage checks through both the data
 and metadata backup coordinators. It verifies that each failed backup
 leaves no ref, the successful ref stays unchanged, and the restored row
 matches the original after both signer processes have stopped.
+With both signers offline, corrupting either signature independently left
+the signature set structurally valid and caused restore admission to
+reject the request before creating a job. Repairing the signature set
+allowed a restore to the same destination with the same idempotency key.
+Both coordinator cases passed in 97.28 seconds on the macOS arm64 package
+with SHA-256 prefix `20d6d198278e`, using OpenSSL 3.5.9.
 [Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
 
 Qualify routine rotation and signer compromise separately. Before
