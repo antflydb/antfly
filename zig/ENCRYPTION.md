@@ -596,6 +596,16 @@ each repository separately from its TLS policy.
 | Offline backup or checkpoint manifest signatures | Native repository backup and cold restore have been tested with independent ML-DSA-87 and stateless SLH-DSA-SHA2-256s keys. Recovery requires both signatures over the same manifest, signed once per archive. Extend qualification to the remaining checkpoint paths and benchmark signature creation, verification and full recovery on each supported platform. On OpenSSL 3.5.9 the SHA2-256s and SHA2-256f signatures were 29,792 and 49,856 bytes, respectively. Both verified the original test manifest and rejected an altered one. [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) |
 | Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
 
+Use published standards, independent cryptanalysis and measured recovery
+behavior to select an Antfly default. Record the approval basis for each
+suite and its intended confidentiality lifetime. Track jurisdiction- or
+customer-specific approved lists as deployment policy. Prefer stateless
+signatures for the signed artifacts Antfly may create after cloning or
+restoring a signer. Adding an independent signature protects authenticity
+only when the recovery policy requires both signatures. Confidentiality
+depends separately on how recovery recipients unlock the archive key.
+[Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/) · [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final)
+
 Before recommending a new archive suite, record its security assumptions,
 standard and parameter set, independent public analyses, and the exact
 provider builds that write and recover it. Qualify the emitted format with
