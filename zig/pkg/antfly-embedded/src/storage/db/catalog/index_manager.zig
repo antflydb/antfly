@@ -53121,6 +53121,10 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     const vectors = try alloc.alloc([768]f32, count);
     defer alloc.free(vectors);
     var records: [count]vector_block_store_mod.BatchRecord = undefined;
+    const direct = getenv("ANTFLY_BENCH_SPLIT_DIRECT") != null;
+    var digests: [count][32]u8 = undefined;
+    const source_records = try alloc.alloc(vector_block_store_mod.BatchRecord, count);
+    defer alloc.free(source_records);
     var initialized: usize = 0;
     defer for (records[0..initialized]) |record| alloc.free(record.key);
     var names: [count][16]u8 = undefined;
@@ -53144,22 +53148,43 @@ test "replay matrix reads exact native base across five qualification-sized leaf
             .vector = &vectors[i],
         };
         initialized += 1;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(vectors[i][0..]), &digests[i], .{});
+        source_records[i] = records[i];
+        source_records[i].key = &digests[i];
+        if (!direct) {
+            records[i].vector = &.{};
+            records[i].reference = .{ .digest = digests[i], .dims = 768 };
+        }
     }
     const root = try manager.vectorBlockRootAlloc();
     defer alloc.free(root);
-    {
-        var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), root);
-        defer writer.deinit();
-        try writer.publishEmptyBase(1, 0, .{ .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
-        try writer.appendBatch(1, &records, 1, .{});
-    }
-    {
-        var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+    const payload_root = try std.fs.path.join(alloc, &.{ path, "source-vectors" });
+    defer alloc.free(payload_root);
+    for ([_][]const u8{ root, payload_root }, 0..) |dir, plane| {
+        if (direct and plane == 1) break;
+        {
+            var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), dir);
+            defer writer.deinit();
+            try writer.publishEmptyBase(1, 0, .{ .encoding = if (!direct and plane == 0) .artifact_reference else .float32 });
+            try writer.appendBatch(1, if (plane == 0) &records else source_records, 1, .{});
+        }
+        var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), dir);
         defer builder.deinit();
-        try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(16, 64 * 1024));
+        try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(128, 64 * 1024));
     }
-    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
-    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    {
+        const generation = generation: {
+            var opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+            errdefer opened.deinit();
+            break :generation try manager.createVectorBlockGeneration(opened);
+        };
+        errdefer generation.release();
+        if (!direct) {
+            generation.source_snapshot = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), payload_root);
+            generation.opened.external_payloads = &generation.source_snapshot.?;
+        }
+        manager.installVectorBlockGeneration(generation);
+    }
     try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = count + 1, .metadata = "seed", .vector = &vectors[0] }}, .{ .skip_vector_store = true, .assume_absent_ids = true });
     _ = try entry.index.publishExperimentalPostingCheckpoint(1);
     entry.index.experimental_posting_wal_authoritative.store(true, .release);
@@ -53180,13 +53205,17 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     if (cold) {
         const generation = manager.acquireVectorBlockGeneration() orelse return error.MissingBenchmarkGeneration;
         defer generation.release();
-        for (generation.opened.blocks, generation.opened.store.manifest_segments) |block, segment| {
-            if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
-            const file_path = try vector_block_store_mod.checkpointBlockPathAlloc(alloc, root, segment.generation, segment.shard_id);
-            defer alloc.free(file_path);
-            const file = try std.Io.Dir.cwd().openFile(std.testing.io, file_path, .{});
-            defer file.close(std.testing.io);
-            evicted_pages += try benchmark_io.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+        const planes = [_]?*const vector_block_store_mod.Opened{ &generation.opened, generation.opened.external_payloads };
+        for (planes) |plane| {
+            const source = plane orelse continue;
+            for (source.blocks, source.store.manifest_segments) |block, segment| {
+                if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+                const file_path = try vector_block_store_mod.checkpointBlockPathAlloc(alloc, source.store.root_dir, segment.generation, segment.shard_id);
+                defer alloc.free(file_path);
+                const file = try std.Io.Dir.cwd().openFile(std.testing.io, file_path, .{});
+                defer file.close(std.testing.io);
+                evicted_pages += try benchmark_io.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+            }
         }
         try std.testing.expect(evicted_pages != 0);
     }
@@ -53218,7 +53247,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
             std.debug.print("split_matrix_io wave={d} reads={d} bytes={d}\n", .{ wave, after.reads - before.reads, after.bytes - before.bytes });
         }
         if (cold) std.debug.print("split_matrix_residency wave={d} initially_evicted_pages={d}\n", .{ wave, evicted_pages });
-        if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
+        if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix direct={} members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ direct, count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
         try std.testing.expectEqual(@as(usize, count), offset);
         for (ids, positions) |id, position| {
             const row = matrix[position * 768 ..][0..768];
