@@ -146,6 +146,11 @@ class TransformersSystem:
     model: str
     device: str = "cpu"
     threshold: float = 0.5
+    # A streaming latency profile runs the whole recording with that
+    # profile's chunking (chunk/right context from the processor's streaming
+    # modes, FIFO and update period from `streaming_config`), which is what
+    # a live session computes; None keeps the offline chunking.
+    profile: str | None = None
 
     name = "transformers"
 
@@ -167,6 +172,20 @@ class TransformersSystem:
         self._model = AutoModelForAudioFrameClassification.from_pretrained(self.model)
         self._model.to(self.device)
         self._model.eval()
+        if self.profile and self.profile != "offline":
+            chunk, right = self._processor.streaming_modes[self.profile]
+            config = self._model.config
+            streaming = config.streaming_config
+            get = (
+                (lambda key: streaming[key])
+                if isinstance(streaming, dict)
+                else (lambda key: getattr(streaming, key))
+            )
+            config.chunk_length = chunk
+            config.chunk_right_context = right
+            config.chunk_left_context = 0
+            config.fifo_length = get("fifo_length")
+            config.speaker_cache_update_period = get("speaker_cache_update_period")
 
     def _load_audio(self, audio_path):
         import soundfile as sf

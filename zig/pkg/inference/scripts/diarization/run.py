@@ -70,7 +70,10 @@ def build_system(args):
         )
     if args.system == "transformers":
         return SYSTEMS["transformers"](
-            model=args.model, device=args.device, threshold=args.threshold
+            model=args.model,
+            device=args.device,
+            threshold=args.threshold,
+            profile=args.profile,
         )
     if args.system == "cam_baseline":
         return SYSTEMS["cam_baseline"](server_url=args.server_url, model=args.model)
