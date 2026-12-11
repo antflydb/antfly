@@ -150,6 +150,38 @@ class ProbeTest(unittest.TestCase):
             (200, 503, False),
         )
 
+    def test_public_error_attribution(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        body = BytesIO(
+            b'{"error":"StorageReadTemporarilyUnavailable","doc":"private page"}'
+        )
+        http_error = HTTPError("http://localhost/query", 503, "busy", {}, body)
+        outer = observe(Mock(side_effect=http_error), row, targeted=True)
+        inner = observe(
+            lambda: (
+                200,
+                {
+                    "status": 503,
+                    "error": "storage_descriptor_pressure",
+                    "hits": {"hits": [{"_source": {"page": "DeadlineExceeded"}}]},
+                },
+            ),
+            row,
+            targeted=True,
+        )
+        self.assertTrue(body.closed)
+        self.assertEqual(
+            outer["reported_error_tokens"], ["StorageReadTemporarilyUnavailable"]
+        )
+        self.assertEqual(
+            inner["reported_error_tokens"], ["storage_descriptor_pressure"]
+        )
+        self.assertEqual((outer["http_status"], inner["query_status"]), (503, 503))
+        self.assertNotIn("private page", json.dumps(outer))
+        self.assertFalse(outer["match"] or inner["match"])
+
     def test_independent_after_ack_milestones(self):
         with TemporaryDirectory() as td:
             p = Path(td) / "events"
