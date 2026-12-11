@@ -27,13 +27,19 @@ import (
 // Only explicitly read-only operations enter this policy. POST /query is safe
 // to repeat with the identical bounds; batch/merge/create must never enter it.
 func (p *Publisher) callRead(ctx context.Context, method, path string, body any) ([]byte, error) {
+	return retrySourceRead(ctx, func(wait context.Context) ([]byte, error) {
+		return p.callContentType(wait, method, path, body, "application/json")
+	})
+}
+
+func retrySourceRead(ctx context.Context, read func(context.Context) ([]byte, error)) ([]byte, error) {
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
 		if err := wait.Err(); err != nil {
 			return nil, err
 		}
-		data, err := p.callContentType(wait, method, path, body, "application/json")
+		data, err := read(wait)
 		if wait.Err() != nil {
 			return nil, wait.Err()
 		}
