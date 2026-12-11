@@ -556,7 +556,9 @@ pub const Store = struct {
         // Positional batches retain a read lease outside SourceLock. Copying
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
-        if (self.shared_catalog or self.usesPublishedReads()) try opened.shareSegmentCatalog();
+        if (self.shared_catalog or self.usesPublishedReads()) {
+            try opened.prepareSourceSegmentCatalog(if (opened == &self.opened) null else &self.opened);
+        }
         // Even without published readers, the first writer needs a successor.
         try opened.shareRecoveredWal();
     }
