@@ -420,6 +420,15 @@ with 512 documents written by the current Lite exporter, the medians were
 3.607 s and 3.619 s. Each pair produced identical inventory reports with
 peak process RSS within 0.1 MiB of the previous build on both fixtures.
 
+The pinned AFB2 reader also reuses the validated manifest and bounded
+payload offsets during replay. Five paired packaged Debug trials on macOS
+arm64 inspected the same 22,556,627-byte XChaCha20 archive with 1,024
+documents. Both builds returned identical complete reports. Median elapsed
+time was 4.69 s before the change and 4.01 s with reuse. Median process
+CPU time was 3.91 s and 3.83 s, and the highest RSS was 109.8 MiB and
+111.5 MiB, respectively. Concurrent builds shared the host during the
+measurements.
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current
