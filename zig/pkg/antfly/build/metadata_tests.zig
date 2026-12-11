@@ -276,6 +276,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "store root PQ migration pins authority",
+            "initial child root receipt requires enrollment",
+            "initial child ML-DSA policy survives Raft snapshots",
             "store-root PQ pin lookup requires exact administrative HTTP authority",
             "table listing omits control-only store and runtime capabilities",
             "store-root readiness returns only an exact durable v17 activation",

@@ -5904,6 +5904,41 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     }
 }
 
+test "initial child ML-DSA policy survives Raft snapshots and refuses rollback" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/initial-child-policy", .{tmp.sub_path});
+    var source = try RaftApplyStore.init(alloc, .{ .root_dir = root });
+    defer source.deinit();
+    const replica_root = try std.fmt.allocPrint(a, "{s}-replica", .{root});
+    var replica = try RaftApplyStore.init(alloc, .{ .root_dir = replica_root });
+    defer replica.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const prior = try source.snapshotBuilder().buildSnapshot(a, group);
+    const attest = @import("../initial_child_root_attestation.zig");
+    {
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        var buf: [96]u8 = undefined;
+        try txn.put(try attest.pqRequiredKey(&buf, group), attest.pq_required_marker);
+        try txn.commit();
+    }
+    const current = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, current));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, replica.snapshotBuilder().installSnapshot(a, group, 2, prior));
+    var read = try replica.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try replica.initialChildMldsa87RequiredTxn(&read, group));
+}
+
 fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encoded_len]u8 {
     var bytes: [checkpoint_encoded_len]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], value.commit_index, .little);
@@ -42219,6 +42254,7 @@ pub const RaftApplyStore = struct {
         sql_sequence_counters,
         sql_prepared_transactions,
         replication_bootstrap_pq_floor,
+        initial_child_pq_floor,
         sql_publication_decision_journal,
         sql_lock_scopes,
         sql_lock_work,
@@ -42260,6 +42296,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .sql_lock_ledger, .key = .{ .prefix = SqlLocks.ledgerPrefixForGroup } },
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
         .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = @import("../replication_initialization_attestation.zig").pqRequiredKey } },
+        .{ .projection = .initial_child_pq_floor, .key = .{ .point = @import("../initial_child_root_attestation.zig").pqRequiredKey } },
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -42461,7 +42498,7 @@ pub const RaftApplyStore = struct {
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_candidates) | metadataSnapshotProjectionBit(.relation_live),
             .apply_sql_completion_reference => metadataSnapshotProjectionBit(.sql_completion_reference),
             .apply_fk_generation_publication => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_generation_publication) | metadataSnapshotProjectionBit(.fk_generation_work) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
-            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision),
+            .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision) | metadataSnapshotProjectionBit(.initial_child_pq_floor),
             .initialize_metadata_incarnation => metadataSnapshotProjectionBit(.metadata_incarnation) |
                 metadataSnapshotProjectionBit(.catalog_revision),
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
