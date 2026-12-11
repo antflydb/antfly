@@ -126,6 +126,15 @@ export function ConfirmDialog({
   const [password, setPassword] = useState("");
   const [shownProofError, setShownProofError] = useState<string | null>(null);
 
+  // The control that opened the dialog has the focus when it opens. Closing
+  // the dialog hands the focus back to it, when it is still on the page.
+  const opener = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") {
+    opener.current = document.activeElement;
+  }
+  wasOpen.current = open;
+
   useEffect(() => {
     if (!open) {
       setTyped("");
@@ -158,7 +167,15 @@ export function ConfirmDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent
+        onCloseAutoFocus={(event) => {
+          const control = opener.current;
+          if (control instanceof HTMLElement && control.isConnected) {
+            event.preventDefault();
+            control.focus();
+          }
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{consequence}</AlertDialogDescription>
