@@ -193,6 +193,33 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaises(ValueError):
                 wave(path, {"1": digest}, width=1)
 
+    def test_failed_probe_exports_only_recognized_error_tokens(self):
+        from passage_cold_wave import wave
+
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "error.jsonl"
+            row = dict(
+                ordinal=0,
+                warm=False,
+                seconds=1,
+                completed_from_wave_start_s=1,
+                http_status=200,
+                query_status=503,
+                private_error_fields={
+                    "error": "StorageReadTemporarilyUnavailable",
+                    "message": "private document name",
+                },
+            )
+            for envelope, expected in (
+                (row["private_error_fields"], ["StorageReadTemporarilyUnavailable"]),
+                ({"error": "unknown private failure"}, []),
+            ):
+                p.write_text(json.dumps(dict(row, private_error_fields=envelope)))
+                failures = wave(p, width=1)[2]["failures"]
+                self.assertEqual(failures[0]["reported_error_tokens"], expected)
+                self.assertEqual(failures[0]["reason"], "query_error")
+                self.assertNotIn("private", json.dumps(failures))
+
     def test_scheduled_http_latency_includes_dispatch_delay(self):
         from passage_cold_wave import wave
 

@@ -23,6 +23,14 @@ import re
 from pathlib import Path
 
 
+# Receipts can include private HTTP envelopes. Export recognized diagnostic
+# tokens only. A token identifies the reported error, not the lock or phase.
+ERROR_TOKEN = re.compile(
+    r"\b(?:StorageReadTemporarilyUnavailable|ResourceBudgetExceeded|DeadlineExceeded|"
+    r"StorageDescriptorPressure|storage_descriptor_pressure)\b"
+)
+
+
 def wave(path, oracle=None, width=8, *, warm=False):
     with path.open() as f:
         rows = [r for r in map(json.loads, f) if r["warm"] is warm]
@@ -103,6 +111,11 @@ def wave(path, oracle=None, width=8, *, warm=False):
             {
                 "ordinal": row["ordinal"],
                 "reason": reason,
+                "reported_error_tokens": sorted(
+                    set(
+                        ERROR_TOKEN.findall(json.dumps(row.get("private_error_fields")))
+                    )
+                ),
                 "http_status": http,
                 "query_status": query,
                 "seconds": row["seconds"],
