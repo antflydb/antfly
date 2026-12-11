@@ -3319,8 +3319,18 @@ place for retry. Metadata allows one unresolved live rotation per cohort.
 An outstanding cancellation retains that slot until the voter confirms
 that it reopened its predecessor. Historical cancellations can request
 this confirmation through the same administrative action.
-The runtime pauses a single-voter leader or a follower with a known leader
-in a cohort of at least three voters. It defers during joint consensus.
+A single-voter leader has a planned interruption during cutover. A
+multi-voter target must be a follower in a fixed cohort of at least
+three voters. Before fencing, the target asks the current leader and
+enough other enrolled voters to form a majority of the original
+cohort without the target. Each peer checks that it durably applied
+the requested cut in the claimed leader term. The request and response
+bind the cut, rotation sequence, candidate manifest digest, and a fresh
+nonce. They also require ML-DSA-87 when both endpoints have enrolled
+verifiers or the cohort's retained policy requires it. The target checks
+that its local Raft state and membership still match before it fences,
+within one second of starting the probes. Two-voter, joint-consensus,
+and insufficient-quorum configurations defer the cutover.
 Decoder 314 lets a live reservation carry fingerprints of the successor
 file and field wrapping key IDs. After authenticating a checkpoint
 transfer, the receiver compares its cut and sealed manifest with the
@@ -3368,7 +3378,12 @@ fenced cancellation, a lost receipt reply and later admission of a
 sibling rotation. It rejected a damaged ML-DSA-87 receipt and a snapshot
 that would drop the recovery proof. The HTTP test checked admin
 authorization and both cancellation responses.
-Quorum readiness checks and fleet-wide qualification remain open.
+The macOS arm64 runner at SHA-256 prefix `38ff28afa4a9` exercised
+a three-voter readiness exchange with independently enrolled keys. It
+required the leader and the other follower, rejected a replay and a damaged
+ML-DSA-87 response, and rejected a request stripped of its ML-DSA-87 proof.
+The same runner passed the existing metadata recovery and HTTP admin
+tests. Fleet-wide qualification of live replica rotations remains open.
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation

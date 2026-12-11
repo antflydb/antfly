@@ -34,6 +34,7 @@ pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
 pub const checkpoint_path = "/raft/v2/managed-cohort/checkpoint";
 pub const checkpoint_activation_path = "/raft/v2/managed-cohort/checkpoint-activation";
+pub const rotation_readiness_path = "/raft/v2/managed-cohort/rotation-readiness";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
 pub const row_reaffirmation_path = "/raft/v2/managed-cohort/conditional-row-reaffirmation";
 pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
@@ -47,6 +48,8 @@ const checkpoint_media_type = "application/vnd.antfly.raft-cohort-checkpoint";
 const batch_domain = "antfly/raft/cohort/batch/v1";
 const checkpoint_domain = "antfly/raft/cohort/checkpoint/v1";
 const checkpoint_activation_domain = "antfly/raft/cohort/checkpoint-activation/v1";
+const rotation_request_domain = "antfly/raft/cohort/rotation-readiness/request/v1";
+const rotation_response_domain = "antfly/raft/cohort/rotation-readiness/response/v1";
 const Token = [32]u8;
 const Signature = [64]u8;
 const open_prefix_size = 24 + @sizeOf(Token);
@@ -55,6 +58,8 @@ const envelope_size = batch_prefix_size + @sizeOf(Signature);
 const activation_request_size = open_prefix_size + 8 + @sizeOf(Signature);
 const checkpoint_activation_classical_end = open_prefix_size + activation_proof.Cut.encoded_size + @sizeOf(Signature);
 const checkpoint_activation_request_size = checkpoint_activation_classical_end + checkpoint_proof.hybrid_size;
+const rotation_request_classical_end = open_prefix_size + RotationReadiness.encoded_size + @sizeOf(Signature);
+const rotation_response_max_size = @sizeOf(Signature) + checkpoint_proof.hybrid_size;
 
 /// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
@@ -124,6 +129,45 @@ pub const CheckpointOffer = struct {
     }
 };
 
+/// The enclosing channel binds the fixed cohort and both physical roots.
+pub const RotationReadiness = struct {
+    leader: u64,
+    leader_term: u64,
+    cut_term: u64,
+    cut_index: u64,
+    rotation_sequence: u64,
+    manifest_sha256: [32]u8,
+
+    const encoded_size = 72;
+
+    fn encode(self: RotationReadiness) ![encoded_size]u8 {
+        if (self.leader == 0 or self.cut_term == 0 or self.cut_term > self.leader_term or self.cut_index == 0 or
+            self.rotation_sequence == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
+            return error.InvalidManagedApplyIdentity;
+        var bytes: [encoded_size]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.leader, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.leader_term, .big);
+        std.mem.writeInt(u64, bytes[16..24], self.cut_term, .big);
+        std.mem.writeInt(u64, bytes[24..32], self.cut_index, .big);
+        std.mem.writeInt(u64, bytes[32..40], self.rotation_sequence, .big);
+        bytes[40..].* = self.manifest_sha256;
+        return bytes;
+    }
+
+    fn decode(bytes: *const [encoded_size]u8) !RotationReadiness {
+        const value: RotationReadiness = .{
+            .leader = std.mem.readInt(u64, bytes[0..8], .big),
+            .leader_term = std.mem.readInt(u64, bytes[8..16], .big),
+            .cut_term = std.mem.readInt(u64, bytes[16..24], .big),
+            .cut_index = std.mem.readInt(u64, bytes[24..32], .big),
+            .rotation_sequence = std.mem.readInt(u64, bytes[32..40], .big),
+            .manifest_sha256 = bytes[40..].*,
+        };
+        _ = try value.encode();
+        return value;
+    }
+};
+
 /// Current metadata authority for a checkpoint exchange. Resolve uses both
 /// exact root identities from the admitted cohort. Signing stays with the
 /// physical owner and the transport never loads a seed.
@@ -152,6 +196,7 @@ pub const Receiver = struct {
     /// Queue only. The link holds its channel lock until admission returns.
     checkpoint: ?*const fn (*anyopaque, Identity, CheckpointOffer) anyerror!void = null,
     approve_checkpoint_activation: ?*const fn (*anyopaque, Identity, activation_proof.Cut) anyerror!activation_proof.Approval = null,
+    rotation_readiness: ?*const fn (*anyopaque, Identity, RotationReadiness) anyerror!void = null,
 };
 
 /// Dispatches private cohort operations on a shared node listener.
@@ -236,6 +281,8 @@ pub const Router = struct {
             envelope_size + CheckpointOffer.encoded_size
         else if (std.mem.eql(u8, req.uri, checkpoint_activation_path))
             checkpoint_activation_request_size
+        else if (std.mem.eql(u8, req.uri, rotation_readiness_path))
+            rotation_request_classical_end
         else if (rowActivationProtocol(req.uri) != null)
             activation_request_size
         else
@@ -545,6 +592,112 @@ pub const Link = struct {
         return activation_proof.Approval.decode(response_value.body);
     }
 
+    fn rotationTranscript(self: *const Link, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, keys: *const CheckpointAuthority.Keys) checkpoint_proof.Transcript {
+        return .{
+            .purpose = purpose,
+            .sender_key_id = keys.sender_id,
+            .recipient_key_id = keys.recipient_id,
+            .route_digest = checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload }),
+            .classical_signature = classical,
+        };
+    }
+
+    fn verifyRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !void {
+        const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
+        const enrolled: ?checkpoint_proof.Authority = if (resolved.keys) |*keys|
+            .{ .transcript = self.rotationTranscript(purpose, header, payload, classical, keys), .public = &keys.sender_public }
+        else
+            null;
+        const floor: checkpoint_proof.Floor = if (enrolled != null) .mldsa87_required else resolved.floor;
+        try checkpoint_proof.verifyExtension(extension, floor, enrolled);
+    }
+
+    fn signRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: *[checkpoint_proof.hybrid_size]u8) !usize {
+        const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
+        const keys = if (resolved.keys) |*keys| keys else {
+            if (resolved.floor == .mldsa87_required) return error.InvalidCheckpointVerifier;
+            return 0;
+        };
+        const signature = try authority.sign(authority.ptr, source, self.rotationTranscript(purpose, header, payload, classical, keys));
+        checkpoint_proof.encodeHybrid(&signature, extension);
+        return extension.len;
+    }
+
+    fn acceptRotationReadiness(self: *Link, body: []const u8, result: *[rotation_response_max_size]u8) !usize {
+        const check = self.receiver.rotation_readiness orelse return error.ReadUnavailable;
+        const authority = self.checkpoint_authority orelse return error.ReadUnavailable;
+        if (body.len != rotation_request_classical_end and body.len != rotation_request_classical_end + checkpoint_proof.hybrid_size)
+            return error.Forbidden;
+        const header = body[0..open_prefix_size];
+        const peer = try self.sender(header);
+        const payload = body[open_prefix_size..][0..RotationReadiness.encoded_size];
+        const claim = try RotationReadiness.decode(payload);
+        const identity = try self.localIdentity();
+        const classical = body[open_prefix_size + RotationReadiness.encoded_size ..][0..@sizeOf(Signature)].*;
+        try signing.verify(peer.identity.public_key, &self.transcript(rotation_request_domain, header, payload), classical);
+        try self.verifyRotationReadiness(authority, peer.identity, identity, .rotation_readiness_request, header, payload, classical, body[rotation_request_classical_end..]);
+
+        // Sign the exact nonce and request, so an earlier success cannot be
+        // replayed after the peer has left the group.
+        try check(self.receiver.ptr, peer.identity, claim);
+        const signed = try self.signer.sign(&self.transcript(rotation_response_domain, header, payload));
+        result[0..@sizeOf(Signature)].* = signed;
+        const len = try self.signRotationReadiness(authority, identity, peer.identity, .rotation_readiness_response, header, payload, signed, result[@sizeOf(Signature)..]);
+        try check(self.receiver.ptr, peer.identity, claim);
+        return @sizeOf(Signature) + len;
+    }
+
+    pub fn requestRotationReadiness(self: *Link, executor: http.RequestExecutor, claim: RotationReadiness, voter: u64, timeout_ms: u32) !void {
+        const authority = self.checkpoint_authority orelse return error.ReadUnavailable;
+        if (voter == self.local_node or claim.leader == self.local_node) return error.Forbidden;
+        const identity = try self.localIdentity();
+        const peer = &self.peers[findPeer(self.voter_ids, voter) orelse return error.Forbidden];
+        const endpoint = peer.endpoint orelse return error.MissingPeerEndpoint;
+        var nonce: Token = undefined;
+        try self.io.randomSecure(&nonce);
+        const header = self.prefix(voter, nonce);
+        const payload = try claim.encode();
+        const classical = try self.signer.sign(&self.transcript(rotation_request_domain, &header, &payload));
+        var extension: [checkpoint_proof.hybrid_size]u8 = undefined;
+        const len = try self.signRotationReadiness(authority, identity, peer.identity, .rotation_readiness_request, &header, &payload, classical, &extension);
+        var body: [rotation_request_classical_end + checkpoint_proof.hybrid_size]u8 = undefined;
+        body[0..rotation_request_classical_end].* = header ++ payload ++ classical;
+        @memcpy(body[rotation_request_classical_end..][0..len], extension[0..len]);
+        var reply = try self.sendRequest(executor, timeout_ms, endpoint, rotation_readiness_path, body[0 .. rotation_request_classical_end + len], rotation_response_max_size);
+        defer reply.deinit(self.alloc);
+        if (reply.status != 200) return error.CohortChannelRejected;
+        if (reply.body.len < @sizeOf(Signature)) return error.Forbidden;
+        const signature = reply.body[0..@sizeOf(Signature)].*;
+        try signing.verify(peer.identity.public_key, &self.transcript(rotation_response_domain, &header, &payload), signature);
+        try self.verifyRotationReadiness(authority, peer.identity, identity, .rotation_readiness_response, &header, &payload, signature, reply.body[@sizeOf(Signature)..]);
+    }
+
+    /// Count an original-cohort majority excluding the target. Require the
+    /// current leader first, then stop as soon as enough other peers respond.
+    pub fn requireRotationQuorum(link: *Link, executor: http.RequestExecutor, voters: []const u64, claim: RotationReadiness, context: local.api_operation.RequestContext) !void {
+        if (voters.len < 3 or claim.leader == link.local_node or
+            !std.mem.eql(u64, voters, link.voter_ids) or
+            std.mem.indexOfScalar(u64, voters, claim.leader) == null)
+            return error.ReadUnavailable;
+        try context.ensureActive();
+        const leader_timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
+        try link.requestRotationReadiness(executor, claim, claim.leader, leader_timeout);
+        const needed = voters.len / 2 + 1;
+        var confirmed: usize = 1;
+        for (voters) |voter| {
+            if (voter == link.local_node or voter == claim.leader) continue;
+            try context.ensureActive();
+            const timeout_ms = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
+            link.requestRotationReadiness(executor, claim, voter, timeout_ms) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                else => continue,
+            };
+            confirmed += 1;
+            if (confirmed == needed) return context.ensureActive();
+        }
+        return error.ReadUnavailable;
+    }
+
     fn localIdentity(self: *const Link) !Identity {
         const index = findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden;
         return self.peers[index].identity;
@@ -649,6 +802,15 @@ pub const Link = struct {
                 else => return response(a, 403, ""),
             };
             return response(a, 200, &approval.encode());
+        }
+        if (std.mem.eql(u8, req.uri, rotation_readiness_path)) {
+            var result: [rotation_response_max_size]u8 = undefined;
+            const len = self.acceptRotationReadiness(req.body, &result) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                error.ReadUnavailable, error.MetadataUnavailable => return response(a, 503, ""),
+                else => return response(a, 403, ""),
+            };
+            return response(a, 200, result[0..len]);
         }
         const checkpoint = std.mem.eql(u8, req.uri, checkpoint_path);
         if (!checkpoint and !std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
@@ -1480,4 +1642,136 @@ test "managed cohort activation requires a valid response from every voter" {
     fixture.supports_activation = true;
     fixture.corrupt_signature = true;
     try std.testing.expectError(error.Forbidden, leader.collectRowActivation(a, 8, deadline, .protected_wal));
+}
+
+test "managed rotation readiness requires a fresh authenticated quorum without the target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const claim: RotationReadiness = .{
+        .leader = 2,
+        .leader_term = 7,
+        .cut_term = 6,
+        .cut_index = 15,
+        .rotation_sequence = 2,
+        .manifest_sha256 = @splat(19),
+    };
+    const Fixture = struct {
+        routers: *[2]Router,
+        available: [2]bool = @splat(true),
+        downgrade: bool = false,
+        damage: bool = false,
+        replay: bool = false,
+        previous: ?[rotation_response_max_size]u8 = null,
+        approvals: usize = 0,
+
+        fn accept(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
+            return error.UnexpectedRaftBatch;
+        }
+
+        fn attest(ptr: *anyopaque, sender: Identity, actual: RotationReadiness) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 1), sender.node_id);
+            try std.testing.expectEqualDeep(claim, actual);
+            self.approvals += 1;
+        }
+
+        fn key(node: u64) !checkpoint_proof.MLDSA87.KeyPair {
+            return checkpoint_proof.MLDSA87.KeyPair.generateDeterministic(@splat(@intCast(node)));
+        }
+
+        fn resolve(_: *anyopaque, group: u64, commitment: [32]u8, from: Identity, to: Identity) !CheckpointAuthority.Resolved {
+            try std.testing.expectEqual(@as(u64, 42), group);
+            try std.testing.expectEqual(@as([32]u8, @splat(22)), commitment);
+            const sender = (try key(from.node_id)).public_key.toBytes();
+            const recipient = (try key(to.node_id)).public_key.toBytes();
+            return .{ .floor = .legacy_allowed, .keys = .{
+                .sender_id = checkpoint_proof.keyId(&sender),
+                .sender_public = sender,
+                .recipient_id = checkpoint_proof.keyId(&recipient),
+            } };
+        }
+
+        fn sign(_: *anyopaque, sender: Identity, transcript: checkpoint_proof.Transcript) !checkpoint_proof.Signature {
+            return (try (try key(sender.node_id)).signWithContext(&transcript.digest(), null, transcript.purpose.context())).toBytes();
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const peer: usize = if (std.mem.eql(u8, request.uri, "https://leader.invalid" ++ rotation_readiness_path)) 0 else 1;
+            if (peer == 1) try std.testing.expectEqualStrings("https://follower.invalid" ++ rotation_readiness_path, request.uri);
+            if (!self.available[peer]) return response(alloc, 404, "");
+            if (peer == 1 and self.replay) return response(alloc, 200, &self.previous.?);
+            var incoming = request;
+            incoming.uri = rotation_readiness_path;
+            if (peer == 0 and self.downgrade) incoming.body = request.body[0..rotation_request_classical_end];
+            const reply = try self.routers[peer].handle(alloc, incoming);
+            if (peer == 1 and reply.status == 200) {
+                self.previous = reply.body[0..rotation_response_max_size].*;
+                if (self.damage) reply.body[reply.body.len - 1] ^= 1;
+            }
+            return reply;
+        }
+    };
+    var voters = [_]u64{ 1, 2, 3 };
+    var peers: [3]Link.Peer = undefined;
+    var signers: [3]signing.State = undefined;
+    const endpoints = [_]?[]const u8{ null, "https://leader.invalid", "https://follower.invalid" };
+    for (&peers, &signers, voters, endpoints) |*peer, *signer, node, endpoint| {
+        const seed: [32]u8 = @splat(@intCast(node));
+        const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
+        peer.* = .{
+            .identity = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .node_id = node,
+                .store_id = node,
+                .root_incarnation = node,
+                .public_key = key,
+            },
+            .endpoint = endpoint,
+        };
+    }
+    var routers = [2]Router{ Router.init(a, io, 2), Router.init(a, io, 3) };
+    defer for (&routers) |*router| router.deinit();
+    var fixture: Fixture = .{ .routers = &routers };
+    const executor: http.RequestExecutor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
+    var links: [3]Link = undefined;
+    for (&links, signers, voters) |*link, signer, node| link.* = .{
+        .alloc = a,
+        .io = io,
+        .signer = signer,
+        .group = 42,
+        .local_node = node,
+        .commitment = @splat(22),
+        .peers = &peers,
+        .voter_ids = &voters,
+        .executor = executor,
+        .receiver = .{ .ptr = &fixture, .accept = Fixture.accept, .rotation_readiness = Fixture.attest },
+        .checkpoint_authority = .{ .ptr = &fixture, .resolve = Fixture.resolve, .sign = Fixture.sign },
+        .max_bytes = 8192,
+    };
+    const leader = try routers[0].register(&links[1]);
+    defer _ = routers[0].unregister(leader);
+    const follower = try routers[1].register(&links[2]);
+    defer _ = routers[1].unregister(follower);
+    const target = &links[0];
+
+    try target.requireRotationQuorum(executor, &voters, claim, .{});
+    try std.testing.expectEqual(@as(usize, 4), fixture.approvals);
+    fixture.replay = true;
+    try std.testing.expectError(error.ReadUnavailable, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    fixture.replay = false;
+    fixture.damage = true;
+    try std.testing.expectError(error.ReadUnavailable, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    fixture.damage = false;
+    fixture.available[1] = false;
+    try std.testing.expectError(error.ReadUnavailable, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    fixture.available = .{ false, true };
+    try std.testing.expectError(error.CohortChannelRejected, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    fixture.available[0] = true;
+    fixture.downgrade = true;
+    const before = fixture.approvals;
+    try std.testing.expectError(error.CohortChannelRejected, target.requireRotationQuorum(executor, &voters, claim, .{}));
+    try std.testing.expectEqual(before, fixture.approvals);
+    try std.testing.expectError(error.ReadUnavailable, target.requireRotationQuorum(executor, voters[0..2], claim, .{}));
 }

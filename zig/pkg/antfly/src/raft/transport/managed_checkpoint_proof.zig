@@ -31,6 +31,8 @@ pub const ClassicalSignature = [64]u8;
 pub const Purpose = enum {
     checkpoint_offer,
     checkpoint_activation_request,
+    rotation_readiness_request,
+    rotation_readiness_response,
     snapshot_request,
     snapshot_grant,
     snapshot_receipt,
@@ -41,6 +43,8 @@ pub const Purpose = enum {
         return switch (self) {
             .checkpoint_offer => "antfly/raft/checkpoint-offer/v2/ml-dsa-87",
             .checkpoint_activation_request => "antfly/raft/checkpoint-activation-request/v1/ml-dsa-87",
+            .rotation_readiness_request => "antfly/raft/rotation-readiness-request/v1/ml-dsa-87",
+            .rotation_readiness_response => "antfly/raft/rotation-readiness-response/v1/ml-dsa-87",
             .snapshot_request => "antfly/raft/snapshot-request/v2/ml-dsa-87",
             .snapshot_grant => "antfly/raft/snapshot-grant/v2/ml-dsa-87",
             .snapshot_receipt => "antfly/raft/snapshot-receipt/v2/ml-dsa-87",

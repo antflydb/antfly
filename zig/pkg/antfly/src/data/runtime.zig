@@ -5160,7 +5160,7 @@ pub const ManagedCohortMount = struct {
         const signer: CheckpointSigner.Owner = .{ .incarnation = source.root_incarnation, .classical_public_key = source.public_key };
         return switch (transcript.purpose) {
             .checkpoint_offer => signer.signOffer(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript),
-            .checkpoint_activation_request => signer.sign(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context()),
+            .checkpoint_activation_request, .rotation_readiness_request, .rotation_readiness_response => signer.sign(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context()),
             else => error.InvalidCheckpointProof,
         };
     }
@@ -5272,6 +5272,31 @@ pub const ManagedCohortMount = struct {
         return approval;
     }
 
+    fn attestRotationReadiness(ptr: *anyopaque, target: CheckpointIdentity, claim: cohort.RotationReadiness) !void {
+        const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
+        if (target.node_id == claim.leader or target.node_id == self.plan.identity.node_id) return error.Forbidden;
+        if (!self.ranges.mutex.tryLock()) return error.ReadUnavailable;
+        defer self.ranges.mutex.unlock(self.ranges.io);
+        const group = self.plan.group.group_id;
+        if (self.ranges.mounts.get(group) != self or self.physical_file == null or self.rotation_fenced or
+            self.selection_uncertain.load(.acquire) or self.compaction_failed or self.pending_compaction != null)
+            return error.ReadUnavailable;
+        const host = self.host.raft.host;
+        const status = host.raftStatus(group) orelse return error.ReadUnavailable;
+        const role: @TypeOf(status.soft.role) = if (claim.leader == self.plan.identity.node_id) .leader else .follower;
+        const conf = status.conf_state;
+        if (status.soft.role != role or status.soft.leader_id != claim.leader or status.hard.current_term != claim.leader_term or
+            status.hard.commit_index < claim.cut_index or status.applied_index < claim.cut_index or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+            return error.ReadUnavailable;
+        const peer = @import("../raft/transport/managed_snapshot_peer.zig");
+        if (!std.mem.eql(u8, &try peer.membershipDigest(conf.voters, claim.leader_term), &try peer.membershipDigest(self.link.voter_ids, claim.leader_term)))
+            return error.ReadUnavailable;
+        const term = host.raftTermAt(group, claim.cut_index) catch return error.ReadUnavailable;
+        if (term != claim.cut_term or !try self.host.replica.wal.ensureDurablyAppliedThrough(claim.leader_term, claim.cut_index))
+            return error.ReadUnavailable;
+    }
+
     fn acceptCheckpoint(ptr: *anyopaque, identity: @import("managed_replica.zig").Replica.PeerIdentity, offer: cohort.CheckpointOffer) !void {
         const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
         try self.ranges.enqueueRecipientCheckpoint(self, .{ .identity = identity, .offer = offer });
@@ -5327,6 +5352,7 @@ pub const ManagedCohortMount = struct {
             .accept = acceptPeerBatch,
             .checkpoint = acceptCheckpoint,
             .approve_checkpoint_activation = if (ranges.checkpoint_server != null) approveCheckpointActivation else null,
+            .rotation_readiness = if (ranges.checkpoint_server != null) attestRotationReadiness else null,
         };
         mount.registration = try router.register(&mount.link);
         return mount;
@@ -7287,16 +7313,23 @@ pub const ManagedRaftRanges = struct {
     /// Quiesce an exact cut before a cutover command can be submitted. The
     /// durable fence also stops a new process from mounting the retiring owner.
     pub fn fencePreparedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState) !void {
+        if (!@import("builtin").is_test) return error.UnsupportedOperation;
         try self.fenceRotation(node, selection, captured, null);
     }
 
-    fn fenceRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState, retained: ?*ManagedCohortMount) !void {
+    const RotationApproval = struct {
+        mount: *ManagedCohortMount,
+        leader: u64,
+        expires_ns: u64,
+    };
+
+    fn fenceRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, selection: CohortSelection, captured: raft_engine.core.HardState, approval: ?RotationApproval) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const cut = selection.cut;
         const mount = self.mounts.get(cut.group) orelse return error.ReadUnavailable;
-        const expected_readers: usize = if (retained != null) 1 else 0;
-        if ((retained != null and retained.? != mount) or mount.readers != expected_readers or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
+        const expected_readers: usize = if (approval != null) 1 else 0;
+        if ((approval != null and approval.?.mount != mount) or mount.readers != expected_readers or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
             mount.compaction_failed or mount.pending_compaction != null or mount.prepared_checkpoint != null)
             return error.ReadUnavailable;
         // Peer callbacks borrow the host while holding this channel lock.
@@ -7304,12 +7337,19 @@ pub const ManagedRaftRanges = struct {
         defer mount.link.recv_mutex.unlock(self.io);
         const raft_host = mount.host.raft.host;
         const status = raft_host.raftStatus(cut.group) orelse return error.ReadUnavailable;
-        if (retained != null and !rotationCanPause(status)) return error.ReadUnavailable;
+        if (approval) |approved| {
+            if (!rotationCanPause(status) or status.soft.leader_id != approved.leader or
+                platform_time.monotonicNs() >= approved.expires_ns or !try rotationVotersMatch(mount, status))
+                return error.ReadUnavailable;
+        }
         const wal = &mount.host.replica.wal;
         if (status.applied_index != cut.index or captured.commit_index != cut.index or
             !status.hard.eql(captured) or try raft_host.raftTermAt(cut.group, cut.index) != cut.term)
             return error.InvalidManagedApplyIdentity;
         try wal.certifyManagedRotationCut(captured);
+        if (approval) |approved| {
+            if (platform_time.monotonicNs() >= approved.expires_ns) return error.ReadUnavailable;
+        }
         node.fenceCohortRotation(self.alloc, self.io, mount.plan, selection, captured) catch |err| {
             if (err == error.GenerationDurabilityUncertain) {
                 mount.rotation_fenced = true;
@@ -7321,6 +7361,15 @@ pub const ManagedRaftRanges = struct {
         mount.rotation_fenced = true;
         mount.selection_uncertain.store(true, .release);
         self.reads.retireGroup(cut.group);
+    }
+
+    fn rotationVotersMatch(mount: *const ManagedCohortMount, status: anytype) !bool {
+        const current = status.conf_state.voters;
+        const enrolled = mount.link.voter_ids;
+        if (current.len != enrolled.len) return false;
+        if (current.len == 1) return current[0] == enrolled[0];
+        const peer = @import("../raft/transport/managed_snapshot_peer.zig");
+        return std.mem.eql(u8, &try peer.membershipDigest(current, status.hard.current_term), &try peer.membershipDigest(enrolled, status.hard.current_term));
     }
 
     fn rotationCanPause(status: anytype) bool {
@@ -7344,8 +7393,10 @@ pub const ManagedRaftRanges = struct {
                 return error.ReadUnavailable;
             const status = mount.host.raft.host.raftStatus(request.range_group) orelse return error.ReadUnavailable;
             if (!rotationCanPause(status) or status.applied_index != status.hard.commit_index) return error.ReadUnavailable;
+            const leader = status.soft.leader_id orelse return error.ReadUnavailable;
+            if (!try rotationVotersMatch(mount, status)) return error.ReadUnavailable;
             mount.readers += 1;
-            break :borrow status.hard;
+            break :borrow .{ .hard = status.hard, .leader = leader };
         };
         defer {
             self.mutex.lockUncancelable(self.io);
@@ -7353,10 +7404,23 @@ pub const ManagedRaftRanges = struct {
             if (mounted.readers == 0) self.readers_drained.broadcast(self.io);
             self.mutex.unlock(self.io);
         }
-        const selected = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured);
-        const selection = selected orelse (try mounted.host.replica.publishCapturedRotation(self.alloc, self.io, node, keys.operator_secret, keys.field_keyring_path, &ticket, request, captured, catalog, context)) orelse return;
-        try context.ensureActive();
-        try self.fenceRotation(node, selection, captured, mounted);
+        const selected = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured.hard);
+        const selection = selected orelse (try mounted.host.replica.publishCapturedRotation(self.alloc, self.io, node, keys.operator_secret, keys.field_keyring_path, &ticket, request, captured.hard, catalog, context)) orelse return;
+        var readiness = try context.platformDeadline();
+        readiness.deadline_io = null;
+        readiness.deadline_ns = @min(readiness.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| std.time.ns_per_s);
+        if (voters.len > 1) {
+            try mounted.link.requireRotationQuorum(self.executor.executor(), voters, .{
+                .leader = captured.leader,
+                .leader_term = captured.hard.current_term,
+                .cut_term = selection.cut.term,
+                .cut_index = selection.cut.index,
+                .rotation_sequence = selection.rotation.?.sequence,
+                .manifest_sha256 = selection.manifest_sha256,
+            }, readiness);
+        }
+        try readiness.ensureActive();
+        try self.fenceRotation(node, selection, captured.hard, .{ .mount = mounted, .leader = captured.leader, .expires_ns = readiness.deadline_ns.? });
     }
 
     /// A rotation fence stops both Raft and API admission. The normal mount

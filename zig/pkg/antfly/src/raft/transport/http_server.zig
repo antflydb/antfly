@@ -335,6 +335,7 @@ pub const HttpServer = struct {
         if (std.mem.eql(u8, req.uri, managed_cohort.open_path) or std.mem.eql(u8, req.uri, managed_cohort.batch_path) or
             std.mem.eql(u8, req.uri, managed_cohort.checkpoint_path) or
             std.mem.eql(u8, req.uri, managed_cohort.checkpoint_activation_path) or
+            std.mem.eql(u8, req.uri, managed_cohort.rotation_readiness_path) or
             managed_cohort.rowActivationProtocol(req.uri) != null)
         {
             const router = self.cfg.managed_cohort_router orelse return self.textResponse(404, "managed cohort unavailable");
