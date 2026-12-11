@@ -196,13 +196,13 @@ describe("DataTable", () => {
       );
       expect(names()).toEqual(["item 10", "Item 9", "alpha"]);
       expect(screen.getByText("Page 1 of 2")).toBeVisible();
-      expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled();
-      await user.click(screen.getByRole("button", { name: "Next" }));
+      expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
+      await user.click(screen.getByRole("button", { name: "Next page" }));
       expect(names()).toEqual(["Beta"]);
       expect(screen.getByText("Page 2 of 2")).toBeVisible();
 
       rerender(<DataTable label="Indexes" columns={columns} data={indexes} pageSize={10} />);
-      expect(screen.queryByRole("button", { name: "Next" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Next page" })).not.toBeInTheDocument();
     });
 
     it("sorts every row before it cuts the page", async () => {
@@ -226,12 +226,95 @@ describe("DataTable", () => {
       const { rerender } = render(page({ pageIndex: 0, pageSize: 3 }));
       expect(names()).toEqual(["item 10", "Item 9", "alpha"]);
       expect(screen.queryByText(/^Page /)).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Next" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Next page" })).not.toBeInTheDocument();
 
       rerender(page({ pageIndex: 1, pageSize: 3 }));
       expect(names()).toEqual(["Beta"]);
       // The table never moves a page it does not keep.
       expect(onPaginationChange).not.toHaveBeenCalled();
+    });
+
+    describe("with a filter, when the caller keeps the page", () => {
+      function Paged({
+        start,
+        onCount,
+        onPage,
+      }: {
+        start: number;
+        onCount?: (count: number) => void;
+        onPage?: (page: PaginationState) => void;
+      }) {
+        const [pagination, setPagination] = useState<PaginationState>({
+          pageIndex: start,
+          pageSize: 2,
+        });
+        return (
+          <DataTable
+            label="Indexes"
+            columns={columns}
+            data={indexes}
+            filterColumn="name"
+            filterPlaceholder="Filter indexes by name"
+            pagination={pagination}
+            onPaginationChange={(update) => {
+              const next = typeof update === "function" ? update(pagination) : update;
+              onPage?.(next);
+              setPagination(next);
+            }}
+            onFilteredRowCountChange={onCount}
+          />
+        );
+      }
+
+      it("goes back to the first page when the filter changes", async () => {
+        const user = userEvent.setup();
+        const onPage = vi.fn();
+        render(<Paged start={1} onPage={onPage} />);
+        expect(names()).toEqual(["alpha", "Beta"]);
+        await user.type(screen.getByRole("textbox", { name: "Filter indexes by name" }), "a");
+        expect(onPage).toHaveBeenCalledExactlyOnceWith({ pageIndex: 0, pageSize: 2 });
+        // "alpha" and "Beta" match, and both are shown.
+        expect(names()).toEqual(["alpha", "Beta"]);
+        expect(screen.queryByText("No results.")).not.toBeInTheDocument();
+      });
+
+      it("draws the last page that has rows when the caller's page is past the end", async () => {
+        const user = userEvent.setup();
+        // A caller that ignores the change of page.
+        render(
+          <DataTable
+            label="Indexes"
+            columns={columns}
+            data={indexes}
+            filterColumn="name"
+            filterPlaceholder="Filter indexes by name"
+            pagination={{ pageIndex: 1, pageSize: 2 }}
+            onPaginationChange={vi.fn()}
+          />
+        );
+        await user.type(screen.getByRole("textbox", { name: "Filter indexes by name" }), "item");
+        expect(names()).toEqual(["item 10", "Item 9"]);
+        expect(screen.queryByText("No results.")).not.toBeInTheDocument();
+      });
+
+      it("tells the caller how many rows are left, so it can draw its pager", async () => {
+        const user = userEvent.setup();
+        const onCount = vi.fn();
+        render(<Paged start={0} onCount={onCount} />);
+        expect(onCount).toHaveBeenLastCalledWith(4);
+        await user.type(screen.getByRole("textbox", { name: "Filter indexes by name" }), "item");
+        expect(onCount).toHaveBeenLastCalledWith(2);
+        await user.clear(screen.getByRole("textbox", { name: "Filter indexes by name" }));
+        expect(onCount).toHaveBeenLastCalledWith(4);
+      });
+
+      it("does not move a page that is already the first", async () => {
+        const user = userEvent.setup();
+        const onPage = vi.fn();
+        render(<Paged start={0} onPage={onPage} />);
+        await user.type(screen.getByRole("textbox", { name: "Filter indexes by name" }), "a");
+        expect(onPage).not.toHaveBeenCalled();
+      });
     });
 
     it("shows every row it is given when it does not paginate", () => {
@@ -243,14 +326,63 @@ describe("DataTable", () => {
     });
   });
 
-  it("is flat unless it asks for a border", () => {
+  it("has a border unless it is told to be flat", () => {
     const { rerender } = render(<DataTable label="Indexes" columns={columns} data={indexes} />);
     const wrapper = () =>
       screen.getByRole("table").closest("[data-slot=table-container]")
         ?.parentElement as HTMLElement;
-    expect(wrapper().className).not.toContain("border");
-    rerender(<DataTable label="Indexes" columns={columns} data={indexes} bordered />);
     expect(wrapper().className).toContain("border");
+    rerender(<DataTable label="Indexes" columns={columns} data={indexes} bordered={false} />);
+    expect(wrapper().className).not.toContain("border");
+  });
+
+  it("can be drawn without a label", () => {
+    render(<DataTable columns={columns} data={indexes} />);
+    expect(screen.getByRole("table")).not.toHaveAttribute("aria-label");
+  });
+
+  it("keeps a control in another cell above the row link, so it takes its own click", async () => {
+    const user = userEvent.setup();
+    const onRebuild = vi.fn();
+    const withButton: ColumnDef<Index>[] = [
+      { accessorKey: "name", header: "Name" },
+      { accessorKey: "kind", header: "Kind" },
+      {
+        id: "rebuild",
+        header: "Rebuild",
+        cell: ({ row }) => (
+          <button type="button" onClick={() => onRebuild(row.original.name)}>
+            Rebuild index
+          </button>
+        ),
+      },
+    ];
+    render(
+      <DataTable
+        label="Indexes"
+        columns={withButton}
+        data={indexes}
+        rowHref={(index) => `/indexes/${index.name}`}
+      />
+    );
+    const row = screen.getAllByRole("row")[3] as HTMLElement;
+    const button = within(row).getByRole("button", { name: "Rebuild index" });
+    // The link's overlay covers the row. A cell that is not the link's raises
+    // the controls inside it above the overlay.
+    const cell = button.closest("td") as HTMLElement;
+    expect(cell.className).toContain("z-10");
+    expect(cell.className).toMatch(/button[^\s]*\]:relative/);
+    expect(within(row).getByRole("link").closest("td")?.className).not.toContain("z-10");
+    await user.click(button);
+    expect(onRebuild).toHaveBeenCalledExactlyOnceWith("alpha");
+  });
+
+  it("raises nothing when a row is not a link", () => {
+    render(<DataTable label="Indexes" columns={columns} data={indexes} />);
+    const row = screen.getAllByRole("row")[1] as HTMLElement;
+    for (const cell of within(row).getAllByRole("cell")) {
+      expect(cell.className).not.toContain("z-10");
+    }
   });
 
   it("makes each row one link, drawn with the app's link", () => {

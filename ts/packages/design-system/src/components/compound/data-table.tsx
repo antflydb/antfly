@@ -38,8 +38,11 @@ export type {
 } from "@tanstack/react-table";
 
 interface DataTableProps<TData, TValue> {
-  /** Names the table for assistive technology, usually the plural noun. */
-  label: string;
+  /**
+   * Names the table for assistive technology, usually the plural noun. Every
+   * table is expected to have one.
+   */
+  label?: string;
   columns: ColumnDef<TData, TValue>[];
   data: TData[];
   filterColumn?: string;
@@ -57,21 +60,38 @@ interface DataTableProps<TData, TValue> {
   /**
    * The page, when the caller keeps it. Give `onPaginationChange` with it. The
    * table then cuts the rows and draws no pager: the caller draws its own.
+   * With `filterColumn`, a change of filter asks for the first page, and a page
+   * past the end of the rows that are left is drawn as the last one that has
+   * rows.
    */
   pagination?: PaginationState;
   onPaginationChange?: OnChangeFn<PaginationState>;
+  /**
+   * Called with the number of rows the filter leaves, when the table is first
+   * drawn and whenever that number changes. A caller that keeps the page
+   * counts its pages from it.
+   */
+  onFilteredRowCountChange?: (count: number) => void;
   /** False for a table that is given one page of rows and shows them all. */
   paginate?: boolean;
-  /** Draws a border around the table. A table is flat unless it asks for one. */
+  /** Draws a border around the table. False for a flat table. Defaults to true. */
   bordered?: boolean;
   /**
    * The page a row opens. The cell of `rowLinkColumn` becomes one link that
-   * covers the row, so a row is one tab stop and opens with Enter.
+   * covers the row. A link, button or field in another cell stays above the
+   * link and takes its own clicks.
    */
   rowHref?: (row: TData) => string;
   /** The column that holds the row's link. Defaults to the first column. */
   rowLinkColumn?: string;
 }
+
+/**
+ * A row link covers its row. In the other cells, links, buttons and fields
+ * are raised above it, so each takes its own clicks.
+ */
+const RAISED_CONTROLS =
+  "[&_:is(a,button,input,select,textarea,label,summary,[role=button],[role=checkbox],[role=switch],[tabindex])]:relative [&_:is(a,button,input,select,textarea,label,summary,[role=button],[role=checkbox],[role=switch],[tabindex])]:z-10";
 
 type SortDirection = false | "asc" | "desc";
 
@@ -117,8 +137,9 @@ export function DataTable<TData, TValue>({
   onSortingChange,
   pagination: controlledPagination,
   onPaginationChange,
+  onFilteredRowCountChange,
   paginate = true,
-  bordered = false,
+  bordered = true,
   rowHref,
   rowLinkColumn,
 }: DataTableProps<TData, TValue>) {
@@ -180,7 +201,24 @@ export function DataTable<TData, TValue>({
     autoResetPageIndex: !pagingControlled,
   });
 
-  const rows = table.getRowModel().rows;
+  // The rows the filter leaves, in order, before the page is cut.
+  const filteredRows = table.getPrePaginationRowModel().rows;
+  const filteredRowCount = filteredRows.length;
+  const reportCount = React.useRef(onFilteredRowCountChange);
+  reportCount.current = onFilteredRowCountChange;
+  React.useEffect(() => {
+    reportCount.current?.(filteredRowCount);
+  }, [filteredRowCount]);
+
+  // A page the caller keeps can be past the end of the rows the filter
+  // leaves. The table then draws the last page that has rows.
+  let rows = table.getRowModel().rows;
+  if (pagingControlled && paginate) {
+    const size = Math.max(1, pagination.pageSize);
+    const lastPageIndex = Math.max(0, Math.ceil(filteredRowCount / size) - 1);
+    const pageIndex = Math.min(Math.max(0, pagination.pageIndex), lastPageIndex);
+    rows = filteredRows.slice(pageIndex * size, (pageIndex + 1) * size);
+  }
   const linkColumnId = rowHref
     ? (rowLinkColumn ?? table.getVisibleLeafColumns()[0]?.id)
     : undefined;
@@ -194,7 +232,13 @@ export function DataTable<TData, TValue>({
           placeholder={filterPlaceholder}
           aria-label={filterPlaceholder}
           value={(table.getColumn(filterColumn)?.getFilterValue() as string) ?? ""}
-          onChange={(e) => table.getColumn(filterColumn)?.setFilterValue(e.target.value)}
+          onChange={(e) => {
+            table.getColumn(filterColumn)?.setFilterValue(e.target.value);
+            // A page the caller keeps starts again when the filter changes.
+            if (pagingControlled && pagination.pageIndex !== 0) {
+              onPaginationChange?.({ ...pagination, pageIndex: 0 });
+            }
+          }}
           className="max-w-sm"
         />
       ) : null}
@@ -237,9 +281,13 @@ export function DataTable<TData, TValue>({
                 >
                   {row.getVisibleCells().map((cell) => {
                     const content = flexRender(cell.column.columnDef.cell, cell.getContext());
+                    const holdsLink = cell.column.id === linkColumnId;
                     return (
-                      <TableCell key={cell.id}>
-                        {rowHref && cell.column.id === linkColumnId ? (
+                      <TableCell
+                        key={cell.id}
+                        className={cn(rowHref && !holdsLink && RAISED_CONTROLS)}
+                      >
+                        {rowHref && holdsLink ? (
                           <ConsoleLink
                             href={rowHref(row.original)}
                             className="font-medium after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring"
@@ -281,7 +329,7 @@ export function DataTable<TData, TValue>({
               disabled={!table.getCanPreviousPage()}
             >
               <ChevronLeft aria-hidden="true" className="mr-1 size-4" />
-              Previous
+              Previous page
             </Button>
             <Button
               variant="outline"
@@ -289,7 +337,7 @@ export function DataTable<TData, TValue>({
               onClick={() => table.nextPage()}
               disabled={!table.getCanNextPage()}
             >
-              Next
+              Next page
               <ChevronRight aria-hidden="true" className="ml-1 size-4" />
             </Button>
           </div>
