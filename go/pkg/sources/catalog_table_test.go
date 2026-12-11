@@ -214,3 +214,31 @@ func TestCatalogReadsShareServerExecutionBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogPublisherChargesRetryBackoffToPageDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var budgets []int64
+		publisher := &Publisher{Endpoint: "https://instance.example", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+			var body struct {
+				TimeoutMS int64 `json:"timeout_ms"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			budgets = append(budgets, body.TimeoutMS)
+			if len(budgets) == 1 {
+				time.Sleep(200 * time.Millisecond)
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"responses":[{"status":200,"live_read":true,"hits":{"hits":[]}}]}`)), Request: r}, nil
+		})}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := (CatalogStore{Client: publisher}).Read(ctx, []string{"one"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(budgets) != 2 || budgets[0] != 1000 || budgets[1] != 700 {
+			t.Fatalf("retry budgets %v", budgets)
+		}
+	})
+}
