@@ -74,6 +74,11 @@ export interface ForceGraphProps<M = Record<string, unknown>> {
   renderLegend?: RenderLegendFn;
   onNodeClick?: (node: GraphNode<M>) => void;
   onEdgeClick?: (edge: GraphEdge) => void;
+  /**
+   * Fit the view to the first graph only. Later data, a resize or a selection
+   * keeps the person's pan and zoom.
+   */
+  keepViewport?: boolean;
   className?: string;
 }
 

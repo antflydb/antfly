@@ -48,6 +48,7 @@ function ForceGraphInner<M = Record<string, unknown>>({
   renderTooltip,
   renderLegend,
   onNodeClick,
+  keepViewport = false,
   className,
 }: ForceGraphProps<M>) {
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -59,10 +60,37 @@ function ForceGraphInner<M = Record<string, unknown>>({
   const resolvedWidth = explicitWidth ?? observed.width;
   const resolvedHeight = explicitHeight ?? (observed.height > 0 ? observed.height : minHeight);
 
+  // With keepViewport the layout uses the first size the graph had, so a resize
+  // neither moves the nodes nor changes the view.
+  const firstSize = React.useRef<{ width: number; height: number } | null>(null);
+  if (keepViewport && !firstSize.current && resolvedWidth > 0 && resolvedHeight > 0) {
+    firstSize.current = { width: resolvedWidth, height: resolvedHeight };
+  }
+  const layoutWidth = keepViewport && firstSize.current ? firstSize.current.width : resolvedWidth;
+  const layoutHeight =
+    keepViewport && firstSize.current ? firstSize.current.height : resolvedHeight;
+
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
 
   const onNodeClickRef = React.useRef(onNodeClick);
   onNodeClickRef.current = onNodeClick;
+
+  // Selection and the render functions change what a node shows, never where it
+  // sits, so they reach the nodes through this function and not the layout.
+  const decorate = React.useCallback(
+    (node: Node<InternalNodeData>): Node<InternalNodeData> => ({
+      ...node,
+      data: {
+        ...node.data,
+        selected: node.id === selectedId,
+        renderNode: renderNode as ForceGraphProps["renderNode"],
+        renderTooltip: renderTooltip as ForceGraphProps["renderTooltip"],
+      },
+    }),
+    [selectedId, renderNode, renderTooltip]
+  );
+  const decorateRef = React.useRef(decorate);
+  decorateRef.current = decorate;
 
   const typeOrder = React.useMemo(
     () => resolveTypeOrder(data.nodes as GraphNodeType[]),
@@ -82,14 +110,14 @@ function ForceGraphInner<M = Record<string, unknown>>({
   }, [typeOrder]);
 
   const { rfNodes, rfEdges } = React.useMemo(() => {
-    if (resolvedWidth <= 0 || resolvedHeight <= 0 || !data.nodes.length) {
+    if (layoutWidth <= 0 || layoutHeight <= 0 || !data.nodes.length) {
       return { rfNodes: [] as Node<InternalNodeData>[], rfEdges: [] as Edge[] };
     }
 
     const positions = computeForceLayout(
       data as { nodes: GraphNodeType[]; edges: typeof data.edges },
-      resolvedWidth,
-      resolvedHeight,
+      layoutWidth,
+      layoutHeight,
       layoutOptions
     );
     const radiusFn = buildRadiusFn(data.nodes as GraphNodeType[], nodeSize);
@@ -105,9 +133,7 @@ function ForceGraphInner<M = Record<string, unknown>>({
           graphNode: n,
           radius: radiusFn(n.metric ?? 0),
           colorVar,
-          selected: n.id === selectedId,
-          renderNode: renderNode as ForceGraphProps["renderNode"],
-          renderTooltip: renderTooltip as ForceGraphProps["renderTooltip"],
+          selected: false,
         },
       };
     });
@@ -128,30 +154,27 @@ function ForceGraphInner<M = Record<string, unknown>>({
       }));
 
     return { rfNodes: nodes, rfEdges: edges };
-  }, [
-    data,
-    resolvedWidth,
-    resolvedHeight,
-    layoutOptions,
-    nodeSize,
-    typeColorMap,
-    selectedId,
-    renderNode,
-    renderTooltip,
-  ]);
+  }, [data, layoutWidth, layoutHeight, layoutOptions, nodeSize, typeColorMap]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<InternalNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
+  const fitted = React.useRef(false);
+
   React.useEffect(() => {
-    setNodes(rfNodes);
+    setNodes(rfNodes.map((node) => decorateRef.current(node)));
     setEdges(rfEdges);
-    if (rfNodes.length > 0) {
+    if (rfNodes.length > 0 && !(keepViewport && fitted.current)) {
+      fitted.current = true;
       setTimeout(() => {
         reactFlow.fitView({ padding: 0.15, duration: 300 });
       }, 50);
     }
-  }, [rfNodes, rfEdges, setNodes, setEdges, reactFlow]);
+  }, [rfNodes, rfEdges, setNodes, setEdges, reactFlow, keepViewport]);
+
+  React.useEffect(() => {
+    setNodes((current) => current.map(decorate));
+  }, [decorate, setNodes]);
 
   const handleNodeClick = React.useCallback((_: React.MouseEvent, node: Node) => {
     const nodeData = node.data as InternalNodeData;
