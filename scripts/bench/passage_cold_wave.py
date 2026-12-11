@@ -243,6 +243,11 @@ def db_wave(path, plan, width, *, warm=False):
         ),
         None,
     )
+    if slowest_profile is not None:
+        # Zig emits these counters on the query line beside the phase record.
+        for name in ("metadata_ns", "artifact_ns", "projected_ns", "queue_ns"):
+            if name in slowest:
+                slowest_profile[name] = int(slowest[name])
     times = [(end - offset) / 1e9 for end, offset in zip(elapsed, offsets)]
     return (
         frozenset(row["ordinal"] for row in expected),

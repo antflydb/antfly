@@ -26,7 +26,7 @@ class ColdWaveTest(unittest.TestCase):
         plan = [dict(ordinal=288, eligible=1000, candidates=200)]
         receipt = """passage_page_eviction pages=100
 passage_page_io reads=4 bytes=16384 warm=false
-passage_frozen_query ordinal=288 eligible=1000 candidates=200 db_ns=80 from_release_ns=100 warm=false outcome=ok
+passage_frozen_query ordinal=288 eligible=1000 candidates=200 metadata_ns=11 db_ns=80 from_release_ns=100 warm=false outcome=ok
 passage_wave_memory process_peak_rss_kib=42 warm=false
 PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
 1 passed; 0 skipped; 0 failed; 0 leaked.
@@ -63,7 +63,9 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             path.write_text(profile + event + receipt)
             _, _, stats = db_wave(path, scheduled, 1)
             self.assertEqual(stats["slowest_service_ordinal"], 288)
-            self.assertEqual(stats["slowest_service_profile"], {"artifact_ns": 32})
+            self.assertEqual(
+                stats["slowest_service_profile"], {"artifact_ns": 32, "metadata_ns": 11}
+            )
             path.write_text(
                 profile.replace("ordinal=288", "ordinal=8") + event + receipt
             )
