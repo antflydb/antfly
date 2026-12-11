@@ -320,7 +320,10 @@ pub const Vocab = struct {
             try out.appendSlice(allocator, rest);
         }
         const trimmed = std.mem.trim(u8, out.items, " ");
-        const result = try allocator.dupe(u8, trimmed);
+        const result = if (std.unicode.utf8ValidateSlice(trimmed))
+            try allocator.dupe(u8, trimmed)
+        else
+            try std.fmt.allocPrint(allocator, "{f}", .{std.unicode.fmtUtf8(trimmed)});
         out.deinit(allocator);
         return result;
     }
@@ -359,6 +362,11 @@ test "parakeet vocab decodes metaspace pieces, byte fallback and skips specials"
     const text = try vocab.decode(a, &.{ 1, 2, 0, 3, 4, 5, 99 });
     defer a.free(text);
     try std.testing.expectEqualStrings("hello world!", text);
+    var byte_vocab = try Vocab.parse(a, "{\"model\":{\"vocab\":{\"<0xC3>\":0,\"<0xA9>\":1}}}");
+    defer byte_vocab.deinit();
+    const repaired = try byte_vocab.decode(a, &.{ 0, 1, 0 });
+    defer a.free(repaired);
+    try std.testing.expectEqualStrings("é�", repaired);
 }
 
 test "parakeet rejects invalid vocabulary and feature dimensions" {
