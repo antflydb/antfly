@@ -4089,7 +4089,10 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
             const inputs = @import("../api/restore_job_inputs.zig");
             if (try inputs.nativeBackupVersion(a, record.value)) |version| {
                 if (version == inputs.signed_native_backup_job_version)
-                    return metadata_topology_protocol.signed_native_backup_restore_version;
+                    return if (command == .create_restore_job)
+                        metadata_topology_protocol.native_restore_manifest_required_version
+                    else
+                        metadata_topology_protocol.signed_native_backup_restore_version;
                 // New submissions preserve terminal cleanup. Raft can still
                 // replay the historical writes from the previous floor.
                 return metadata_topology_protocol.native_primary_restore_cleanup_version;
@@ -6042,7 +6045,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
     var signed_native_job = native_job;
     signed_native_job.create_restore_job.value = "{\"format_version\":8,\"source_kind\":\"native_encrypted_table\"}";
-    try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, signed_native_job));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, signed_native_job));
     try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));

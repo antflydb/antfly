@@ -17935,6 +17935,63 @@ test "metadata transition decoders reject unknown enum values" {
     );
 }
 
+test "native restore manifest requirement survives snapshot recovery and fences only fresh unsigned jobs" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-restore-manifest", .{tmp.sub_path});
+    var store = try RaftApplyStore.init(alloc, .{ .root_dir = root });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.signed_native_backup_restore_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const unsigned = restore_inputs.NativeBackupBinding{
+        .source = .{ .table_id = 42, .manifest_sha256 = @splat(2) },
+        .destination_policy_id = @splat(3),
+    };
+    var signed = unsigned;
+    signed.manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) };
+    const jobs = struct {
+        fn key(arena_alloc: std.mem.Allocator, id: u64) ![]const u8 {
+            return std.fmt.allocPrint(arena_alloc, restore_job_logical_prefix ++ "{x:0>16}", .{id});
+        }
+
+        fn encode(arena_alloc: std.mem.Allocator, id: u64, backup: restore_inputs.NativeBackupBinding, phase: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(arena_alloc, .{ .format_version = backup.formatVersion(), .job_id = id, .scope = "table", .table_name = "restored", .source_kind = "native_encrypted_table", .phase = phase, .native_backup = backup }, .{});
+        }
+    };
+    const legacy_job = try jobs.key(a, 1);
+    const legacy_signed_job = try jobs.key(a, 2);
+    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = legacy_job, .value = try jobs.encode(a, 1, unsigned, "queued") } });
+    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = legacy_signed_job, .value = try jobs.encode(a, 2, signed, "queued") } });
+    try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
+
+    activation.version = topology_protocol.native_restore_manifest_required_version;
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const before = try store.snapshotBuilder().buildSnapshot(a, group);
+    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = try jobs.key(a, 3), .value = try jobs.encode(a, 3, signed, "queued") } });
+    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    const current = try store.snapshotBuilder().buildSnapshot(a, group);
+    var replica = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-replica", .{root}) });
+    defer replica.deinit();
+    try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 1, current));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, replica.snapshotBuilder().installSnapshot(a, group, 2, before));
+    try std.testing.expect(try replica.nativeRestoreManifestRequired(group));
+    const fresh = try jobs.key(a, 4);
+    const unsigned_record = try jobs.encode(a, 4, unsigned, "queued");
+    try replica.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = unsigned_record } });
+    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = fresh, .value = unsigned_record } });
+    try std.testing.expect((try replica.getRestoreJobRecord(a, group, fresh)) == null);
+    const progress = try jobs.encode(a, 1, unsigned, "running");
+    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = legacy_job, .value = progress } });
+    try std.testing.expectEqualStrings(progress, (try replica.getRestoreJobRecord(a, group, legacy_job)).?);
+}
+
 test "metadata raft apply store replicates restore job records with immutable inputs" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -26465,6 +26522,20 @@ pub const RaftApplyStore = struct {
         var logical: [96]u8 = undefined;
         const job_key = try std.fmt.bufPrint(&logical, "{s}{x:0>16}", .{ restore_job_logical_prefix, job_id });
         return restoreJobKeyForGroup(buf, group, job_key);
+    }
+
+    pub fn nativeRestoreManifestRequired(self: *RaftApplyStore, group: u64) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        return self.nativeRestoreManifestRequiredTxn(&txn, group);
+    }
+
+    fn nativeRestoreManifestRequiredTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+        var buf: [96]u8 = undefined;
+        const marker = (try stagingGet(txn, try restore_inputs.nativeManifestRequiredKey(&buf, group))) orelse return false;
+        if (!std.mem.eql(u8, marker, restore_inputs.native_manifest_required_marker)) return error.InvalidRestoreJobRecord;
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_manifest_required_version);
+        return true;
     }
 
     fn requireActiveNativeRestoreJobTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord, restore_source: ?native_birth.RestoreSource) !void {
@@ -42255,6 +42326,7 @@ pub const RaftApplyStore = struct {
         sql_prepared_transactions,
         replication_bootstrap_pq_floor,
         initial_child_pq_floor,
+        native_restore_manifest_floor,
         sql_publication_decision_journal,
         sql_lock_scopes,
         sql_lock_work,
@@ -42297,6 +42369,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
         .{ .projection = .replication_bootstrap_pq_floor, .key = .{ .point = @import("../replication_initialization_attestation.zig").pqRequiredKey } },
         .{ .projection = .initial_child_pq_floor, .key = .{ .point = @import("../initial_child_root_attestation.zig").pqRequiredKey } },
+        .{ .projection = .native_restore_manifest_floor, .key = .{ .point = restore_inputs.nativeManifestRequiredKey } },
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -42541,8 +42614,9 @@ pub const RaftApplyStore = struct {
             .upsert_reconcile_lease, .remove_reconcile_lease => metadataSnapshotProjectionBit(.reconcile_lease),
             .upsert_shuffle_join_lease, .remove_shuffle_join_lease => metadataSnapshotProjectionBit(.shuffle_join_lease),
             .upsert_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference) |
-                metadataSnapshotProjectionBit(.native_primary_canceled_restore) | metadataSnapshotProjectionBit(.native_primary_canceled_restore_pending),
-            .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
+                metadataSnapshotProjectionBit(.native_primary_canceled_restore) | metadataSnapshotProjectionBit(.native_primary_canceled_restore_pending) | metadataSnapshotProjectionBit(.native_restore_manifest_floor),
+            .create_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.native_restore_manifest_floor),
+            .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
@@ -46522,9 +46596,15 @@ pub const RaftApplyStore = struct {
             .upsert_restore_job, .create_restore_job => |record| {
                 var key_buf: [256]u8 = undefined;
                 const key = try restoreJobKeyForGroup(&key_buf, group_id, record.key);
+                const first_admission = if (try stagingGet(txn, key)) |existing| blk: {
+                    if (command == .create_restore_job or try restore_inputs.isCompletedNativeBackup(self.alloc, existing)) return;
+                    break :blk false;
+                } else true;
                 var records_native_cleanup = false;
+                var install_manifest_floor = false;
                 if (try restore_inputs.nativeBackupVersion(self.alloc, record.value)) |version| {
-                    const floor = if (version == restore_inputs.signed_native_backup_job_version)
+                    const signed = version == restore_inputs.signed_native_backup_job_version;
+                    const floor = if (signed)
                         topology_protocol.signed_native_backup_restore_version
                     else
                         topology_protocol.native_primary_restore_verification_version;
@@ -46533,11 +46613,17 @@ pub const RaftApplyStore = struct {
                         else => return err,
                     };
                     records_native_cleanup = command == .upsert_restore_job and activation.version >= topology_protocol.native_primary_restore_cleanup_version;
-                }
-                if (try stagingGet(txn, key)) |existing| {
-                    if (command == .create_restore_job or try restore_inputs.isCompletedNativeBackup(self.alloc, existing)) return;
+                    if (first_admission) {
+                        const required = try self.nativeRestoreManifestRequiredTxn(txn, group_id);
+                        if (!signed and required) return;
+                        install_manifest_floor = signed and !required and activation.version >= topology_protocol.native_restore_manifest_required_version;
+                    }
                 }
                 try self.putRestoreJobTxn(txn, key, record.value);
+                if (install_manifest_floor) {
+                    var policy_buf: [96]u8 = undefined;
+                    try txn.put(try restore_inputs.nativeManifestRequiredKey(&policy_buf, group_id), restore_inputs.native_manifest_required_marker);
+                }
                 // Only consumers add this work to ordinary restore writes.
                 // The persistence API accepts opaque legacy values; neither
                 // validation nor JSON scanning changes for unreferenced jobs.
@@ -66312,6 +66398,24 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: doc
         !std.meta.eql(activation.value.incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
 }
 
+const metadata_snapshot_group_policy_floors = [_]struct { key: RaftApplyStore.MetadataSnapshotKeyFn, marker: []const u8, version: u16 }{
+    .{
+        .key = @import("../replication_initialization_attestation.zig").pqRequiredKey,
+        .marker = @import("../replication_initialization_attestation.zig").pq_required_marker,
+        .version = topology_protocol.replication_bootstrap_mldsa87_version,
+    },
+    .{
+        .key = @import("../initial_child_root_attestation.zig").pqRequiredKey,
+        .marker = @import("../initial_child_root_attestation.zig").pq_required_marker,
+        .version = topology_protocol.initial_child_mldsa87_version,
+    },
+    .{
+        .key = restore_inputs.nativeManifestRequiredKey,
+        .marker = restore_inputs.native_manifest_required_marker,
+        .version = topology_protocol.native_restore_manifest_required_version,
+    },
+};
+
 /// An already enrolled recipient cannot install a later Raft snapshot that
 /// rewinds its PQ policy to a legacy state, even if that snapshot is internally
 /// consistent. Existing roots and verifier bytes are immutable for their scope.
@@ -66320,12 +66424,15 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     const prefix = try store_root_enrollment.prefix(&buf, group);
     var pins = std.StringHashMapUnmanaged([]const u8).empty;
     defer pins.deinit(alloc);
-    var policy_buf: [96]u8 = undefined;
-    const policy = try @import("../replication_initialization_attestation.zig").pqRequiredKey(&policy_buf, group);
-    var child_policy_buf: [96]u8 = undefined;
-    const child_policy = try @import("../initial_child_root_attestation.zig").pqRequiredKey(&child_policy_buf, group);
+    var policy_key_buffers: [metadata_snapshot_group_policy_floors.len][96]u8 = undefined;
+    var required_keys: [metadata_snapshot_group_policy_floors.len][]const u8 = undefined;
+    for (metadata_snapshot_group_policy_floors, &policy_key_buffers, &required_keys) |policy, *key_buf, *key| {
+        key.* = try policy.key(key_buf, group);
+    }
     for (existing) |row| {
-        if (std.mem.eql(u8, row.key, policy) or std.mem.eql(u8, row.key, child_policy)) {
+        if (for (required_keys) |key| {
+            if (std.mem.eql(u8, row.key, key)) break true;
+        } else false) {
             try pins.put(alloc, row.key, row.value);
             continue;
         }
@@ -66369,17 +66476,13 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         result.value_ptr.* = row.value;
     }
     var policy_buf: [256]u8 = undefined;
-    const pq_policies = .{
-        .{ @import("../replication_initialization_attestation.zig"), topology_protocol.replication_bootstrap_mldsa87_version },
-        .{ @import("../initial_child_root_attestation.zig"), topology_protocol.initial_child_mldsa87_version },
-    };
-    inline for (pq_policies) |policy| if (seen.get(try policy[0].pqRequiredKey(&policy_buf, group_id))) |marker| {
-        if (!std.mem.eql(u8, marker, policy[0].pq_required_marker)) return error.InvalidMetadataSnapshot;
+    for (metadata_snapshot_group_policy_floors) |policy| if (seen.get(try policy.key(&policy_buf, group_id))) |marker| {
+        if (!std.mem.eql(u8, marker, policy.marker)) return error.InvalidMetadataSnapshot;
         const bytes = seen.get(try RaftApplyStore.topologyActivationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const cluster_raw = seen.get(try metadataIncarnationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        if (activation.value.version < policy[1] or
+        if (activation.value.version < policy.version or
             activation.value.version > topology_protocol.current_version or
             activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
             !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(cluster_raw)).incarnation))
