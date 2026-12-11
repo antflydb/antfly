@@ -68,6 +68,8 @@ const UNITS = {
   child_range_count: 3,
   merge_status: "complete",
   generation: 2,
+  unit_count: 1200,
+  chunk_count: 48,
 };
 const CHUNKS = {
   document_id: "doc:a",
@@ -110,7 +112,9 @@ function artifactsServer() {
       const key = decodeURIComponent(artifacts[1] ?? "");
       const found = key === "doc:a" ? [UNITS, CHUNKS] : [];
       if (!artifacts[2]) {
-        if (state.listStatus !== 200) return { status: state.listStatus, body: { error: "no" } };
+        if (state.listStatus !== 200) {
+          return { status: state.listStatus, body: { error: "invalid artifact detail" } };
+        }
         return { status: 200, body: { document_id: key, artifacts: found } };
       }
       const one = found.find(
@@ -186,6 +190,46 @@ describe("Artifacts", () => {
     expect(within(units.closest("tr") as HTMLElement).getByText("Ready")).toBeTruthy();
     const chunks = screen.getByRole("link", { name: "document_chunks_v1" }).closest("tr");
     expect(within(chunks as HTMLElement).getByText("Failed")).toBeTruthy();
+    // Each row counts what the artifact holds, and its generation.
+    const table = screen.getByRole("table", { name: "Artifacts" });
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent)
+    ).toEqual(["Name", "Status", "Units", "Chunks", "Generation"]);
+    const row = within(units.closest("tr") as HTMLElement);
+    expect(row.getByText("1,200")).toBeTruthy();
+    expect(row.getByText("48")).toBeTruthy();
+    expect(row.getByText("2")).toBeTruthy();
+    const facts = document.querySelector('[data-slot="workbench-facts"]') as HTMLElement;
+    expect(facts.textContent).toContain("Artifacts2");
+    expect(facts.textContent).toContain("Documentdoc:a");
+    expect(screen.getByRole("button", { name: "Copy artifacts" })).toBeTruthy();
+  });
+
+  it("reads the request before it is run, and the answer in Raw after", async () => {
+    const { server } = artifactsServer();
+    renderConsole(ROUTES, "/tables/docs/artifacts");
+    await screen.findByRole("button", { name: "Look up artifacts" });
+    fireEvent.change(screen.getByLabelText("Document key"), { target: { value: "doc:a" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(address()).toBe("/tables/docs/artifacts?view=raw");
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toBe(
+      "GET /db/v1/tables/docs/documents/doc%3Aa/artifacts?detail=summary"
+    );
+    expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+    expect(server.sent("GET", "/db/v1/tables/docs/documents/doc%3Aa/artifacts")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Look up artifacts" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Response" }).textContent).toContain(
+        '"document_chunks_v1"'
+      )
+    );
+    expect(address()).toBe("/tables/docs/artifacts?view=raw&key=doc%3Aa");
+    fireEvent.click(screen.getByRole("radio", { name: "Table" }));
+    expect(address()).toBe("/tables/docs/artifacts?key=doc%3Aa");
+    expect(await screen.findByRole("link", { name: "document_units_v1" })).toBeTruthy();
   });
 
   it("runs the look-up for the key in the address, and with Ctrl+Enter", async () => {
@@ -231,9 +275,24 @@ describe("Artifacts", () => {
     state.listStatus = 500;
     renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
     expect(await screen.findByText("Unable to look up artifacts")).toBeTruthy();
+    // A server failure says nothing the person can act on, so nothing of it is shown.
+    expect(screen.queryByRole("group", { name: "Server response" })).toBeNull();
     state.listStatus = 200;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("link", { name: "document_units_v1" })).toBeTruthy();
+  });
+
+  it("shows what the server said when it refused the look-up", async () => {
+    const { state } = artifactsServer();
+    state.listStatus = 400;
+    renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
+    expect(await screen.findByText("Unable to look up artifacts")).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Server response" }).textContent).toContain(
+      "invalid artifact detail"
+    );
+    expect(
+      screen.getByText("The server did not accept this look-up. Check the document key.")
+    ).toBeTruthy();
   });
 });
 

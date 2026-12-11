@@ -351,10 +351,15 @@ default names its type in `_type`.
 ### Artifacts (`T/artifacts`, Workbench)
 
 - **Header:** "Artifacts". Other action: "Reprocess table".
-- **Request:** Document key. The key is kept in the address.
+- **Request:** Document key.
 - **Run:** "Look up artifacts".
-- **Result:** one row per artifact of that document: Name, Status (Ready, Merging,
-  Failed, Unsupported). Each row opens the artifact.
+- **Address:** the key that was looked up (`key`) and the view (`view=raw`; the table
+  needs none). An address that holds a key looks it up.
+- **Result:** facts Artifacts and Document. One row per artifact of that document: Name,
+  Status (Ready, Merging, Failed, Unsupported), Units, Chunks, Generation. Each row opens
+  the artifact, which holds its content type, route, ranges, merge, error log, manifest and
+  "Reprocess artifact". "Copy artifacts" copies the list as JSON. Raw holds the request
+  as one line, readable before a run, and the answer.
 - **Before the first run:** "Enter a document key to see the artifacts built from that
   document."
 - **Nothing returned:** the API answers a key it does not hold and a document with no

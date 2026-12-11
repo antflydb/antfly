@@ -9,6 +9,7 @@ import { useTablesApi } from "@/hooks/use-tables";
 import { isDenied } from "@/lib/api-request";
 import {
   type Artifact,
+  type ArtifactList,
   advanceReprocessJob,
   artifactQueryKey,
   artifactsQueryKey,
@@ -45,12 +46,12 @@ function loaded(query: {
 
 /**
  * The artifacts built from one document. Nothing is asked until a key is
- * given. `artifacts` is undefined until the answer arrives.
+ * given. `found` is undefined until the answer arrives.
  */
 export function useArtifacts(
   table: string,
   key: string
-): LoadedList & { artifacts: Artifact[] | undefined; cancel: () => void } {
+): LoadedList & { found: ArtifactList | undefined; cancel: () => void } {
   const api = useTablesApi();
   const queryClient = useQueryClient();
   const queryKey = artifactsQueryKey(api.connection.apiUrl, table, key);
@@ -64,7 +65,7 @@ export function useArtifacts(
     retry: false,
   });
   return {
-    artifacts: query.data,
+    found: query.data,
     ...loaded(query),
     cancel: () => void queryClient.cancelQueries({ queryKey }),
   };

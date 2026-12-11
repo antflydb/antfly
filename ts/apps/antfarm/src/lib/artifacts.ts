@@ -23,10 +23,17 @@ export type ReprocessPass = DocumentArtifactTableReprocessResponse;
 
 // Addresses.
 
-/** Artifacts, with the document whose artifacts are looked up when a key is given. */
-export function artifactsPath(table: string, key?: string): string {
+/**
+ * Artifacts, with the document whose artifacts are looked up when a key is
+ * given, in the view given. The table is the first view and needs no word.
+ */
+export function artifactsPath(table: string, key?: string, view?: string): string {
   const path = tablePagePath(table, "artifacts");
-  return key ? `${path}?${new URLSearchParams({ key })}` : path;
+  const params = new URLSearchParams();
+  if (key) params.set("key", key);
+  if (view && view !== "table") params.set("view", view);
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 /** One artifact of one document. */
@@ -55,17 +62,33 @@ export function reprocessJobQueryKey(apiUrl: string, table: string, artifact: st
   return [...tableQueryKey(apiUrl, table), "reprocess-jobs", artifact, id] as const;
 }
 
-/** The artifacts built from one document, by name. A document with none has an empty list. */
+/** The artifacts of one document, and the answer they came in. */
+export interface ArtifactList {
+  /** By name. A document with none has an empty list. */
+  artifacts: Artifact[];
+  /** The whole answer, as JSON. */
+  json: string;
+}
+
+/** The artifacts built from one document. */
 export async function listArtifacts(
   api: TablesApi,
   table: string,
   key: string,
   signal?: AbortSignal
-): Promise<Artifact[]> {
+): Promise<ArtifactList> {
   const list = await api.client.tables.artifacts.list(table, key, "summary", { signal });
-  return [...(list?.artifacts ?? [])].sort((a, b) =>
-    a.artifact_name.localeCompare(b.artifact_name)
-  );
+  return {
+    artifacts: [...(list?.artifacts ?? [])].sort((a, b) =>
+      a.artifact_name.localeCompare(b.artifact_name)
+    ),
+    json: JSON.stringify(list ?? null, null, 2),
+  };
+}
+
+/** The request that looks up the artifacts of one document, as one line. */
+export function artifactsRequestLine(table: string, key: string): string {
+  return `GET /db/v1/tables/${encodeURIComponent(table)}/documents/${encodeURIComponent(key)}/artifacts?detail=summary`;
 }
 
 /**
@@ -354,6 +377,7 @@ export function artifactErrorMessage(action: ArtifactAction, error: unknown): st
     if (action === "advance-job" || action === "cancel-job") return "This job no longer exists.";
   }
   if (status === 400) {
+    if (action === "list") return "The server did not accept this look-up. Check the document key.";
     if (action === "pass" || action === "start-job") {
       return "The server did not accept this range. Check the keys and the pass limit.";
     }
@@ -363,4 +387,20 @@ export function artifactErrorMessage(action: ArtifactAction, error: unknown): st
   }
   if (status === 503) return "The server is busy. Try again in a moment.";
   return FALLBACK[action];
+}
+
+/**
+ * What the server said when it refused a look-up, shown as data under the
+ * alert, or null when it said nothing a person can act on.
+ */
+export function artifactFailureData(error: unknown): string | null {
+  const status = statusOfError(error);
+  if (status === null || status < 400 || status >= 500 || status === 401 || status === 403) {
+    return null;
+  }
+  const body = (error as { body?: unknown }).body;
+  if (body === undefined || body === null || body === "") return null;
+  if (typeof body === "string") return body.trim() || null;
+  const said = (body as { error?: unknown }).error;
+  return typeof said === "string" && said.trim() ? said : JSON.stringify(body, null, 2);
 }

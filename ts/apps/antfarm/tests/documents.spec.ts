@@ -31,6 +31,9 @@ const UNITS = {
   route_type: "pdf_text",
   child_range_count: 2,
   merge_status: "complete",
+  unit_count: 14,
+  chunk_count: 6,
+  generation: 3,
 };
 
 async function install(page: import("@playwright/test").Page) {
@@ -141,8 +144,23 @@ test("a document's artifacts are looked up, opened and reprocessed", async ({ pa
   ).toBeVisible();
 
   await content(page).getByLabel("Document key").fill("a-1");
+  // Raw reads the request before it is run.
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(content(page).getByRole("group", { name: "Request" })).toHaveText(
+    "GET /db/v1/tables/docs/documents/a-1/artifacts?detail=summary"
+  );
   await content(page).getByLabel("Document key").press("ControlOrMeta+Enter");
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
+    "document_units_v1"
+  );
+  await expect(page).toHaveURL(/\/tables\/docs\/artifacts\?view=raw&key=a-1$/);
+  await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/artifacts\?key=a-1$/);
+  const row = content(page).getByRole("row", { name: /document_units_v1/ });
+  await expect(row).toContainText("14");
+  await expect(row).toContainText("6");
+  await expect(content(page).locator('[data-slot="workbench-facts"]')).toContainText("Artifacts1");
+  await expect(content(page).getByRole("button", { name: "Copy artifacts" })).toBeVisible();
   await content(page).getByRole("link", { name: "document_units_v1" }).click();
 
   await expect(page).toHaveURL(/\/tables\/docs\/documents\/a-1\/artifacts\/document_units_v1$/);
