@@ -561,6 +561,7 @@ pub const Rotation = struct {
     confirm_selection: bool = false,
     previous_selected_sequence: ?u64 = null,
     live: bool = false,
+    local_capture: bool = false,
     wrapping_key_refs: ?RotationWrappingKeyRefs = null,
 
     pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
@@ -568,6 +569,7 @@ pub const Rotation = struct {
             (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection) or
             (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null) or
             (std.mem.eql(u8, field, "live") and !self.live) or
+            (std.mem.eql(u8, field, "local_capture") and !self.local_capture) or
             (std.mem.eql(u8, field, "wrapping_key_refs") and self.wrapping_key_refs == null);
     }
 
@@ -576,6 +578,7 @@ pub const Rotation = struct {
     }
 
     fn validate(self: Rotation, plan: Plan) !void {
+        if (self.local_capture and self.wrapping_key_refs == null) return error.StoreRootEnrollmentChanged;
         if (self.wrapping_key_refs) |wrapping| {
             if (!self.live) return error.StoreRootEnrollmentChanged;
             try wrapping.validate();
@@ -601,6 +604,21 @@ pub const Rotation = struct {
                 !std.crypto.timing_safe.eql([32]u8, actual.field, expected.field))
                 return error.Forbidden;
         }
+    }
+};
+
+pub const LocalRotationRequest = struct {
+    store_id: u64,
+    sequence: u64,
+    file_key_id: []const u8,
+    field_key_id: []const u8,
+
+    pub const max_bytes = 16 * 1024;
+
+    pub fn validate(self: LocalRotationRequest) !void {
+        if (self.store_id == 0 or self.sequence == 0) return error.InvalidArgument;
+        try local.common_secret_contract.validateName(self.file_key_id);
+        try local.common_secret_contract.validateName(self.field_key_id);
     }
 };
 
@@ -722,6 +740,7 @@ pub const Command = union(enum) {
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         if (self.rotationState()) |state| {
+            if (state.request.local_capture) return protocol.managed_file_local_rotation_version;
             if (state.request.wrapping_key_refs != null) return protocol.managed_file_received_rotation_version;
             if (state.request.live) return protocol.managed_file_live_rotation_version;
         }
@@ -908,6 +927,40 @@ pub const Entry = struct {
         return state.selected != null;
     }
 
+    /// Bind a local capture to the next exact reservation and authenticated
+    /// predecessor. Cut coordinates and the manifest are filled after capture.
+    pub fn localCaptureIntent(self: Entry, a: std.mem.Allocator, request: LocalRotationRequest) !Rotation {
+        try request.validate();
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        if (self.plan.identity.store_id != request.store_id) return error.StoreRootEnrollmentChanged;
+        const digest = try Rotation.wrappingDigest(request.file_key_id, request.field_key_id);
+        const refs = try RotationWrappingKeyRefs.init(request.file_key_id, request.field_key_id);
+        var predecessor = self.previous_selection;
+        if (self.rotation) |head| {
+            if (request.sequence == head.request.sequence and head.request.local_capture and !head.cancelled) {
+                try head.request.requireWrappingKeys(request.file_key_id, request.field_key_id);
+                return head.request;
+            }
+            if ((!head.cancelled and head.selected == null) or head.request.sequence == std.math.maxInt(u64) or
+                request.sequence != head.request.sequence + 1) return error.StoreRootEnrollmentChanged;
+            if (head.selected != null) predecessor = head;
+        } else if (request.sequence != 1) return error.StoreRootEnrollmentChanged;
+        return .{
+            .sequence = request.sequence,
+            .predecessor_sha256 = if (predecessor) |selected| try selected.selectionDigest(a) else installed.rotationPredecessorDigest(),
+            .cut_index = 0,
+            .cut_term = 0,
+            .manifest_sha256 = @splat(0),
+            .wrapping_sha256 = digest,
+            .resume_cutover = true,
+            .confirm_selection = true,
+            .previous_selected_sequence = if (predecessor) |selected| selected.request.sequence else null,
+            .live = true,
+            .local_capture = true,
+            .wrapping_key_refs = refs,
+        };
+    }
+
     pub fn hasLiveRotation(self: Entry) bool {
         return if (self.rotation) |state| state.request.live else false;
     }
@@ -920,6 +973,8 @@ pub const Entry = struct {
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
         const state = self.rotation orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (state.request.local_capture or (self.previous_selection != null and self.previous_selection.?.request.local_capture))
+            return protocol.managed_file_local_rotation_version;
         if (state.request.wrapping_key_refs != null or (self.previous_selection != null and self.previous_selection.?.request.wrapping_key_refs != null))
             return protocol.managed_file_received_rotation_version;
         if (state.request.live or (self.previous_selection != null and self.previous_selection.?.request.live))

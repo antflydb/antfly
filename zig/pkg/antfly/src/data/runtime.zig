@@ -7334,7 +7334,7 @@ pub const ManagedRaftRanges = struct {
         };
     }
 
-    fn fencePublishedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, mounted: *ManagedCohortMount, ticket: wire.BootstrapTicket, request: wire.TicketRequest, voters: []const u64, keys: ManagedRangeKeys, context: antfly.public_api.operation.RequestContext) !void {
+    fn fencePublishedRotation(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, mounted: *ManagedCohortMount, ticket: wire.BootstrapTicket, request: wire.TicketRequest, voters: []const u64, keys: ManagedRangeKeys, catalog: @import("managed_replica.zig").ManagedFileCatalog, context: antfly.public_api.operation.RequestContext) !void {
         const captured = borrow: {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
@@ -7353,7 +7353,8 @@ pub const ManagedRaftRanges = struct {
             if (mounted.readers == 0) self.readers_drained.broadcast(self.io);
             self.mutex.unlock(self.io);
         }
-        const selection = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured) orelse return;
+        const selected = try @import("managed_replica.zig").Replica.verifyPublishedRotation(self.alloc, self.io, node, ticket, request, voters, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, captured);
+        const selection = selected orelse (try mounted.host.replica.publishCapturedRotation(self.alloc, self.io, node, keys.operator_secret, keys.field_keyring_path, &ticket, request, captured, catalog, context)) orelse return;
         try context.ensureActive();
         try self.fenceRotation(node, selection, captured, mounted);
     }
@@ -7373,6 +7374,41 @@ pub const ManagedRaftRanges = struct {
             break :remove mount;
         };
         retired.deinit();
+    }
+
+    const RotationCapture = struct {
+        mount: *ManagedCohortMount,
+        checkpoint: @import("managed_replica.zig").Replica.CohortCheckpoint,
+    };
+
+    fn pinRotationCapture(self: *ManagedRaftRanges, plan: wire.Plan, reporter: u64) !RotationCapture {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const group = plan.group.group_id;
+        const mount = self.mounts.get(group) orelse return error.ReadUnavailable;
+        if (!std.meta.eql(mount.plan, plan) or mount.reporter != reporter) return error.StoreRootEnrollmentChanged;
+        if (mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
+            mount.pending_compaction != null or mount.prepared_checkpoint != null or mount.compaction_failed)
+            return error.ReadUnavailable;
+        const host = mount.host.raft.host;
+        const status = host.raftStatus(group) orelse return error.ReadUnavailable;
+        if (!rotationCanPause(status) or status.applied_index == 0 or status.applied_index != status.hard.commit_index)
+            return error.ReadUnavailable;
+        const replica = &mount.host.replica;
+        if (!try replica.wal.ensureDurablyAppliedThrough(status.hard.current_term, status.applied_index))
+            return error.ReadUnavailable;
+        const term = try host.raftTermAt(group, status.applied_index);
+        const checkpoint = try replica.pinCohortCheckpoint(.{ .index = status.applied_index, .term = term });
+        mount.readers += 1;
+        return .{ .mount = mount, .checkpoint = checkpoint };
+    }
+
+    fn releaseRotationCapture(self: *ManagedRaftRanges, capture: *RotationCapture) void {
+        capture.checkpoint.deinit();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        capture.mount.readers -= 1;
+        if (capture.mount.readers == 0) self.readers_drained.broadcast(self.io);
     }
 
     fn needsFencedRotationRecovery(self: *ManagedRaftRanges, group: u64, reporter: u64) bool {
@@ -12638,7 +12674,7 @@ pub const DataServer = struct {
         };
         if (mounted) |range_mount| {
             if (ticket.file.entry.liveRotationWork() != null) {
-                try ranges.fencePublishedRotation(node, range_mount, ticket, request, voters, keys, context);
+                try ranges.fencePublishedRotation(node, range_mount, ticket, request, voters, keys, .{ .ptr = self, .call = callManagedFileCatalog }, context);
                 return .{ .retained = null };
             }
             const observed = confirmed: {
@@ -12676,6 +12712,76 @@ pub const DataServer = struct {
         // The mounted Lite owner stays private until the serving generation
         // has been observed and metadata can accept its receipt.
         return .{ .retained = null };
+    }
+
+    pub fn beginManagedReplicaRotation(self: *DataServer, a: std.mem.Allocator, group: u64, input: @import("../metadata/managed_table_file.zig").LocalRotationRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/managed_table_file.zig").Status {
+        if (!context.setting_admin) return error.Forbidden;
+        try input.validate();
+        try context.ensureActive();
+        const wire = @import("../metadata/managed_table_file.zig");
+        const managed_replica = @import("managed_replica.zig");
+        const ranges = self.managed_raft_ranges orelse return error.UnsupportedOperation;
+        const keys = self.managed_range_keys orelse return error.UnsupportedOperation;
+        const registration = self.store_registration orelse return error.StoreRootEnrollmentChanged;
+        if (!self.store_registration_confirmed or registration.store_id != input.store_id) return error.StoreRootEnrollmentChanged;
+        const identity = try self.schemaRecoveryIdentity();
+        const node: managed_replica.Node = .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .snapshot_registry = self.snapshot_key_registry,
+            .storage_context = self.storageKernelContextHandle(),
+        };
+        const request = try node.managedRaftBootstrapRequest(a, ranges.io, .{
+            .metadata_group_id = identity.metadata_group_id,
+            .metadata_incarnation = identity.metadata_incarnation,
+        }, group, try self.reporterIncarnation());
+        const bytes = try self.status_source.systemCatalog(a, context, .{ .managed_raft_bootstrap_ticket = request });
+        defer a.free(bytes);
+        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
+        defer ticket.deinit();
+        var cohort = try ticket.value.verifiedCohort(a, request);
+        defer cohort.deinit();
+        const entry = ticket.value.file.entry;
+        const plan = entry.plan;
+        const template = try entry.localCaptureIntent(a, input);
+        if (template.cut_index != 0) {
+            const state = entry.rotation.?;
+            return .{
+                .file_id = plan.expected.file_id,
+                .phase = if (state.selected != null) .rotation_selected else if (state.cutover != null) .rotation_committed else .rotation_authorized,
+            };
+        }
+        var resolved = try node.snapshot_registry.resolve(a, ranges.io, .{ .bytes = plan.primary_policy }, plan.group);
+        defer resolved.deinit(a);
+        var capture = try ranges.pinRotationCapture(plan, request.reporter);
+        defer ranges.releaseRotationCapture(&capture);
+        if (try node.readCohortSelection(a, ranges.io, plan)) |selected| {
+            if (capture.checkpoint.cut.index <= selected.cut.index) return error.AppliedSnapshotIndexMismatch;
+        }
+        try context.ensureActive();
+        const rotation = try managed_replica.Replica.captureLocalRotation(a, ranges.io, node, plan, template, &capture.checkpoint, .{
+            .scope = resolved.scope,
+            .keyring_path = resolved.keyring_path,
+        }, keys.operator_secret);
+        try context.ensureActive();
+        const result = try self.status_source.systemCatalog(a, context, .{ .managed_table_file = .{ .authorize_rotation = .{
+            .plan = plan,
+            .rotation = rotation,
+        } } });
+        defer a.free(result);
+        const status = try std.json.parseFromSlice(wire.Status, a, result, .{});
+        defer status.deinit();
+        if (status.value.phase != .rotation_authorized or !std.mem.eql(u8, &plan.expected.file_id, &status.value.file_id))
+            return error.MetadataMutationOutcomeUnknown;
+        return status.value;
+    }
+
+    fn beginManagedReplicaRotationAdmin(ptr: *anyopaque, a: std.mem.Allocator, group: u64, input: @import("../metadata/managed_table_file.zig").LocalRotationRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/managed_table_file.zig").Status {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.beginManagedReplicaRotation(a, group, input, context);
     }
 
     fn needsManagedRotationRecovery(ptr: *anyopaque, group: u64, reporter: u64) bool {
@@ -13352,6 +13458,10 @@ pub const DataServer = struct {
         }
         api_server_cfg.shard_ops = self.localShardOperationAdapter();
         api_server_cfg.shard_db_adapter = self.localShardDbAdapter();
+        api_server_cfg.managed_rotation_admin = if (self.data_raft != null and self.managed_range_keys != null)
+            .{ .ptr = self, .begin_fn = beginManagedReplicaRotationAdmin }
+        else
+            null;
         api_server_cfg.raft_quarantine_admin = if (self.data_raft != null)
             self.raftQuarantineAdminSource()
         else

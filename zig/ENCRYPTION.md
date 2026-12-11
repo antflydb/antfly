@@ -3318,9 +3318,36 @@ and checks the resulting IDs against the reservation digest. It can then
 publish a rotation candidate from the received projection and primary,
 and cold-verifies an existing candidate on redelivery. A restarted reporter can renew the staging ticket on the
 same enrolled physical root. Ordinary checkpoint recovery still runs if rotation
-preparation is deferred. The operator still needs an entry point to
-choose and request the retained checkpoint. Cancellation completion,
+preparation is deferred.
+
+Decoder 315 adds the node-local admin route
+`POST /admin/v1/raft/groups/{group_id}/replica-rotation`. Send it to the
+target data store with the normal admin credentials and the expected
+next sequence. The store ID fences requests routed to the wrong node.
+
+```json
+{
+  "store_id": 42,
+  "sequence": 1,
+  "file_key_id": "disk-next",
+  "field_key_id": "fields-next"
+}
+```
+
+The target pins its durably applied committed cut, publishes the encrypted
+projection and primary archive with a sealed manifest, then asks
+metadata to authorize that exact capture. Retrying the same sequence
+and keys reuses the capture or returns the active or successful phase
+already recorded in metadata. The managed-file worker can stage the successor from the
+published capture after a process restart. A fresh local capture requires
+an applied index beyond the current selected checkpoint. Cutover still
+requires the exact Raft state. If the replica advances beyond the reserved cut,
+cancellation and a new sequence are needed. Cancellation receipts,
 quorum readiness checks and fleet-wide qualification remain open.
+The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
+successor from a durable local capture, verified capture retries and
+conflicts, and checked the HTTP route's admin and target validation
+and its accepted and completed responses.
 The macOS arm64 recovery runner at SHA-256
 prefix `80300abb8c88` exercised work delivery to an already acknowledged
 reporter, discovery and verification of a published candidate, rejection

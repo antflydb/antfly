@@ -3958,6 +3958,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "linked metadata owner resolves a Raft snapshot format",
             "managed table birth binds hidden owner",
             "managed hidden table staging rolls back",
+            "httpx managed replica rotation requires",
             "HTTP managed public document lookup",
             "HTTP public native encrypted lookup and batch follow the admitted voters",
             "HTTP public native encrypted CREATE resumes one reservation",

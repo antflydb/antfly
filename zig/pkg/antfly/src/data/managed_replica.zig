@@ -117,6 +117,13 @@ pub const Node = struct {
         return std.fmt.allocPrint(a, "{s}/cohort-rotation/rotation-{d}-{d}-{d}-{d}-{x}", .{ layout.root_dir, sequence, cut.index, cut.term, cut.donor, &selection.manifest_sha256 });
     }
 
+    fn rotationCapturePath(self: Node, a: std.mem.Allocator, plan: managed_file.Plan, sequence: u64) ![]u8 {
+        if (sequence == 0) return error.InvalidManagedApplyIdentity;
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        return std.fmt.allocPrint(a, "{s}/cohort-rotation-input/capture-{d}", .{ layout.root_dir, sequence });
+    }
+
     fn selectedCohortPath(self: Node, a: std.mem.Allocator, selection: CohortSelection) ![]u8 {
         if (selection.rotation) |rotation| return self.cohortRotationPath(a, selection, rotation.sequence);
         return self.cohortGenerationPath(a, selection);
@@ -2772,13 +2779,135 @@ pub const Replica = struct {
         }, .ordinary);
     }
 
+    const LocalRotationCapture = struct {
+        lease: local.storage_db_generation_lifecycle.ReadLease,
+        intent: managed_file.Rotation,
+        cut: checkpoint_wire.CohortCut,
+        manifest: []u8,
+        projection: []u8,
+        primary: []u8,
+
+        fn deinit(self: *LocalRotationCapture, a: std.mem.Allocator) void {
+            a.free(self.manifest);
+            a.free(self.projection);
+            a.free(self.primary);
+            self.lease.deinit();
+        }
+    };
+
+    fn readLocalRotationCapture(a: std.mem.Allocator, io: std.Io, node: Node, plan: managed_file.Plan, sequence: u64, transfer: policy.SnapshotKeyring) !LocalRotationCapture {
+        const path = try node.rotationCapturePath(a, plan, sequence);
+        defer a.free(path);
+        var lease = (try local.storage_db_generation_lifecycle.acquirePublishedGenerationReadWithIo(a, path, io)) orelse return error.FileNotFound;
+        errdefer lease.deinit();
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const stored = try dir.readFileAlloc(io, "rotation.json", a, .limited(managed_file.max_command_bytes));
+        defer a.free(stored);
+        const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, stored, .{});
+        defer parsed.deinit();
+        const intent = parsed.value;
+        if (!intent.local_capture or intent.sequence != sequence) return error.InvalidManagedApplyIdentity;
+        const cut: checkpoint_wire.CohortCut = .{
+            .group = plan.group.group_id,
+            .index = intent.cut_index,
+            .term = intent.cut_term,
+            .donor = node.node_id,
+            .cohort = plan.cohort_digest orelse return error.InvalidManagedApplyIdentity,
+        };
+        const manifest = try dir.readFileAlloc(io, "cohort.manifest", a, .limited(@import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes));
+        errdefer a.free(manifest);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(manifest, &digest, .{});
+        if (!std.crypto.timing_safe.eql([32]u8, digest, intent.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        const projection = try std.fs.path.join(a, &.{ path, "projection.afe" });
+        errdefer a.free(projection);
+        const primary = try std.fs.path.join(a, &.{ path, "primary.afe" });
+        errdefer a.free(primary);
+        var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
+        const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
+        var files = try authority.openCohortFiles(a, io, cut, manifest, projection, primary);
+        files.deinit(io);
+        return .{ .lease = lease, .intent = intent, .cut = cut, .manifest = manifest, .projection = projection, .primary = primary };
+    }
+
+    /// Persist the encrypted source before requesting metadata authorization.
+    /// Retrying the same sequence observes the original manifest commitment.
+    pub fn captureLocalRotation(a: std.mem.Allocator, io: std.Io, node: Node, plan: managed_file.Plan, template: managed_file.Rotation, checkpoint: *CohortCheckpoint, transfer: policy.SnapshotKeyring, secret: []const u8) !managed_file.Rotation {
+        if (!template.local_capture or checkpoint.cut.donor != node.node_id or checkpoint.cut.group != plan.group.group_id)
+            return error.InvalidManagedApplyIdentity;
+        publishLocalRotationCapture(a, io, node, plan, template, checkpoint, transfer, secret) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        var capture = try readLocalRotationCapture(a, io, node, plan, template.sequence, transfer);
+        defer capture.deinit(a);
+        var expected = template;
+        expected.cut_index = capture.intent.cut_index;
+        expected.cut_term = capture.intent.cut_term;
+        expected.manifest_sha256 = capture.intent.manifest_sha256;
+        if (!std.meta.eql(expected, capture.intent)) return error.StoreRootEnrollmentChanged;
+        return capture.intent;
+    }
+
+    fn publishLocalRotationCapture(a: std.mem.Allocator, io: std.Io, node: Node, plan: managed_file.Plan, template: managed_file.Rotation, checkpoint: *CohortCheckpoint, transfer: policy.SnapshotKeyring, secret: []const u8) !void {
+        const path = try node.rotationCapturePath(a, plan, template.sequence);
+        defer a.free(path);
+        const parent = std.fs.path.dirname(path) orelse return error.InvalidManagedApplyIdentity;
+        try fs_paths.createDirPathPortable(io, parent);
+        try fs_paths.syncDirPortable(io, std.fs.path.dirname(parent) orelse ".");
+        var transition = try local.storage_db_generation_lifecycle.beginProcessExclusiveWithIo(path, io);
+        defer transition.deinit();
+        try transition.reconcilePublished();
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+        var stage = try transition.beginStaging();
+        defer stage.deinit();
+        const primary = try std.fs.path.join(a, &.{ stage.path(), "primary.afe" });
+        defer a.free(primary);
+        var materialized = try checkpoint.materialize(a, io, secret, primary, transfer);
+        defer materialized.deinit(a, io);
+        const dir = try std.Io.Dir.cwd().openDir(io, stage.path(), .{});
+        defer dir.close(io);
+        try std.Io.Dir.cwd().rename(materialized.projection.path, dir, "projection.afe", io);
+        var intent = template;
+        intent.cut_index = checkpoint.cut.index;
+        intent.cut_term = checkpoint.cut.term;
+        std.crypto.hash.sha2.Sha256.hash(materialized.sealed_manifest, &intent.manifest_sha256, .{});
+        const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
+        defer a.free(encoded);
+        try dir.writeFile(io, .{ .sub_path = "rotation.json", .data = encoded, .flags = .{ .exclusive = true } });
+        try dir.writeFile(io, .{ .sub_path = "cohort.manifest", .data = materialized.sealed_manifest, .flags = .{ .exclusive = true } });
+        if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
+    }
+
+    pub fn publishCapturedRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, fields: []const u8, ticket: *const managed_file.BootstrapTicket, request: managed_file.TicketRequest, captured: raft.HardState, catalog: ManagedFileCatalog, context: RequestContext) !?CohortSelection {
+        const state = ticket.file.entry.rotation orelse return null;
+        if (!state.request.local_capture or state.cancelled or state.cutover != null or state.request.cut_index != captured.commit_index) return null;
+        const plan = ticket.file.entry.plan;
+        var resolved = try node.snapshot_registry.resolve(a, io, .{ .bytes = plan.primary_policy }, plan.group);
+        defer resolved.deinit(a);
+        const transfer: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
+        var capture = try readLocalRotationCapture(a, io, node, plan, state.request.sequence, transfer);
+        defer capture.deinit(a);
+        if (!std.meta.eql(state.request, capture.intent)) return error.StoreRootEnrollmentChanged;
+        return self.publishReceivedRotation(a, io, node, secret, fields, .{
+            .projection_path = capture.projection,
+            .primary_path = capture.primary,
+            .cut = capture.cut,
+            .hard_state = captured,
+            .sealed_manifest = capture.manifest,
+            .transfer = transfer,
+        }, capture.intent.manifest_sha256, ticket, request, catalog, context);
+    }
+
     /// Prepare a rotation directly from an authenticated checkpoint transfer.
     /// A redelivery verifies the existing candidate instead of rewriting it.
     pub fn publishReceivedRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, fields: []const u8, input: CohortGenerationInput, manifest_sha256: [32]u8, ticket: *const managed_file.BootstrapTicket, request: managed_file.TicketRequest, catalog: ManagedFileCatalog, context: RequestContext) !?CohortSelection {
         const state = ticket.file.entry.rotation orelse return null;
         const intent = state.request;
         const wrapping = intent.wrapping_key_refs orelse return null;
-        if (state.cancelled or state.cutover != null or intent.cut_term != input.cut.term or intent.cut_index != input.cut.index or
+        if (state.cancelled or state.cutover != null or (intent.local_capture and input.cut.donor != node.node_id) or
+            intent.cut_term != input.cut.term or intent.cut_index != input.cut.index or
             !std.crypto.timing_safe.eql([32]u8, intent.manifest_sha256, manifest_sha256))
             return null;
         const cohort = try ticket.verifiedCohort(a, request);
@@ -3034,6 +3163,7 @@ pub const Replica = struct {
         const plan = entry.plan;
         try requireCommittedRotation(entry, try node.readCohortSelection(a, io, plan));
         for (voters) |donor| {
+            if (state.request.local_capture and donor != node.node_id) continue;
             const selection: CohortSelection = .{
                 .cut = .{ .group = plan.group.group_id, .index = state.request.cut_index, .term = state.request.cut_term, .donor = donor, .cohort = plan.cohort_digest.? },
                 .manifest_sha256 = state.request.manifest_sha256,

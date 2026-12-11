@@ -98622,7 +98622,12 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .cancel_rotation = successor }, .{}) });
 
     const cancelled_sequence = successor.rotation.sequence;
-    successor.rotation.sequence += 1;
+    successor.rotation = try testCaptureManagedRotation(a, scratch, io, &store, fixture.node, &reopened, request, .{
+        .store_id = plan.identity.store_id,
+        .sequence = cancelled_sequence + 1,
+        .file_key_id = "test",
+        .field_key_id = "field",
+    }, stage.transfer, keys.operator_secret);
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .authorize_rotation = successor }, .{}) });
     const pending_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
     const pending_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, pending_bytes, .{});
@@ -98638,7 +98643,9 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 64, snapshot));
 
     stage.hard_state = reopened.wal.durable_hard_state;
-    const successor_selection = (try reopened.publishReceivedRotation(a, io, fixture.node, keys.operator_secret, keys.field_keyring_path, stage, fixture.manifest_sha256, &pending_boot, request, catalog, .{})).?;
+    const successor_selection = (try reopened.publishCapturedRotation(a, io, fixture.node, keys.operator_secret, keys.field_keyring_path, &pending_boot, request, stage.hard_state, catalog, .{})).?;
+    try std.testing.expectEqual(fixture.node.node_id, successor_selection.cut.donor);
+    try std.testing.expectEqual(successor.rotation.manifest_sha256, successor_selection.manifest_sha256);
     try fixture.node.fenceCohortRotation(a, io, plan, successor_selection, stage.hard_state);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
     try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
@@ -98656,6 +98663,45 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     defer a.free(successor_snapshot);
     try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 65, successor_snapshot));
     try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 66, pending_snapshot));
+}
+
+fn testCaptureManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, store: *RaftApplyStore, node: @import("../../data/managed_replica.zig").Node, owner: *@import("../../data/managed_replica.zig").Replica, request: managed_file.TicketRequest, input: managed_file.LocalRotationRequest, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, secret: []const u8) !managed_file.Rotation {
+    const replica = @import("../../data/managed_replica.zig").Replica;
+    const group = request.metadata_group;
+    const bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
+    const boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bytes, .{});
+    const template = try boot.file.entry.localCaptureIntent(a, input);
+    try std.testing.expect(template.local_capture and template.cut_index == 0);
+    // A newly sealed manifest at the same index cannot replace the current
+    // selection. Advance the completed Raft frontier with an empty entry.
+    var hard_state = owner.wal.durable_hard_state;
+    hard_state.commit_index += 1;
+    const suffix: @import("raft_engine").core.Entry = .{ .term = hard_state.current_term, .index = hard_state.commit_index, .data = &.{} };
+    try owner.wal.groupStorage().persistReady(request.range_group, .{ .hard_state = hard_state, .entries = &.{suffix} });
+    const committed = try @import("../../raft/state_machine/mod.zig").encodeCommittedEntries(scratch, &.{suffix});
+    try owner.projectionBuilder().applyBatch(.{ .group_id = request.range_group, .commit_index = suffix.index, .entries_bytes = committed });
+    try owner.wal.setAppliedIndex(suffix.index);
+    try owner.wal.flushForShutdown();
+    const index = owner.wal.completedAppliedIndex();
+    var captured = try owner.pinCohortCheckpoint(.{ .index = index, .term = try owner.wal.store.storage().term(index) });
+    defer captured.deinit();
+    const plan = boot.file.entry.plan;
+    const rotation = try replica.captureLocalRotation(a, io, node, plan, template, &captured, transfer, secret);
+    try std.testing.expectEqual(rotation, try replica.captureLocalRotation(a, io, node, plan, template, &captured, transfer, secret));
+    var different = template;
+    different.wrapping_sha256[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, replica.captureLocalRotation(a, io, node, plan, different, &captured, transfer, secret));
+    const command: managed_file.Command = .{ .authorize_rotation = .{ .plan = plan, .rotation = rotation } };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = command }));
+    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_local_rotation_version,
+        .incarnation = request.identity.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+    _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = command });
+    return rotation;
 }
 
 fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {

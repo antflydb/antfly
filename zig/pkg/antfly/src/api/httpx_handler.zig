@@ -2190,6 +2190,7 @@ pub const AntflyApiHandler = struct {
         try server.get(admin_routes.raft_quarantines, httpx.Handler.bind(self, listRaftQuarantines));
         try server.get(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_suffix, httpx.Handler.bind(self, getRaftQuarantine));
         try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_resume_suffix, httpx.Handler.bind(self, resumeRaftQuarantine));
+        try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_replica_rotation_suffix, httpx.Handler.bind(self, beginManagedReplicaRotation));
     }
 
     fn registerProbes(self: *AntflyApiHandler, server: anytype) !void {
@@ -3124,16 +3125,45 @@ pub const AntflyApiHandler = struct {
         return ctx.json(.{ .quarantines = views });
     }
 
-    fn raftQuarantineGroupId(ctx: *httpx.Context) ?u64 {
+    fn raftAdminGroupId(ctx: *httpx.Context) ?u64 {
         const raw = ctx.param("group_id") orelse return null;
         return std.fmt.parseUnsigned(u64, raw, 10) catch null;
+    }
+
+    fn beginManagedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/managed_table_file.zig");
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        const group = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group))
+            return textResponse(ctx, 400, "invalid data group id");
+        const source = self.api_server.cfg.managed_rotation_admin orelse
+            return textResponse(ctx, 503, "replica rotation unavailable on this node");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing replica rotation request");
+        if (body.len > wire.LocalRotationRequest.max_bytes) return textResponse(ctx, 413, "replica rotation request too large");
+        const parsed = std.json.parseFromSlice(wire.LocalRotationRequest, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid replica rotation request");
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid replica rotation request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const result = source.begin_fn(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
+            return textResponse(ctx, switch (err) {
+                error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
+                error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain => 503,
+                else => system_catalog.httpStatus(err),
+            }, @errorName(err));
+        };
+        _ = ctx.status(if (result.phase == .rotation_selected) 200 else 202);
+        return ctx.json(result);
     }
 
     fn getRaftQuarantine(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
         if (try self.authorizeRaftQuarantineAdmin(ctx, &identity)) |response| return response;
-        const group_id = raftQuarantineGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        const group_id = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
         const source = self.raftQuarantineSource() orelse
             return textResponse(ctx, 503, "raft quarantine administration unavailable on this node");
         const statuses = source.list(ctx.allocator) catch
@@ -3148,7 +3178,7 @@ pub const AntflyApiHandler = struct {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
         if (try self.authorizeRaftQuarantineAdmin(ctx, &identity)) |response| return response;
-        const group_id = raftQuarantineGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        const group_id = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing quarantine recovery request");
         var parsed = std.json.parseFromSlice(ResumeRaftQuarantineRequest, ctx.allocator, body, .{
             .ignore_unknown_fields = false,
@@ -18329,6 +18359,68 @@ test "httpx raft quarantine administration is authenticated and incident fenced"
     try std.testing.expectEqual(@as(u16, 200), resumed.status.code);
     try std.testing.expectEqual(@as(usize, 1), quarantine_admin.resume_calls);
     try std.testing.expectEqual(@as(?usize, 8192), quarantine_admin.last_limit);
+}
+
+test "httpx managed replica rotation requires an admin and forwards the exact target" {
+    const wire = @import("../metadata/managed_table_file.zig");
+    const Fake = struct {
+        calls: usize = 0,
+
+        fn begin(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationRequest, context: operation_contract.RequestContext) !wire.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!context.setting_admin) return error.Forbidden;
+            if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
+            try std.testing.expectEqualStrings("disk-next", input.file_key_id);
+            try std.testing.expectEqualStrings("fields-next", input.field_key_id);
+            self.calls += 1;
+            return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var status_source = AuthStatusSource{};
+    var fake: Fake = .{};
+    var api_server = ApiHttpServer.init(alloc, .{
+        .managed_rotation_admin = .{ .ptr = &fake, .begin_fn = Fake.begin },
+        .admin_bearer_token = "raft-admin-secret",
+    }, status_source.iface(), null, null);
+    defer api_server.deinit();
+    var server: HttpxE2eServer = undefined;
+    try server.init(alloc, &api_server);
+    defer server.deinit();
+    var client_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer client_io.deinit();
+    var client = httpx.Client.initWithConfig(alloc, client_io.io(), .{ .keep_alive = false });
+    defer client.deinit();
+    const base = try server.baseUrl(alloc);
+    defer alloc.free(base);
+    const url = try std.fmt.allocPrint(alloc, "{s}{s}/41{s}", .{ base, admin_routes.raft_groups, admin_routes.raft_group_replica_rotation_suffix });
+    defer alloc.free(url);
+    const body =
+        \\{"store_id":42,"sequence":1,"file_key_id":"disk-next","field_key_id":"fields-next"}
+    ;
+    var denied = try requestWithRetry(&client, client_io.io(), .POST, url, body, null, 20);
+    defer denied.deinit();
+    try std.testing.expectEqual(@as(u16, 401), denied.status.code);
+    const headers = [_][2][]const u8{
+        .{ "authorization", "Bearer raft-admin-secret" },
+        .{ "content-type", "application/json" },
+    };
+    const wrong_target =
+        \\{"store_id":43,"sequence":1,"file_key_id":"disk-next","field_key_id":"fields-next"}
+    ;
+    var rejected = try requestWithRetry(&client, client_io.io(), .POST, url, wrong_target, &headers, 20);
+    defer rejected.deinit();
+    try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+
+    var accepted = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer accepted.deinit();
+    try std.testing.expectEqual(@as(u16, 202), accepted.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, accepted.body.?, "rotation_authorized") != null);
+    var completed = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer completed.deinit();
+    try std.testing.expectEqual(@as(u16, 200), completed.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, completed.body.?, "rotation_selected") != null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
 test "httpx owned response preserves retryable JSON metadata" {

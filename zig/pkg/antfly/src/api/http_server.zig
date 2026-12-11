@@ -1791,6 +1791,7 @@ pub const ApiHttpServerConfig = struct {
     /// Node-local Raft quarantine diagnostics and fenced recovery. The source
     /// owns runtime serialization; handlers never access a Raft host directly.
     raft_quarantine_admin: ?RaftQuarantineAdminSource = null,
+    managed_rotation_admin: ?ManagedRotationAdminSource = null,
     /// Dedicated bearer token for /admin/v1 operations when public API
     /// authentication is disabled. Admin routes fail closed when neither this
     /// token nor normal authenticated admin identity is available.
@@ -2080,6 +2081,13 @@ test "unconfigured remote catalog authority skips background work without borrow
     cfg.configureRemoteCatalogPublicationAuthority();
     try std.testing.expect(cfg.catalog_publication_authority_available);
 }
+
+pub const ManagedRotationAdminSource = struct {
+    const wire = @import("../metadata/managed_table_file.zig");
+
+    ptr: *anyopaque,
+    begin_fn: *const fn (*anyopaque, std.mem.Allocator, u64, wire.LocalRotationRequest, api_operation.RequestContext) anyerror!wire.Status,
+};
 
 pub const RaftQuarantineAdminSource = struct {
     ptr: *anyopaque,
