@@ -28843,8 +28843,9 @@ pub const RaftApplyStore = struct {
                 topology_protocol.managed_file_rotation_cutover_version
             else
                 topology_protocol.managed_file_rotation_version);
-            _ = try entry.pendingRotation(a, sequence);
-            if (!entry.hasRotationCutover()) {
+            const decision = try entry.rotationDecision(a, sequence);
+            if (!request.rotation_recovery and (decision == .cancelled or decision == .superseded)) return error.StoreRootEnrollmentChanged;
+            if (decision == .pending) {
                 const report = try managedFileReportTxn(a, txn, entry.plan, store);
                 const current: managed_file.Placement = .{
                     .identity = request.identity,
@@ -97930,6 +97931,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var forged_request = rotation_request;
     forged_request.rotation_sequence = rotation.rotation.sequence + 1;
     try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, forged_request));
+    forged_request = rotation_request;
+    forged_request.rotation_recovery = true;
+    try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, forged_request));
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedRaftBootstrapTicketJson(scratch, group, rotation_request));
 
     const RotationCatalog = struct {
@@ -98088,8 +98092,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ordinary_path, .{}));
     try std.testing.expectEqualDeep(selected_before_rotation, try rotation_reader.readCohortSelection(a, io, rotation.plan));
     try first_host.replica.publishCohortGeneration(a, io, rotation_reader, secret, ordinary_path, candidate_input.projection_path, candidate_input.primary_path, candidate_input.cut, candidate_input.hard_state, candidate_input.sealed_manifest, candidate_input.transfer);
-    try rotation_reader.writeCohortSelection(a, io, rotation.plan, rotation_selection);
-    try std.testing.expectEqual(rotation_selection, (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?);
+    try std.testing.expect(selected_before_rotation == null);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].fencePreparedRotation(rotation_reader, verified_rotation_selection, stale_input.hard_state));
     try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
     try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
@@ -98132,9 +98135,19 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const cancelled_status = try receiver.managedTableFileControlJson(scratch, group, .{ .observe = cancel_rotation });
         try std.testing.expectEqual(.rotation_cancelled, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, cancelled_status, .{})).phase);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(scratch, group, .{ .preflight = reserve_rotation }));
+        try provisioner.Replica.resumeFencedRotation(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, recovered_rotation_catalog, .{});
+        try std.testing.expect((try rotation_reader.readCohortSelection(a, io, rotation.plan)) == null);
+        try rotation_reader.writeCohortSelection(a, io, rotation.plan, rotation_selection);
+        try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
         var next_rotation = rotation;
         next_rotation.rotation.sequence += 1;
-        _ = try receiver.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = next_rotation } });
+        const next_command: managed_file.Command = .{ .authorize_rotation = next_rotation };
+        _ = try receiver.managedTableFileControlJson(scratch, group, .{ .preflight = next_command });
+        try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, next_command, .{}) });
+        try provisioner.Replica.resumeFencedRotation(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, recovered_rotation_catalog, .{});
+        const restored_selection = (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?;
+        try std.testing.expectEqual(rotation_selection, restored_selection);
+        try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
     }
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = commit_cutover }));
     const cutover_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{

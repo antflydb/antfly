@@ -244,11 +244,14 @@ pub const TicketRequest = struct {
     reporter: u64,
     signature: [64]u8 = @splat(0),
     rotation_sequence: ?u64 = null,
+    rotation_recovery: bool = false,
 
     pub fn jsonStringify(self: TicketRequest, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(TicketRequest).@"struct".field_names) |name| {
-            if (!std.mem.eql(u8, name, "rotation_sequence") or self.rotation_sequence != null) {
+            if ((!std.mem.eql(u8, name, "rotation_sequence") or self.rotation_sequence != null) and
+                (!std.mem.eql(u8, name, "rotation_recovery") or self.rotation_recovery))
+            {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -260,9 +263,15 @@ pub const TicketRequest = struct {
         if (self.metadata_group == 0 or self.reporter == 0 or
             !local.common_group_ids.isDataGroupId(self.range_group)) return error.StoreRootEnrollmentChanged;
         if (self.rotation_sequence) |seq| if (purpose != .provision or seq == 0) return error.StoreRootEnrollmentChanged;
+        if (self.rotation_recovery and self.rotation_sequence == null) return error.StoreRootEnrollmentChanged;
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(switch (purpose) {
-            .provision => if (self.rotation_sequence != null) "antfly/managed-table/rotation-ticket/v1" else "antfly/managed-table/provision-ticket/v1",
+            .provision => if (self.rotation_recovery)
+                "antfly/managed-table/rotation-recovery-ticket/v1"
+            else if (self.rotation_sequence != null)
+                "antfly/managed-table/rotation-ticket/v1"
+            else
+                "antfly/managed-table/provision-ticket/v1",
             .attest_cohort => "antfly/managed-table/replica-cohort-attestation/v1",
             .offer_file => "antfly/managed-table/file-reservation-assignment/v1",
             .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
@@ -523,6 +532,12 @@ pub const Rotation = struct {
 };
 
 pub const RotationCommand = struct { plan: Plan, rotation: Rotation };
+pub const RotationDecision = union(enum) {
+    pending: Rotation,
+    committed: Rotation,
+    cancelled: Rotation,
+    superseded,
+};
 const signing = local.storage_db_root_signing_identity;
 const HybridCutoverProof = @import("owner_root_attestation.zig").Proof("antfly/managed-table/rotation-cutover/v2");
 
@@ -687,10 +702,22 @@ pub const Entry = struct {
     }
 
     pub fn pendingRotation(self: Entry, a: std.mem.Allocator, sequence: u64) !Rotation {
+        return switch (try self.rotationDecision(a, sequence)) {
+            .pending, .committed => |rotation| rotation,
+            .cancelled, .superseded => error.StoreRootEnrollmentChanged,
+        };
+    }
+
+    pub fn rotationDecision(self: Entry, a: std.mem.Allocator, sequence: u64) !RotationDecision {
         try self.validateRotation(a);
         const state = self.rotation orelse return error.StoreRootEnrollmentChanged;
-        if (state.cancelled or state.request.sequence != sequence) return error.StoreRootEnrollmentChanged;
-        return state.request;
+        if (sequence == 0 or sequence > state.request.sequence) return error.StoreRootEnrollmentChanged;
+        // Under requireRotationTransition only cancellation permits a new
+        // sequence. A committed cutover can never be superseded here.
+        if (sequence < state.request.sequence) return .superseded;
+        if (state.cancelled) return .{ .cancelled = state.request };
+        if (state.cutover != null) return .{ .committed = state.request };
+        return .{ .pending = state.request };
     }
 
     pub fn hasRotationCutover(self: Entry) bool {

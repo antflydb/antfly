@@ -3247,9 +3247,13 @@ prepared successor and the retiring owner's exact committed Raft state in
 the sealed selection file. The range fence stops local progress and peer
 admission at that cut. On startup, the mount path can resolve the fence
 after a committed metadata decision by opening the prepared generation
-and checking the cut and wrapping digest. Startup waits when it cannot
-confirm that decision. The live worker still needs to submit the decision
-and resolve cancelled or outstanding attempts. Later checkpoints must
+and checking the cut and wrapping digest. A signed recovery lookup can
+also confirm cancellation and restore the exact predecessor selection. If
+the predecessor used the original local owner, recovery clears the
+selection record. A newer reservation proves cancellation of an older
+sequence because a committed cutover cannot advance to a new sequence in
+this journal. An outstanding decision keeps the fence in place. The live
+worker still needs to submit the decision, and later checkpoints must
 carry the active wrapping policy forward.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
@@ -3299,6 +3303,13 @@ rejected a stale live fence and checked that routine startup and selection
 could not pass a pending fence. After restoring the committed decision
 from metadata, it rejected a primary under the old wrappers and recovered
 the prepared primary, projection, and WAL at the exact cut.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `2ecc5d70d2ea`
+rejected a staging signature reused for recovery. A cancelled first
+rotation cleared the fence and returned to the original owner path. After
+metadata accepted a newer reservation, recovery of the superseded fence
+restored the recorded checkpoint selection. Ordinary staging continued
+to reject the cancelled sequence.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current
