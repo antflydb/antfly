@@ -6824,7 +6824,7 @@ pub const HBCIndex = struct {
             if (scope.parent.index_format.includes(.dense_lsm) and config.storage_backend == .lsm) {
                 if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
                 const child = try alloc.create(lsm_backend.WalProtection);
-                child.* = scope.parent.deriveIndex(&scope.name_hash, "antfly/directory/hbc-compatibility-lsm/v1");
+                child.* = lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
                 compatibility_key = child;
                 options.backend_options.wal_protection = child;
             }

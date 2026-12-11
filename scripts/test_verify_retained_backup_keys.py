@@ -767,6 +767,119 @@ def test_directory_index_audit_requires_the_format_specific_scope(
 
 
 @pytest.mark.parametrize(
+    ("format_name", "scope", "reported_scope", "exit_code"),
+    [
+        ("directory_wal_segment", "text_wal", "text_wal", 1),
+        ("directory_manifest_artifact", "text_catalog", "text_catalog", 1),
+        ("directory_index_artifact", "sparse", "sparse", 1),
+        ("directory_index_artifact", "hbc_compatibility", "sparse", 2),
+        ("directory_wal_segment", "text_wal", None, 2),
+    ],
+)
+def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
+    tmp_path, monkeypatch, capsys, format_name, scope, reported_scope, exit_code
+):
+    artifact, envelope, keyring = (
+        tmp_path / name for name in ("artifact", "directory.key", "keyring")
+    )
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    common = {
+        "ref": "index",
+        "path": artifact.name,
+        "format": format_name,
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        "owner": "primary",
+        "lsm_scope": scope,
+        "index_name": "profiles",
+    }
+    position = {
+        "directory_wal_segment": {"lane": "main", "segment": 4},
+        "directory_manifest_artifact": {
+            "kind": "journal",
+            "manifest_id": 6,
+            "sequence": 9,
+        },
+        "directory_index_artifact": {"kind": "lsm_run", "artifact_id": 12},
+    }[format_name]
+    inventory.write_text(json.dumps({"version": 1, "copies": [{**common, **position}]}))
+    command_tail = {
+        "directory_wal_segment": [
+            "main",
+            "4",
+            "--lsm-scope",
+            scope,
+            "--index-name",
+            "profiles",
+        ],
+        "directory_manifest_artifact": [
+            "journal",
+            "6",
+            "9",
+            "--lsm-scope",
+            scope,
+            "--index-name",
+            "profiles",
+        ],
+        "directory_index_artifact": ["lsm_run", "12", "profiles", "--lsm-scope", scope],
+    }[format_name]
+    command_name = {
+        "directory_wal_segment": "verify-directory-wal-segment",
+        "directory_manifest_artifact": "verify-directory-manifest",
+        "directory_index_artifact": "verify-directory-index-artifact",
+    }[format_name]
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            command_name,
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            *command_tail,
+        ]
+        report = {
+            **common,
+            **position,
+            "lsm_scope": reported_scope,
+            "size_bytes": 8,
+            "store_id": "cc" * 16,
+            "wrapping_key_id": "key",
+            "aes256_gcm_records": 1,
+            "xchacha20_poly1305_records": 0,
+            "aes256_gcm_frames": 1,
+            "chacha20_poly1305_frames": 0,
+            "index_cipher": "aes256-gcm",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "aes256-gcm",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if exit_code == 1:
+        assert result["lsm_scope"] == scope and result["index_name"] == "profiles"
+        assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    else:
+        assert result["reason"] == "invalid_identity"
+        assert "lsm_scope" not in result
+
+
+@pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
         ("complete", 1, "requires_key"),

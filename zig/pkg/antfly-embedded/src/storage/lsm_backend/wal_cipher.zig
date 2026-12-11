@@ -27,6 +27,40 @@ pub const header_len = 60;
 pub const overhead = header_len + tag_len;
 pub const Lane = enum(u8) { main, changefeed };
 
+/// Domain separation shared by writers and retained-file readers for the
+/// index stores that use the directory LSM formats.
+pub const IndexLsmScope = enum {
+    text_catalog,
+    text_wal,
+    sparse,
+    hbc_compatibility,
+
+    pub fn minimumIndexFormat(self: IndexLsmScope) directory_key.IndexFormat {
+        return switch (self) {
+            .text_catalog, .text_wal => .text,
+            .sparse => .sparse,
+            .hbc_compatibility => .dense_lsm,
+        };
+    }
+
+    pub fn derive(self: IndexLsmScope, parent: *const Protection, index_name: []const u8) Protection {
+        return switch (self) {
+            .text_catalog => parent.deriveIndex(index_name, "antfly/directory/text-main/v1"),
+            .text_wal => parent.deriveIndex(index_name, "antfly/directory/text-wal/v1"),
+            .sparse => parent.deriveIndex(index_name, "antfly/directory/sparse-index/v1"),
+            .hbc_compatibility => block: {
+                var name_hash: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(index_name, &name_hash, .{});
+                break :block hbcCompatibility(parent, &name_hash);
+            },
+        };
+    }
+
+    pub fn hbcCompatibility(parent: *const Protection, name_hash: *const [32]u8) Protection {
+        return parent.deriveIndex(name_hash, "antfly/directory/hbc-compatibility-lsm/v1");
+    }
+};
+
 /// The caller owns the unwrapped data key for the lifetime of the WAL owner.
 /// scope_id identifies one physical store incarnation across reopen and copy.
 pub const Protection = struct {

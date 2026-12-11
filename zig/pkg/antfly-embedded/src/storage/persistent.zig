@@ -1675,7 +1675,7 @@ pub const PersistentIndex = struct {
                 opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
                 return error.InvalidProtectedSegmentConfiguration;
             const owned = try alloc.create(TextScopes);
-            owned.* = .{ .main = protected_text.directoryMainScope(owner.parent, owner.index_name), .wal = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-wal/v1") };
+            owned.* = .{ .main = protected_text.directoryMainScope(owner.parent, owner.index_name), .wal = lsm_backend.IndexLsmScope.text_wal.derive(owner.parent, owner.index_name) };
             opts.main_lsm_options.wal_protection = &owned.main;
             opts.wal_lsm_options.wal_protection = &owned.wal;
             break :blk owned;

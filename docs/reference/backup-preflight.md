@@ -301,6 +301,17 @@ the catalog for named indexes and the numeric shard for exact-vector
 blocks. Audit index WAL, index catalogs and other artifact formats
 according to their own storage paths.
 
+For WAL segments and live manifests belonging to an index LSM, add
+`--lsm-scope <text_catalog|text_wal|sparse|hbc_compatibility>` and
+`--index-name <logical-index-name>` to the relevant verifier command.
+Include `lsm_scope` and `index_name` in the retention entry. To audit a
+retained run from one of those stores, use `verify-directory-index-artifact`
+with kind `lsm_run`, its run ID and logical index name, and the same
+`--lsm-scope`. The key derivation binds the selected store and name to
+the retained artifact. The HBC compatibility LSM scope covers that
+store's ordinary LSM files. The native HBC posting transaction log and
+exact-vector transaction log have separate formats.
+
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
 retirement, account for additional field keys, unlisted versions, running

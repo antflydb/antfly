@@ -80,6 +80,7 @@ pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner:
 }
 
 const directory_wal = @import("../storage/lsm_backend/wal.zig");
+pub const IndexLsmScope = @import("../storage/lsm_backend/wal_cipher.zig").IndexLsmScope;
 pub const DirectoryWalSegment = struct {
     path: []const u8,
     envelope: []const u8,
@@ -87,7 +88,16 @@ pub const DirectoryWalSegment = struct {
     keyring: []const u8,
     lane: directory_wal.Lane,
     segment: u64,
+    lsm_scope: ?IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
 };
+
+fn retainedIndexLsm(parent: *const directory_wal.Protection, scope: IndexLsmScope, index_name: ?[]const u8) !directory_wal.Protection {
+    const name = index_name orelse return error.InvalidArgument;
+    if (name.len == 0) return error.InvalidArgument;
+    if (!parent.index_format.includes(scope.minimumIndexFormat())) return error.LsmDirectoryIndexProtectionRequired;
+    return scope.derive(parent, name);
+}
 
 const DirectoryArtifact = struct {
     file: std.Io.File,
@@ -139,11 +149,22 @@ const DirectoryArtifact = struct {
         try verifySourcePath(io, request.path, self.file_stat);
         try verifySourcePath(io, request.envelope, self.envelope_stat);
     }
+
+    fn selectLsm(self: *DirectoryArtifact, scope: ?IndexLsmScope, index_name: ?[]const u8) !void {
+        const level = scope orelse {
+            if (index_name != null) return error.InvalidArgument;
+            return;
+        };
+        const derived = try retainedIndexLsm(&self.protection, level, index_name);
+        self.protection.deinit();
+        self.protection = derived;
+    }
 };
 
 pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: DirectoryWalSegment, max_input: u64) ![]u8 {
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
+    try artifact.selectLsm(request.lsm_scope, request.index_name);
     var buffer: [64 * 1024]u8 = undefined;
     var input = artifact.file.reader(io, &buffer);
     const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, artifact.file_stat.size, &artifact.protection, request.lane, request.segment);
@@ -152,6 +173,8 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
         .format = "directory_wal_segment",
         .lane = @tagName(request.lane),
         .segment = request.segment,
+        .lsm_scope = request.lsm_scope,
+        .index_name = request.index_name,
         .size_bytes = artifact.file_stat.size,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
@@ -159,7 +182,7 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
         .wrapping_key_id = artifact.wrapping_key_id,
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
 }
 
 pub const DirectoryManifestArtifact = struct {
@@ -171,6 +194,8 @@ pub const DirectoryManifestArtifact = struct {
     kind: Kind,
     manifest_id: u64,
     sequence: u64,
+    lsm_scope: ?IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
 };
 
 pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: DirectoryManifestArtifact, max_input: u64) ![]u8 {
@@ -179,6 +204,7 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
+    try artifact.selectLsm(request.lsm_scope, request.index_name);
     var buffer: [64 * 1024]u8 = undefined;
     var input = artifact.file.reader(io, &buffer);
     const size = artifact.file_stat.size;
@@ -202,6 +228,8 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         .kind = @tagName(request.kind),
         .manifest_id = request.manifest_id,
         .sequence = request.sequence,
+        .lsm_scope = request.lsm_scope,
+        .index_name = request.index_name,
         .size_bytes = size,
         .sha256 = std.fmt.bytesToHex(evidence.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
@@ -209,11 +237,11 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         .wrapping_key_id = artifact.wrapping_key_id,
         .aes256_gcm_frames = evidence.aes256_gcm_frames,
         .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
 }
 
 pub const DirectoryIndexArtifact = struct {
-    pub const Kind = enum { text_segment, leann_graph, exact_vector_block, hbc_posting_segment };
+    pub const Kind = enum { text_segment, leann_graph, exact_vector_block, hbc_posting_segment, lsm_run };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -222,14 +250,23 @@ pub const DirectoryIndexArtifact = struct {
     artifact_id: u64,
     index_name: ?[]const u8 = null,
     shard: ?u32 = null,
+    lsm_scope: ?IndexLsmScope = null,
 };
 
 fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal.Protection) !@import("../storage/lsm_backend/run_cipher.zig").Protection {
+    if (request.kind == .lsm_run) {
+        if (request.shard != null) return error.InvalidArgument;
+        var derived = try retainedIndexLsm(parent, request.lsm_scope orelse return error.InvalidArgument, request.index_name);
+        defer derived.deinit();
+        return derived.runs.?;
+    }
+    if (request.lsm_scope != null) return error.InvalidArgument;
     const expected_format: @import("directory_key.zig").IndexFormat = switch (request.kind) {
         .text_segment => .text,
         .leann_graph => .leann,
         .exact_vector_block => .vector_blocks,
         .hbc_posting_segment => .posting_segments,
+        .lsm_run => unreachable,
     };
     if (!parent.index_format.includes(expected_format)) return error.LsmDirectoryIndexProtectionRequired;
     if (request.kind == .exact_vector_block) {
@@ -253,7 +290,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
-        .exact_vector_block => unreachable,
+        .exact_vector_block, .lsm_run => unreachable,
     };
 }
 
@@ -277,6 +314,7 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .artifact_id = request.artifact_id,
         .index_name = request.index_name,
         .shard = request.shard,
+        .lsm_scope = request.lsm_scope,
         .size_bytes = size,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,

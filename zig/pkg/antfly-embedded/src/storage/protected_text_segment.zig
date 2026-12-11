@@ -26,7 +26,7 @@ pub const Protection = cipher.Protection;
 const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
 
 pub fn directoryMainScope(owner: *const DirectoryProtection, index_name: []const u8) DirectoryProtection {
-    return owner.deriveIndex(index_name, "antfly/directory/text-main/v1");
+    return @import("lsm_backend/wal_cipher.zig").IndexLsmScope.text_catalog.derive(owner, index_name);
 }
 
 pub fn directorySegmentProtection(main: *const DirectoryProtection) Protection {

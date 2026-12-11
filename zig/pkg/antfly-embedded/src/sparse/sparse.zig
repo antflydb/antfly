@@ -2683,7 +2683,7 @@ pub const SparseIndex = struct {
         const scope: ?*lsm_backend.WalProtection = if (opts.directory_index) |owner| blk: {
             if (opts.backend != .lsm or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null) return error.InvalidArgument;
             const child = try alloc.create(lsm_backend.WalProtection);
-            child.* = owner.parent.deriveIndex(owner.index_name, "antfly/directory/sparse-index/v1");
+            child.* = lsm_backend.IndexLsmScope.sparse.derive(owner.parent, owner.index_name);
             opts.lsm_options.wal_protection = child;
             break :blk child;
         } else null;

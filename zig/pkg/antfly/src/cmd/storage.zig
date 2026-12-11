@@ -56,7 +56,8 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                     std.fmt.parseInt(u32, selector, 10) catch return error.InvalidArguments
                 else
                     null;
-                const limit = try parseInputLimit(iterator);
+                const options = try parseArtifactOptions(iterator);
+                if (options.index_name != null) return error.InvalidArguments;
                 break :artifact try local.common_backup_files.verifyDirectoryIndexArtifact(init.gpa, init.io, .{
                     .path = path,
                     .envelope = envelope,
@@ -66,12 +67,13 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                     .artifact_id = identity,
                     .index_name = if (shard == null) selector else null,
                     .shard = shard,
-                }, limit);
+                    .lsm_scope = options.lsm_scope,
+                }, options.limit);
             }
             if (verify_manifest) {
                 const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments;
                 const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-                const limit = try parseInputLimit(iterator);
+                const options = try parseArtifactOptions(iterator);
                 break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
                     .path = path,
                     .envelope = envelope,
@@ -80,10 +82,12 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                     .kind = artifact_kind,
                     .manifest_id = identity,
                     .sequence = sequence,
-                }, limit);
+                    .lsm_scope = options.lsm_scope,
+                    .index_name = options.index_name,
+                }, options.limit);
             }
             const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, variant) orelse return error.InvalidArguments;
-            const limit = try parseInputLimit(iterator);
+            const options = try parseArtifactOptions(iterator);
             break :artifact try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
                 .path = path,
                 .envelope = envelope,
@@ -91,7 +95,9 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .keyring = keyring,
                 .lane = lane,
                 .segment = identity,
-            }, limit);
+                .lsm_scope = options.lsm_scope,
+                .index_name = options.index_name,
+            }, options.limit);
         } else if (verify_checkpoint) checkpoint: {
             const limit = try parseInputLimit(iterator);
             var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
@@ -299,12 +305,38 @@ fn parseInputLimit(iterator: *std.process.Args.Iterator) !u64 {
     return limit;
 }
 
+const ArtifactOptions = struct {
+    const files = @import("antfly_local_sources").common_backup_files;
+    limit: u64 = files.default_input_limit,
+    lsm_scope: ?files.IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
+};
+
+fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
+    var options: ArtifactOptions = .{};
+    var seen_limit = false;
+    while (iterator.next()) |flag| {
+        const value = iterator.next() orelse return error.InvalidArguments;
+        if (std.mem.eql(u8, flag, "--max-input-bytes") and !seen_limit) {
+            options.limit = std.fmt.parseInt(u64, value, 10) catch return error.InvalidArguments;
+            if (options.limit == 0) return error.InvalidArguments;
+            seen_limit = true;
+        } else if (std.mem.eql(u8, flag, "--lsm-scope") and options.lsm_scope == null) {
+            options.lsm_scope = std.meta.stringToEnum(ArtifactOptions.files.IndexLsmScope, value) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--index-name") and options.index_name == null) {
+            if (value.len == 0) return error.InvalidArguments;
+            options.index_name = value;
+        } else return error.InvalidArguments;
+    }
+    return options;
+}
+
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <text_segment|leann_graph|exact_vector_block|hbc_posting_segment> <id> <index-name-or-shard> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

@@ -12077,6 +12077,7 @@ fn implementationTests() type {
                         defer key.deinit();
                         try postings.publish(a, storage, path, &key, case.id, &payload, payload.len);
                     },
+                    .lsm_run => unreachable,
                 }
                 var request: backups.DirectoryIndexArtifact = .{
                     .path = path,
@@ -12095,6 +12096,115 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("index_cipher").?.string);
                 if (request.shard != null) request.shard = 6 else request.index_name = "another-index";
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
+            }
+        }
+
+        test "managed directory index LSM audit binds WAL manifest and runs to their index scope" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const keys = @import("../common/directory_key.zig");
+            const backups = @import("../common/backup_files.zig");
+            const manifest_set = repository_mod.manifest_set;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
+                \\{"active":"index-lsm","keys":[{"id":"index-lsm","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            const ring_path = try tmp.dir.realPathFileAlloc(io, "keyring.json", a);
+            defer a.free(ring_path);
+            var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+            const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-lsm" };
+            var material = try keys.Material.create(io);
+            defer material.deinit();
+            material.index_format = .dense_lsm;
+            material.required_wal_cipher = .aes256_gcm;
+            const wrapped = try material.wrap(a, io, managed);
+            defer a.free(wrapped);
+            try tmp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+            const envelope = try tmp.dir.realPathFileAlloc(io, keys.basename, a);
+            defer a.free(envelope);
+            var parent = WalProtection.initForManaged(io, &material);
+            defer parent.deinit();
+            for (std.enums.values(backups.IndexLsmScope)) |scope_type| {
+                const dir_name = @tagName(scope_type);
+                try tmp.dir.createDir(io, dir_name, .default_dir);
+                const root = try tmp.dir.realPathFileAlloc(io, dir_name, a);
+                defer a.free(root);
+                var scope = scope_type.derive(&parent, "profiles");
+                defer scope.deinit();
+                var db = try Backend.open(a, root, .{ .wal_protection = &scope, .compact_threshold_runs = 32 });
+                defer db.close();
+                {
+                    var txn = try db.beginWrite();
+                    defer txn.abort();
+                    try txn.put(.{}, "wal-record", "private");
+                    try txn.commit();
+                }
+                const wal_path = try std.fs.path.join(a, &.{ root, "wal/00000000000000000001.log" });
+                defer a.free(wal_path);
+                var wal_request: backups.DirectoryWalSegment = .{
+                    .path = wal_path,
+                    .envelope = envelope,
+                    .owner = managed.owner,
+                    .keyring = ring_path,
+                    .lane = .main,
+                    .segment = 1,
+                    .lsm_scope = scope_type,
+                    .index_name = "profiles",
+                };
+                const wal_report = try backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024);
+                defer a.free(wal_report);
+                const decoded_wal = try std.json.parseFromSlice(std.json.Value, a, wal_report, .{});
+                defer decoded_wal.deinit();
+                try std.testing.expectEqual(@as(i64, 1), decoded_wal.value.object.get("aes256_gcm_records").?.integer);
+                wal_request.index_name = "another-index";
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
+                wal_request.index_name = "profiles";
+                wal_request.lsm_scope = if (scope_type == .text_catalog) .text_wal else .text_catalog;
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
+                try db.ingestSortedTableEntries(&.{.{ .key = "first-run", .value = "private" }});
+                try db.ingestSortedTableEntries(&.{.{ .key = "second-run", .value = "private" }});
+                const run = db.runs.at(0);
+                var run_request: backups.DirectoryIndexArtifact = .{
+                    .path = run.path.?,
+                    .envelope = envelope,
+                    .owner = managed.owner,
+                    .keyring = ring_path,
+                    .kind = .lsm_run,
+                    .artifact_id = run.id,
+                    .lsm_scope = scope_type,
+                    .index_name = "profiles",
+                };
+                const run_report = try backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024);
+                defer a.free(run_report);
+                const decoded_run = try std.json.parseFromSlice(std.json.Value, a, run_report, .{});
+                defer decoded_run.deinit();
+                try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("index_cipher").?.string);
+                run_request.index_name = "another-index";
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
+                const segment_id = db.manifest_journal.active_segment;
+                const journal = try manifest_set.pathAlloc(a, root, segment_id, .journal);
+                defer a.free(journal);
+                const wire = try std.Io.Dir.cwd().readFileAlloc(io, journal, a, .limited(64 * 1024));
+                defer a.free(wire);
+                var journal_request: backups.DirectoryManifestArtifact = .{
+                    .path = journal,
+                    .envelope = envelope,
+                    .owner = managed.owner,
+                    .keyring = ring_path,
+                    .kind = .journal,
+                    .manifest_id = segment_id,
+                    .sequence = std.mem.readInt(u64, wire[16..24], .little),
+                    .lsm_scope = scope_type,
+                    .index_name = "profiles",
+                };
+                const journal_report = try backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024);
+                defer a.free(journal_report);
+                const decoded_journal = try std.json.parseFromSlice(std.json.Value, a, journal_report, .{});
+                defer decoded_journal.deinit();
+                try std.testing.expect(decoded_journal.value.object.get("aes256_gcm_frames").?.integer > 0);
+                journal_request.index_name = "another-index";
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
             }
         }
 

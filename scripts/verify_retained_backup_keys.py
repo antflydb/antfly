@@ -48,7 +48,9 @@ INDEX_ARTIFACT_KINDS = (
     "leann_graph",
     "exact_vector_block",
     "hbc_posting_segment",
+    "lsm_run",
 )
+INDEX_LSM_SCOPES = ("text_catalog", "text_wal", "sparse", "hbc_compatibility")
 
 
 def unique_fields(pairs):
@@ -157,6 +159,26 @@ def inventory(raw):
                 or not copy["index_name"]
             ):
                 raise ValueError(f"invalid index name at index {i}")
+            if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        if "lsm_scope" in copy:
+            if (
+                fmt
+                not in (
+                    "directory_wal_segment",
+                    "directory_manifest_artifact",
+                    "directory_index_artifact",
+                )
+                or copy["lsm_scope"] not in INDEX_LSM_SCOPES
+                or not isinstance(copy.get("index_name"), str)
+                or not copy["index_name"]
+            ):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        elif (
+            fmt in ("directory_wal_segment", "directory_manifest_artifact")
+            and "index_name" in copy
+        ):
+            raise ValueError(f"index name requires an index LSM scope at index {i}")
         if fmt == "managed_afe":
             tables = copy.get("tables")
             if (
@@ -705,6 +727,10 @@ def verify_directory_artifact(
             ("kind", "manifest_id", "sequence"),
         )
     envelope = args.inventory.parent / copy["envelope"]
+    lsm_scope = copy.get("lsm_scope")
+    identity_fields = position_fields
+    if lsm_scope is not None:
+        identity_fields += ("lsm_scope",) if is_index else ("lsm_scope", "index_name")
     try:
         observed = [recovery_generation(Path(keyring))]
         if profile_generation is not None:
@@ -730,6 +756,10 @@ def verify_directory_artifact(
             keyring,
             *(str(copy[field]) for field in position_fields),
         ]
+        if lsm_scope is not None:
+            command.extend(("--lsm-scope", lsm_scope))
+            if not is_index:
+                command.extend(("--index-name", copy["index_name"]))
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
@@ -748,10 +778,11 @@ def verify_directory_artifact(
             or not key
             or not isinstance(object_id, str)
             or not re.fullmatch("[0-9a-f]{32}", object_id)
+            or report.get("lsm_scope") != lsm_scope
             or any(
                 type(report[field]) is not type(copy[field])
                 or report[field] != copy[field]
-                for field in position_fields
+                for field in identity_fields
             )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
@@ -790,7 +821,7 @@ def verify_directory_artifact(
         ),
         "wrapping_key_id": key,
         "object_id": object_id,
-        **{field: report[field] for field in position_fields},
+        **{field: report[field] for field in identity_fields},
         "envelope_sha256": report["envelope_sha256"],
         **details,
     }
@@ -1151,6 +1182,7 @@ def main(argv=None):
             "artifact_id",
             "index_name",
             "shard",
+            "lsm_scope",
             "envelope_sha256",
             "destruction_receipt",
             "destruction_receipt_sha256",
