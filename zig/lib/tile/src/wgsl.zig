@@ -25,8 +25,16 @@
 //!
 //! | kernel             | bindings                                   | params                     | grid                              | threads |
 //! |--------------------|--------------------------------------------|----------------------------|-----------------------------------|---------|
+//! | GEMM `x · wᵀ`      | x f32, w f32, out f32, params              | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
 //! | quantized GEMM     | x f32, w u32 (GGML blocks), out f32        | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
+//! | LayerNorm          | x, gamma, beta, out                        | rows, dim, eps bits, pad   | rows                              | `threads` |
+//! | RMSNorm            | x, gamma, out                              | rows, dim, eps bits, pad   | rows                              | `threads` |
+//! | im2col             | x, (binding 1 unused), out                 | len, channels, time, kernel, stride, pad, out_time, time_major | ceil(len/threads) split over x, y | `threads` |
 //! | relative attention | q_content, q_position, k, v, pos, out      | t, heads, width, scale     | ceil(t/queries), heads            | queries * keys |
+//!
+//! Norm epsilons and im2col geometry are call parameters here rather than
+//! comptime constants: one browser shader serves every model, and the WGSL
+//! bindings match the runtime's dispatch contract.
 //!
 //! Relative attention computes `softmax_j(scale * (qc_i · k_j +
 //! qp_i · pos_{t-1-i+j})) · v` per head, FastConformer's shifted relative
@@ -34,6 +42,8 @@
 
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const gemm = @import("gemm.zig");
+const norm = @import("norm.zig");
 
 const fmt = std.fmt.comptimePrint;
 
@@ -262,6 +272,209 @@ pub fn renderRelativeAttention(comptime a: RelativeAttention) []const u8 {
     }
 }
 
+/// `x · wᵀ` (row-major `x [m, k]`, `w [n, k]`), register-tiled. Only the
+/// plain accumulator epilogue lowers here; the browser applies bias and
+/// activations as separate operations.
+pub fn renderGemm(comptime g: gemm.Gemm) []const u8 {
+    comptime {
+        if (g.epilogue != .acc) @compileError("WGSL GEMM lowers the plain accumulator epilogue only");
+        if (g.threads() == 0 or g.threads() > 256) @compileError("WebGPU allows at most 256 threads per workgroup");
+        if ((g.tile_m + g.tile_n) * g.tile_k * 4 > 16384) @compileError("tiles exceed 16 KiB of workgroup memory");
+        @setEvalBranchQuota(100_000);
+        const cols_per = g.tile_n / g.reg_n;
+        return header("the tile Gemm `" ++ g.name ++ "` (lib/tile/src/gemm.zig)") ++ fmt(
+            \\struct Params {{ m: u32, n: u32, k: u32, pad: u32 }};
+            \\
+            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+            \\@group(0) @binding(1) var<storage, read> w: array<f32>;
+            \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(3) var<uniform> p: Params;
+            \\
+            \\var<workgroup> xs: array<f32, {[xs]d}>;
+            \\var<workgroup> ws: array<f32, {[wsz]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let row0 = group.y * {[tm]d}u;
+            \\    let col0 = group.x * {[tn]d}u;
+            \\    let tr = tid / {[cp]d}u;
+            \\    let tc = tid % {[cp]d}u;
+            \\    var acc: array<f32, {[regs]d}>;
+            \\    for (var i = 0u; i < {[regs]d}u; i++) {{ acc[i] = 0.0; }}
+            \\    for (var k0 = 0u; k0 < p.k; k0 += {[tk]d}u) {{
+            \\        for (var idx = tid; idx < {[tm]d}u * {[tk]d}u; idx += {[threads]d}u) {{
+            \\            let r = idx / {[tk]d}u;
+            \\            let kk = idx % {[tk]d}u;
+            \\            let gr = row0 + r;
+            \\            let gk = k0 + kk;
+            \\            var value = 0.0;
+            \\            if (gr < p.m && gk < p.k) {{ value = x[gr * p.k + gk]; }}
+            \\            xs[kk * {[tm]d}u + r] = value;
+            \\        }}
+            \\        for (var idx = tid; idx < {[tn]d}u * {[tk]d}u; idx += {[threads]d}u) {{
+            \\            let c = idx / {[tk]d}u;
+            \\            let kk = idx % {[tk]d}u;
+            \\            let gc = col0 + c;
+            \\            let gk = k0 + kk;
+            \\            var value = 0.0;
+            \\            if (gc < p.n && gk < p.k) {{ value = w[gc * p.k + gk]; }}
+            \\            ws[kk * {[tn]d}u + c] = value;
+            \\        }}
+            \\        workgroupBarrier();
+            \\        for (var kk = 0u; kk < {[tk]d}u; kk++) {{
+            \\            var a: array<f32, {[rm]d}>;
+            \\            var b: array<f32, {[rn]d}>;
+            \\            for (var i = 0u; i < {[rm]d}u; i++) {{ a[i] = xs[kk * {[tm]d}u + tr * {[rm]d}u + i]; }}
+            \\            for (var j = 0u; j < {[rn]d}u; j++) {{ b[j] = ws[kk * {[tn]d}u + tc * {[rn]d}u + j]; }}
+            \\            for (var i = 0u; i < {[rm]d}u; i++) {{
+            \\                for (var j = 0u; j < {[rn]d}u; j++) {{ acc[i * {[rn]d}u + j] = fma(a[i], b[j], acc[i * {[rn]d}u + j]); }}
+            \\            }}
+            \\        }}
+            \\        workgroupBarrier();
+            \\    }}
+            \\    for (var i = 0u; i < {[rm]d}u; i++) {{
+            \\        for (var j = 0u; j < {[rn]d}u; j++) {{
+            \\            let gr = row0 + tr * {[rm]d}u + i;
+            \\            let gc = col0 + tc * {[rn]d}u + j;
+            \\            if (gr < p.m && gc < p.n) {{ out[gr * p.n + gc] = acc[i * {[rn]d}u + j]; }}
+            \\        }}
+            \\    }}
+            \\}}
+            \\
+        , .{
+            .name = g.name,
+            .threads = g.threads(),
+            .xs = g.tile_m * g.tile_k,
+            .wsz = g.tile_n * g.tile_k,
+            .tm = g.tile_m,
+            .tn = g.tile_n,
+            .tk = g.tile_k,
+            .rm = g.reg_m,
+            .rn = g.reg_n,
+            .regs = g.reg_m * g.reg_n,
+            .cp = cols_per,
+        });
+    }
+}
+
+/// Workgroup tree sum of `value` into `slot[0]`; every thread reads it after.
+fn treeSum(comptime threads: u32, comptime value: []const u8, comptime out: []const u8) []const u8 {
+    return fmt(
+        \\    red[tid] = {[value]s};
+        \\    workgroupBarrier();
+        \\    for (var stride = {[half]d}u; stride > 0u; stride >>= 1u) {{
+        \\        if (tid < stride) {{ red[tid] += red[tid + stride]; }}
+        \\        workgroupBarrier();
+        \\    }}
+        \\    let {[out]s} = red[0];
+        \\    workgroupBarrier();
+        \\
+    , .{ .value = value, .half = threads / 2, .out = out });
+}
+
+fn checkNormThreads(comptime threads: u32) void {
+    if (threads == 0 or threads > 256 or threads & (threads - 1) != 0) @compileError("WGSL norm threads must be a power of two up to 256");
+}
+
+/// Centered two-pass LayerNorm (mean, then the variance of the centered
+/// values), as the CPU and Metal/CUDA lowerings compute it.
+pub fn renderLayerNorm(comptime ln: norm.LayerNorm) []const u8 {
+    comptime {
+        checkNormThreads(ln.threads);
+        return header("the tile LayerNorm `" ++ ln.name ++ "` (lib/tile/src/norm.zig)") ++ fmt(
+            \\struct Params {{ rows: u32, dim: u32, eps_bits: u32, pad: u32 }};
+            \\
+            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+            \\@group(0) @binding(1) var<storage, read> gamma: array<f32>;
+            \\@group(0) @binding(2) var<storage, read> beta: array<f32>;
+            \\@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(4) var<uniform> p: Params;
+            \\
+            \\var<workgroup> red: array<f32, {[threads]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let row = group.x;
+            \\    let base = row * p.dim;
+            \\    let live = row < p.rows;
+            \\    var s = 0.0;
+            \\    if (live) {{ for (var c = tid; c < p.dim; c += {[threads]d}u) {{ s += x[base + c]; }} }}
+            \\{[sum]s}    let mean = sum / f32(p.dim);
+            \\    var q = 0.0;
+            \\    if (live) {{ for (var c = tid; c < p.dim; c += {[threads]d}u) {{ let d = x[base + c] - mean; q += d * d; }} }}
+            \\{[sq]s}    if (!live) {{ return; }}
+            \\    let inv = inverseSqrt(sq / f32(p.dim) + bitcast<f32>(p.eps_bits));
+            \\    for (var c = tid; c < p.dim; c += {[threads]d}u) {{ out[base + c] = (x[base + c] - mean) * inv * gamma[c] + beta[c]; }}
+            \\}}
+            \\
+        , .{ .name = ln.name, .threads = ln.threads, .sum = treeSum(ln.threads, "s", "sum"), .sq = treeSum(ln.threads, "q", "sq") });
+    }
+}
+
+/// Uncentered RMS normalization: one sum of squares.
+pub fn renderRmsNorm(comptime rn: norm.RmsNorm) []const u8 {
+    comptime {
+        checkNormThreads(rn.threads);
+        return header("the tile RmsNorm `" ++ rn.name ++ "` (lib/tile/src/norm.zig)") ++ fmt(
+            \\struct Params {{ rows: u32, dim: u32, eps_bits: u32, pad: u32 }};
+            \\
+            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+            \\@group(0) @binding(1) var<storage, read> gamma: array<f32>;
+            \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(3) var<uniform> p: Params;
+            \\
+            \\var<workgroup> red: array<f32, {[threads]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let row = group.x;
+            \\    let base = row * p.dim;
+            \\    let live = row < p.rows;
+            \\    var q = 0.0;
+            \\    if (live) {{ for (var c = tid; c < p.dim; c += {[threads]d}u) {{ let v = x[base + c]; q += v * v; }} }}
+            \\{[sq]s}    if (!live) {{ return; }}
+            \\    let inv = inverseSqrt(sq / f32(p.dim) + bitcast<f32>(p.eps_bits));
+            \\    for (var c = tid; c < p.dim; c += {[threads]d}u) {{ out[base + c] = (x[base + c] * inv) * gamma[c]; }}
+            \\}}
+            \\
+        , .{ .name = rn.name, .threads = rn.threads, .sq = treeSum(rn.threads, "q", "sq") });
+    }
+}
+
+/// `layout.Im2col` with its geometry (kernel, stride, padding, layout and a
+/// batch of sequences) taken from the call: one row per output time step,
+/// `channels * kernel` taps, zero padding.
+pub fn renderIm2col(comptime name: []const u8, comptime threads: u32) []const u8 {
+    comptime {
+        if (threads == 0 or threads > 256) @compileError("WebGPU allows at most 256 threads per workgroup");
+        return header("the tile Im2col layout (lib/tile/src/layout.zig), call-time geometry") ++ fmt(
+            \\struct Params {{ len: u32, channels: u32, time: u32, kernel: u32, stride: u32, padding: u32, out_time: u32, time_major: u32 }};
+            \\
+            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+            \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(3) var<uniform> p: Params;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * {[threads]d}u + gid.x;
+            \\    if (i >= p.len) {{ return; }}
+            \\    let tap = i % p.kernel;
+            \\    let channel = (i / p.kernel) % p.channels;
+            \\    let row = i / (p.channels * p.kernel);
+            \\    let sequence = row / p.out_time;
+            \\    let at = (row % p.out_time) * p.stride + tap;
+            \\    var value = 0.0;
+            \\    if (at >= p.padding && at - p.padding < p.time) {{
+            \\        let t = at - p.padding;
+            \\        value = x[select((sequence * p.channels + channel) * p.time + t, (sequence * p.time + t) * p.channels + channel, p.time_major != 0u)];
+            \\    }}
+            \\    out[i] = value;
+            \\}}
+            \\
+        , .{ .name = name, .threads = threads });
+    }
+}
+
 test "wgsl lowerings render their entry points and respect WebGPU limits" {
     const g = comptime renderQuantGemm(.{ .name = "tile_gemm_q8_0" });
     try std.testing.expect(std.mem.indexOf(u8, g, "fn tile_gemm_q8_0(") != null);
@@ -269,4 +482,13 @@ test "wgsl lowerings render their entry points and respect WebGPU limits" {
     const a = comptime renderRelativeAttention(.{ .name = "tile_relative_attention_128", .head_dim = 128 });
     try std.testing.expect(std.mem.indexOf(u8, a, "@workgroup_size(16, 16)") != null);
     try std.testing.expect(std.mem.indexOf(u8, a, "var o: array<f32, 8>") != null);
+    const f = comptime renderGemm(.{ .name = "tile_gemm_f32" });
+    try std.testing.expect(std.mem.indexOf(u8, f, "fn tile_gemm_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f, "@workgroup_size(256)") != null);
+    const ln = comptime renderLayerNorm(.{ .name = "tile_layer_norm", .threads = 256 });
+    try std.testing.expect(std.mem.indexOf(u8, ln, "bitcast<f32>(p.eps_bits)") != null);
+    const rn = comptime renderRmsNorm(.{ .name = "tile_rms_norm", .threads = 256 });
+    try std.testing.expect(std.mem.indexOf(u8, rn, "@binding(3) var<uniform> p") != null);
+    const ic = comptime renderIm2col("tile_im2col", 256);
+    try std.testing.expect(std.mem.indexOf(u8, ic, "@binding(2) var<storage, read_write> out") != null);
 }

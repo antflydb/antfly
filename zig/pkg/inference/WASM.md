@@ -428,7 +428,7 @@ Without `-Dwebgpu=true`, the binary has no WebGPU imports and runs pure SIMD. Wi
 | `web/inference-web.js` | `InferenceWeb` class — direct mode + worker mode with sync GPU downloads |
 | `web/inference-worker.js` | Web Worker that runs WASM with sync GPU downloads via `SharedArrayBuffer` + `Atomics.wait()` |
 | `web/shaders/matmul.wgsl` | Tiled 16×16 matmul: `C[M,N] = A[M,K] @ B[K,N]` |
-| `web/shaders/matmul_transb.wgsl` | Tiled 16×16 matmul with B transposed (used by BERT linear layers) |
+| `web/shaders/generated/tile_gemm_f32.wgsl`, `tile_gemm_f32_rows4.wgsl` | Matmul with B transposed, generated from the tile `Gemm` description (64×64 register tiles; 4×256 for a few rows) |
 | `web/shaders/attention.wgsl` | Fused attention: Q@K^T, scale, mask, softmax, @V — one workgroup per (head, batch, query) |
 
 Activations, norms, and element-wise ops stay on WASM SIMD (faster than GPU round-trip for these sizes).
@@ -817,8 +817,8 @@ GPU-accelerated RMSNorm and LayerNorm for large hidden dimensions.
 
 | Shader | Purpose |
 |---|---|
-| `web/shaders/rms_norm.wgsl` | RMSNorm: sum of squares → inverseSqrt(mean_sq + eps) → scale by weight. 4-binding layout. |
-| `web/shaders/layer_norm.wgsl` | LayerNorm: mean + variance → inv_std → normalize + scale + bias. 5-binding layout. |
+| `web/shaders/generated/tile_rms_norm.wgsl` | RMSNorm generated from the tile `RmsNorm` description. 4-binding layout. |
+| `web/shaders/generated/tile_layer_norm.wgsl` | Two-pass LayerNorm generated from the tile `LayerNorm` description. 5-binding layout. |
 
 **New externs:** `gpu_rms_norm`, `gpu_layer_norm`
 
@@ -871,7 +871,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/webgpu-ops.js` | `WebGPUOps` class — device init, 5 shader pipelines, compute dispatch, worker handler |
 | `web/inference-worker.js` | Web Worker for WASM with sync GPU downloads via `Atomics.wait()` |
 | `web/shaders/matmul.wgsl` | Tiled 16x16 matmul: `C[M,N] = A[M,K] @ B[K,N]` |
-| `web/shaders/matmul_transb.wgsl` | Tiled 16x16 matmul with B transposed |
+| `web/shaders/generated/tile_gemm_f32*.wgsl` | Generated register-tiled matmul with B transposed |
 | `web/shaders/attention.wgsl` | Fused attention: Q@K^T + scale + mask + softmax + @V |
 | `web/shaders/causal_attention.wgsl` | Causal self-attention: built-in future-position masking, no mask buffer |
 | `web/shaders/cross_attention.wgsl` | Cross-attention: asymmetric Q[dec_seq] x K/V[enc_seq] with encoder mask |
@@ -893,8 +893,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/test-gemma3-q4-wasm.mjs` | E2E test: Gemma3-2B Q4_0 GGUF load + cached forward + greedy generation |
 | `web/shaders/matmul_transb_q5_k.wgsl` | Q5_K tiled dequant+matmul: 16x16x32, 6-bit packed scale unpacking |
 | `web/shaders/matmul_transb_q6_k.wgsl` | Q6_K tiled dequant+matmul: 16x16x32, ql/qh/scales/d sub-blocks |
-| `web/shaders/rms_norm.wgsl` | RMSNorm: tree reduction, 256-thread workgroups, 4-binding layout |
-| `web/shaders/layer_norm.wgsl` | LayerNorm: mean + variance + normalize, 256-thread workgroups, 5-binding layout |
+| `web/shaders/generated/tile_rms_norm.wgsl` | Generated RMSNorm: tree reduction, 256-thread workgroups, 4-binding layout |
+| `web/shaders/generated/tile_layer_norm.wgsl` | Generated two-pass LayerNorm, 256-thread workgroups, 5-binding layout |
 
 ### Reused Unchanged
 
@@ -977,9 +977,9 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 |---|---|---|
 | `getWeight`, `freeTensor` | All | — |
 | `embeddingLookup` | All | — |
-| `linear`, `linearNoBias` | All | matmul_transb.wgsl when output >= 50K; matmul_transb_q4_0/q8_0/q5_k/q6_k.wgsl for quantized weights |
-| `layerNorm` | All | layer_norm.wgsl when dim >= 4096 and total_elements >= 65536 |
-| `rmsNorm` | GPT, T5, Gemma | rms_norm.wgsl when dim >= 4096 and total_elements >= 65536 |
+| `linear`, `linearNoBias` | All | tile_gemm_f32.wgsl when output >= 50K; matmul_transb_q4_0/q8_0/q5_k/q6_k.wgsl for quantized weights |
+| `layerNorm` | All | tile_layer_norm.wgsl when dim >= 4096 and total_elements >= 65536 |
+| `rmsNorm` | GPT, T5, Gemma | tile_rms_norm.wgsl when dim >= 4096 and total_elements >= 65536 |
 | `gelu`, `relu`, `silu`, `quickGelu`, `sigmoid`, `tanh` | Various | — (SIMD) |
 | `add`, `multiply`, `concat` | Various | — (SIMD) |
 | `scaledDotProductAttention` | BERT, CLIP vision, CLAP | attention.wgsl when output >= 50K, seq <= 512 |
@@ -987,7 +987,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `causalSelfAttention` | CLIP text, Whisper/Florence decoder | causal_attention.wgsl when output >= 50K, seq <= 512 |
 | `crossAttention` | Whisper/Florence decoder | cross_attention.wgsl when output >= 50K, enc_seq <= 512 |
 | `conv1d` | Whisper (mel frontend) | — (SIMD) |
-| `conv2d` | CLAP (HTS-AT), Florence (DaViT) | im2col on CPU + matmul_transb.wgsl for groups=1 |
+| `conv2d` | CLAP (HTS-AT), Florence (DaViT) | im2col on CPU + tile_gemm_f32.wgsl for groups=1 |
 | `tokenGridConv2d` | Florence (DaViT patch embed) | — (SIMD) |
 | `windowedSelfAttention` | Florence (DaViT spatial blocks) | — (SIMD) |
 | `channelSelfAttention` | Florence (DaViT channel blocks) | — (SIMD) |
