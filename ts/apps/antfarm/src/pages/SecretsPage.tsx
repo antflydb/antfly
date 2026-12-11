@@ -406,6 +406,8 @@ export function SecretsPage() {
             <NoSecretsState />
           ) : (
             <DataTable
+              label="Secrets"
+              bordered
               columns={secretColumns}
               data={secrets}
               filterColumn="key"

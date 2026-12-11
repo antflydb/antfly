@@ -415,6 +415,8 @@ export function UsersPage() {
               <NoUsersState />
             ) : (
               <DataTable
+                label="Users"
+                bordered
                 columns={userColumns}
                 data={users}
                 filterColumn="username"

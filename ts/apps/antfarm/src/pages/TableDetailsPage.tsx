@@ -1151,6 +1151,8 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
               <div key={type} className="space-y-2">
                 <h3 className="font-semibold">{indexTypeDisplayNames[type] || type}</h3>
                 <DataTable
+                  label={`${indexTypeDisplayNames[type] || type} indexes`}
+                  bordered
                   columns={buildIndexColumns(type, handleOpenDropDialog)}
                   data={groupedIndexes[type]}
                   emptyMessage="No indexes."

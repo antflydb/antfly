@@ -256,6 +256,8 @@ const TablesListPage: React.FC = () => {
         <NoTablesState onCreate={() => navigate("/create")} />
       ) : (
         <DataTable
+          label="Tables"
+          bordered
           columns={tableColumns}
           data={tables}
           filterColumn="name"
