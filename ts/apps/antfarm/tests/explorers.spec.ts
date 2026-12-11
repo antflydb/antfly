@@ -197,34 +197,50 @@ test("the reranking explorer says when the server runs no models for the console
   expect(api.searches).toHaveLength(1);
 });
 
-test("the chunking explorer cuts documents and gives the chunker configuration", async ({
+test("the chunking explorer finds documents, chunks the ones picked, and chunks typed text", async ({
   page,
 }) => {
   const api = await install(page);
   await page.goto("/tables/docs/explore/chunking");
   await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Chunking explorer/);
-  await content(page).getByLabel("Query").fill("insects");
+  // The configuration is copied from the form before anything runs.
+  await content(page).getByRole("button", { name: "Copy chunker configuration" }).click();
+  await expect(page.getByText("Chunker configuration copied.")).toBeVisible();
+
+  await content(page).getByRole("textbox", { name: "Query" }).fill("insects");
   await content(page).getByText("Options", { exact: true }).click();
-  await content(page).getByLabel("Documents", { exact: true }).fill("2");
-  await content(page).getByRole("button", { name: "Chunk documents" }).click();
-
-  await expect(content(page).getByRole("table", { name: "Chunks of doc-0" })).toBeVisible();
-  await expect(content(page).getByRole("table", { name: "Chunks of doc-1" })).toBeVisible();
+  await content(page).getByLabel("Documents to find").fill("2");
+  await content(page).getByRole("button", { name: "Find documents" }).click();
   await expect(
-    content(page)
-      .getByText(/6 chunks of 3 documents/)
-      .first()
-  ).toBeVisible();
+    content(page).getByRole("list", { name: "Documents found" }).getByRole("listitem")
+  ).toHaveCount(3);
   expect(api.searches[0]).toEqual({ full_text_search: { query: "insects" }, limit: 2 });
-  expect(api.inference.map((request) => request.path)).toEqual(["chunk", "chunk", "chunk"]);
+  expect(api.inference).toEqual([]);
 
-  await content(page).getByRole("radio", { name: "Text" }).click();
-  await expect(page).toHaveURL(/view=text$/);
+  const picks = content(page).getByRole("group", { name: "Documents to chunk" });
+  await picks.getByRole("checkbox").nth(2).click();
+  await content(page).getByRole("button", { name: "Chunk documents" }).click();
+  await expect(content(page).getByRole("list", { name: "Chunks of doc-0" })).toBeVisible();
+  await expect(content(page).getByRole("list", { name: "Chunks of doc-1" })).toBeVisible();
+  await expect(content(page).getByRole("list", { name: "Chunks of doc-2" })).toHaveCount(0);
+  expect(api.inference.map((request) => request.path)).toEqual(["chunk", "chunk"]);
   await expect(content(page).locator("mark").first()).toContainText("Ants");
+  await expect(page).toHaveURL(/step=chunk&pick=doc-0&pick=doc-1$/);
+
   await content(page).getByRole("radio", { name: "Configuration" }).click();
-  await expect(
-    content(page).getByRole("button", { name: "Copy chunker configuration" })
-  ).toBeVisible();
+  await expect(page).toHaveURL(/view=configuration$/);
   await expect(content(page).getByText('"strategy": "fixed"')).toBeVisible();
+
+  // A document's text goes into the form, where it is changed and chunked.
+  await content(page).getByRole("button", { name: "Edit the text of doc-1" }).click();
+  const text = content(page).getByRole("textbox", { name: "Text" });
+  await expect(text).toHaveValue(/Bees make honey/);
+  await text.fill("Ants build nests. Bees make honey.");
+  await expect(content(page).getByText("34 characters, about 9 tokens.")).toBeVisible();
+  await text.press("ControlOrMeta+Enter");
+  await expect(page).toHaveURL(/source=text/);
+  await content(page).getByRole("radio", { name: "Text", exact: true }).click();
+  await expect(content(page).getByRole("list", { name: "Chunks of the text" })).toBeVisible();
+  expect(api.inference.at(-1)?.body).toMatchObject({ input: "Ants build nests. Bees make honey." });
   expect(api.errors).toEqual([]);
 });

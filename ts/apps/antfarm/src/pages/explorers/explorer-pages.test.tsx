@@ -328,52 +328,116 @@ describe("Reranking explorer", () => {
 });
 
 describe("Chunking explorer", () => {
-  it("chunks the documents a query finds, one request for each", async () => {
+  it("finds documents first, then chunks the ones picked, one request for each", async () => {
     const { fake, asked } = server();
     renderConsole(ROUTES, "/tables/docs/explore/chunking");
-    const run = await screen.findByRole("button", { name: "Chunk documents" });
+    const find = await screen.findByRole("button", { name: "Find documents" });
+    const chunk = screen.getByRole("button", { name: "Chunk documents" }) as HTMLButtonElement;
     expect(screen.getByText("Enter a query or a document key.")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "insects" } });
-    fireEvent.click(run);
+    expect(chunk.disabled).toBe(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "Query" }), {
+      target: { value: "insects" },
+    });
+    fireEvent.click(find);
 
-    expect(await screen.findByRole("table", { name: "Chunks of doc-0" })).toBeTruthy();
-    expect(screen.getByRole("table", { name: "Chunks of doc-1" })).toBeTruthy();
+    const found = await screen.findByRole("list", { name: "Documents found" });
+    expect(within(found).getAllByRole("listitem")).toHaveLength(2);
+    expect(asked).toHaveLength(0);
     expect(fake.sent("POST", "/db/v1/tables/docs/query")[0]?.body).toEqual({
       full_text_search: { query: "insects" },
       limit: 3,
     });
-    expect(asked).toHaveLength(2);
-    expect(asked[0]).toEqual({
-      path: "/ai/v1/chunk",
-      body: {
-        input: "Ants build nests. They carry leaves.\n\nAnts",
-        config: {
-          model: "fixed",
-          text: { target_tokens: 500, overlap_tokens: 50, separator: "\n\n" },
-          max_chunks: 50,
+    const picks = screen.getByRole("group", { name: "Documents to chunk" });
+    expect(within(picks).getAllByRole("checkbox")).toHaveLength(2);
+    // Only the second document is chunked.
+    fireEvent.click(within(picks).getAllByRole("checkbox")[0] as HTMLElement);
+    await waitFor(() => expect(chunk.disabled).toBe(false));
+    fireEvent.click(chunk);
+
+    expect(await screen.findByRole("list", { name: "Chunks of doc-1" })).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Chunks of doc-0" })).toBeNull();
+    expect(asked).toEqual([
+      {
+        path: "/ai/v1/chunk",
+        body: {
+          input: "Bees make honey.\n\nBees",
+          config: {
+            model: "fixed",
+            text: { target_tokens: 500, overlap_tokens: 50, separator: "\n\n" },
+            max_chunks: 50,
+          },
         },
       },
-    });
-    expect(address()).toContain("q=insects");
+    ]);
+    expect(address()).toContain("step=chunk");
+    expect(address()).toContain("pick=doc-1");
+    expect(document.querySelector("mark")?.textContent).toBe("chunk 1Bees make");
   });
 
-  it("draws the chunks in the text and gives the chunker configuration", async () => {
+  it("chunks text entered in the form, and says how long it is", async () => {
+    const { asked } = server();
+    renderConsole(ROUTES, "/tables/docs/explore/chunking");
+    fireEvent.click(await screen.findByRole("radio", { name: "Typed or pasted text" }));
+    const run = screen.getByRole("button", { name: "Chunk text" });
+    expect(screen.getByText("Enter the text to chunk.")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Text" }), {
+      target: { value: "Ants build nests." },
+    });
+    expect(screen.getByText("17 characters, about 5 tokens.")).toBeTruthy();
+    fireEvent.click(run);
+    expect(await screen.findByRole("list", { name: "Chunks of the text" })).toBeTruthy();
+    expect(asked[0]?.body.input).toBe("Ants build nests.");
+    expect(address()).toContain("source=text");
+  });
+
+  it("loads a found document's text into the form to change it", async () => {
+    server();
+    renderConsole(ROUTES, "/tables/docs/explore/chunking?q=insects&documents=2&model=fixed");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit the text of doc-1" }));
+    expect((screen.getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toBe(
+      "Bees make honey.\n\nBees"
+    );
+    expect(
+      screen.getByRole("radio", { name: "Typed or pasted text" }).getAttribute("aria-checked")
+    ).toBe("true");
+  });
+
+  it("copies the chunker configuration from the form before any run", async () => {
+    server();
+    const writeText = vi.fn((_text: string) => Promise.resolve());
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    renderConsole(ROUTES, "/tables/docs/explore/chunking");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Target tokens" }), {
+      target: { value: "300" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy chunker configuration" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    expect(JSON.parse(writeText.mock.calls[0]?.[0] ?? "{}")).toMatchObject({
+      strategy: "fixed",
+      text: { target_tokens: 300 },
+    });
+  });
+
+  it("gives the chunker configuration and Raw for chunks that were cut", async () => {
     server();
     renderConsole(
       ROUTES,
-      "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&target=500&overlap=50&separator=paragraph&chunks=50&view=text"
+      "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&target=500&overlap=50&separator=paragraph&chunks=50&step=chunk&pick=doc-0"
     );
     await waitFor(() =>
       expect(document.querySelector("mark")?.textContent).toBe("chunk 1Ants buil")
     );
+    expect(screen.getByRole("button", { name: "Copy chunks" })).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "Configuration" }));
     await waitFor(() => expect(address()).toContain("view=configuration"));
-    const copy = await screen.findByRole("button", { name: "Copy chunker configuration" });
-    expect(copy).toBeTruthy();
     expect(document.querySelector("pre, code")?.textContent).toContain('"strategy": "fixed"');
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Response" }).textContent).toContain('"find"')
+    );
   });
 
-  it("offers a threshold in place of the separator for a model", async () => {
+  it("offers a threshold in place of the overlap and separator for a model", async () => {
     server();
     renderConsole(
       ROUTES,
@@ -382,5 +446,29 @@ describe("Chunking explorer", () => {
     await screen.findByRole("button", { name: "Chunk documents" });
     expect(screen.getByLabelText("Threshold")).toBeTruthy();
     expect(screen.queryByLabelText("Overlap tokens")).toBeNull();
+    expect(screen.queryByLabelText("Separator")).toBeNull();
+  });
+
+  it("shows the server's message and retries the chunking when it fails", async () => {
+    let refuse = true;
+    const { asked } = server(DOCS, () =>
+      refuse
+        ? { status: 400, body: { error: "target_tokens too small" } }
+        : {
+            status: 200,
+            body: { model: "fixed", data: [{ id: 0, text: "Ants", start_char: 0, end_char: 4 }] },
+          }
+    );
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&step=chunk&pick=doc-0"
+    );
+    expect(await screen.findByText("Unable to chunk these documents")).toBeTruthy();
+    expect(screen.getByText(/target_tokens too small/)).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Documents found" })).toBeTruthy();
+    refuse = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("list", { name: "Chunks of doc-0" })).toBeTruthy();
+    expect(asked).toHaveLength(2);
   });
 });

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError } from "./api-request";
 import {
+  chunkedIn,
   chunkerConfigurationJson,
+  chunkerSettings,
   chunkingParams,
-  chunkingRequest,
+  chunkNumbers,
   defaultChunkingForm,
   defaultEmbeddingForm,
   defaultRerankingForm,
@@ -17,7 +19,9 @@ import {
   explorerErrorMessage,
   explorerFailureData,
   FIXED_CHUNKER,
+  findRequest,
   movedStatus,
+  pickedDocuments,
   readChunkingForm,
   readEmbeddingForm,
   readRerankingForm,
@@ -29,6 +33,8 @@ import {
   rerankingStep,
   searchOrderRows,
   textChunks,
+  textRequest,
+  textSize,
 } from "./explorers";
 
 describe("the embedding explorer's request", () => {
@@ -129,60 +135,86 @@ describe("the reranking explorer's request", () => {
 });
 
 describe("the chunking explorer's request", () => {
-  it("needs a query or a document key", () => {
-    expect(chunkingRequest(defaultChunkingForm()).needs).toBe("Enter a query or a document key.");
-  });
-
   it("finds documents by a query, or names one by its key", () => {
-    const byQuery = chunkingRequest({ ...defaultChunkingForm(), query: "ants" }).request;
-    expect(byQuery?.search).toEqual({ full_text_search: { query: "ants" }, limit: 3 });
-    expect(byQuery?.settings).toEqual({
+    expect(findRequest(defaultChunkingForm()).needs).toBe("Enter a query or a document key.");
+    expect(findRequest({ ...defaultChunkingForm(), query: "ants" }).request).toEqual({
+      search: { full_text_search: { query: "ants" }, limit: 3 },
+      key: "",
+    });
+    expect(findRequest({ ...defaultChunkingForm(), key: "doc-1" }).request).toEqual({
+      search: null,
+      key: "doc-1",
+    });
+    expect(chunkerSettings(defaultChunkingForm()).settings).toEqual({
       model: FIXED_CHUNKER,
       text: { target_tokens: 500, overlap_tokens: 50, separator: "\n\n" },
       max_chunks: 50,
     });
-    const byKey = chunkingRequest({ ...defaultChunkingForm(), key: "doc-1" }).request;
-    expect(byKey?.search).toBeNull();
-    expect(byKey?.key).toBe("doc-1");
+  });
+
+  it("chunks text entered in the form, once there is some", () => {
+    const form = { ...defaultChunkingForm(), source: "text" as const };
+    expect(textRequest(form).needs).toBe("Enter the text to chunk.");
+    expect(textRequest({ ...form, text: "Ants." }).request?.text).toBe("Ants.");
+    expect(textSize("Ants build.")).toBe("11 characters, about 3 tokens");
   });
 
   it("sends a threshold for a model, and holds a number out of range", () => {
-    const model = { ...defaultChunkingForm(), query: "q", model: "semantic", target: "0" };
-    expect(chunkingRequest(model).request?.settings.threshold).toBe(0.5);
-    expect(chunkingRequest({ ...model, threshold: "2" }).needs).toBe(
+    const model = { ...defaultChunkingForm(), model: "semantic", target: "0" };
+    expect(chunkerSettings(model).settings?.threshold).toBe(0.5);
+    expect(chunkerSettings({ ...model, threshold: "2" }).needs).toBe(
       "Enter a threshold from 0 to 1."
     );
-    expect(chunkingRequest({ ...defaultChunkingForm(), query: "q", target: "10" }).needs).toContain(
+    expect(chunkerSettings({ ...defaultChunkingForm(), target: "10" }).needs).toContain(
       "from 50 to 2000"
     );
   });
 
-  it("goes to the address and back", () => {
+  it("goes to the address and back, with the documents picked once they were chunked", () => {
     const form = { ...defaultChunkingForm(), query: "ants", separator: ". ", documents: "2" };
     const params = chunkingParams(form);
     expect(params.get("separator")).toBe("sentence");
     expect(readChunkingForm(params)).toEqual(form);
+    expect(chunkedIn(params)).toBe(false);
+    const picked = chunkingParams({ ...form, picks: ["a", "b,c"] }, true);
+    expect(chunkedIn(picked)).toBe(true);
+    expect(readChunkingForm(picked)?.picks).toEqual(["a", "b,c"]);
+    const text = { ...defaultChunkingForm(), source: "text" as const, text: "One.\n\nTwo." };
+    const textParams = chunkingParams(text);
+    expect(chunkedIn(textParams)).toBe(true);
+    expect(readChunkingForm(textParams)).toEqual(text);
     expect(readChunkingForm(new URLSearchParams("model=fixed"))).toBeNull();
   });
 
+  it("chunks every document found until the person picks", () => {
+    const found = [
+      { key: "a", text: "A", preview: { title: null, fields: [] } },
+      { key: "b", text: "B", preview: { title: null, fields: [] } },
+    ];
+    expect(pickedDocuments(found, null)).toHaveLength(2);
+    expect(pickedDocuments(found, ["b"]).map((document) => document.key)).toEqual(["b"]);
+  });
+
   it("writes the chunker as an index takes it", () => {
-    const fixed = chunkingRequest({ ...defaultChunkingForm(), query: "q" }).request;
-    expect(JSON.parse(chunkerConfigurationJson(fixed?.settings as never))).toMatchObject({
+    const settings = chunkerSettings(defaultChunkingForm()).settings;
+    expect(JSON.parse(chunkerConfigurationJson(settings as never))).toMatchObject({
       provider: "antfly",
       strategy: "fixed",
       max_chunks: 50,
     });
   });
 
-  it("reads the text chunks of an answer", () => {
+  it("reads the text chunks of an answer, and numbers them as the text draws them", () => {
     const chunks = textChunks({
       data: [
         { id: 0, text: "One.", start_char: 0, end_char: 4 },
         { id: 1, mime_type: "audio/wav" },
         { id: 2, text: "Two.", start_char: 6, end_char: 10 },
+        { id: 3, text: "wo", start_char: 7, end_char: 9 },
       ],
     } as never);
-    expect(chunks.map((chunk) => chunk.id)).toEqual(["0", "2"]);
+    expect(chunks.map((chunk) => chunk.id)).toEqual(["0", "2", "3"]);
+    expect(chunkNumbers({ key: "", text: "One.  Two.", chunks })).toEqual([1, 2, null]);
   });
 });
 
@@ -248,14 +280,10 @@ describe("what an explorer says when a request fails", () => {
     expect(explorerErrorMessage("rerank", off)).not.toContain("public_inference.enabled");
   });
 
-  it("uses the search's own sentence for a failure of the search step", () => {
-    const refused = Object.assign(new ApiRequestError("HTTP 400", 400), {
-      explorerStep: "search",
-    });
-    expect(explorerErrorMessage("chunk", refused)).toContain("did not accept this search");
-    expect(explorerErrorMessage("chunk", new ApiRequestError("HTTP 400", 400))).toContain(
-      "chunking model"
-    );
+  it("uses the search's own sentence for a failure of a search", () => {
+    const refused = new ApiRequestError("HTTP 400", 400);
+    expect(explorerErrorMessage("search", refused)).toContain("did not accept this search");
+    expect(explorerErrorMessage("chunk", refused)).toContain("chunking model");
   });
 
   it("never shows the server's text", () => {

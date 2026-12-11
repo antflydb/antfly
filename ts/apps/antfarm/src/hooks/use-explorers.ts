@@ -8,13 +8,16 @@ import { useMemo } from "react";
 import { useInferenceConnection } from "@/hooks/use-api-connection";
 import { useTablesApi } from "@/hooks/use-tables";
 import {
-  type ChunkingRequest,
+  type ChunkerSettings,
   type ChunkingResult,
+  chunkTexts,
   type ExplorerApi,
   explorerQueryKey,
+  type FindRequest,
+  type FoundDocuments,
+  findDocuments,
   type RerankAnswer,
   type RerankStep,
-  runChunking,
   runRerank,
 } from "@/lib/explorers";
 import type { SearchHit } from "@/lib/search";
@@ -41,7 +44,7 @@ export interface ExplorerRun<Result> {
  * is given: the request the address holds.
  */
 function useExplorerRun<Request, Result>(
-  explorer: "rerank" | "chunking",
+  explorer: "rerank" | "find" | "chunk",
   table: string,
   request: Request | null,
   run: (api: ExplorerApi, table: string, request: Request, signal: AbortSignal) => Promise<Result>
@@ -95,10 +98,22 @@ export function useRerank(
   );
 }
 
-/** Documents of the table, cut into chunks. */
-export function useChunking(
+/** The documents of the table to chunk, found by a search or by key. */
+export function useFind(table: string, request: FindRequest | null): ExplorerRun<FoundDocuments> {
+  return useExplorerRun("find", table, request, findDocuments);
+}
+
+/** Texts cut into chunks by one chunker. Nothing is asked until both are given. */
+export function useChunk(
   table: string,
-  request: ChunkingRequest | null
+  texts: Array<{ key: string; text: string }> | null,
+  settings: ChunkerSettings | null
 ): ExplorerRun<ChunkingResult> {
-  return useExplorerRun("chunking", table, request, runChunking);
+  const request = useMemo(
+    () => (texts && texts.length > 0 && settings ? { texts, settings } : null),
+    [texts, settings]
+  );
+  return useExplorerRun("chunk", table, request, (api, _table, held, signal) =>
+    chunkTexts(api, held.texts, held.settings, signal)
+  );
 }

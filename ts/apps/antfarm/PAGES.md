@@ -778,25 +778,39 @@ found", with the way back to Eval sets.
 
 ### Chunking explorer (`T/explore/chunking`, Workbench)
 
-- **Request:** Query (to pick documents from the table), Chunking model ("Fixed token
-  size" or a model of the inference connection in use), Target tokens, and Overlap tokens
-  for the fixed token size chunker. Options: Index (how the query finds its documents),
-  Documents (how many are chunked, five at most), Document key (chunks that one document
-  in place of the ones the query finds), Separator (fixed token size) or Threshold (a
-  model), Most chunks.
-- **Run:** "Chunk documents". The text of a document is its text fields, or the whole
-  document as JSON. Each document is chunked by one request.
-- **Address:** the request that was run: `q`, `index` and `documents`, or `key`; `model`,
-  `target`, `overlap`, `separator`, `threshold` and `chunks`; and the view (`view`). An
-  address that holds a request runs it.
-- **Result:** the chunks of each document. Views: Table (Chunk, Tokens, Characters,
-  Text), Text (the document's text with each chunk marked and numbered), Configuration
-  (the chunker configuration as a code block, with copy).
-- **Header:** "Reset request". Text that is not in a table is chunked on Chunk text.
+- **Request:** Text to chunk: "Documents of this table" or "Typed or pasted text".
+  Documents: Query, and once documents are found, "Documents to chunk" (each found
+  document with a checkbox, its size, and "Edit text", which puts its text in the form as
+  typed text). Options: Index (how the query finds its documents), Documents to find (five
+  at most), Document key (finds that one document in place of the ones the query finds).
+  Typed text: Text, with its characters and an estimate of its tokens under it. Both:
+  Chunking model ("Fixed token size" or a model of the inference connection in use),
+  Target tokens, Overlap tokens and Separator (fixed token size) or Threshold (a model),
+  Most chunks.
+- **Run:** documents: "Find documents" shows the documents found, and picks every one;
+  "Chunk documents" then chunks the ones picked. When the search fields change after the
+  documents were found, "Chunk documents" asks to find them again. A failed chunking
+  retries the chunking. Typed text: "Chunk text". The text of a document is its text
+  fields, or the whole document as JSON. Each text is chunked by one request.
+- **Address:** the request that was run: `q`, `index` and `documents`, or `key`, or
+  `source=text` and `text`; `model`, `target`, `overlap`, `separator`, `threshold` and
+  `chunks`; `step=chunk` and a `pick` for each document once documents were chunked; and
+  the view (`view`). An address that holds a request runs it.
+- **Result bar:** Chunks, Model, Time, and Documents or the size of the text; "Copy
+  chunks" copies the chunks of each text as JSON.
+- **Result:** after "Find documents", the documents found, each with its size. After a
+  chunking, the chunks of each text. Views: Text (the text with each chunk marked and
+  numbered, and under it the chunks, each numbered in the tint of its band, with its
+  tokens, characters and text), Table (Chunk, Tokens, Characters, Text), Configuration
+  (the chunker configuration the chunks were cut with, as a code block, with copy), Raw
+  (the request and the response of both steps).
+- **Header:** "Reset request". "Copy chunker configuration" copies the configuration the
+  form holds now, before any run.
 - **Choices:** runs: on the button / steps: two steps, "Find documents", then "Chunk
-  documents", which chunks the documents chosen from the ones found / layout: beside /
-  first view: Text (the document's text with each chunk marked) / views: Text, Table,
-  Configuration, Raw / comparing: none / samples: none.
+  documents", which chunks the documents chosen from the ones found; typed text is one
+  step, "Chunk text" / layout: beside / first view: Text (the text with each chunk
+  marked, and the chunks in matching tints) / views: Text, Table, Configuration, Raw /
+  comparing: none / samples: none.
 
 The explorers run models at the inference address in use, which Preferences sets. When
 the server does not run models for the console, a run says so in its error.

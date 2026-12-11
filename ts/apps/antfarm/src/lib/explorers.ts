@@ -84,18 +84,6 @@ function documentsRequest(index: string, query: string, limit: number): SearchRe
     : { full_text_search: { query }, limit };
 }
 
-/** Marks a failure as the search step's, so the sentence is the search's own. */
-async function asSearchStep<T>(step: Promise<T>): Promise<T> {
-  try {
-    return await step;
-  } catch (error) {
-    if (typeof error === "object" && error !== null && !(error instanceof DOMException)) {
-      (error as { explorerStep?: string }).explorerStep = "search";
-    }
-    throw error;
-  }
-}
-
 /** The fields whose text stands for a document when no field is named, in order. */
 export const TEXT_FIELDS = [
   "text",
@@ -556,13 +544,22 @@ export const SEPARATORS = [
   { value: " ", label: "Word" },
 ] as const;
 
+/** Where the text to chunk comes from: documents of the table, or text entered in the form. */
+export type ChunkingSource = "documents" | "text";
+
 export interface ChunkingForm {
+  source: ChunkingSource;
+  /** The text to chunk, when the source is text. */
+  text: string;
   /** A vector index, or `FULL_TEXT` for a full-text search. */
   index: string;
   query: string;
-  /** The key of one document to chunk in place of the documents a query finds. */
+  /** The key of one document to find in place of the documents a query finds. */
   key: string;
+  /** How many documents the query finds. */
   documents: string;
+  /** The keys of the found documents to chunk. Null picks every one found. */
+  picks: string[] | null;
   model: string;
   target: string;
   overlap: string;
@@ -581,18 +578,24 @@ export const CHUNKING_LIMITS = {
 };
 
 export const CHUNKING_VIEWS = [
-  { value: "table", label: "Table" },
   { value: "text", label: "Text" },
+  { value: "table", label: "Table" },
   { value: "configuration", label: "Configuration" },
 ] as const;
-export type ChunkingView = (typeof CHUNKING_VIEWS)[number]["value"];
+export type ChunkingView = (typeof CHUNKING_VIEWS)[number]["value"] | typeof RAW_VIEW;
+
+/** What the address names the second step with, once it has run. */
+const CHUNK_STEP = "chunk";
 
 export function defaultChunkingForm(): ChunkingForm {
   return {
+    source: "documents",
+    text: "",
     index: FULL_TEXT,
     query: "",
     key: "",
     documents: "3",
+    picks: null,
     model: FIXED_CHUNKER,
     target: "500",
     overlap: "50",
@@ -610,27 +613,39 @@ export interface ChunkerSettings {
   threshold?: number;
 }
 
-export interface ChunkingRequest {
+/** The first step: the documents to chunk, found by a search or by key. */
+export interface FindRequest {
   /** The search that finds the documents, or null when one document is named by key. */
   search: SearchRequest | null;
   key: string;
-  settings: ChunkerSettings;
 }
 
-export function chunkingRequest(form: ChunkingForm): {
-  request: ChunkingRequest | null;
+export function findRequest(form: ChunkingForm): {
+  request: FindRequest | null;
   needs: string | null;
 } {
-  const needs = (sentence: string) => ({ request: null, needs: sentence });
   const query = form.query.trim();
   const key = form.key.trim();
+  if (!query && !key) return { request: null, needs: "Enter a query or a document key." };
+  if (key) return { request: { search: null, key }, needs: null };
+  const documents = wholeNumber(form.documents, CHUNKING_LIMITS.documents);
+  if (documents === null) {
+    return { request: null, needs: between("a number of documents", CHUNKING_LIMITS.documents) };
+  }
+  return {
+    request: { search: documentsRequest(form.index, query, documents), key: "" },
+    needs: null,
+  };
+}
+
+/** The chunker the form describes. */
+export function chunkerSettings(form: ChunkingForm): {
+  settings: ChunkerSettings | null;
+  needs: string | null;
+} {
+  const needs = (sentence: string) => ({ settings: null, needs: sentence });
   const model = form.model.trim();
   const fixed = model === FIXED_CHUNKER;
-  if (!query && !key) return needs("Enter a query or a document key.");
-  const documents = wholeNumber(form.documents, CHUNKING_LIMITS.documents);
-  if (!key && documents === null) {
-    return needs(between("a number of documents", CHUNKING_LIMITS.documents));
-  }
   if (!model) return needs("Choose a chunking model.");
   const targetLimits = fixed ? CHUNKING_LIMITS.fixedTarget : CHUNKING_LIMITS.target;
   const target = wholeNumber(form.target, targetLimits);
@@ -642,18 +657,26 @@ export function chunkingRequest(form: ChunkingForm): {
   const threshold = fixed ? undefined : fraction(form.threshold);
   if (threshold === null) return needs("Enter a threshold from 0 to 1.");
   return {
-    request: {
-      search: key ? null : documentsRequest(form.index, query, documents as number),
-      key,
-      settings: {
-        model,
-        text: { target_tokens: target, overlap_tokens: overlap, separator: form.separator },
-        max_chunks: maxChunks,
-        ...(threshold === undefined ? {} : { threshold }),
-      },
+    settings: {
+      model,
+      text: { target_tokens: target, overlap_tokens: overlap, separator: form.separator },
+      max_chunks: maxChunks,
+      ...(threshold === undefined ? {} : { threshold }),
     },
     needs: null,
   };
+}
+
+/** The text a run of text chunks, or what is still needed. */
+export function textRequest(form: ChunkingForm): {
+  request: { text: string; settings: ChunkerSettings } | null;
+  needs: string | null;
+} {
+  if (!form.text.trim()) return { request: null, needs: "Enter the text to chunk." };
+  const { settings, needs } = chunkerSettings(form);
+  return settings
+    ? { request: { text: form.text, settings }, needs: null }
+    : { request: null, needs };
 }
 
 /** The chunker as an index takes it, to copy into the request that creates one. */
@@ -678,14 +701,20 @@ const SEPARATOR_NAMES: Record<string, string> = {
   " ": "word",
 };
 
-export function chunkingParams(form: ChunkingForm): URLSearchParams {
+/** The address of a request, with the documents picked once they were chunked. */
+export function chunkingParams(form: ChunkingForm, chunked = false): URLSearchParams {
   const params = new URLSearchParams();
-  const key = form.key.trim();
-  if (key) params.set("key", key);
-  else {
-    params.set("q", form.query.trim());
-    if (form.index) params.set("index", form.index);
-    params.set("documents", form.documents.trim());
+  if (form.source === "text") {
+    params.set("source", "text");
+    params.set("text", form.text);
+  } else {
+    const key = form.key.trim();
+    if (key) params.set("key", key);
+    else {
+      params.set("q", form.query.trim());
+      if (form.index) params.set("index", form.index);
+      params.set("documents", form.documents.trim());
+    }
   }
   params.set("model", form.model.trim());
   params.set("target", form.target.trim());
@@ -696,22 +725,32 @@ export function chunkingParams(form: ChunkingForm): URLSearchParams {
     params.set("threshold", form.threshold.trim());
   }
   params.set("chunks", form.maxChunks.trim());
+  if (form.source === "documents" && chunked) {
+    params.set("step", CHUNK_STEP);
+    for (const key of form.picks ?? []) params.append("pick", key);
+  }
   return params;
 }
 
 export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
+  const source: ChunkingSource = params.get("source") === "text" ? "text" : "documents";
+  const text = params.get("text") ?? "";
   const query = params.get("q") ?? "";
   const key = params.get("key") ?? "";
-  if (!query && !key) return null;
+  if (source === "text" ? !text : !query && !key) return null;
   const defaults = defaultChunkingForm();
   const separator = Object.entries(SEPARATOR_NAMES).find(
     ([, name]) => name === params.get("separator")
   )?.[0];
+  const picks = params.getAll("pick");
   return {
+    source,
+    text,
     index: params.get("index") ?? FULL_TEXT,
     query,
     key,
     documents: params.get("documents") ?? defaults.documents,
+    picks: params.get("step") === CHUNK_STEP ? picks : null,
     model: params.get("model") ?? defaults.model,
     target: params.get("target") ?? defaults.target,
     overlap: params.get("overlap") ?? defaults.overlap,
@@ -721,16 +760,83 @@ export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
   };
 }
 
-export function chunkingExplorerPath(
-  table: string,
-  form?: ChunkingForm,
-  view?: ChunkingView
-): string {
-  const params = form ? chunkingParams(form) : new URLSearchParams();
-  return `${tablePagePath(table, "exploreChunking")}${withView(params, view, "table")}`;
+/** True when the address holds documents that were chunked, or text, which is chunked at once. */
+export function chunkedIn(params: URLSearchParams): boolean {
+  return params.get("step") === CHUNK_STEP || params.get("source") === "text";
 }
 
-/** One chunk of a document's text. */
+export function chunkingExplorerPath(table: string, form?: ChunkingForm, chunked = false): string {
+  const params = form ? chunkingParams(form, chunked) : new URLSearchParams();
+  return `${tablePagePath(table, "exploreChunking")}${withView(params, undefined, "")}`;
+}
+
+/** One document the first step found, with the text a chunker reads. */
+export interface FoundDocument {
+  key: string;
+  text: string;
+  preview: DocumentPreview;
+}
+
+export interface FoundDocuments {
+  documents: FoundDocument[];
+  /** The answer of the search or the lookup, as it arrived. */
+  answer: unknown;
+  took: number;
+}
+
+/** About how many tokens a text holds. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/** "1,234 characters, about 309 tokens." */
+export function textSize(text: string): string {
+  const characters = text.length;
+  return `${characters.toLocaleString("en-US")} ${characters === 1 ? "character" : "characters"}, about ${estimateTokens(text).toLocaleString("en-US")} tokens`;
+}
+
+/** Finds the documents to chunk, by a search or by key. */
+export async function findDocuments(
+  api: ExplorerApi,
+  table: string,
+  request: FindRequest,
+  signal?: AbortSignal
+): Promise<FoundDocuments> {
+  const started = performance.now();
+  if (request.search) {
+    const answer = await runSearch(api, table, request.search, signal);
+    return {
+      documents: searchHits(answer).map((hit) => ({
+        key: hit._id ?? "",
+        text: documentText(hit._source),
+        preview: documentPreview(hit._source),
+      })),
+      answer,
+      took: performance.now() - started,
+    };
+  }
+  // A key the table does not hold is a document that was not found.
+  const document = await api.client.tables.lookup(table, request.key).catch((error: unknown) => {
+    if (statusOfError(error) === 404) return null;
+    throw error;
+  });
+  signal?.throwIfAborted();
+  const source = (document ?? undefined) as Record<string, unknown> | undefined;
+  return {
+    documents: source
+      ? [{ key: request.key, text: documentText(source), preview: documentPreview(source) }]
+      : [],
+    answer: document,
+    took: performance.now() - started,
+  };
+}
+
+/** The found documents a form picks: every one, until the person picks. */
+export function pickedDocuments(found: FoundDocument[], picks: string[] | null): FoundDocument[] {
+  return picks === null ? found : found.filter((document) => picks.includes(document.key));
+}
+
+/** One chunk of a text. */
 export interface Chunk {
   id: string;
   text: string;
@@ -740,7 +846,7 @@ export interface Chunk {
   tokens: number;
 }
 
-/** One document with the chunks its text was cut into. */
+/** One text with the chunks it was cut into. The key is empty for text entered in the form. */
 export interface ChunkedDocument {
   key: string;
   text: string;
@@ -751,11 +857,9 @@ export interface ChunkingResult {
   documents: ChunkedDocument[];
   model: string;
   took: number;
-}
-
-/** About how many tokens a text holds. */
-export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
+  /** Each request as it was sent, and each answer as it arrived. */
+  sent: Array<{ input: string; config: ChunkerSettings }>;
+  answers: ChunkResponse[];
 }
 
 /** The text chunks of an answer. A chunk of media has no text and is left out. */
@@ -780,50 +884,82 @@ export function textChunks(answer: ChunkResponse | undefined): Chunk[] {
   return chunks;
 }
 
-/** Finds the documents, then cuts the text of each into chunks. */
-export async function runChunking(
+/**
+ * The number each chunk is drawn with in its text, or null for a chunk that
+ * lies inside the one before and is not drawn. A chunk that starts inside an
+ * earlier one is drawn from where that one ends.
+ */
+export function chunkNumbers(document: ChunkedDocument): Array<number | null> {
+  const order = document.chunks
+    .map((chunk, at) => ({ chunk, at }))
+    .sort((a, b) => a.chunk.start - b.chunk.start);
+  const numbers: Array<number | null> = document.chunks.map(() => null);
+  let reached = 0;
+  let number = 0;
+  for (const { chunk, at } of order) {
+    const start = Math.max(reached, Math.max(0, chunk.start));
+    const end = Math.min(document.text.length, chunk.end);
+    if (end <= start) continue;
+    number += 1;
+    numbers[at] = number;
+    reached = end;
+  }
+  return numbers;
+}
+
+/** Cuts each text into chunks, one request for each. */
+export async function chunkTexts(
   api: ExplorerApi,
-  table: string,
-  request: ChunkingRequest,
+  texts: Array<{ key: string; text: string }>,
+  settings: ChunkerSettings,
   signal?: AbortSignal
 ): Promise<ChunkingResult> {
   const started = performance.now();
-  let found: Array<{ key: string; source: Record<string, unknown> | undefined }>;
-  if (request.search) {
-    const hits = searchHits(await asSearchStep(runSearch(api, table, request.search, signal)));
-    found = hits.map((hit) => ({ key: hit._id ?? "", source: hit._source }));
-  } else {
-    // A key the table does not hold is a document that was not found.
-    const document = await asSearchStep(
-      api.client.tables.lookup(table, request.key).catch((error: unknown) => {
-        if (statusOfError(error) === 404) return null;
-        throw error;
-      })
-    );
-    signal?.throwIfAborted();
-    found = document ? [{ key: request.key, source: document as Record<string, unknown> }] : [];
-  }
   const documents: ChunkedDocument[] = [];
-  let model = request.settings.model;
-  for (const { key, source } of found) {
-    const text = documentText(source);
-    const answer = await apiRequest<ChunkResponse>(
-      api.inference,
-      "POST",
-      "/chunk",
-      { input: text, config: request.settings },
-      signal
-    );
+  const sent: ChunkingResult["sent"] = [];
+  const answers: ChunkResponse[] = [];
+  let model = settings.model;
+  for (const { key, text } of texts) {
+    const body = { input: text, config: settings };
+    sent.push(body);
+    const answer = await apiRequest<ChunkResponse>(api.inference, "POST", "/chunk", body, signal);
+    answers.push(answer);
     model = answer?.model || model;
     documents.push({ key, text, chunks: textChunks(answer) });
   }
-  return { documents, model, took: performance.now() - started };
+  return { documents, model, took: performance.now() - started, sent, answers };
+}
+
+/** The chunks of a result as JSON: what "Copy chunks" copies. */
+export function chunksJson(result: ChunkingResult): string {
+  return JSON.stringify(
+    result.documents.map((document) => ({
+      ...(document.key ? { key: document.key } : {}),
+      chunks: document.chunks.map((chunk) => ({
+        id: chunk.id,
+        start_char: chunk.start,
+        end_char: chunk.end,
+        text: chunk.text,
+      })),
+    })),
+    null,
+    2
+  );
+}
+
+export function chunkCount(result: ChunkingResult): number {
+  return result.documents.reduce((sum, document) => sum + document.chunks.length, 0);
 }
 
 export function chunkingSummary(result: ChunkingResult): string {
-  const chunks = result.documents.reduce((sum, document) => sum + document.chunks.length, 0);
+  const chunks = chunkCount(result);
   const documents = result.documents.length;
-  return `${chunks} ${chunks === 1 ? "chunk" : "chunks"} of ${documents} ${documents === 1 ? "document" : "documents"} by ${result.model === FIXED_CHUNKER ? "the fixed token size chunker" : result.model}, in ${formatSearchTime(result.took)}.`;
+  return `${chunks} ${chunks === 1 ? "chunk" : "chunks"} of ${documents} ${documents === 1 ? "text" : "texts"} by ${result.model === FIXED_CHUNKER ? "the fixed token size chunker" : result.model}, in ${formatSearchTime(result.took)}.`;
+}
+
+export function foundSummary(found: FoundDocuments): string {
+  const count = found.documents.length;
+  return `${count} ${count === 1 ? "document" : "documents"} found to chunk.`;
 }
 
 // Requests.
@@ -832,7 +968,7 @@ export function chunkingSummary(result: ChunkingResult): string {
 export function explorerQueryKey(
   apiUrl: string,
   table: string,
-  explorer: "embeddings" | "search" | "rerank" | "reranking" | "chunking",
+  explorer: "embeddings" | "rerank" | "find" | "chunk",
   request: string
 ) {
   return [...tableQueryKey(apiUrl, table), "explore", explorer, request] as const;
@@ -856,8 +992,9 @@ export const NO_RERANKING_MODEL =
   "The inference connection in use lists no reranking model. Enter the name of a model it can run.";
 
 export const CHUNKING_DESCRIPTION =
-  "Cut documents of this table into chunks, and read the chunker configuration to use in an index.";
-export const CHUNKING_BEFORE = "Chunk the documents to see where each one is cut.";
+  "Cut documents of this table, or text you enter, into chunks, and copy the chunker configuration to use in an index.";
+export const CHUNKING_BEFORE =
+  "Find documents and pick the ones to chunk, or enter text, to see where each one is cut.";
 export const CHUNKING_EMPTY = "No documents were found to chunk.";
 
 export type ExplorerAction = "search" | "rerank" | "chunk" | "load";
@@ -879,15 +1016,12 @@ export function explorerErrorMessage(action: ExplorerAction, error: unknown): st
   if (shared) return shared;
   const status = statusOfError(error);
   if (action === "load") return "The table's indexes could not be loaded. Retry in a moment.";
-  if (
-    action === "search" ||
-    (error as { explorerStep?: string } | null)?.explorerStep === "search"
-  ) {
-    return searchErrorMessage("search", error);
-  }
+  if (action === "search") return searchErrorMessage("search", error);
   const noun = action === "rerank" ? "reranking" : "chunking";
   if (status === 400 || status === 422) {
-    return `The server did not accept this request. Check the query and the ${noun} model.`;
+    return action === "rerank"
+      ? "The server did not accept this request. Check the query and the reranking model."
+      : "The server did not accept this request. Check the chunking model and its settings.";
   }
   if (status === 404) {
     return `This table, an index or the ${noun} model the request names was not found.`;
