@@ -5,6 +5,7 @@ import {
   createContext,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   useContext,
   useEffect,
@@ -1114,6 +1115,26 @@ export interface WorkbenchPageProps {
 const TYPING_PAUSE_MS = 400;
 
 /**
+ * True when the element with the focus keeps Cmd+Enter or Ctrl+Enter for
+ * itself: a link, a button (a select's trigger in the request excepted), and
+ * anything inside an open dialog, menu or list of options, or inside a form
+ * that is not the request.
+ */
+function keepsTheShortcut(target: Element, request: HTMLFormElement | null): boolean {
+  if (target.closest('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"]')) {
+    return true;
+  }
+  const form = target.closest("form");
+  if (form && form !== request) return true;
+  if (target.closest("a[href]")) return true;
+  const button = target.closest('button,[role="button"],input[type="button"],input[type="submit"]');
+  if (button && !(button.getAttribute("role") === "combobox" && request?.contains(button))) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Asking something and reading the answer. Every workbench has the same
  * frame: the header with "Load sample" and "Reset request", the request with
  * the run control at its end, and the result under its bar. The run button is
@@ -1231,27 +1252,27 @@ export function WorkbenchPage({
     if (canRun) onRun();
   };
 
-  // Cmd+Enter or Ctrl+Enter runs the request from anywhere on the page. A
-  // dialog, a menu or a list of options that is open keeps the key.
-  const shortcut = useRef({ canRun, onRun, replaced });
+  // Cmd+Enter or Ctrl+Enter runs the request from anywhere on the page, when
+  // the run button could be pressed. The key is left alone on a page with no
+  // run button, and where the focus has a meaning of its own for it.
+  const requestRef = useRef<HTMLFormElement>(null);
+  const shortcut = useRef({ canRun, onRun, replaced, on });
   useEffect(() => {
-    shortcut.current = { canRun, onRun, replaced };
+    shortcut.current = { canRun, onRun, replaced, on };
   });
   useEffect(() => {
     const handle = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
-      if (event.isComposing || event.defaultPrevented || shortcut.current.replaced) return;
-      const target = event.target;
-      if (
-        target instanceof Element &&
-        target.closest('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"]')
-      ) {
+      if (event.isComposing || event.defaultPrevented) return;
+      const { canRun, replaced, on } = shortcut.current;
+      if (replaced || on !== "button" || !canRun) return;
+      if (event.target instanceof Element && keepsTheShortcut(event.target, requestRef.current)) {
         return;
       }
       // The key runs the request once, and never submits the form or opens
       // the select that has the focus as well.
       event.preventDefault();
-      if (shortcut.current.canRun) shortcut.current.onRun();
+      shortcut.current.onRun();
     };
     // Heard before the control with the focus, which would otherwise take
     // the key for itself: a select opens on Enter.
@@ -1282,6 +1303,17 @@ export function WorkbenchPage({
     const timer = setTimeout(start, TYPING_PAUSE_MS);
     return () => clearTimeout(timer);
   }, [automatic, on, request]);
+
+  // A double click on the run button starts one run and does not stop it:
+  // the second click of a double click (its `detail` counts the clicks) is
+  // ignored, whether the button reads "Cancel request" by then or not yet.
+  const handleRunClick = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 1) {
+      event.preventDefault();
+      return;
+    }
+    if (running) onCancel();
+  };
 
   // The retry of a failed request is taken away when the run starts, so the
   // focus goes to the run button, which stops the run.
@@ -1335,7 +1367,7 @@ export function WorkbenchPage({
           <Button
             ref={runRef}
             type={running ? "button" : "submit"}
-            onClick={running ? onCancel : undefined}
+            onClick={handleRunClick}
             disabled={!running && reason !== null}
             aria-describedby={reason ? reasonId : status ? statusId : undefined}
           >
@@ -1496,6 +1528,7 @@ export function WorkbenchPage({
 
   const form = (
     <form
+      ref={requestRef}
       aria-label="Request"
       onSubmit={handleSubmit}
       onKeyDown={handleKeyDown}

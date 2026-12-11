@@ -168,9 +168,13 @@ describe("CreatePage", () => {
     }
     render(<Form />);
     await userEvent.click(screen.getByRole("button", { name: "Create key" }));
-    expect(screen.getByText("Choose a table.", { selector: "[data-slot=field-error]" })).toBeVisible();
+    expect(
+      screen.getByText("Choose a table.", { selector: "[data-slot=field-error]" })
+    ).toBeVisible();
     expect(screen.getByLabelText("Key name")).toHaveFocus();
-    expect(screen.getByRole("status")).toHaveTextContent("Enter a key name. 2 fields need a change.");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Enter a key name. 2 fields need a change."
+    );
 
     await userEvent.type(screen.getByLabelText("Key name"), "reporting");
     await userEvent.click(screen.getByRole("button", { name: "Create key" }));

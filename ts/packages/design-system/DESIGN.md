@@ -256,7 +256,10 @@ its result looks like and which controls its request uses are its own.
   because it acts on what was just filled in. While the request runs it becomes "Cancel
   request".
 - Cmd+Enter, or Ctrl+Enter, runs the request from anywhere on the page, when the run
-  button could be pressed.
+  button could be pressed. A link or a button with the focus keeps the key, and so does
+  anything inside an open dialog, menu or list of options, or inside another form. A
+  workbench with no run button leaves the key alone.
+- A double click on the run button starts one run and does not cancel it.
 - The result bar is the top of the result, and it has one order. First the facts of what
   ran, each a short label and a value: how many came back, which model, the time taken.
   Then the view control. Then the actions on the result: "Copy {noun}" first, and the

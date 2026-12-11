@@ -478,6 +478,43 @@ describe("WorkbenchPage", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it("starts one run on a double click, and does not stop it", () => {
+    const onRun = vi.fn();
+    const onCancel = vi.fn();
+    function Page() {
+      const [running, setRunning] = useState(false);
+      return page({
+        onCancel,
+        onRun: () => {
+          onRun();
+          setRunning(true);
+        },
+        run: { label: "Run search", running },
+      });
+    }
+    render(<Page />);
+    const button = screen.getByRole("button", { name: "Run search" });
+    // A double click is two clicks, the second with a count of two.
+    fireEvent.click(button, { detail: 1 });
+    fireEvent.click(button, { detail: 2 });
+    fireEvent.dblClick(button);
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(button).toHaveTextContent("Cancel request");
+    // A click of its own stops the run.
+    fireEvent.click(button, { detail: 1 });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts one run when the second click arrives before the page shows it running", () => {
+    const onRun = vi.fn();
+    render(page({ onRun }));
+    const button = screen.getByRole("button", { name: "Run search" });
+    fireEvent.click(button, { detail: 1 });
+    fireEvent.click(button, { detail: 2 });
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
   it("takes an empty sentence of what is needed as nothing needed", () => {
     const onRun = vi.fn();
     render(page({ onRun, run: { label: "Run search", needs: "" } }));
@@ -536,13 +573,55 @@ describe("WorkbenchPage", () => {
       );
       fireEvent.keyDown(screen.getByRole("cell", { name: "a" }), { key: "Enter", metaKey: true });
       expect(onRun).toHaveBeenCalledTimes(1);
-      fireEvent.keyDown(screen.getByRole("button", { name: "Open docs" }), {
-        key: "Enter",
-        ctrlKey: true,
-      });
-      expect(onRun).toHaveBeenCalledTimes(2);
       fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
-      expect(onRun).toHaveBeenCalledTimes(3);
+      expect(onRun).toHaveBeenCalledTimes(2);
+    });
+
+    it("leave the key to a link, a button and another form, and do not take it", () => {
+      const onRun = vi.fn();
+      render(
+        <>
+          {page(
+            { onRun, actions: [{ label: "Open docs", onSelect: vi.fn() }] },
+            {
+              content: (
+                <a href="/docs" aria-label="Docs">
+                  Docs
+                </a>
+              ),
+            }
+          )}
+          <form aria-label="Other">
+            <input aria-label="Elsewhere" />
+          </form>
+        </>
+      );
+      for (const target of [
+        screen.getByRole("link", { name: "Docs" }),
+        screen.getByRole("button", { name: "Open docs" }),
+        screen.getByRole("textbox", { name: "Elsewhere" }),
+      ]) {
+        // fireEvent returns false when the key was taken.
+        expect(fireEvent.keyDown(target, { key: "Enter", ctrlKey: true })).toBe(true);
+        expect(fireEvent.keyDown(target, { key: "Enter", metaKey: true })).toBe(true);
+      }
+      expect(onRun).not.toHaveBeenCalled();
+    });
+
+    it("do not take the key when the request cannot run, or on a page with no run button", () => {
+      const onRun = vi.fn();
+      const { rerender } = render(
+        page({ onRun, run: { label: "Run search", needs: "Enter a query." } })
+      );
+      expect(fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true })).toBe(true);
+      rerender(page({ onRun, run: { label: "Run search", running: true } }));
+      expect(fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true })).toBe(true);
+      rerender(
+        page({ onRun, run: { on: "change", request: "q", status: "Runs as you change it." } })
+      );
+      onRun.mockClear();
+      expect(fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true })).toBe(true);
+      expect(onRun).not.toHaveBeenCalled();
     });
 
     it("run the request from a select, which does not open", () => {
@@ -1225,22 +1304,19 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
   });
 
-  it("still runs at once from Cmd+Enter, and does not run what the person may not", () => {
+  it("leaves Cmd+Enter alone, having no run button", () => {
     const onRun = vi.fn();
-    const { rerender } = render(
+    render(
       page({
         run: { on: "typing", request: "a", unavailableReason: "Only an editor can run this." },
         onRun,
       })
     );
-    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+    expect(fireEvent.keyDown(document.body, { key: "Enter", metaKey: true })).toBe(true);
     expect(onRun).not.toHaveBeenCalled();
     expect(document.querySelector('[data-slot="workbench-run"]')).toHaveTextContent(
       "Only an editor can run this."
     );
-    rerender(page({ run: { on: "typing", request: "a" }, onRun }));
-    fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
-    expect(onRun).toHaveBeenCalledTimes(1);
   });
 
   it("says how it runs in the page's own sentence, when the page gives one", () => {
