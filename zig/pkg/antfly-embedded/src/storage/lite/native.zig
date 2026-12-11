@@ -5283,6 +5283,7 @@ pub const SharedReadHandle = struct {
 
 pub const FileKey = redo_log.FileCipher;
 pub const FileCipherSuite = @import("file_cipher.zig").Suite;
+const liteWriteSuite = @import("file_cipher.zig").writeSuite;
 pub const FileKeyProvider = @import("../../common/secret_record.zig").KeyProvider;
 
 pub const OpenOptions = struct {
@@ -7952,6 +7953,9 @@ pub const NativeFile = struct {
         if (opts.file_cipher) |suite| {
             const actual = cipher orelse return error.LiteFileKeyRequired;
             if (actual.suite != suite) return error.UnexpectedLiteFileCipher;
+        }
+        if (!opts.read_only) {
+            if (cipher) |mounted| _ = try liteWriteSuite(mounted.suite);
         }
         if (cipher != null and header.redo_log_capacity != 0 and
             ((!opts.read_only and opts.no_sync) or !header.protected_redo or !header.sealed_redo_required)) return error.EncryptedLiteRedoOpenUnsupported;
@@ -11425,6 +11429,12 @@ pub const NativeFile = struct {
                 if (generation.cipher.suite != suite) return error.InvalidArgument;
             } else if (opts.file_key_provider == null) return error.LiteFileKeyRequired;
         }
+        const write_suite: ?FileCipherSuite = if (opts.generation_key) |generation|
+            try liteWriteSuite(generation.cipher.suite)
+        else if (opts.file_key_provider != null)
+            try liteWriteSuite(opts.file_cipher)
+        else
+            null;
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
 
@@ -11471,7 +11481,7 @@ pub const NativeFile = struct {
         var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required };
         const cipher = if (opts.file_key_provider != null or opts.generation_key != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
-        if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.createWithSuite(io, opts.file_cipher orelse .xchacha20_poly1305);
+        if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.createWithSuite(io, write_suite.?);
         errdefer if (cipher) |key| key.deinit();
         if (opts.generation_key) |captured| {
             try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, captured.envelope);
@@ -20425,6 +20435,10 @@ pub const NativeFile = struct {
 
     pub fn copyStableSnapshotWithKeys(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken, keys: SnapshotKeyOptions) !StableSnapshotReport {
         if (keys.rotation != null and replace) return error.InvalidArgument;
+        if (self.page_cipher) |mounted| {
+            const requested = if (keys.rotation) |rotation| rotation.cipher orelse mounted.suite else mounted.suite;
+            _ = try liteWriteSuite(requested);
+        }
         if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {

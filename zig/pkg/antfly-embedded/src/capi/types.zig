@@ -445,6 +445,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedFieldTooLarge,
         error.UndefinedColumn,
         error.LiteFileKeyRequired,
+        error.InvalidLiteWriteCipherPolicy,
+        error.LiteWriteCipherPolicyMismatch,
         error.UnexpectedFileKeyring,
         error.InvalidLiteFileCredentials,
         error.InvalidDirectoryCredentials,

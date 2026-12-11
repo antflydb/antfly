@@ -1345,6 +1345,8 @@ pub const Detail = enum(c_int) {
     invalid_managed_row_command = 1253,
     invalid_protected_row = 1254,
     native_restore_manifest_required = 1255,
+    invalid_lite_write_cipher_policy = 1256,
+    lite_write_cipher_policy_mismatch = 1257,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2402,6 +2404,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidExtensionLifecycleRequest => status(.invalid_argument, .invalid_extension_lifecycle_request),
         error.RestoreJobFenced => status(.conflict, .restore_job_fenced),
         error.NativeRestoreManifestRequired => status(.unavailable, .native_restore_manifest_required),
+        error.InvalidLiteWriteCipherPolicy => status(.invalid_argument, .invalid_lite_write_cipher_policy),
+        error.LiteWriteCipherPolicyMismatch => status(.invalid_argument, .lite_write_cipher_policy_mismatch),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -3689,6 +3693,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_extension_lifecycle_request => "InvalidExtensionLifecycleRequest",
         .restore_job_fenced => "RestoreJobFenced",
         .native_restore_manifest_required => "NativeRestoreManifestRequired",
+        .invalid_lite_write_cipher_policy => "InvalidLiteWriteCipherPolicy",
+        .lite_write_cipher_policy_mismatch => "LiteWriteCipherPolicyMismatch",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",

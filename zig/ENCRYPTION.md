@@ -1493,6 +1493,15 @@ to older recovery tools, which reject the unfamiliar key envelope.
 The default remains XChaCha20-Poly1305. Upgrade the Lite and recovery
 binaries before creating or migrating a file to `aes256-gcm`.
 
+Set `ANTFLY_LITE_WRITE_CIPHER` to require the selected cipher for new
+encrypted Lite files, writable mounts and physical copies. Read-only
+mounts and inspection can still authenticate historical files. Migrate
+a historical file with an explicit `lite rekey --cipher` to a fresh path
+before restarting its writer under the new policy. Physical snapshots and
+rewraps preserve the source cipher, so their output must already satisfy
+the policy. This setting applies to encrypted Lite files. Cleanup and
+retirement of the retained original remain separate operations.
+
 ```sh
 antfly lite --file-keyring data-keys.json init data.aflite --cipher aes256-gcm
 antfly lite --file-keyring old-keys.json rekey old.aflite \

@@ -34,6 +34,32 @@ pub const Suite = enum {
     }
 };
 
+fn selectWriteSuite(requested: ?Suite, setting: ?[]const u8) !Suite {
+    const value = setting orelse return requested orelse .xchacha20_poly1305;
+    const required: Suite = if (std.mem.eql(u8, value, "aes256-gcm"))
+        .aes256_gcm
+    else if (std.mem.eql(u8, value, "xchacha20-poly1305"))
+        .xchacha20_poly1305
+    else
+        return error.InvalidLiteWriteCipherPolicy;
+    if (requested) |suite| if (suite != required) return error.LiteWriteCipherPolicyMismatch;
+    return required;
+}
+
+pub fn writeSuite(requested: ?Suite) !Suite {
+    return selectWriteSuite(requested, @import("antfly_platform").env.getenvSlice("ANTFLY_LITE_WRITE_CIPHER"));
+}
+
+test "Lite file write cipher policy selects the enrolled suite and rejects incompatible writers" {
+    try std.testing.expectEqual(Suite.xchacha20_poly1305, try selectWriteSuite(null, null));
+    try std.testing.expectEqual(Suite.aes256_gcm, try selectWriteSuite(.aes256_gcm, null));
+    try std.testing.expectEqual(Suite.aes256_gcm, try selectWriteSuite(null, "aes256-gcm"));
+    try std.testing.expectEqual(Suite.xchacha20_poly1305, try selectWriteSuite(.xchacha20_poly1305, "xchacha20-poly1305"));
+    try std.testing.expectError(error.LiteWriteCipherPolicyMismatch, selectWriteSuite(.xchacha20_poly1305, "aes256-gcm"));
+    try std.testing.expectError(error.LiteWriteCipherPolicyMismatch, selectWriteSuite(.aes256_gcm, "xchacha20-poly1305"));
+    try std.testing.expectError(error.InvalidLiteWriteCipherPolicy, selectWriteSuite(null, ""));
+}
+
 pub const FileCipher = struct {
     file_id: [16]u8,
     key: record.DataKey,
