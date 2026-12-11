@@ -179,7 +179,9 @@ organizational or retention boundaries warrant it.
 Run the following checks from the repository root with AWS CLI v2. On a fresh
 deployment and after node replacement, run the EBS check for each metadata
 and data instance. It enumerates every attached EBS volume, checks the KMS key
-and verifies the attachment to that instance. Repeat `--key-arn` if the node
+and verifies the attachment to that instance. Save the JSON output with the
+deployment evidence. It records each volume ID, its EC2 device name and its
+observed KMS key ARN. Repeat `--key-arn` if the node
 uses different approved keys for data, logs or scratch. Check the host mount
 configuration separately for instance store, network filesystems and volumes
 outside EBS. [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)

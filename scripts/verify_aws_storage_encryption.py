@@ -81,17 +81,20 @@ def verify_node(request, instance_id, allowed_keys):
 
     expected = attachments()
     response = request("ec2", "describe-volumes", "--volume-ids", *sorted(expected))
-    actual = {entry["VolumeId"]: entry for entry in response["Volumes"]}
-    if actual.keys() != expected.keys():
+    reported = response["Volumes"]
+    actual = {entry["VolumeId"]: entry for entry in reported}
+    if len(actual) != len(reported) or actual.keys() != expected.keys():
         raise VerificationError(
             "volume inventory differs from the instance attachments"
         )
-    for volume_id, device in expected.items():
+    evidence = []
+    for volume_id, device in sorted(expected.items()):
         volume = actual[volume_id]
+        kms_key = volume.get("KmsKeyId")
         if (
             volume["State"] != "in-use"
             or volume["Encrypted"] is not True
-            or volume.get("KmsKeyId") not in allowed_keys
+            or kms_key not in allowed_keys
         ):
             raise VerificationError(
                 f"volume {volume_id} does not satisfy the encryption policy"
@@ -103,9 +106,16 @@ def verify_node(request, instance_id, allowed_keys):
             for entry in volume["Attachments"]
         ):
             raise VerificationError(f"volume {volume_id} attachment changed")
+        evidence.append(
+            {"volume_id": volume_id, "device": device, "kms_key_arn": kms_key}
+        )
     if attachments() != expected:
         raise VerificationError("instance attachments changed during verification")
-    return {"instance_id": instance_id, "verified_ebs_volumes": sorted(expected)}
+    return {
+        "instance_id": instance_id,
+        "verified_ebs_volumes": sorted(expected),
+        "ebs_volume_evidence": evidence,
+    }
 
 
 def verify_restored_volume(

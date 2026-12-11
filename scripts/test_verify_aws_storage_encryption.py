@@ -306,28 +306,43 @@ class AwsEncryptionTest(unittest.TestCase):
                 {
                     "VolumeId": vol,
                     "State": "in-use",
-                    "KmsKeyId": "approved",
+                    "KmsKeyId": key,
                     "Encrypted": True,
                     "Attachments": [
                         {"InstanceId": "i-node", "State": "attached", "Device": dev}
                     ],
                 }
-                for vol, dev in [("vol-a", "/dev/a"), ("vol-b", "/dev/b")]
+                for vol, dev, key in [
+                    ("vol-b", "/dev/b", "scratch-key"),
+                    ("vol-a", "/dev/a", "data-key"),
+                ]
             ]
         }
+        keys = {"data-key", "scratch-key"}
         run = Mock(side_effect=[attachments, volumes, attachments])
+        report = verify_node(run, "i-node", keys)
+        self.assertEqual(report["verified_ebs_volumes"], ["vol-a", "vol-b"])
         self.assertEqual(
-            verify_node(run, "i-node", {"approved"})["verified_ebs_volumes"],
-            ["vol-a", "vol-b"],
+            report["ebs_volume_evidence"],
+            [
+                {"volume_id": "vol-a", "device": "/dev/a", "kms_key_arn": "data-key"},
+                {
+                    "volume_id": "vol-b",
+                    "device": "/dev/b",
+                    "kms_key_arn": "scratch-key",
+                },
+            ],
         )
+        duplicate = {**volumes["Volumes"][0], "Encrypted": False}
+        ambiguous = {"Volumes": [duplicate, *volumes["Volumes"]]}
+        with self.assertRaisesRegex(VerificationError, "volume inventory differs"):
+            verify_node(Mock(side_effect=[attachments, ambiguous]), "i-node", keys)
         run = Mock(side_effect=[attachments, volumes, {"Reservations": []}])
         with self.assertRaises(VerificationError):
-            verify_node(run, "i-node", {"approved"})
+            verify_node(run, "i-node", keys)
         volumes["Volumes"][1]["Encrypted"] = False
         with self.assertRaises(VerificationError):
-            verify_node(
-                Mock(side_effect=[attachments, volumes]), "i-node", {"approved"}
-            )
+            verify_node(Mock(side_effect=[attachments, volumes]), "i-node", keys)
 
     def test_restored_volume_from_retained_copy_after_key_rotation(self):
         snapshot = {
