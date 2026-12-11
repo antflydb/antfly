@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { commandIndex } from "@/data/commands";
@@ -156,6 +156,63 @@ describe("the command palette", () => {
     fireEvent.click(within(dialog).getByRole("option", { name: entry }));
     expect(screen.getByTestId("address").textContent).toBe(address);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("finds the pages of a sidebar group by the group's name", () => {
+    const dialog = openPalette("/secrets");
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "playground" } });
+    expect(entries(dialog)).toEqual([
+      "Chunk text",
+      "Extract",
+      "Rerank",
+      "Knowledge graph",
+      "Embed",
+      "Read image",
+      "Transcribe",
+    ]);
+  });
+
+  it("lists a page matched by its name before the pages matched by their group's name", () => {
+    const dialog = openPalette("/secrets");
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "models" } });
+    const list = entries(dialog);
+    expect(list[0]).toBe("Models");
+    expect(list).toEqual(
+      expect.arrayContaining(["Runtime profile", "Connections", "Inference gateway"])
+    );
+    expect(list).not.toContain("Secrets");
+  });
+
+  it("finds a table's pages by their group's name", () => {
+    const dialog = openPalette("/tables/docs/search");
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "retrieval" } });
+    expect(entries(dialog)).toEqual([
+      "Search",
+      "Search component",
+      "Ask",
+      "Answer pipeline",
+      "Time series",
+      "Graph index",
+      "Eval sets",
+    ]);
+  });
+
+  it("lists a table's entry named with the text before the pages of the group of that name", async () => {
+    const dialog = openPalette("/tables/docs/search");
+    // Entries hidden by one text keep their ranked place when the next text shows them.
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "retrieval" } });
+    // "Overview" is in the group "Table", above "Reprocess table" in the sidebar.
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "table" } });
+    await waitFor(() =>
+      expect(entries(dialog).slice(0, 6)).toEqual([
+        "Reprocess table",
+        "Overview",
+        "Indexes",
+        "Artifacts",
+        "Privacy",
+        "Settings",
+      ])
+    );
   });
 
   it("changes the theme", () => {

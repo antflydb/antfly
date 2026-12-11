@@ -199,4 +199,38 @@ test.describe("the shell", () => {
     await palette.getByRole("option", { name: "Eval sets" }).click();
     await expect.poll(() => address(page)).toBe("/tables/docs/evals");
   });
+
+  test("the command palette finds pages by their sidebar group's name", async ({ page }) => {
+    await page.goto("/tables/docs");
+    await page.getByRole("button", { name: "Open the command palette" }).click();
+    const palette = page.getByRole("dialog");
+    const input = palette.getByRole("combobox");
+
+    await input.fill("playground");
+    await expect(palette.getByRole("option")).toHaveText([
+      "Chunk text",
+      "Extract",
+      "Rerank",
+      "Knowledge graph",
+      "Embed",
+      "Read image",
+      "Transcribe",
+    ]);
+
+    // An entry named with the text comes before the pages of the group "Table".
+    await input.fill("table");
+    const currentTable = palette.locator("[cmdk-group]", { hasText: "Current table: docs" });
+    await expect(currentTable.getByRole("option")).toHaveText([
+      "Reprocess table",
+      "Overview",
+      "Indexes",
+      "Artifacts",
+      "Privacy",
+      "Settings",
+    ]);
+
+    await input.fill("playground");
+    await palette.getByRole("option", { name: "Embed" }).click();
+    await expect.poll(() => address(page)).toBe("/playground/embed");
+  });
 });

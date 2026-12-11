@@ -83,7 +83,8 @@ plus "Upload documents", "Add document", "Create index" and "Reprocess table". O
 outside any table, the same group holds the table last opened in this tab: "Open
 {table}", "Search {table}", "Ask {table}", "Upload documents to {table}" and "Create
 index for {table}". It also holds "Toggle theme" and matches a typed phrase to
-the closest pages. Every entry is a link to a page's own route.
+the closest pages. Typed text matches an entry's name and the name of its sidebar group;
+an entry matched by its name is listed first. Every entry is a link to a page's own route.
 
 **Connection status.** When the server cannot be reached, the shell shows one alert under
 the header, with "Retry".

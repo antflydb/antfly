@@ -149,6 +149,8 @@ file, so the bytes depend only on the sources and the toolchain.
 ## The command palette
 
 ⌘K, or Ctrl+K, opens the palette. It lists the sidebar's items, "Create table" and
-"Toggle theme", and filters them by name. A phrase no name contains is matched by meaning
+"Toggle theme", and filters them by name and by the name of a page's sidebar group, so
+"playground" lists the pages of "Model playground". An entry whose name matches is listed
+before one whose group alone matches. A phrase that neither contains is matched by meaning
 to the closest entries, with embeddings kept in `src/data/`. `src/data/README.md` says
 how they are made.

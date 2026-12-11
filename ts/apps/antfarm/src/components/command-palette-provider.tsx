@@ -25,7 +25,8 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useTheme } from "@/hooks/use-theme";
-import { instanceNav, tableNav } from "@/lib/navigation";
+import { instanceNav, type NavGroup, tableNav } from "@/lib/navigation";
+import { entryContainsText, paletteScore, rankEntries } from "@/lib/palette-match";
 import { CREATE_TABLE_PATH, parseTableRoute, tablePagePath, tablePath } from "@/lib/routes";
 import { type SemanticResult, semanticSearch } from "@/lib/semantic-search";
 
@@ -43,13 +44,20 @@ interface PaletteEntry {
   icon: LucideIcon;
   label: string;
   href: string;
+  /** The name of the sidebar group the page is in, which the typed text also matches. */
+  group?: string;
 }
 
 const TOGGLE_THEME = "Toggle theme";
 
+/** The sidebar's items, each with the name of its group. */
+function groupEntries(groups: NavGroup[]): PaletteEntry[] {
+  return groups.flatMap((group) => group.items.map((item) => ({ ...item, group: group.label })));
+}
+
 /** The instance's entries: its sidebar items, and "Create table". */
 function instanceEntries(): PaletteEntry[] {
-  const entries: PaletteEntry[] = instanceNav().flatMap((group) => group.items);
+  const entries: PaletteEntry[] = groupEntries(instanceNav());
   if (isProductEnabled("antfly")) {
     entries.push({
       id: "create-table",
@@ -64,7 +72,7 @@ function instanceEntries(): PaletteEntry[] {
 /** A table's entries: its sidebar items, and what is done to a table from its Overview. */
 function tableEntries(table: string): PaletteEntry[] {
   return [
-    ...tableNav(table).flatMap((group) => group.items),
+    ...groupEntries(tableNav(table)),
     {
       id: "upload-documents",
       icon: Upload,
@@ -167,15 +175,15 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     return () => document.removeEventListener("keydown", down);
   }, [toggle]);
 
-  // Whether any entry contains what was typed. When none does, the phrase is
-  // matched to the closest pages by meaning.
-  const hasStringMatches = React.useMemo(() => {
-    if (!searchValue) return true;
-    const query = searchValue.toLowerCase();
-    return [TOGGLE_THEME, ...instance.map((entry) => entry.label), ...inTable.map((e) => e.label)]
-      .map((label) => label.toLowerCase())
-      .some((label) => label.includes(query));
-  }, [searchValue, instance, inTable]);
+  // Whether any entry, by its name or its sidebar group's, contains what was
+  // typed. When none does, the phrase is matched to the closest pages by meaning.
+  const hasStringMatches = React.useMemo(
+    () =>
+      [{ label: TOGGLE_THEME }, ...instance, ...inTable].some((entry) =>
+        entryContainsText(entry, searchValue)
+      ),
+    [searchValue, instance, inTable]
+  );
 
   React.useEffect(() => {
     if (hasStringMatches || searchValue.length < 2) {
@@ -230,6 +238,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     <CommandItem
       key={entry.id}
       value={entry.label}
+      keywords={entry.group ? [entry.group] : undefined}
       onSelect={() => open(entry.href)}
       className="flex cursor-pointer items-center gap-2"
     >
@@ -248,7 +257,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     >
       {children}
 
-      <CommandDialog open={isOpen} onOpenChange={setIsOpen}>
+      <CommandDialog open={isOpen} onOpenChange={setIsOpen} filter={paletteScore}>
         <CommandInput
           placeholder="Type a command or search..."
           value={searchValue}
@@ -290,13 +299,15 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
           {inTable.length > 0 && (
             <>
               <CommandGroup heading={`Current table: ${table ?? lastTable}`}>
-                {inTable.map(entryItem)}
+                {rankEntries(inTable, searchValue).map(entryItem)}
               </CommandGroup>
               <CommandSeparator />
             </>
           )}
 
-          <CommandGroup heading="Instance">{instance.map(entryItem)}</CommandGroup>
+          <CommandGroup heading="Instance">
+            {rankEntries(instance, searchValue).map(entryItem)}
+          </CommandGroup>
 
           <CommandSeparator />
 
