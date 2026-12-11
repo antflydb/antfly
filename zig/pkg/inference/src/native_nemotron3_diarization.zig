@@ -1,0 +1,488 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native Nemotron 3 Diarization: model directory discovery, loading and
+//! whole-recording diarization.
+//!
+//! A model directory is the Hugging Face `transformers` export
+//! (`config.json`, `processor_config.json`, `model.safetensors`).
+
+const std = @import("std");
+const platform = @import("antfly_platform");
+const c_file = @import("util/c_file.zig");
+const model_config = @import("models/nemotron3_diarization.zig");
+const arch = @import("architectures/nemotron3_diarization.zig");
+const features_mod = @import("pipelines/parakeet_features.zig");
+const diarization = @import("pipelines/speaker_diarization.zig");
+const audio = @import("pipelines/audio.zig");
+const native = @import("ops/native_compute.zig");
+const build_options = @import("build_options");
+const compute_factory = @import("backends/compute_factory.zig");
+const ops = @import("ops/ops.zig");
+const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
+const MetalCompute = if (build_options.enable_metal) @import("ops/metal_compute.zig").MetalCompute else void;
+const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
+const tensor_store_mod = @import("models/tensor_store.zig");
+
+pub const Config = model_config.Config;
+pub const ProfileName = model_config.ProfileName;
+pub const Result = diarization.Result;
+
+/// Whether `model_dir/config.json` names a Nemotron 3 Diarization checkpoint.
+pub fn isModelDir(allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    const path = std.fs.path.join(allocator, &.{ model_dir, "config.json" }) catch return false;
+    defer allocator.free(path);
+    const bytes = c_file.readFile(allocator, path) catch return false;
+    defer allocator.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const model_type = parsed.value.object.get("model_type") orelse return false;
+    return model_type == .string and model_config.isNemotron3DiarizationModel(model_type.string);
+}
+
+pub fn loadConfig(allocator: std.mem.Allocator, model_dir: []const u8) !Config {
+    const config_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
+    defer allocator.free(config_path);
+    const config_bytes = try c_file.readFile(allocator, config_path);
+    defer allocator.free(config_bytes);
+    const processor_path = try std.fs.path.join(allocator, &.{ model_dir, "processor_config.json" });
+    defer allocator.free(processor_path);
+    const processor = c_file.readFile(allocator, processor_path) catch null;
+    defer if (processor) |bytes| allocator.free(bytes);
+    return model_config.parseConfig(allocator, config_bytes, processor);
+}
+
+pub const Backend = enum { native, metal, cuda };
+
+const BackendOwner = union(Backend) {
+    native: *native.WeightStore,
+    metal: *MetalWeights,
+    cuda: *CudaCompute,
+
+    fn deinit(self: BackendOwner, allocator: std.mem.Allocator, backend: ops.ComputeBackend) void {
+        switch (self) {
+            .native => |store| {
+                backend.deinit();
+                store.deinitOwned();
+                allocator.destroy(store);
+            },
+            .metal => |store| if (comptime build_options.enable_metal) {
+                backend.deinit();
+                compute_factory.closeMetalWeights(allocator, store);
+                allocator.destroy(store);
+            },
+            .cuda => |compute| if (comptime build_options.enable_cuda) {
+                compute_factory.closeCuda(allocator, compute);
+            },
+        }
+    }
+};
+
+/// A loaded model and its backend. One caller diarizes at a time.
+pub const Model = struct {
+    allocator: std.mem.Allocator,
+    config: Config,
+    backend_owner: BackendOwner,
+    compute: ops.ComputeBackend,
+    silence: []f32,
+    weight_bytes: usize,
+
+    pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
+        const config = try loadConfig(allocator, model_dir);
+        const weights_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+        defer allocator.free(weights_path);
+        const tensor_store = (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
+        var source: ?tensor_store_mod.TensorStore = tensor_store;
+        defer if (source) |store| store.deinit();
+
+        const names = try tensorNames(allocator, tensor_store);
+        defer {
+            for (names) |name| allocator.free(name);
+            allocator.free(names);
+        }
+        const Names = struct {
+            fn contains(items: []const []const u8, required: []const u8) bool {
+                for (items) |name| if (std.mem.eql(u8, name, required)) return true;
+                return false;
+            }
+        };
+        try arch.validateWeights(config, names, Names.contains);
+        const opened = switch (backend) {
+            .native => try openNative(allocator, io, tensor_store, &source, names),
+            .metal => try openMetal(allocator, io, &source, names),
+            .cuda => try openCuda(allocator, tensor_store, names),
+        };
+        errdefer opened.owner.deinit(allocator, opened.compute);
+        const silence = try arch.silenceEmbedding(&opened.compute, allocator);
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .backend_owner = opened.owner,
+            .compute = opened.compute,
+            .silence = silence,
+            .weight_bytes = opened.weight_bytes,
+        };
+    }
+
+    const OpenedBackend = struct { owner: BackendOwner, compute: ops.ComputeBackend, weight_bytes: usize };
+
+    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, source: *?tensor_store_mod.TensorStore, names: []const []const u8) !OpenedBackend {
+        const store = try allocator.create(native.WeightStore);
+        errdefer allocator.destroy(store);
+        store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+        store.tensor_store = source.*;
+        source.* = null;
+        errdefer store.deinitOwned();
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            var ref = try tensor_store.describeTensor(allocator, name);
+            defer ref.deinit(allocator);
+            weight_bytes += ref.byte_len;
+            var loaded = try tensor_store.loadTensorRef(&ref);
+            errdefer loaded.deinit();
+            const key = try allocator.dupe(u8, name);
+            errdefer allocator.free(key);
+            try store.resident_weights.put(allocator, key, loaded);
+        }
+        const cb = try compute_factory.createNative(allocator, store, null, io, .{ .prepare_native_weight_matrices = false });
+        const compute: *native.NativeCompute = @ptrCast(@alignCast(cb.ptr));
+        // The weights outlive the backend and only linears read matrices, so
+        // they are packed once rather than on every step.
+        compute.prepack_matrix_weights = true;
+        return .{ .owner = .{ .native = store }, .compute = cb, .weight_bytes = weight_bytes };
+    }
+
+    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: []const []const u8) !OpenedBackend {
+        if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+        const store = try allocator.create(MetalWeights);
+        errdefer allocator.destroy(store);
+        const tensor_store = source.*.?;
+        store.* = .{
+            .allocator = allocator,
+            .prefix = "",
+            .lazy_weights = .empty,
+            .tensor_store = tensor_store,
+            .f32_weight_borrow = .canonical_mapped,
+        };
+        source.* = null;
+        errdefer compute_factory.closeMetalWeights(allocator, store);
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            var ref = try tensor_store.describeTensor(allocator, name);
+            errdefer ref.deinit(allocator);
+            const key = try allocator.dupe(u8, name);
+            errdefer allocator.free(key);
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+            weight_bytes += ref.byte_len;
+        }
+        store.resident_weight_estimate_bytes = weight_bytes;
+        try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        compute.upload_f32_inputs = true;
+        return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
+    }
+
+    fn openCuda(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: []const []const u8) !OpenedBackend {
+        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+        const compute = try allocator.create(CudaCompute);
+        errdefer allocator.destroy(compute);
+        try compute.initInPlace(allocator);
+        errdefer compute.deinit();
+        compute.wide_f32_vendor = true;
+        try compute.enableGraphBlas(false);
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            var ref = try tensor_store.describeTensor(allocator, name);
+            defer ref.deinit(allocator);
+            var loaded = try tensor_store.loadTensorRef(&ref);
+            defer loaded.deinit();
+            const key = try allocator.dupe(u8, name);
+            try compute.insertWeightFromLoaded(key, &loaded);
+            weight_bytes += ref.byte_len;
+        }
+        return .{ .owner = .{ .cuda = compute }, .compute = compute.computeBackend(), .weight_bytes = weight_bytes };
+    }
+
+    pub fn deinit(self: *Model) void {
+        self.allocator.free(self.silence);
+        self.backend_owner.deinit(self.allocator, self.compute);
+    }
+
+    pub fn featureConfig(self: *const Model) features_mod.LogMelConfig {
+        return .{
+            .sampling_rate = self.config.sampling_rate,
+            .n_fft = self.config.n_fft,
+            .win_length = self.config.win_length,
+            .hop_length = self.config.hop_length,
+            .num_mel_bins = self.config.num_mel_bins,
+            .preemphasis = self.config.preemphasis,
+            .normalize = false,
+        };
+    }
+
+    fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
+        const self: *Model = @ptrCast(@alignCast(context));
+        return arch.stepLogits(&self.compute, allocator, self.config, embeds, rows);
+    }
+
+    pub fn stepper(self: *Model) diarization.Step {
+        return .{ .context = self, .run = step };
+    }
+
+    /// Diarize mono PCM at the model's sampling rate with the offline
+    /// profile. Returns `[frames, speakers]` probabilities, one frame per hop.
+    pub fn diarizePcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32, check: ?*const fn () anyerror!void) !Result {
+        var features = try features_mod.computeLogMel(allocator, self.featureConfig(), samples);
+        defer features.deinit(allocator);
+        const embeds = try arch.embed(&self.compute, allocator, self.config, features.data, features.frames);
+        defer allocator.free(embeds);
+        const embed_frames = arch.embedFrames(self.config, features.frames);
+        return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(.offline), embeds, embed_frames, features.frames, self.silence, check);
+    }
+};
+
+fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore) ![][]const u8 {
+    const reader = store.singleSafetensorsReader() orelse return error.UnsupportedNemotron3DiarizationWeights;
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+    try names.ensureTotalCapacity(allocator, reader.header.tensors.count());
+    var it = reader.header.tensors.iterator();
+    while (it.next()) |entry| names.appendAssumeCapacity(try allocator.dupe(u8, entry.key_ptr.*));
+    return names.toOwnedSlice(allocator);
+}
+
+// ---------------------------------------------------------------------------
+// CLI: `antfly-inference diarize <audio> --model <dir> [--backend native|metal|cuda]
+//      [--profile offline] [--format rttm|json|probs] [--output <path>]`
+
+const OutputFormat = enum { rttm, json, probs };
+
+const CliOptions = struct {
+    model_dir: ?[]const u8 = null,
+    backend: Backend = .native,
+    profile: ProfileName = .offline,
+    format: OutputFormat = .json,
+    output: ?[]const u8 = null,
+};
+
+pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer paths.deinit(allocator);
+    var opts = CliOptions{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const value = struct {
+            fn next(list: []const []const u8, index: *usize) ![]const u8 {
+                index.* += 1;
+                if (index.* >= list.len) return error.MissingArgument;
+                return list[index.*];
+            }
+        }.next;
+        if (std.mem.eql(u8, arg, "--model")) {
+            opts.model_dir = try value(args, &i);
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            opts.backend = std.meta.stringToEnum(Backend, try value(args, &i)) orelse return error.InvalidBackend;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            opts.profile = ProfileName.parse(try value(args, &i)) orelse return error.InvalidProfile;
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            opts.format = std.meta.stringToEnum(OutputFormat, try value(args, &i)) orelse return error.InvalidFormat;
+        } else if (std.mem.eql(u8, arg, "--output")) {
+            opts.output = try value(args, &i);
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            std.debug.print(
+                \\Usage: antfly-inference diarize <audio>... --model <dir> [--backend native|metal|cuda]
+                \\         [--profile offline] [--format rttm|json|probs] [--output <path>]
+                \\
+                \\Speaker diarization with Nemotron 3 Diarization. rttm and json print to stdout;
+                \\probs writes [frames, speakers] float32 probabilities (10 ms frames) as .npy to --output.
+                \\
+            , .{});
+            return;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            return error.InvalidArguments;
+        } else try paths.append(allocator, arg);
+    }
+    const model_dir = opts.model_dir orelse return error.MissingModel;
+    if (paths.items.len == 0) return error.InvalidArguments;
+    if (opts.format == .probs and (opts.output == null or paths.items.len != 1)) return error.InvalidArguments;
+    if (opts.profile != .offline) return error.UnsupportedProfile;
+
+    const load_start = platform.time.monotonicNs();
+    var model = try Model.load(allocator, io, model_dir, opts.backend);
+    defer model.deinit();
+    const load_ms = msSince(load_start);
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout.interface;
+    for (paths.items) |path| {
+        const bytes = try c_file.readFile(allocator, path);
+        defer allocator.free(bytes);
+        var decoded = try audio.decode(allocator, bytes, .{});
+        defer decoded.deinit();
+        const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+        defer allocator.free(pcm);
+        const start = platform.time.monotonicNs();
+        var result = try model.diarizePcm(allocator, pcm, null);
+        defer result.deinit(allocator);
+        const diarize_ms = msSince(start);
+        const segments = try diarization.segmentsAlloc(allocator, result, model.config.frameMs(), .{});
+        defer allocator.free(segments);
+        const audio_seconds = @as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(model.config.sampling_rate));
+        switch (opts.format) {
+            .rttm => {
+                const uri = std.fs.path.stem(path);
+                for (segments) |segment| {
+                    try out.print("SPEAKER {s} 1 {d:.3} {d:.3} <NA> <NA> SPEAKER_{d:0>2} <NA> <NA>\n", .{
+                        uri,
+                        @as(f64, @floatFromInt(segment.start_ms)) / 1000.0,
+                        @as(f64, @floatFromInt(segment.end_ms - segment.start_ms)) / 1000.0,
+                        segment.speaker,
+                    });
+                }
+            },
+            .json => {
+                try out.print("{{\"file\":{f},\"speakers_saturated\":{},\"audio_seconds\":{d:.3},\"timing_ms\":{{\"load\":{d:.1},\"diarize\":{d:.1}}},\"segments\":[", .{ std.json.fmt(path, .{}), result.saturated, audio_seconds, load_ms, diarize_ms });
+                for (segments, 0..) |segment, index| {
+                    if (index != 0) try out.writeAll(",");
+                    try out.print("{{\"start\":{d:.3},\"end\":{d:.3},\"speaker\":\"SPEAKER_{d:0>2}\"}}", .{
+                        @as(f64, @floatFromInt(segment.start_ms)) / 1000.0,
+                        @as(f64, @floatFromInt(segment.end_ms)) / 1000.0,
+                        segment.speaker,
+                    });
+                }
+                try out.writeAll("]}\n");
+            },
+            .probs => try writeNpy(allocator, io, opts.output.?, result.probabilities, result.frames, result.speakers),
+        }
+        try out.flush();
+    }
+}
+
+fn msSince(start: u64) f64 {
+    return @as(f64, @floatFromInt(platform.time.monotonicNs() -| start)) / 1e6;
+}
+
+/// Minimal NumPy `.npy` (format 1.0) writer for a little-endian float32 matrix.
+fn writeNpy(allocator: std.mem.Allocator, io: std.Io, path: []const u8, data: []const f32, rows: usize, cols: usize) !void {
+    var header: std.Io.Writer.Allocating = .init(allocator);
+    defer header.deinit();
+    try header.writer.print("{{'descr': '<f4', 'fortran_order': False, 'shape': ({d}, {d}), }}", .{ rows, cols });
+    const unpadded = 10 + header.written().len + 1;
+    const padding = (64 - unpadded % 64) % 64;
+    try header.writer.splatByteAll(' ', padding);
+    try header.writer.writeByte('\n');
+    const body = header.written();
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    var length: [2]u8 = undefined;
+    std.mem.writeInt(u16, &length, @intCast(body.len), .little);
+    try file.writeStreamingAll(io, "\x93NUMPY\x01\x00");
+    try file.writeStreamingAll(io, &length);
+    try file.writeStreamingAll(io, body);
+    try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
+}
+
+// ---------------------------------------------------------------------------
+// Reference checks. Set ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR to the model
+// directory and ANTFLY_NEMOTRON3_DIARIZATION_REFERENCE_DIR to the output of
+// `scripts/nemotron3_diarization/reference.py`.
+
+fn readF32File(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![]f32 {
+    const path = try std.fs.path.join(allocator, &.{ dir, name });
+    defer allocator.free(path);
+    const bytes = try c_file.readFile(allocator, path);
+    defer allocator.free(bytes);
+    if (bytes.len % 4 != 0) return error.InvalidReferenceFile;
+    const out = try allocator.alloc(f32, bytes.len / 4);
+    @memcpy(std.mem.sliceAsBytes(out), bytes);
+    return out;
+}
+
+fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
+    var worst: f32 = 0;
+    for (a, b) |x, y| worst = @max(worst, @abs(x - y));
+    return worst;
+}
+
+const ReferenceEnv = struct { model_dir: []const u8, reference_dir: []const u8 };
+
+fn referenceEnv() ?ReferenceEnv {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return null;
+    const reference_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_REFERENCE_DIR") orelse return null;
+    return .{ .model_dir = model_dir, .reference_dir = reference_dir };
+}
+
+test "nemotron3 diarization matches the transformers reference" {
+    const env = referenceEnv() orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model = try Model.load(a, null, env.model_dir, .native);
+    defer model.deinit();
+
+    // Features and embeddings.
+    const short = try readF32File(a, env.reference_dir, "short_audio.f32");
+    defer a.free(short);
+    var features = try features_mod.computeLogMel(a, model.featureConfig(), short);
+    defer features.deinit(a);
+    const ref_features = try readF32File(a, env.reference_dir, "short_features.f32");
+    defer a.free(ref_features);
+    try std.testing.expectEqual(ref_features.len, features.data.len);
+    try std.testing.expect(maxAbsDiff(features.data, ref_features) < 2e-3);
+    const embeds = try arch.embed(&model.compute, a, model.config, ref_features, features.frames);
+    defer a.free(embeds);
+    const ref_embeds = try readF32File(a, env.reference_dir, "short_embeds.f32");
+    defer a.free(ref_embeds);
+    try std.testing.expectEqual(ref_embeds.len, embeds.len);
+    try std.testing.expect(maxAbsDiff(embeds, ref_embeds) < 1e-3);
+
+    // One encoder step with no cache.
+    const step_embeds = try readF32File(a, env.reference_dir, "step_embeds.f32");
+    defer a.free(step_embeds);
+    const rows = step_embeds.len / model.config.hidden_size;
+    const logits = try arch.stepLogits(&model.compute, a, model.config, step_embeds, rows);
+    defer a.free(logits);
+    const ref_logits = try readF32File(a, env.reference_dir, "step_logits.f32");
+    defer a.free(ref_logits);
+    try std.testing.expectEqual(ref_logits.len, logits.len);
+    const step_diff = maxAbsDiff(logits, ref_logits);
+    std.debug.print("step logits max |diff| {d}\n", .{step_diff});
+    try std.testing.expect(step_diff < 2e-2);
+
+    // Whole recordings, including speaker-cache compression on the long one.
+    inline for (.{ "short", "long" }) |name| {
+        const pcm = try readF32File(a, env.reference_dir, name ++ "_audio.f32");
+        defer a.free(pcm);
+        var result = try model.diarizePcm(a, pcm, null);
+        defer result.deinit(a);
+        const reference = try readF32File(a, env.reference_dir, name ++ "_logits.f32");
+        defer a.free(reference);
+        try std.testing.expectEqual(reference.len, result.probabilities.len);
+        var disagreements: usize = 0;
+        var worst: f32 = 0;
+        for (reference, result.probabilities) |logit, prob| {
+            const expected = diarization.sigmoid(logit);
+            worst = @max(worst, @abs(expected - prob));
+            if ((expected > 0.5) != (prob > 0.5)) disagreements += 1;
+        }
+        std.debug.print("{s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ name, worst, disagreements, reference.len });
+        try std.testing.expect(disagreements * 1000 <= reference.len);
+    }
+}
