@@ -88,20 +88,30 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                 }
             }
 
-            fn take(self: *Scheduler) !?*Poll {
+            fn take(self: *Scheduler) !*Poll {
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
-                while (self.queue.first == null) try self.changed.wait(self.io, &self.mutex);
-                const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
-                var next = self.queue.first;
-                while (next) |node| : (next = node.next) {
-                    const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
-                    if (poll.ready_at > now) continue;
-                    self.queue.remove(node);
-                    poll.state = .running;
-                    return poll;
+                while (true) {
+                    const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+                    var earliest: ?i96 = null;
+                    var next = self.queue.first;
+                    while (next) |node| : (next = node.next) {
+                        const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
+                        if (poll.ready_at <= now) {
+                            self.queue.remove(node);
+                            poll.state = .running;
+                            return poll;
+                        }
+                        earliest = @min(earliest orelse poll.ready_at, poll.ready_at);
+                    }
+                    if (earliest) |at| {
+                        self.changed.waitTimeout(self.io, &self.mutex, .{
+                            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = at } },
+                        }) catch |err| if (err != error.Timeout) return err;
+                    } else {
+                        try self.changed.wait(self.io, &self.mutex);
+                    }
                 }
-                return null;
             }
 
             fn finish(self: *Scheduler, poll: *Poll, result: ?Peer.FollowStatus) void {
@@ -125,10 +135,7 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             fn run(self: *Scheduler) void {
                 while (true) {
                     std.Io.checkCancel(self.io) catch return;
-                    const poll = (self.take() catch return) orelse {
-                        self.io.sleep(.fromMilliseconds(5), .awake) catch return;
-                        continue;
-                    };
+                    const poll = self.take() catch return;
                     const status = poll.follower.follow(poll.voter);
                     self.finish(poll, status);
                 }
@@ -191,25 +198,25 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
 }
 
 test "QuePaxa scheduled followers share bounded executor capacity across shards" {
+    const Counts = [3]std.atomic.Value(u8);
     const Peer = struct {
         pub const Config = struct { endpoints: [3][]const u8 };
         pub const FollowStatus = enum { idle, more, unavailable, sealed };
         io: std.Io,
 
-        fn followUntil(_: *@This(), voter: usize, seen: *std.atomic.Value(u8), _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
-            _ = seen.fetchOr(@as(u8, 1) << @intCast(voter), .release);
-            return .idle;
+        fn followUntil(_: *@This(), voter: usize, seen: *Counts, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
+            return if (seen[voter].fetchAdd(1, .release) == 0) .idle else .sealed;
         }
     };
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(3) });
     defer threaded.deinit();
     const io = threaded.io();
-    const TestFollower = Follower(Peer, std.atomic.Value(u8));
+    const TestFollower = Follower(Peer, Counts);
     var scheduler: TestFollower.Scheduler = .{ .io = io };
     try scheduler.start(2);
     defer scheduler.stop();
     var peer: Peer = .{ .io = io };
-    var seen: [20]std.atomic.Value(u8) = @splat(.init(0));
+    var seen: [20]Counts = @splat(@splat(.init(0)));
     var followers: [seen.len]TestFollower = undefined;
     var initialized: usize = 0;
     defer for (followers[0..initialized]) |*follower| follower.stop();
@@ -227,10 +234,10 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
     var foreground = try io.concurrent(Foreground.run, .{});
     try std.testing.expectEqual(1, foreground.await(io));
     const end = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
-    for (&seen) |*voters| {
-        while (voters.load(.acquire) != 0b111 and !std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) {
+    for (&seen) |*voters| for (voters) |*calls| {
+        while (calls.load(.acquire) < 2 and !std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) {
             try io.sleep(.fromMilliseconds(1), .awake);
         }
-        try std.testing.expectEqual(0b111, voters.load(.acquire));
-    }
+        try std.testing.expectEqual(2, calls.load(.acquire));
+    };
 }
