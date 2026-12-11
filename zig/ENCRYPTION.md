@@ -3258,8 +3258,24 @@ at the recorded Raft cut before signing. It uses the current reporter on
 the same enrolled physical root and the enrolled ML-DSA verifier when
 present. Startup reads metadata again before selecting the candidate. If
 the submit result is uncertain, the fence stays in place until that read
-confirms a decision. Later checkpoint receivers
-carry forward the selected rotation sequence and wrapping digest. The
+confirms a decision. Decoder 311 lets a resumable reservation require a
+durable selection acknowledgment with `confirm_selection`. Before
+mounting, the owner reopens the selected generation, verifies the
+wrapping digest and syncs the selection directory. It then signs the
+exact reservation in a separate proof domain and submits the acknowledgment.
+Metadata requires the current reporter on the enrolled physical root and
+its ML-DSA-87 countersignature when enrolled. Recovery can observe the
+acknowledgment after a lost reply without submitting again. A metadata
+snapshot can add this proof to the exact committed cutover. Once admitted,
+the selection proof must survive future snapshot installs. The macOS arm64
+recovery runner at SHA-256 prefix `134a3afa696e` simulated lost replies
+after committing both proofs. It recovered the selected generation,
+rejected a tampered ML-DSA-87 signature, accepted a forward snapshot with
+the selection proof, and rejected a later snapshot install that omitted
+the proof. The journal still needs a successor transition and a retained
+rotation floor to allow another successful rotation safely.
+Later checkpoint receivers carry forward the selected rotation sequence
+and wrapping digest. The
 storage owner reads the wrapping IDs from the authenticated local
 primary and uses them explicitly when staging the replacement. Both a
 newly staged checkpoint and a retained candidate must pass the wrapping

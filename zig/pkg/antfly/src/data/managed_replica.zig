@@ -389,21 +389,29 @@ pub const Node = struct {
         return parsed;
     }
 
-    fn submitFencedRotation(self: Node, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
+    fn submitRotationProof(self: Node, comptime phase: enum { cutover, selected }, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
         try context.ensureActive();
         const signing = local.storage_db_root_signing_identity;
         var root = try self.matchingRoot(a, io, authorized);
         defer std.crypto.secureZero(u8, &root.seed);
         const intent: managed_file.RotationCommand = .{ .plan = authorized.entry.plan, .rotation = rotation };
+        const Proof = switch (phase) {
+            .cutover => managed_file.RotationCutover,
+            .selected => managed_file.RotationSelection,
+        };
         const proof = if (authorized.rotation_pq_key_id) |id| proof: {
             var pq = (try signing.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
             defer std.crypto.secureZero(u8, &pq.seed);
             if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
             const installed = authorized.entry.installed orelse return error.StoreRootEnrollmentChanged;
-            break :proof try managed_file.RotationCutover.signHybrid(a, intent, authorized.reporter, installed.root.root_generation, root, &pq);
-        } else try managed_file.RotationCutover.sign(a, intent, authorized.reporter, root);
+            break :proof try Proof.signHybrid(a, intent, authorized.reporter, installed.root.root_generation, root, &pq);
+        } else try Proof.sign(a, intent, authorized.reporter, root);
         try context.ensureActive();
-        const response = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .commit_rotation = .{ .intent = intent, .proof = proof } } });
+        const command: managed_file.Command = switch (phase) {
+            .cutover => .{ .commit_rotation = .{ .intent = intent, .proof = proof } },
+            .selected => .{ .confirm_rotation_selection = .{ .intent = intent, .proof = proof } },
+        };
+        const response = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = command });
         a.free(response);
     }
 
@@ -2951,7 +2959,8 @@ pub const Replica = struct {
     pub fn resumeFencedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
         const plan = ticket.file.entry.plan;
         const record = (try node.readCohortSelectionRecord(a, io, plan)) orelse return;
-        const fence = record.rotation_fence orelse return;
+        const fence = record.rotation_fence orelse
+            return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, record.selection(), catalog, context);
         const selection = record.selection();
         const pin = selection.rotation.?;
         const parsed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
@@ -2974,17 +2983,43 @@ pub const Replica = struct {
             return node.finishCohortRotationFence(a, io, plan, record, .cancel);
         }
         if (decision == .pending and !rotation.resume_cutover) return error.ReadUnavailable;
-        var opened = try openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, fence.recipient_state);
-        defer opened.deinit();
-        if (decision == .pending) {
-            try node.submitFencedRotation(a, io, authorized, rotation, catalog, context);
-            const confirmed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
-            defer confirmed.deinit();
-            const outcome = try confirmed.value.entry.rotationDecision(a, pin.sequence);
-            if (outcome != .committed or !std.meta.eql(outcome.committed, rotation)) return error.MetadataMutationOutcomeUnknown;
+        {
+            var opened = try openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, fence.recipient_state);
+            defer opened.deinit();
+            if (decision == .pending) {
+                try node.submitRotationProof(.cutover, a, io, authorized, rotation, catalog, context);
+                const confirmed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
+                defer confirmed.deinit();
+                const outcome = try confirmed.value.entry.rotationDecision(a, pin.sequence);
+                if (outcome != .committed or !std.meta.eql(outcome.committed, rotation)) return error.MetadataMutationOutcomeUnknown;
+            }
+            try context.ensureActive();
+            try node.finishCohortRotationFence(a, io, plan, record, .commit);
         }
-        try context.ensureActive();
-        try node.finishCohortRotationFence(a, io, plan, record, .commit);
+        return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selection, catalog, context);
+    }
+
+    /// Before serving, acknowledge an opted-in selection even if the prior
+    /// process stopped after publishing the local marker or lost the reply.
+    fn confirmSelectedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        const reservation = (ticket.file.entry.rotation orelse return).request;
+        const pin = selection.rotation orelse return;
+        if (!reservation.confirm_selection or pin.sequence != reservation.sequence) return;
+        const authorized = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
+        defer authorized.deinit();
+        const decision = try authorized.value.entry.rotationDecision(a, pin.sequence);
+        if (decision != .committed or !std.meta.eql(decision.committed, reservation) or
+            reservation.cut_term != selection.cut.term or reservation.cut_index != selection.cut.index or
+            !std.crypto.timing_safe.eql([32]u8, reservation.manifest_sha256, selection.manifest_sha256) or
+            !std.crypto.timing_safe.eql([32]u8, reservation.wrapping_sha256, pin.wrapping_sha256))
+            return error.InvalidManagedApplyIdentity;
+        if (authorized.value.entry.hasRotationSelection()) return;
+        var opened = try openSelectedBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection);
+        defer opened.deinit();
+        try node.submitRotationProof(.selected, a, io, authorized.value, reservation, catalog, context);
+        const observed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
+        defer observed.deinit();
+        if (!observed.value.entry.hasRotationSelection()) return error.MetadataMutationOutcomeUnknown;
     }
 
     /// Open an unpublished owner for the exact prepared cut. The caller

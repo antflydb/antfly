@@ -521,9 +521,11 @@ pub const Rotation = struct {
     manifest_sha256: [32]u8,
     wrapping_sha256: [32]u8,
     resume_cutover: bool = false,
+    confirm_selection: bool = false,
 
     pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover;
+        return (std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover) or
+            (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection);
     }
 
     pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -531,7 +533,7 @@ pub const Rotation = struct {
     }
 
     fn validate(self: Rotation, plan: Plan) !void {
-        if (plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
+        if ((self.confirm_selection and !self.resume_cutover) or plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
             std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
             std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
     }
@@ -554,82 +556,90 @@ pub const RotationDecision = union(enum) {
     superseded,
 };
 const signing = local.storage_db_root_signing_identity;
-const HybridCutoverProof = @import("owner_root_attestation.zig").Proof("antfly/managed-table/rotation-cutover/v2");
+pub const RotationCutover = RotationProof("antfly/managed-table/rotation-cutover/v1", "antfly/managed-table/rotation-cutover/v2");
+pub const RotationSelection = RotationProof("antfly/managed-table/rotation-selection/v1", "antfly/managed-table/rotation-selection/v2");
 
-pub const RotationCutover = struct {
-    reporter: u64,
-    signature: ?[64]u8 = null,
-    hybrid: ?HybridCutoverProof = null,
+fn RotationProof(comptime legacy_domain: []const u8, comptime hybrid_domain: []const u8) type {
+    const HybridProof = @import("owner_root_attestation.zig").Proof(hybrid_domain);
+    return struct {
+        const Self = @This();
 
-    pub fn nativeJsonSkipField(self: RotationCutover, comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "signature") and self.signature == null) or
-            (std.mem.eql(u8, field, "hybrid") and self.hybrid == null);
-    }
+        reporter: u64,
+        signature: ?[64]u8 = null,
+        hybrid: ?HybridProof = null,
 
-    pub fn jsonStringify(self: RotationCutover, stream: anytype) @TypeOf(stream.*).Error!void {
-        try enrollment.writeFields(self, stream);
-    }
-
-    fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
-        const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
-        defer a.free(encoded);
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/managed-table/rotation-cutover/v1\x00");
-        hash.update(encoded);
-        return hash.finalResult();
-    }
-
-    pub fn sign(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, root: local.storage_db_root_signing_identity.State) !RotationCutover {
-        try intent.plan.validate();
-        try intent.rotation.validate(intent.plan);
-        if (reporter == 0 or root.root_incarnation != intent.plan.identity.root_incarnation or
-            !std.mem.eql(u8, &root.public_key, &intent.plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
-        return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
-    }
-
-    pub fn signHybrid(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, root: signing.State, pq: *const signing.PqIdentity) !RotationCutover {
-        try intent.plan.validate();
-        try intent.rotation.validate(intent.plan);
-        const logical = try digest(a, intent, reporter);
-        const unsigned: HybridCutoverProof = .{
-            .identity = intent.plan.identity.legacy(),
-            .reporter_incarnation = reporter,
-            .replica_id = intent.plan.replica_id,
-            .root_generation = generation,
-            .signature = undefined,
-        };
-        var proof = try unsigned.sign(root, logical);
-        try proof.countersign(pq, logical);
-        return .{ .reporter = reporter, .hybrid = proof };
-    }
-
-    fn verify(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {
-        if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
-        const logical = try digest(a, intent, reporter);
-        if (self.hybrid) |proof| {
-            if (self.signature != null or proof.mldsa87 == null or
-                !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or proof.reporter_incarnation != reporter or
-                proof.replica_id != intent.plan.replica_id or proof.root_generation != generation) return error.Forbidden;
-            if (public) |verifier| {
-                proof.verifyPq(verifier, logical) catch return error.Forbidden;
-            } else proof.verify(logical) catch return error.Forbidden;
-        } else {
-            if (public != null) return error.Forbidden;
-            signing.verify(intent.plan.identity.public_key, &logical, self.signature orelse return error.Forbidden) catch return error.Forbidden;
+        pub fn nativeJsonSkipField(self: Self, comptime field: []const u8) bool {
+            return (std.mem.eql(u8, field, "signature") and self.signature == null) or
+                (std.mem.eql(u8, field, "hybrid") and self.hybrid == null);
         }
-    }
 
-    pub fn verifyHybrid(self: RotationCutover, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: *const signing.PqPublicKey) !void {
-        try self.verify(a, intent, reporter, generation, public);
-    }
-};
+        pub fn jsonStringify(self: Self, stream: anytype) @TypeOf(stream.*).Error!void {
+            try enrollment.writeFields(self, stream);
+        }
+
+        fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
+            const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
+            defer a.free(encoded);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(legacy_domain ++ "\x00");
+            hash.update(encoded);
+            return hash.finalResult();
+        }
+
+        pub fn sign(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, root: local.storage_db_root_signing_identity.State) !Self {
+            try intent.plan.validate();
+            try intent.rotation.validate(intent.plan);
+            if (reporter == 0 or root.root_incarnation != intent.plan.identity.root_incarnation or
+                !std.mem.eql(u8, &root.public_key, &intent.plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
+            return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
+        }
+
+        pub fn signHybrid(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, root: signing.State, pq: *const signing.PqIdentity) !Self {
+            try intent.plan.validate();
+            try intent.rotation.validate(intent.plan);
+            const logical = try digest(a, intent, reporter);
+            const unsigned: HybridProof = .{
+                .identity = intent.plan.identity.legacy(),
+                .reporter_incarnation = reporter,
+                .replica_id = intent.plan.replica_id,
+                .root_generation = generation,
+                .signature = undefined,
+            };
+            var proof = try unsigned.sign(root, logical);
+            try proof.countersign(pq, logical);
+            return .{ .reporter = reporter, .hybrid = proof };
+        }
+
+        fn verify(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {
+            if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
+            const logical = try digest(a, intent, reporter);
+            if (self.hybrid) |proof| {
+                if (self.signature != null or proof.mldsa87 == null or
+                    !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or proof.reporter_incarnation != reporter or
+                    proof.replica_id != intent.plan.replica_id or proof.root_generation != generation) return error.Forbidden;
+                if (public) |verifier| {
+                    proof.verifyPq(verifier, logical) catch return error.Forbidden;
+                } else proof.verify(logical) catch return error.Forbidden;
+            } else {
+                if (public != null) return error.Forbidden;
+                signing.verify(intent.plan.identity.public_key, &logical, self.signature orelse return error.Forbidden) catch return error.Forbidden;
+            }
+        }
+
+        pub fn verifyHybrid(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: *const signing.PqPublicKey) !void {
+            try self.verify(a, intent, reporter, generation, public);
+        }
+    };
+}
 
 const RotationState = struct {
     request: Rotation,
     cancelled: bool = false,
     cutover: ?RotationCutover = null,
+    selected: ?RotationSelection = null,
 
     pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.selected) |selected| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = self.cutover, .selected = selected });
         if (self.cutover) |cutover| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = cutover });
         return stream.write(.{ .request = self.request, .cancelled = self.cancelled });
     }
@@ -641,26 +651,32 @@ pub const Command = union(enum) {
     authorize_rotation: RotationCommand,
     cancel_rotation: RotationCommand,
     commit_rotation: struct { intent: RotationCommand, proof: RotationCutover },
+    confirm_rotation_selection: struct { intent: RotationCommand, proof: RotationSelection },
 
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
-            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.resume_cutover)
+            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.confirm_selection)
+                protocol.managed_file_rotation_selection_version
+            else if (intent.rotation.resume_cutover)
                 protocol.managed_file_rotation_resumable_version
             else
                 protocol.managed_file_rotation_version,
-            .commit_rotation => |commit| if (commit.intent.rotation.resume_cutover)
+            .commit_rotation => |commit| if (commit.intent.rotation.confirm_selection)
+                protocol.managed_file_rotation_selection_version
+            else if (commit.intent.rotation.resume_cutover)
                 protocol.managed_file_rotation_resumable_version
             else if (commit.proof.hybrid != null)
                 protocol.managed_file_rotation_cutover_pq_version
             else
                 protocol.managed_file_rotation_cutover_version,
+            .confirm_rotation_selection => protocol.managed_file_rotation_selection_version,
             else => null,
         };
     }
 
     pub fn requiresAdmin(self: Command) bool {
-        return self != .acknowledge and self != .commit_rotation;
+        return self != .acknowledge and self != .commit_rotation and self != .confirm_rotation_selection;
     }
 
     pub fn requiresLiveInstallation(self: Command) bool {
@@ -673,6 +689,7 @@ pub const Command = union(enum) {
             .acknowledge => |ack| ack.plan,
             .authorize_rotation, .cancel_rotation => |rotation| rotation.plan,
             .commit_rotation => |commit| commit.intent.plan,
+            .confirm_rotation_selection => |ack| ack.intent.plan,
         };
     }
 
@@ -681,15 +698,17 @@ pub const Command = union(enum) {
             .authorize_rotation => |intent| .{ .request = intent.rotation },
             .cancel_rotation => |intent| .{ .request = intent.rotation, .cancelled = true },
             .commit_rotation => |commit| .{ .request = commit.intent.rotation, .cutover = commit.proof },
+            .confirm_rotation_selection => |ack| .{ .request = ack.intent.rotation, .selected = ack.proof },
             else => null,
         };
     }
 };
 
 pub const Control = union(enum) { preflight: Command, observe: Command };
-pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_committed } };
+pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_committed, rotation_selected } };
 
 pub const max_command_bytes = 16 * 1024;
+const max_record_bytes = 48 * 1024;
 
 pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
@@ -719,6 +738,11 @@ pub const Entry = struct {
             if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
             const reporter = if (rotation.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
             try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, null);
+        }
+        if (rotation.selected) |proof| {
+            if (!rotation.request.confirm_selection or rotation.cutover == null or
+                (rotation.cutover.?.hybrid != null and proof.hybrid == null)) return error.StoreRootEnrollmentChanged;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, null);
         }
     }
 
@@ -752,9 +776,21 @@ pub const Entry = struct {
         return proof.hybrid != null;
     }
 
+    pub fn hasHybridRotationSelection(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        const proof = state.selected orelse return false;
+        return proof.hybrid != null;
+    }
+
+    pub fn hasRotationSelection(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        return state.selected != null;
+    }
+
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
         const state = self.rotation orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (state.request.confirm_selection) return protocol.managed_file_rotation_selection_version;
         if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
         if (state.cutover) |proof| return if (proof.hybrid != null)
             protocol.managed_file_rotation_cutover_pq_version
@@ -771,11 +807,23 @@ pub const Entry = struct {
         try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, reporter, installed.root.root_generation, public);
     }
 
-    /// Only a pending reservation can be cancelled or committed to cutover.
+    pub fn verifyHybridRotationSelection(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
+        const state = self.rotation orelse return error.Forbidden;
+        const proof = state.selected orelse return error.Forbidden;
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, proof.reporter, installed.root.root_generation, public);
+    }
+
+    /// Only a pending reservation can be cancelled or committed. Only an
+    /// unchanged committed cutover can obtain a selection acknowledgment.
     pub fn requireRotationTransition(self: Entry, previous: Entry) !void {
         if (std.meta.eql(self.rotation, previous.rotation)) return;
         const next = self.rotation orelse return error.StoreRootEnrollmentChanged;
-        if (next.cancelled or next.cutover != null) {
+        if (next.selected != null) {
+            var committed = next;
+            committed.selected = null;
+            if (committed.cutover == null or !std.meta.eql(previous.rotation, @as(?RotationState, committed))) return error.StoreRootEnrollmentChanged;
+        } else if (next.cancelled or next.cutover != null) {
             const prior = previous.rotation orelse return error.StoreRootEnrollmentChanged;
             if (prior.cancelled or prior.cutover != null or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
         } else {
@@ -791,7 +839,7 @@ pub const Entry = struct {
 /// Restore validates the row address, exact reserved owner and any retained
 /// installed signature without relying on a live store or its key providers.
 pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Entry {
-    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidMetadataSnapshot;
+    if (bytes.len == 0 or bytes.len > max_record_bytes) return error.InvalidMetadataSnapshot;
     const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
     defer parsed.deinit();
     const entry = parsed.value;
@@ -839,7 +887,17 @@ pub fn observeRotation(a: std.mem.Allocator, txn: anytype, command: Command, cur
     } else try plan.requirePlacement(current, a, observed_registration);
     const saved = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
     defer saved.deinit();
-    if (!std.meta.eql(saved.value.rotation, @as(?RotationState, expected))) return error.MetadataMutationOutcomeUnknown;
+    if (!matchesRotationCommand(saved.value, command, expected)) return error.MetadataMutationOutcomeUnknown;
+}
+
+fn matchesRotationCommand(saved: Entry, command: Command, expected: RotationState) bool {
+    var state = saved.rotation orelse return false;
+    switch (command) {
+        .commit_rotation => state.selected = null,
+        .confirm_rotation_selection => state.cutover = null,
+        else => {},
+    }
+    return std.meta.eql(state, expected);
 }
 
 /// Called within the metadata write transaction that resolved current placement
@@ -859,12 +917,17 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
             if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
             next.installed = ack.installed;
         },
-        .authorize_rotation, .cancel_rotation, .commit_rotation => {
+        .authorize_rotation, .cancel_rotation, .commit_rotation, .confirm_rotation_selection => {
             const installed = next.installed orelse return error.StoreRootEnrollmentChanged;
             if (command.requiresLiveInstallation())
                 _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
-            const state = command.rotationState().?;
-            if (std.meta.eql(next.rotation, @as(?RotationState, state))) return;
+            var state = command.rotationState().?;
+            if (matchesRotationCommand(next, command, state)) return;
+            if (state.selected) |proof| {
+                if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+                const committed = next.rotation orelse return error.StoreRootEnrollmentChanged;
+                state.cutover = committed.cutover;
+            }
             if (state.cutover) |proof| {
                 if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
             }
@@ -875,6 +938,7 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
     }
     const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
     defer a.free(bytes);
+    if (bytes.len > max_record_bytes) return error.CatalogCommandTooLarge;
     var buf: [192]u8 = undefined;
     try txn.put(try plan.key(&buf), bytes);
 }
