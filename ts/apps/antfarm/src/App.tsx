@@ -52,7 +52,6 @@ import { ConnectionPage } from "./pages/connections/ConnectionPage";
 import { ConnectionsPage } from "./pages/connections/ConnectionsPage";
 import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
 import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
-import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
 import { AddEvalItemPage } from "./pages/evals/AddEvalItemPage";
 import { CreateEvalSetPage } from "./pages/evals/CreateEvalSetPage";
 import { EvalItemsPage } from "./pages/evals/EvalItemsPage";
@@ -94,6 +93,7 @@ import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { ChunkToolPage } from "./pages/tools/ChunkToolPage";
+import { EmbedToolPage } from "./pages/tools/EmbedToolPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
 import { GatewayToolPage } from "./pages/tools/GatewayToolPage";
 import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
@@ -333,7 +333,7 @@ function AppContent() {
                       <Route path={TOOLS.extract} element={<ExtractToolPage />} />
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
                       <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
-                      <Route path={TOOLS.embed} element={<EmbeddingPlaygroundPage />} />
+                      <Route path={TOOLS.embed} element={<EmbedToolPage />} />
                       <Route path={TOOLS.read} element={<ReadToolPage />} />
                       <Route path={TOOLS.transcribe} element={<TranscribeToolPage />} />
                     </>

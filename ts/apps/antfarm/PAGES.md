@@ -1011,7 +1011,7 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 | Extract | Mode (entities or structured data), model, text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
 | Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Score, Document |
 | Knowledge graph | Model, text (blank lines split documents), entity and relation labels, similarity threshold, three merge switches | "Build graph" | Nodes, Edges and Documents. Views: Graph, Table (nodes and edges), Raw |
-| Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
+| Embed | Model, query, documents (a repeating group) | "Embed documents" | Rank, Original position, Similarity (cosine, with a bar), Document, Vector (the first 60 dimensions as a sparkline, shown or hidden with "Show vectors"); Dimensions in the result bar |
 | Read image | Reader (a model, or Apple Vision OCR with recognition and languages), prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |
 

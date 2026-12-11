@@ -28,7 +28,7 @@ const routes = [
   ["/tools/extract", "Extract"],
   ["/tools/rerank", "Rerank"],
   ["/tools/knowledge-graph", "Knowledge graph"],
-  ["/tools/embed", "Embedding Playground"],
+  ["/tools/embed", "Embed"],
   ["/tools/read", "Read image"],
   ["/tools/transcribe", "Transcribe"],
   ["/tables/docs/ask", "Ask"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images|Chunk text)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images|Chunk text|Embed documents)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))
@@ -649,18 +649,22 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/tools/embed");
-    await page.getByLabel("Query").fill("query");
-    await page.getByPlaceholder("Enter document text...").fill("document");
-    await page.getByRole("button", { name: "Embed & Compare" }).click();
-    await expect(page.getByText("Similarity Results")).toBeVisible();
+    await page.goto("/tools/embed?model=mock-embed&connection=local-inference");
+    await page.getByRole("textbox", { name: "Query" }).fill("query");
+    await page.getByRole("textbox", { name: "Document 1" }).fill("document");
+    await page.getByRole("button", { name: "Embed documents" }).click();
+    await expect(
+      page.getByRole("table", { name: "Documents by similarity to the query" })
+    ).toBeVisible();
     expect(
       await page.evaluate(() => (window as Window & { __embedCalls: number }).__embedCalls)
     ).toBe(2);
 
-    await page.getByRole("button", { name: "Embed & Compare" }).click();
-    await page.getByRole("button", { name: "Stop" }).click();
-    await expect(page.getByRole("button", { name: "Embed & Compare" })).toBeEnabled();
+    // Another document makes another request, which never answers until it is stopped.
+    await page.getByRole("textbox", { name: "Document 1" }).fill("another document");
+    await page.getByRole("button", { name: "Embed documents" }).click();
+    await page.getByRole("button", { name: "Cancel request" }).click();
+    await expect(page.getByRole("button", { name: "Embed documents" })).toBeEnabled();
     expect(
       await page.evaluate(() => (window as Window & { __embedCalls: number }).__embedCalls)
     ).toBe(3);
@@ -691,19 +695,23 @@ test.describe("AI workflow routes", () => {
     });
 
     await page.goto("/tools/embed?model=mock-embed&connection=local-inference");
-    await page.getByLabel("Query").fill("keep this query");
-    await page.getByPlaceholder("Enter document text...").fill("keep this document");
-    await page.getByRole("button", { name: "Embed & Compare" }).click();
-    await page.getByLabel("Embedder Model").click();
+    await page.getByRole("textbox", { name: "Query" }).fill("keep this query");
+    await page.getByRole("textbox", { name: "Document 1" }).fill("keep this document");
+    await page.getByRole("button", { name: "Embed documents" }).click();
+    await page.getByRole("combobox", { name: "Embedding model" }).click();
     await page.getByRole("option", { name: "mock-embed-second" }).click();
     await page.evaluate(() =>
       (window as Window & { __resolveEmbed?: () => void }).__resolveEmbed?.()
     );
 
-    await expect(page.getByLabel("Query")).toHaveValue("keep this query");
-    await expect(page.getByPlaceholder("Enter document text...")).toHaveValue("keep this document");
-    await expect(page.getByText("Similarity Results")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Embed & Compare" })).toBeEnabled();
+    await expect(page.getByRole("textbox", { name: "Query" })).toHaveValue("keep this query");
+    await expect(page.getByRole("textbox", { name: "Document 1" })).toHaveValue(
+      "keep this document"
+    );
+    await expect(
+      page.getByRole("table", { name: "Documents by similarity to the query" })
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Embed documents" })).toBeEnabled();
   });
 
   test("changing table discards a deferred data search", async ({ page }) => {
