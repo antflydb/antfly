@@ -701,6 +701,14 @@ already absent and its directory has been synced. Release the response
 with `antfly_buffer_free`. Python exposes
 `table.reclaim_retired_file(version, envelope_sha256=digest, operator_secret=secret)`.
 
+`antfly_db_protected_rewrap_key` takes a JSON request with `scope` set to
+`file` or `field` and a staged `key_id`. Retry a pending file rewrap with
+the same key ID after reopening the directory. Use optional `cancel: true`
+for file scope before the reserved successor path exists. The response
+is a JSON boolean. `true` means the request completed a rotation or
+cancellation. `false` means the wrapping key is already active or there is
+no reservation to cancel. Release the response with `antfly_buffer_free`.
+
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement
 for one named table on a writable directory root. Supply the operator secret
 and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal

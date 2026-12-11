@@ -81,6 +81,10 @@ pub const Mount = struct {
             const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
             if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
         }
+        if (desc.file_rewrap) |job| {
+            const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
+        }
         if (desc.retired_generations) |history| {
             const expected = try history.authenticate(self.disk.alloc, desc.policy, desc.activeFileVersion(), self.secret);
             if (!std.crypto.timing_safe.eql([32]u8, expected, history.tag)) return error.Forbidden;
@@ -290,6 +294,9 @@ pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Prot
     }
     if (protection.field_rekey) |job| {
         if (job.rows_copied == null) try files.append(a, try generationEntry(a, &seen, job.successor.file_id, .pending));
+    }
+    if (protection.file_rewrap) |job| {
+        if (!job.published) try files.append(a, try generationEntry(a, &seen, job.successor.version, .pending));
     }
     const tracked = files.items.len;
     var extra = seen.iterator();

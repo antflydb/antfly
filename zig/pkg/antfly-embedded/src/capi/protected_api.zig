@@ -278,10 +278,10 @@ pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_se
 
 fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
     if (request.len > 4096) return error.InvalidArgument;
-    const Request = struct { scope: catalog.RotationScope, key_id: []const u8 };
+    const Request = struct { scope: catalog.RotationScope, key_id: []const u8, cancel: bool = false };
     const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
     defer parsed.deinit();
-    const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id);
+    const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id, parsed.value.cancel);
     out.* = try api.stringifyJson(changed);
 }
 

@@ -96,6 +96,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const entry = handle.protected_records.getPtr(id) orelse return error.InvalidProtectedFieldPolicy;
     try authority.verifyCatalogEnrollment(entry.value);
+    if (entry.value.file_rewrap != null) return error.FileBusy;
     if (entry.value.retired_generations) |history| {
         for (history.files) |file| {
             const cancelled = file.cancelled_rekey orelse continue;

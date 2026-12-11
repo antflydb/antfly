@@ -198,6 +198,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
         policies["reports"] = reports.policy()
         assert policies["reports"]["file_rotation"]["wrapping_key_id"] == "current"
         assert policies["reports"]["enrolled_file_id"] == receipt
+        assert len(policies["reports"]["retired_generations"]["files"]) == 1
         with pytest.raises(af.errors.AntflyError):
             db.backup()
         with pytest.raises(af.errors.AntflyError):
@@ -291,7 +292,11 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
                 relational = name == "vitals"
                 grants = roles if relational else ["read", "write", "decrypt"]
                 table = target.protected_table(name)
-                assert table.policy() == policies[name]
+                # A portable archive carries only the selected child image.
+                # Retired local filenames belong to the source root.
+                restored_policy = policies[name].copy()
+                restored_policy.pop("retired_generations", None)
+                assert table.policy() == restored_policy
                 assert table.key_dependencies(operator_secret=secret)["file_cipher"] == file_ciphers[name]
                 policy = policies[name]["policy"]
                 read = _proof(secret, policy, grants[:1], "read", relational=relational)

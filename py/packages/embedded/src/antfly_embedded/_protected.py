@@ -303,16 +303,23 @@ class ProtectedTable:
         )
         return decode_json_response(result, False)
 
-    def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes) -> bool:
-        """Rotate the mounted file or field wrapping key. A verified completed retry returns False."""
+    def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes, cancel: bool = False) -> bool:
+        """Rotate a wrapping key or cancel a file rewrap before its successor exists.
+
+        Retry an interrupted file rewrap with the same key ID. A completed
+        retry returns False once the file or field already uses that key.
+        """
         if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):
             raise ValueError("specify a file or field scope and an operator secret in bytes")
+        request: dict[str, str | bool] = {"scope": scope, "key_id": key_id}
+        if cancel:
+            request["cancel"] = True
         (result,) = protected_call(
             self._root,
             "protected_rewrap_key",
             self._name,
             operator_secret,
-            encode_json_input({"scope": scope, "key_id": key_id}),
+            encode_json_input(request),
             outputs=1,
         )
         return decode_json_response(result, False)

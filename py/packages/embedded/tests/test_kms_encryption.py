@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_protected_tables import _proof
 
 import antfly_embedded as af
 
@@ -71,7 +72,12 @@ def verify_signature(headers, body, credentials):
 
 
 @pytest.fixture
-def kms(tmp_path, monkeypatch, request):
+def kms_reject():
+    return []
+
+
+@pytest.fixture
+def kms(tmp_path, monkeypatch, request, kms_reject):
     # Trust a per-run loopback certificate and provision only synthetic credentials.
     cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
     config = tmp_path / "tls.conf"
@@ -134,6 +140,9 @@ def kms(tmp_path, monkeypatch, request):
                 assert len(bytes.fromhex(context["antfly-envelope-v1"])) == 32
                 calls.append((operation, key_id))
                 if key_id in denied or (access == "recovery" and key_id == WRITER):
+                    self.send_error(403)
+                    return
+                if any(reject(operation, key_id) for reject in kms_reject):
                     self.send_error(403)
                     return
                 bindings.setdefault(key_id, set()).add(context["antfly-envelope-v1"])
@@ -404,3 +413,101 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
         db.batch_json({"inserts": {"patient": {"version": 2}}})
     with af.open(root, directory_keyring=recovery, **options) as db:
         assert db.lookup("patient")["version"] == 2
+
+
+@pytest.mark.parametrize("failure", ["before-copy", "staged", "published"])
+def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
+    cancel = failure == "before-copy"
+    published = failure == "published"
+    ring, calls, denied, _, _, _ = kms
+    file_keys = ring("writer", WRITER)
+    recovery = ring("recovery", RECOVERY)
+    config = json.loads(file_keys.read_text())
+    config["keys"].extend(json.loads(recovery.read_text())["keys"])
+    file_keys.write_text(json.dumps(config))
+    field_keys = tmp_path / "field.json"
+    field_keys.write_text(json.dumps({"active": "field", "keys": [{"id": "field", "key": secrets.token_hex(32)}]}))
+    field_keys.chmod(0o600)
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "main"
+    files = path / "embedded" / "tables"
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(file_keys),
+        "field_keyring": str(field_keys),
+    }
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "doctor",
+        },
+    }
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        value = {"notes": "private", "v": 1}
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", value)
+        rejected = []
+
+        def reject_staged_open(operation, key_id):
+            if operation == "TrentService.Decrypt" and key_id == RECOVERY:
+                if candidate := next(files.glob(f"{policy['table_id']}-*.aflite"), None):
+                    rejected.append(candidate)
+                    return len(rejected) >= (2 if published else 1)
+            return False
+
+        if cancel:
+            denied.add(RECOVERY)
+        else:
+            kms_reject.append(reject_staged_open)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("file", RECOVERY, operator_secret=secret)
+        pending = table.policy()["file_rewrap"]
+        assert pending["source_fenced"] and pending["published"] == published
+        suffix = bytes(pending["successor"]["version"]).hex()
+        generations = table.file_inventory(operator_secret=secret)["file_generations"]
+        assert {item["version"]: (item["role"], item["presence"]) for item in generations} == {
+            None: ("retired" if published else "active", "file"),
+            suffix: ("active" if published else "pending", "missing" if cancel else "file"),
+        }
+        candidate = files / f"{policy['table_id']}-{suffix}.aflite"
+        if not cancel:
+            assert rejected and all(entry == candidate for entry in rejected)
+            inode = candidate.stat().st_ino
+        kms_reject.clear()
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy()["file_rewrap"] == pending
+        read = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        assert table.get(read, "one", decrypt=True) == (value, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("file", BACKUP, operator_secret=secret)
+        if cancel:
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+            assert not candidate.exists()
+            assert "file_rotation" not in table.policy()
+            assert not table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+        else:
+            with pytest.raises(af.errors.AntflyError):
+                table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+            before = calls.count(("TrentService.Encrypt", RECOVERY))
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
+            assert calls.count(("TrentService.Encrypt", RECOVERY)) == before
+            assert candidate.stat().st_ino == inode
+            assert table.policy()["file_rotation"] == pending["successor"]
+            assert not table.rewrap_key("file", RECOVERY, operator_secret=secret)
+        assert "file_rewrap" not in table.policy()
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
+        assert table.get(read, "two", decrypt=True) == (value, None)

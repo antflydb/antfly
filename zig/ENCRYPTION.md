@@ -3070,7 +3070,30 @@ vitals.rewrap_key("field", "clinical-field-2027", operator_secret=issuer_secret)
 vitals.rewrap_key("file", "clinical-disk-2027", operator_secret=issuer_secret)
 ```
 
-Field rotation authenticates the current key envelope, rewraps the same private data key, checks the successor can unwrap it, and commits one metadata record. The operation leaves existing row ciphertext and public index entries in place. File rotation uses the stable-snapshot copier to write a consistent encrypted image under the successor wrapping key to a new `embedded/tables/<id>-<generation>.aflite` file. The writer root serializes table operations during this copy and cutover. A cold open verifies the recipient file before an atomic root catalog update switches the named table to it. Rotation preserves the table identity, grants and data keys. A retry authenticates the current wrapping key and returns `false` if the requested key already owns the committed generation.
+Field rotation authenticates the current key envelope, rewraps the same private data key, checks the successor can unwrap it, and commits one metadata record. The operation leaves existing row ciphertext and public index entries in place. File rotation first records an authenticated reservation for a new
+`embedded/tables/<id>-<generation>.aflite` file and durably fences source
+writes. Ordinary reads continue. The stable-snapshot copier writes a
+consistent encrypted image under the successor wrapping key. A cold open
+authenticates that file and its reservation fence before an atomic root
+catalog update switches the named table to it. The operation then releases
+the successor's fence. Rotation preserves the table identity, grants and
+data keys.
+
+After an interruption, reopen the directory and retry with the same key
+ID. The operator can inspect the reserved suffix through `file_inventory`.
+A completed staged copy is authenticated and reused. If the catalog already
+selected the successor, a retry finishes releasing its fence. A completed
+operation returns `true`. A subsequent request for the same active key
+returns `false`. Before the reserved successor file exists, use
+`cancel=True` with the reserved key ID to clear the reservation and resume
+writes to the original generation.
+
+The macOS arm64 embedded library with SHA-256 prefix `777a70702514`
+passed cold-reopen tests with KMS failures before copying, after staging
+and after catalog publication. The pre-copy case cancelled with the
+successor key still unavailable. The staged case reused the same inode
+without another KMS Encrypt request. Both cutover cases recovered the
+original row and accepted writes after retry.
 
 Retain both keys through an ambiguous publication and retry after reopening.
 The same catalog commit records the predecessor's file suffix, file ID,
@@ -3080,8 +3103,8 @@ suffix. A null predecessor suffix identifies the original `<id>.aflite`.
 The inventory records dependencies at cutover and remains readable after
 the old wrapping keys are withdrawn. An encrypted table archive contains
 the active file and its recovery metadata. Use the source directory's
-inventory for local predecessors. Older cutovers and candidates left by an
-interrupted publication still require filesystem reconciliation.
+inventory for local predecessors. Older cutovers and scratch files left before the copier publishes its
+reserved pathname still require filesystem reconciliation.
 Call `table.file_inventory(operator_secret=secret)` on the writable directory
 root to compare its catalog with local file entries. It
 separately shows active files, recorded predecessors, pending successors,
