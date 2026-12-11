@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleProvider } from "@/console/provider";
+import type { DataTableSortableColumn } from "@/index";
 import {
   type ColumnDef,
   DataTable,
@@ -441,5 +442,65 @@ describe("DataTable", () => {
     expect(names()).toEqual(["item 10", "Item 9"]);
     await user.type(screen.getByRole("textbox", { name: "Filter indexes by name" }), "zzz");
     expect(screen.getByText("No indexes found.")).toBeVisible();
+  });
+});
+
+describe("DataTableSortButton", () => {
+  // A column built by hand, with only the members a caller outside TanStack
+  // has. It compiles against the type the package entry exports.
+  function handColumn(initial: false | "asc" | "desc") {
+    let direction = initial;
+    const toggleSorting = vi.fn((desc?: boolean) => {
+      direction = desc ? "desc" : "asc";
+    });
+    const column: DataTableSortableColumn = {
+      getIsSorted: () => direction,
+      toggleSorting,
+    };
+    return { column, toggleSorting };
+  }
+
+  it("accepts a column without clearSorting", () => {
+    const withClear: DataTableSortableColumn = {
+      getIsSorted: () => false,
+      toggleSorting: () => {},
+      clearSorting: () => {},
+    };
+    render(
+      <>
+        <DataTableSortButton column={handColumn(false).column}>Name</DataTableSortButton>
+        <DataTableSortButton column={withClear}>Kind</DataTableSortButton>
+      </>
+    );
+    expect(screen.getByRole("button", { name: "Name" })).toHaveAttribute(
+      "title",
+      "Sort ascending"
+    );
+  });
+
+  it("goes from descending back to ascending when the column cannot clear its sort", async () => {
+    const user = userEvent.setup();
+    const { column, toggleSorting } = handColumn("desc");
+    render(<DataTableSortButton column={column}>Name</DataTableSortButton>);
+    const button = screen.getByRole("button", { name: "Name" });
+    expect(button).toHaveAttribute("title", "Sort ascending");
+    await user.click(button);
+    expect(toggleSorting).toHaveBeenCalledWith(false);
+  });
+
+  it("clears the sort from descending when the column can", async () => {
+    const user = userEvent.setup();
+    const clearSorting = vi.fn();
+    const toggleSorting = vi.fn();
+    render(
+      <DataTableSortButton column={{ getIsSorted: () => "desc", toggleSorting, clearSorting }}>
+        Name
+      </DataTableSortButton>
+    );
+    const button = screen.getByRole("button", { name: "Name" });
+    expect(button).toHaveAttribute("title", "Clear sort");
+    await user.click(button);
+    expect(clearSorting).toHaveBeenCalledOnce();
+    expect(toggleSorting).not.toHaveBeenCalled();
   });
 });

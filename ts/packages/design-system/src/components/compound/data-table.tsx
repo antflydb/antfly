@@ -96,9 +96,9 @@ const RAISED_CONTROLS =
 type SortDirection = false | "asc" | "desc";
 
 /** The words for what the next click on a sort header does. */
-function nextSortAction(direction: SortDirection): string {
+function nextSortAction(direction: SortDirection, canClear: boolean): string {
   if (direction === "asc") return "Sort descending";
-  if (direction === "desc") return "Clear sort";
+  if (direction === "desc" && canClear) return "Clear sort";
   return "Sort ascending";
 }
 
@@ -108,11 +108,15 @@ function ariaSortOf(direction: SortDirection): "ascending" | "descending" | "non
   return "none";
 }
 
-/** The slice of a sortable column a sort button needs. */
-interface SortableColumn {
-  getIsSorted: () => SortDirection;
+/**
+ * The slice of a sortable column `DataTableSortButton` needs. A TanStack
+ * column fits it. Without `clearSorting`, a descending column goes back to
+ * ascending on the next click.
+ */
+export interface DataTableSortableColumn {
+  getIsSorted: () => false | "asc" | "desc";
   toggleSorting: (desc?: boolean) => void;
-  clearSorting: () => void;
+  clearSorting?: () => void;
 }
 
 /**
@@ -349,7 +353,8 @@ export function DataTable<TData, TValue>({
 
 /**
  * The header button of a column that sorts. It goes ascending, descending,
- * then back to the order the rows came in. Its accessible name is the
+ * then back to the order the rows came in. A column without `clearSorting`
+ * goes from descending back to ascending. Its accessible name is the
  * column's label alone, so a cell read out with its header says the column's
  * name and nothing else. What the next click does is the button's `title`,
  * and the order is said by `aria-sort` on the header cell.
@@ -358,20 +363,21 @@ export function DataTableSortButton({
   column,
   children,
 }: {
-  column: SortableColumn;
+  column: DataTableSortableColumn;
   children: React.ReactNode;
 }) {
   const direction = column.getIsSorted();
+  const clearSorting = column.clearSorting;
   const Arrow = direction === "asc" ? ArrowUp : direction === "desc" ? ArrowDown : ArrowUpDown;
   return (
     <Button
       type="button"
       variant="ghost"
       size="sm"
-      title={nextSortAction(direction)}
+      title={nextSortAction(direction, typeof clearSorting === "function")}
       className={cn("-ml-3 h-8 px-2", direction && "text-foreground")}
       onClick={() => {
-        if (direction === "desc") column.clearSorting();
+        if (direction === "desc" && typeof clearSorting === "function") clearSorting.call(column);
         else column.toggleSorting(direction === "asc");
       }}
     >
