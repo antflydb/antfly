@@ -8487,7 +8487,7 @@ test "retained split matrix native lookup benchmark" {
         var location_ns: u64 = 0;
         var payload_ns: u64 = 0;
         var pos: usize = 0;
-        const before = try bench.Device.sample();
+        const before = try bench.Device.baseline();
         const start = readWindowClock({});
         if (wave == 0 and cold_build) {
             try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));

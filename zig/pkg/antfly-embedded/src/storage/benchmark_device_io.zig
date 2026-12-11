@@ -23,6 +23,15 @@ pub const Device = struct {
         return sampleWithIo(std.testing.io);
     }
 
+    /// Linux creates a cgroup device row on its first accounted I/O. The
+    /// closing sample must still observe the selected device.
+    pub fn baseline() !?@This() {
+        return sample() catch |err| switch (err) {
+            error.MissingBenchmarkDevice => .{ .reads = 0, .bytes = 0 },
+            else => err,
+        };
+    }
+
     pub fn sampleWithIo(io: std.Io) !?@This() {
         const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
         const counters = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
