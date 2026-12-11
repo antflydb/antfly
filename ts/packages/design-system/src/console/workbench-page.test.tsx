@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ListPage,
   type PageAction,
   RecordsTable,
   usePageBreadcrumb,
@@ -1227,6 +1228,82 @@ describe("WorkbenchPage layouts", () => {
     expect(column.className).not.toContain("max-w-5xl");
   });
 
+  describe("the shared left edge", () => {
+    const column = () => document.querySelector('[data-slot="console-page"]') as HTMLElement;
+    /** The classes that would move an element off the left edge of the one above it. */
+    const moves =
+      /(^|\s)(mx-auto|ms-auto|ml-auto|self-center|self-end|items-center|justify-center|p[xls]?-\d\S*)(\s|$)/;
+    /** Every element from `from` up to the page column keeps to the column's left edge. */
+    const keepsTheEdge = (from: Element) => {
+      for (let at: Element | null = from; at && at !== column(); at = at.parentElement) {
+        expect(at.className).not.toMatch(moves);
+      }
+      expect(column().className).not.toMatch(moves);
+    };
+    const pages = {
+      beside: () => page(),
+      stacked: () => page({ layout: "stacked" }),
+      conversation: () => page({ layout: "conversation" }, { conversation: { onClear: vi.fn() } }),
+    };
+
+    it.each(
+      Object.entries(pages)
+    )("starts the title, the request and the result of a %s layout at the edge of the page column", (_layout, build) => {
+      render(build());
+      keepsTheEdge(screen.getByRole("heading", { level: 1 }));
+      keepsTheEdge(document.querySelector('[data-slot="workbench-request"]') as Element);
+      keepsTheEdge(document.querySelector('[data-slot="workbench-result-bar"]') as Element);
+    });
+
+    it("gives the three layouts one page column, and none of them centers it", () => {
+      const columns = Object.values(pages).map((build) => {
+        const { unmount } = render(build());
+        const classes = column().className;
+        unmount();
+        return classes;
+      });
+      expect(new Set(columns).size).toBe(1);
+      expect(columns[0]).not.toContain("mx-auto");
+    });
+
+    it("starts a list page at the same edge, in a column that is not centered", () => {
+      render(
+        <ListPage title="Keys" empty="No keys yet.">
+          {hits(["a"])}
+        </ListPage>
+      );
+      expect(column().className).not.toContain("mx-auto");
+      keepsTheEdge(screen.getByRole("heading", { level: 1 }));
+    });
+
+    it("caps what a conversation reads at, from that edge, and leaves the result bar at full width", () => {
+      render(pages.conversation());
+      const request = document.querySelector('[data-slot="workbench-request"]') as HTMLElement;
+      const result = screen.getByRole("region", { name: "Result" });
+      expect(request.className).toContain("max-w-3xl");
+      expect(result.className).toContain("[&>:not([data-slot=workbench-result-bar])]:max-w-3xl");
+      expect(regions().className).not.toContain("max-w-");
+    });
+
+    it("keeps the notice, the load error and the missing sentence in the same column", () => {
+      const states: Array<Partial<WorkbenchPageProps>> = [
+        { notice: "You cannot use this page." },
+        { loadError: { title: "Unable to load indexes", onRetry: vi.fn() } },
+        { missing: { sentence: "No model.", action: { label: "Add model", href: "/models" } } },
+      ];
+      for (const layout of ["beside", "stacked", "conversation"] as const) {
+        for (const state of states) {
+          const { unmount } = render(
+            page({ layout, ...state }, { conversation: { onClear: vi.fn() } })
+          );
+          expect(column().className).toBe("@container flex w-full min-w-0 flex-col gap-8");
+          keepsTheEdge(screen.getByRole("heading", { level: 1 }));
+          unmount();
+        }
+      }
+    });
+  });
+
   it("stacks the request over the result when the page declares it", () => {
     render(page({ layout: "stacked" }));
     expect(regions()).toHaveAttribute("data-layout", "stacked");
@@ -1279,9 +1356,6 @@ describe("WorkbenchPage layouts", () => {
         turns.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING
       ).toBeTruthy();
       expect(regions()).toHaveAttribute("data-layout", "conversation");
-      expect(document.querySelector('[data-slot="console-page"]')?.className).toContain(
-        "max-w-5xl"
-      );
     });
 
     it("sends on Enter in the composer, and leaves Shift+Enter and other fields alone", () => {
@@ -1731,6 +1805,9 @@ describe("WorkbenchPageSkeleton", () => {
     expect(column().innerHTML).not.toContain("grid-cols-");
     expect(column().className).toContain("@container");
     rerender(<WorkbenchPageSkeleton layout="conversation" />);
-    expect(column().className).toContain("max-w-5xl");
+    // Every layout loads in the page column the page then keeps, read from its left edge.
+    expect(column().className).toBe("@container flex w-full min-w-0 flex-col gap-8");
+    expect(column().className).not.toContain("mx-auto");
+    expect(column().innerHTML).toContain("max-w-3xl");
   });
 });

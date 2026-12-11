@@ -349,11 +349,15 @@ inline editing on detail pages.
 
 ## Layout
 
-- One content column with a fixed maximum width. Nothing sits beside it. The one
-  exception is a workbench: it may use the full width of the content area, and where that
-  area is at least 960 pixels wide its request and its result sit side by side. Below
-  that width they stack, the request first. A statement or a code block in a workbench
-  may be taller than elsewhere.
+- One content column with a fixed maximum width. Nothing sits beside it. The column
+  starts at the left edge of the content area on every page, so a title stands in the
+  same place from one page to the next. The one exception to the width is a workbench: it
+  may use the full width of the content area, and where that area is at least 960 pixels
+  wide its request and its result sit side by side. Below that width they stack, the
+  request first. A conversation keeps its turns and its request to a width that reads
+  well, from the same left edge, and its header and its result bar span the page as on
+  every workbench. A statement or a code block in a workbench may be taller than
+  elsewhere.
 - Flat. A border earns its place only around a form field, a code block, a chart, the
   danger section, or a drawing or a working component in a workbench result. No card
   inside a card, and no grids of tiles outside a catalog.

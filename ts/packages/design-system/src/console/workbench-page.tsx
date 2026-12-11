@@ -117,7 +117,9 @@ export function WorkbenchRequest({
         // Beside the result the region sets the width. Stacked under the
         // breakpoint, the fields keep the width a form reads well at.
         layout === "beside" && "max-w-2xl @min-[60rem]:max-w-none",
-        layout === "conversation" && "max-w-2xl"
+        // A conversation is read at one width: its turns and its request
+        // keep to it, from the left edge every page shares.
+        layout === "conversation" && "max-w-3xl"
       )}
       data-slot="workbench-request"
     >
@@ -677,6 +679,8 @@ export function WorkbenchResult({
       aria-busy={running || !!extending || undefined}
       className={cn(
         "@container flex min-w-0 flex-col gap-4",
+        // The bar lines up with the other layouts. What is read keeps to the reading width.
+        follows && "[&>:not([data-slot=workbench-result-bar])]:max-w-3xl",
         // Beside a request that is longer than the window, a short result
         // stays in view while the request scrolls.
         layout === "beside" &&
@@ -1198,7 +1202,6 @@ export function WorkbenchPage({
       </DropdownMenu>
     );
 
-  const full = layout !== "conversation";
   const header = (
     <DashboardPageHeader className="md:items-start">
       <div className="flex min-w-0 flex-col gap-1.5">
@@ -1222,7 +1225,7 @@ export function WorkbenchPage({
 
   if (notice) {
     return (
-      <PageColumn full={full}>
+      <PageColumn full>
         {header}
         <PageNotice>{notice}</PageNotice>
       </PageColumn>
@@ -1231,7 +1234,7 @@ export function WorkbenchPage({
 
   if (loadError) {
     return (
-      <PageColumn full={full}>
+      <PageColumn full>
         {header}
         <PageError
           title={loadError.title}
@@ -1252,7 +1255,7 @@ export function WorkbenchPage({
 
   if (missing && !missing.keepsRequest) {
     return (
-      <PageColumn full={full}>
+      <PageColumn full>
         {header}
         {missingNotice}
       </PageColumn>
@@ -1275,7 +1278,7 @@ export function WorkbenchPage({
   );
 
   return (
-    <PageColumn full={full}>
+    <PageColumn full>
       {header}
       {missingNotice}
       <WorkbenchContext.Provider value={{ running, onRetry: handleRetry, layout, samples, resets }}>
@@ -1283,8 +1286,7 @@ export function WorkbenchPage({
           className={cn(
             "flex min-w-0 flex-col gap-8",
             layout === "beside" &&
-              "@min-[60rem]:grid @min-[60rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @min-[60rem]:items-start @min-[60rem]:gap-10",
-            layout === "conversation" && "max-w-3xl"
+              "@min-[60rem]:grid @min-[60rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] @min-[60rem]:items-start @min-[60rem]:gap-10"
           )}
           data-slot="workbench-regions"
           data-layout={layout}

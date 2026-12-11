@@ -1,4 +1,5 @@
 import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
 import { PageColumn } from "./page-parts";
 
 const rowKeys = ["a", "b", "c", "d", "e"];
@@ -141,21 +142,23 @@ export function WorkbenchPageSkeleton({
 }: {
   layout?: "beside" | "stacked" | "conversation";
 } = {}): React.JSX.Element {
+  // A conversation is read at one width, from the edge the other layouts share.
+  const reads = layout === "conversation" && "max-w-3xl";
   const request = (
-    <div className="flex min-w-0 flex-col gap-4" role="status" aria-label="Loading">
+    <div className={cn("flex min-w-0 flex-col gap-4", reads)} role="status" aria-label="Loading">
       <Skeleton className="h-9 w-full max-w-md" />
       <Skeleton className="h-24 w-full max-w-2xl" />
       <Skeleton className="h-9 w-28" />
     </div>
   );
   const result = (
-    <div className="flex min-w-0 flex-col gap-3">
+    <div className={cn("flex min-w-0 flex-col gap-3", reads)}>
       <Skeleton className="h-5 w-24" />
       <Skeleton className="h-4 w-full max-w-md" />
     </div>
   );
   return (
-    <PageColumn full={layout !== "conversation"}>
+    <PageColumn full>
       <HeaderSkeleton action={false} />
       <div
         className={

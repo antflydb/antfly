@@ -85,9 +85,11 @@ export interface AllLink {
 
 /**
  * The one content column. Every template renders inside it and nothing sits
- * beside it. A workbench is the one page that may take the full width of the
- * content area: `full` lifts the maximum width, and makes the column the
- * container its two regions measure themselves against.
+ * beside it. It starts at the left edge of the content area on every page, so
+ * a title does not move from one page to the next. A workbench is the one page
+ * that may take the full width of the content area: `full` lifts the maximum
+ * width, and makes the column the container its two regions measure
+ * themselves against.
  */
 export function PageColumn({
   full = false,
@@ -101,8 +103,8 @@ export function PageColumn({
       data-slot="console-page"
       className={
         full
-          ? "@container mx-auto flex w-full min-w-0 flex-col gap-8"
-          : "mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-8"
+          ? "@container flex w-full min-w-0 flex-col gap-8"
+          : "flex w-full max-w-5xl min-w-0 flex-col gap-8"
       }
     >
       {children}

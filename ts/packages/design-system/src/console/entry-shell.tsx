@@ -48,7 +48,10 @@ export function EntryShell({
           </div>
         ) : null}
       </header>
-      <main className="flex-1 px-4 pt-10 pb-6 sm:px-6">{children}</main>
+      {/* With no sidebar beside it, the entry page sits in the middle of the window. */}
+      <main className="flex-1 px-4 pt-10 pb-6 sm:px-6">
+        <div className="mx-auto w-full max-w-5xl">{children}</div>
+      </main>
     </div>
   );
 }
