@@ -17,7 +17,7 @@ import {
 } from "@/lib/graph-query";
 import type { GraphDefinition } from "@/lib/graphs";
 
-/** The most rows the table shows. A result with more says so, and its JSON holds every row. */
+/** The most rows the table shows. A result with more says so, and the Raw view holds every row. */
 const MOST_ROWS_SHOWN = 1000;
 
 const NODE_COLORS = {
@@ -64,7 +64,7 @@ export function QueryRows({
       />
       {result.rows.length > MOST_ROWS_SHOWN ? (
         <p className="text-sm text-muted-foreground">
-          The first {MOST_ROWS_SHOWN.toLocaleString("en-US")} rows are shown. The JSON view holds
+          The first {MOST_ROWS_SHOWN.toLocaleString("en-US")} rows are shown. The Raw view holds
           every row.
         </p>
       ) : null}

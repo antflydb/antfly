@@ -197,7 +197,12 @@ export function useGraphQuery(graph: Graph | null): {
   /** One sentence about the last request that is not a failure, or null. */
   notice: string | null;
   write: WriteRecord | null;
+  /** True while a statement runs, in any mode. */
   isRunning: boolean;
+  /** True while "Expand neighbors" reads a node again. The result stays as it is. */
+  isExpanding: boolean;
+  /** How long the last statement took, in milliseconds, from sending it to its answer. */
+  took: number | undefined;
   run: (form: GraphQueryForm, mode: GraphQueryMode) => void;
   cancel: () => void;
   /** Asks the server how the recorded write ended. */
@@ -231,6 +236,7 @@ export function useGraphQuery(graph: Graph | null): {
   const [added, setAdded] = useState<GraphValue[]>([]);
   const [failure, setFailure] = useState<GraphQueryFailure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [took, setTook] = useState<number>();
   const controller = useRef<AbortController | null>(null);
   const name = graph?.name ?? "";
   const definition = graph?.definition;
@@ -266,8 +272,10 @@ export function useGraphQuery(graph: Graph | null): {
           }
         }
         sent = request.query;
+        const started = performance.now();
         const answer = await api.client.graphs.execute(name, request, { signal: abort.signal });
         if (controller.current !== abort) return;
+        setTook(performance.now() - started);
         setResult(answer);
         const committed = recordOfCommit(name, answer);
         if (committed) setWrite(committed);
@@ -378,7 +386,9 @@ export function useGraphQuery(graph: Graph | null): {
     failure,
     notice,
     write,
-    isRunning: query.isPending || expanding.isPending,
+    isRunning: query.isPending,
+    isExpanding: expanding.isPending,
+    took,
     run,
     cancel: () => controller.current?.abort(),
     inspectWrite: () => inspect.mutate(),

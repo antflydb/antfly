@@ -14,16 +14,19 @@ import {
   CodeValue,
   FormField,
   type MenuAction,
+  type PageAction,
+  RecordsTable,
   WorkbenchPage,
   WorkbenchPageSkeleton,
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import type { GraphValue } from "@antfly/sdk";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useGraphProperties, useGraphQuery, useGraphs } from "@/hooks/use-graphs";
 import {
+  collectGraph,
   defaultGraphQueryForm,
   GRAPH_QUERY_BEFORE,
   GRAPH_QUERY_DESCRIPTION,
@@ -32,8 +35,13 @@ import {
   type GraphQueryForm,
   type GraphQueryMode,
   graphIndexPathForGraph,
+  graphQueryFacts,
+  graphQueryRawRequest,
   graphQueryRequest,
+  graphQuerySamples,
   graphQuerySummary,
+  graphQueryTime,
+  graphRowsText,
   insertSuggestions,
   NO_GRAPHS,
   type NodeValue,
@@ -51,11 +59,54 @@ import {
   GRAPHS_READ_NOTICE,
   type Graph,
   graphErrorMessage,
+  graphSettingsPath,
+  labelTable,
 } from "@/lib/graphs";
 import { OpenedValue, QueryDrawing, QueryRows } from "./query-result";
 
 const RUN = "Run query";
 const UNRESOLVED = "Inspect the last write before running another statement.";
+const EXPANDING = "Neighbors are being added to the result.";
+const DRAWING_FULL = "The drawing holds as many nodes and relationships as it can.";
+
+/** The graph's labels and relationship types, read beside the statement. */
+function Definition({ graph }: { graph: Graph }) {
+  const relationships = graph.definition.relationships ?? [];
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <RecordsTable
+        label="Node labels"
+        rows={graph.definition.labels}
+        rowKey={(label) => label.name}
+        columns={[
+          { header: "Label", cell: (label) => <span className="font-mono">{label.name}</span> },
+          {
+            header: "Table",
+            cell: (label) => <span className="font-mono">{labelTable(label)}</span>,
+          },
+        ]}
+      />
+      {relationships.length > 0 ? (
+        <RecordsTable
+          label="Relationship types"
+          rows={relationships}
+          rowKey={(edge) => edge.name}
+          columns={[
+            { header: "Type", cell: (edge) => <span className="font-mono">{edge.name}</span> },
+            { header: "From", cell: (edge) => edge.source_label },
+            { header: "To", cell: (edge) => edge.target_label },
+            {
+              header: "Graph index",
+              cell: (edge) => <span className="font-mono">{edge.index}</span>,
+            },
+          ]}
+        />
+      ) : (
+        <p className="text-sm text-muted-foreground">This graph has no relationship types.</p>
+      )}
+    </div>
+  );
+}
 
 function GraphQuery({ graphs }: { graphs: Graph[] }) {
   const [params] = useSearchParams();
@@ -87,7 +138,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
 
   const query = useGraphQuery(graph);
   const properties = useGraphProperties(graph);
-  const { result, failure, write, isRunning } = query;
+  const { result, failure, write, isRunning, isExpanding } = query;
   const [opened, setOpened] = useState<GraphValue | null>(null);
   // What was opened belongs to the result it was opened from.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new result closes what the last one opened
@@ -100,22 +151,33 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
     editor.current?.setSelectionRange(failure.select.start, failure.select.end);
   }, [failure]);
 
+  // The address this page last asked for. A view chosen before the router has
+  // drawn it builds on it, so the statement that was just run stays.
+  const wrote = useRef<string | null>(null);
+  const drawnQuery = params.toString();
+  useEffect(() => {
+    if (wrote.current === drawnQuery) wrote.current = null;
+  }, [drawnQuery]);
   const address = (next: { graph?: string; statement?: string; view?: string }) => {
-    const search = new URLSearchParams(params);
+    const search = new URLSearchParams(wrote.current ?? drawnQuery);
     for (const [name, value] of Object.entries(next)) {
       if (value && !(name === "view" && value === "table")) search.set(name, value);
       else search.delete(name);
     }
     const text = search.toString();
+    wrote.current = text;
     return text ? `${GRAPH_QUERY_PATH}?${text}` : GRAPH_QUERY_PATH;
   };
 
+  // The way the last statement was asked for: its button shows it running.
+  const [asked, setAsked] = useState<GraphQueryMode>("run");
   const unresolved = writeIsUnresolved(write);
   const needs = graphQueryRequest(form, "run").needs;
   const run = (mode: GraphQueryMode) => {
-    if (!graph || needs || isRunning) return;
+    if (!graph || needs || isRunning || isExpanding) return;
     if (mode !== "explain" && unresolved) return;
     written.current = form.statement;
+    setAsked(mode);
     // A plan is read in the Plan view. Any other run keeps the view that is chosen.
     navigate(
       address({
@@ -139,51 +201,76 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
     });
   };
 
-  const busy = isRunning ? "A request is running." : undefined;
   const graphIndexPath = graph ? graphIndexPathForGraph(graph.definition) : null;
   const menu: MenuAction[] = [
-    {
-      label: "Explain statement",
-      onSelect: () => run("explain"),
-      unavailableReason: busy ?? needs ?? undefined,
-    },
-    {
-      label: "Profile statement",
-      onSelect: () => run("profile"),
-      unavailableReason: busy ?? needs ?? (unresolved ? UNRESOLVED : undefined),
-    },
-    ...(write
-      ? [
-          {
-            label: "Inspect transaction",
-            onSelect: query.inspectWrite,
-            unavailableReason:
-              busy ?? (query.isInspecting ? "The transaction is being read." : undefined),
-          },
-        ]
-      : []),
     ...(graph ? [{ label: "Query with SQL", href: sqlPathForGraph(graph.name) }] : []),
     ...(graphIndexPath ? [{ label: "Open graph index", href: graphIndexPath }] : []),
   ];
+  const actions: PageAction[] = write
+    ? [
+        {
+          label: "Inspect transaction",
+          onSelect: query.inspectWrite,
+          pending: query.isInspecting,
+          blocked: isRunning,
+        },
+      ]
+    : [];
+  const samples = graphQuerySamples(graph?.definition).map((sample) => ({
+    name: sample.name,
+    description: sample.description,
+    onSelect: () => set({ statement: sample.statement }),
+  }));
 
-  const nothing = !failure && result !== undefined && result.rows.length === 0 && view !== "plan";
+  const drawn = useMemo(
+    () =>
+      result ? collectGraph([...result.rows.flat(), ...query.added], graph?.definition) : null,
+    [result, query.added, graph?.definition]
+  );
   const openedNode: NodeValue | null = opened?.type === "node" ? opened : null;
+  const ranMode = query.mode ?? "run";
 
   return (
     <WorkbenchPage
       title="Graph query"
       description={GRAPH_QUERY_DESCRIPTION}
+      layout="stacked"
+      samples={samples}
+      actions={actions}
       menu={menu}
       run={{
         label: RUN,
-        running: isRunning,
+        running: isRunning && asked === "run",
         needs,
-        unavailableReason: unresolved ? UNRESOLVED : undefined,
+        unavailableReason: unresolved ? UNRESOLVED : isExpanding ? EXPANDING : undefined,
+        also: [
+          {
+            label: "Explain statement",
+            onRun: () => run("explain"),
+            running: isRunning && asked === "explain",
+            needs: isExpanding ? EXPANDING : null,
+            changesNothing: true,
+          },
+          {
+            label: "Profile statement",
+            onRun: () => run("profile"),
+            running: isRunning && asked === "profile",
+          },
+        ],
       }}
       onRun={() => run("run")}
       onCancel={query.cancel}
     >
       <WorkbenchRequest
+        against={
+          graph
+            ? {
+                title: `Definition of ${graph.name}`,
+                edit: { label: "Change definition", href: graphSettingsPath(graph.name) },
+                children: <Definition graph={graph} />,
+              }
+            : undefined
+        }
         options={
           <>
             <FormField label="Parameters" htmlFor={parametersId}>
@@ -228,7 +315,7 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
         <FormField label="Graph" htmlFor={graphId}>
           <Select
             value={graph?.name ?? ""}
-            disabled={isRunning}
+            disabled={isRunning || isExpanding}
             onValueChange={(name) =>
               navigate(address({ graph: name, statement: "", view: "table" }), {
                 replace: true,
@@ -252,8 +339,8 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
           <Textarea
             ref={editor}
             id={statementId}
-            rows={7}
-            className="font-mono"
+            rows={8}
+            className="min-h-40 font-mono"
             autoCapitalize="none"
             spellCheck={false}
             aria-describedby={statementHelpId}
@@ -287,7 +374,15 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
       <WorkbenchResult
         before={GRAPH_QUERY_BEFORE}
         summary={result ? graphQuerySummary(result) : undefined}
-        empty={nothing ? GRAPH_QUERY_EMPTY : null}
+        ran={
+          result
+            ? {
+                count: { label: "Rows", value: result.rows.length.toLocaleString("en-US") },
+                time: query.took === undefined ? undefined : graphQueryTime(query.took),
+                more: graphQueryFacts(result),
+              }
+            : undefined
+        }
         error={
           failure
             ? {
@@ -302,31 +397,37 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
               }
             : null
         }
-        views={
-          result
-            ? {
-                value: view,
-                options: [...GRAPH_QUERY_VIEWS],
-                hrefFor: (chosen) => address({ view: chosen }),
-              }
+        views={{
+          value: view,
+          options: [...GRAPH_QUERY_VIEWS],
+          hrefFor: (chosen) => address({ view: chosen }),
+        }}
+        raw={{
+          request: graphQueryRawRequest(form, result ? ranMode : "run"),
+          response: result ? JSON.stringify(result, null, 2) : null,
+        }}
+        copy={
+          result && result.rows.length > 0
+            ? { label: "Copy rows", value: graphRowsText(result) }
             : undefined
         }
+        extending={
+          isExpanding && openedNode
+            ? `Adding the neighbors of ${openedNode.value.identity.key}.`
+            : null
+        }
       >
-        {result && !nothing ? (
+        {result ? (
           <div className="flex flex-col gap-4">
             {query.notice ? (
               <p role="status" className="text-sm text-muted-foreground">
                 {query.notice}
               </p>
             ) : null}
-            {view === "json" ? (
-              <CodeValue
-                value={JSON.stringify(result, null, 2)}
-                label="Result as JSON"
-                copyName="JSON"
-              />
-            ) : view === "plan" ? (
-              <CodeValue value={planJson(result)} label="Plan" copyName="plan" />
+            {view === "plan" ? (
+              <CodeValue value={planJson(result)} label="Plan" copyName="plan" tall />
+            ) : result.rows.length === 0 ? (
+              <p className="text-sm text-muted-foreground">{GRAPH_QUERY_EMPTY}</p>
             ) : view === "graph" ? (
               <QueryDrawing
                 result={result}
@@ -341,11 +442,13 @@ function GraphQuery({ graphs }: { graphs: Graph[] }) {
             {opened && (view === "table" || view === "graph") ? (
               <OpenedValue
                 value={opened}
-                expanding={isRunning}
+                expanding={isExpanding || isRunning}
                 expandUnavailable={
                   openedNode && openedNode.value.labels.length === 0
                     ? "This node has no label to read it by."
-                    : undefined
+                    : drawn?.clipped
+                      ? DRAWING_FULL
+                      : undefined
                 }
                 onExpand={
                   openedNode

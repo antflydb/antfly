@@ -886,20 +886,30 @@ the server does not run models for the console, a run says so in its error.
 
 ### Graph query (`/graph-query`, Workbench)
 
-- **Header:** "Graph query". Menu: "Explain statement", "Profile statement", "Inspect
-  transaction" (when this browser holds the record of a write), "Query with SQL", which
+- **Header:** "Graph query". "Load sample" offers statements made from the chosen graph:
+  the nodes of its first label, and each relationship type with the nodes at both ends.
+  A sample fills the statement in and does not run it. "Inspect transaction", a plain
+  button, when this browser holds the record of a write. Menu: "Query with SQL", which
   opens SQL with a statement over this graph, and "Open graph index", which opens the
   Graph index of the first relationship type's table.
-- **Request:** Graph, Statement, "Insert syntax" (the graph's labels, relationship types
-  and properties, and Cypher clauses, added to the statement). Options: Parameters, and
-  whether they are written as typed values. The language is Cypher. The graph, the
-  statement and the view are kept in the address. A statement is never run from the
-  address.
-- **Run:** "Run query", and Cmd or Ctrl+Enter.
-- **Result:** Views: Table, Graph, JSON, Plan. A node, relationship or path in a cell
-  opens beside the result with its properties, and a node carries "Expand neighbors",
-  which adds what it is related to. The Graph view draws at most 200 nodes and 400
-  relationships and says so when the result holds more.
+- **Request:** Graph, Statement (a tall editor), "Insert syntax" (the graph's labels,
+  relationship types and properties, and Cypher clauses, added to the statement). Then
+  the graph's definition: its labels with their tables, and its relationship types with
+  their ends and graph index, with "Change definition", which opens the graph's
+  settings. Options: Parameters, and whether they are written as typed values. The
+  language is Cypher. The graph, the statement and the view are kept in the address. A
+  statement is never run from the address.
+- **Run:** "Run query", and Cmd or Ctrl+Enter. Beside it, "Explain statement", which
+  opens the Plan view, and "Profile statement". A plan changes nothing, so "Explain
+  statement" stays available while a write is unresolved.
+- **Result:** the result bar's facts: Rows, Time, Edges explored, Changes, and Search
+  seeds when the statement searched. "Copy rows" copies the rows as tab-separated text.
+  Views: Table, Graph, Plan, Raw (the request the form sends, and the response as it
+  arrived). A node, relationship or path in a cell opens under the result with its
+  properties, and a node carries "Expand neighbors", which adds what it is related to in
+  place: the result stays, and the drawing keeps its zoom and where it was moved to.
+  "Expand neighbors" is held when the drawing is full. The Graph view draws at most 200
+  nodes and 400 relationships and says so when the result holds more.
 - A refused statement shows the server's diagnostic as data under the alert, with the
   line and column, and selects what it points at in the statement.
 - The page asks the server whether a statement writes before running it. A write is
@@ -909,7 +919,7 @@ the server does not run models for the console, a run says so in its error.
 - With no graphs, the page shows one sentence and "Create graph" in place of the request.
 - **Choices:** runs: on the button / steps: one run, with "Explain statement" and "Profile
   statement" beside the run button / layout: stacked / first view: Table / views: Table,
-  Graph, JSON, Plan, Raw / comparing: none / samples: none.
+  Graph, Plan, Raw / comparing: none / samples: from the chosen graph's definition.
 
 ### Models (`/models`, List)
 

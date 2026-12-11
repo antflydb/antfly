@@ -17,6 +17,7 @@ import { graphIdentity } from "@/components/graph-edge-lanes";
 import { sharedRequestError } from "@/lib/api-request";
 import { type Graph, type GraphDefinition, labelTableLink, quoteName } from "@/lib/graphs";
 import { SQL_PATH, tablePagePath } from "@/lib/routes";
+import { sqlTime } from "@/lib/sql";
 
 export type GraphQueryAnswer = GraphQueryResult;
 export type NodeValue = Extract<GraphValue, { type: "node" }>;
@@ -153,17 +154,48 @@ export function insertSuggestions(graph: Graph | null, properties: string[]): st
 
 // The address.
 
+/** The page's own views. The template adds Raw after them. */
 export const GRAPH_QUERY_VIEWS = [
   { value: "table", label: "Table" },
   { value: "graph", label: "Graph" },
-  { value: "json", label: "JSON" },
   { value: "plan", label: "Plan" },
 ] as const;
-export type GraphQueryView = (typeof GRAPH_QUERY_VIEWS)[number]["value"];
+export type GraphQueryView = (typeof GRAPH_QUERY_VIEWS)[number]["value"] | "raw";
 
 export function readGraphQueryView(params: URLSearchParams): GraphQueryView {
   const named = params.get("view");
+  if (named === "raw") return "raw";
   return GRAPH_QUERY_VIEWS.find((view) => view.value === named)?.value ?? "table";
+}
+
+/** The request a form sends in a mode, as the Raw view shows it, or null while the form needs something. */
+export function graphQueryRawRequest(form: GraphQueryForm, mode: GraphQueryMode): string | null {
+  const { request } = graphQueryRequest(form, mode);
+  return request ? JSON.stringify(request, null, 2) : null;
+}
+
+/** The statements "Load sample" offers for a graph: its first label's nodes, and each relationship type with its ends. */
+export function graphQuerySamples(
+  definition: GraphDefinition | undefined
+): Array<{ name: string; description: string; statement: string }> {
+  if (!definition) return [];
+  const first = definition.labels[0];
+  return [
+    ...(first
+      ? [
+          {
+            name: `Nodes labelled ${first.name}`,
+            description: `The first 25 documents of ${labelTableLink(first) ?? "its table"}, as nodes.`,
+            statement: `MATCH (n:${quoteName(first.name)}) RETURN n LIMIT 25`,
+          },
+        ]
+      : []),
+    ...(definition.relationships ?? []).slice(0, 3).map((edge) => ({
+      name: `Relationships of type ${edge.name}`,
+      description: `25 ${edge.name} relationships with the nodes at both ends, to draw.`,
+      statement: `MATCH (a:${quoteName(edge.source_label)})-[r:${quoteName(edge.name)}]->(b:${quoteName(edge.target_label)}) RETURN a, r, b LIMIT 25`,
+    })),
+  ];
 }
 
 /** The SQL page with a statement that reads this graph. */
@@ -301,6 +333,36 @@ export function graphQuerySummary(result: GraphQueryAnswer): string {
   }
   const approximate = result.stats.search_approximate ? " The search ranking is approximate." : "";
   return `${parts.join(", ")}.${approximate}`;
+}
+
+/** The facts the result bar shows after the rows and the time. */
+export function graphQueryFacts(result: GraphQueryAnswer): Array<{ label: string; value: string }> {
+  const facts = [
+    { label: "Edges explored", value: (result.stats.explored_edges ?? 0).toLocaleString("en-US") },
+    { label: "Changes", value: (result.stats.mutations ?? 0).toLocaleString("en-US") },
+  ];
+  if (result.stats.search_calls) {
+    const seeds = (result.stats.search_candidates ?? 0).toLocaleString("en-US");
+    facts.push({
+      label: "Search seeds",
+      value: result.stats.search_approximate ? `${seeds}, ranked approximately` : seeds,
+    });
+  }
+  return facts;
+}
+
+export { sqlTime as graphQueryTime };
+
+/**
+ * The rows of a result as text to paste into a spreadsheet: a line of column
+ * names, then one line for each row, with tabs between the cells.
+ */
+export function graphRowsText(result: GraphQueryAnswer): string {
+  const flat = (text: string) => text.replace(/[\t\r\n]+/g, " ");
+  return [
+    result.columns.map(flat).join("\t"),
+    ...result.rows.map((row) => row.map((value) => flat(cellText(value))).join("\t")),
+  ].join("\n");
 }
 
 /** The plan and the counts of a result, for the Plan view. */
@@ -504,7 +566,7 @@ export function graphQueryFailure(
 // Sentences.
 
 export const GRAPH_QUERY_DESCRIPTION =
-  "Query a graph with Cypher, and read the rows as a table, as a drawing or as JSON. SQL statements belong on the SQL page.";
+  "Query a graph with Cypher, and read the rows as a table or as a drawing. SQL statements belong on the SQL page.";
 
 export const GRAPH_QUERY_BEFORE = "Run the query to see the rows it returns.";
 

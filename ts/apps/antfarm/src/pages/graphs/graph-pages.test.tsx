@@ -464,4 +464,101 @@ describe("Graph query", () => {
     await waitFor(() => expect(statement.selectionStart).toBe(19));
     expect(statement.selectionEnd).toBe(23);
   });
+
+  it("is stacked, shows the graph's definition and offers its own statements as samples", async () => {
+    const { queries } = server();
+    const { container } = renderConsole(ROUTES, "/graph-query?graph=citations");
+    await screen.findByRole("button", { name: "Run query" });
+    expect(container.querySelector("[data-layout]")?.getAttribute("data-layout")).toBe("stacked");
+    expect(screen.getByRole("heading", { name: "Definition of citations" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Change definition" }).getAttribute("href")).toBe(
+      "/graphs/citations/settings"
+    );
+    const types = screen.getByRole("table", { name: "Relationship types" });
+    expect(within(types).getByText("CITES")).toBeTruthy();
+    expect(
+      within(screen.getByRole("table", { name: "Node labels" })).getByText("papers")
+    ).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load sample: Relationships of type CITES" })
+    );
+    const statement = screen.getByLabelText("Statement") as HTMLTextAreaElement;
+    expect(statement.value).toBe(
+      "MATCH (a:`Paper`)-[r:`CITES`]->(b:`Paper`) RETURN a, r, b LIMIT 25"
+    );
+    // A sample fills the statement in. It does not run it.
+    expect(queries).toHaveLength(0);
+  });
+
+  it("explains and profiles a statement from buttons beside the run button", async () => {
+    const { queries } = server();
+    renderConsole(ROUTES, "/graph-query?graph=citations");
+    await screen.findByRole("button", { name: "Run query" });
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Explain statement" }));
+    await waitFor(() => expect(address()).toContain("view=plan"));
+    expect(await screen.findByRole("group", { name: "Plan" })).toBeTruthy();
+    expect(queries.map((sent) => sent.body.query)).toEqual(["EXPLAIN MATCH (n) RETURN n LIMIT 25"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Profile statement" }));
+    await waitFor(() => expect(queries).toHaveLength(3));
+    expect(queries[2]?.body.query).toBe("PROFILE MATCH (n) RETURN n LIMIT 25");
+  });
+
+  it("shows what ran as facts, copies the rows and reads the request and response as Raw", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    server();
+    renderConsole(ROUTES, "/graph-query?graph=citations&view=raw");
+    // The request can be read before it is sent.
+    const request = await screen.findByRole("group", { name: "Request" });
+    expect(
+      JSON.parse(request.querySelector("pre")?.textContent ?? request.textContent ?? "")
+    ).toEqual({ query: "MATCH (n) RETURN n LIMIT 25", parameters: {} });
+    fireEvent.click(screen.getByRole("button", { name: "Run query" }));
+    expect(await screen.findByRole("group", { name: "Response" })).toBeTruthy();
+    expect(screen.getByText("Edges explored")).toBeTruthy();
+    expect(screen.getByText("Changes")).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Table" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy rows" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("n\n:Paper paper-a"));
+  });
+
+  it("asks for a plan while a write is unresolved, and inspects the write from the header", async () => {
+    localStorage.setItem(
+      writeRecordKey("/db/v1", "admin"),
+      JSON.stringify({ id: "b".repeat(32), graph: "citations", disposition: "outcome_unknown" })
+    );
+    const { queries } = server();
+    renderConsole(ROUTES, "/graph-query?graph=citations");
+    await screen.findByRole("button", { name: "Run query" });
+    expect((screen.getByRole("button", { name: "Run query" }) as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    expect(
+      (screen.getByRole("button", { name: "Profile statement" }) as HTMLButtonElement).disabled
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Inspect transaction" }) as HTMLButtonElement).disabled
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Explain statement" }));
+    await waitFor(() => expect(queries).toHaveLength(1));
+    expect(queries[0]?.body.query).toBe("EXPLAIN MATCH (n) RETURN n LIMIT 25");
+  });
+
+  it("adds a node's neighbors to the result in place", async () => {
+    server();
+    renderConsole(ROUTES, "/graph-query?graph=citations");
+    fireEvent.click(await screen.findByRole("button", { name: "Run query" }));
+    const rows = await screen.findByRole("table", { name: "Rows" });
+    fireEvent.click(within(rows).getByRole("button", { name: ":Paper paper-a" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Expand neighbors" }));
+    expect(await screen.findByText(/Up to 50 rows of neighbors were added/)).toBeTruthy();
+    // The rows of the query stay, and are not marked as an earlier result.
+    expect(screen.getByRole("table", { name: "Rows" })).toBe(rows);
+    expect((screen.getByRole("button", { name: "Run query" }) as HTMLButtonElement).disabled).toBe(
+      false
+    );
+  });
 });

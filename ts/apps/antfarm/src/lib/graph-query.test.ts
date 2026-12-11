@@ -6,10 +6,14 @@ import {
   defaultGraphQueryForm,
   entityJson,
   graphIndexPathForGraph,
+  graphQueryFacts,
   graphQueryFailure,
+  graphQueryRawRequest,
   graphQueryRequest,
+  graphQuerySamples,
   graphQueryStatement,
   graphQuerySummary,
+  graphRowsText,
   insertSuggestions,
   type NodeValue,
   neighborsRequest,
@@ -135,6 +139,9 @@ describe("the addresses a graph query leads to", () => {
   it("reads its view, and opens SQL and the graph index for a graph", () => {
     expect(readGraphQueryView(new URLSearchParams("view=plan"))).toBe("plan");
     expect(readGraphQueryView(new URLSearchParams("view=x"))).toBe("table");
+    expect(readGraphQueryView(new URLSearchParams("view=raw"))).toBe("raw");
+    // JSON is read in the Raw view now: an old address opens the table.
+    expect(readGraphQueryView(new URLSearchParams("view=json"))).toBe("table");
     expect(decodeURIComponent(sqlPathForGraph('my"graph'))).toContain('GRAPH_TABLE("my""graph"');
     expect(
       graphIndexPathForGraph({
@@ -211,6 +218,60 @@ describe("how a result of a graph query reads", () => {
     ).toBe(
       "1 row, 2 edges explored, 0 changes, 3 search seeds. The search ranking is approximate."
     );
+  });
+});
+
+describe("what the result bar, the Raw view and the samples hold", () => {
+  it("states the counts of a result as facts", () => {
+    const stats = { explored_edges: 1200, mutations: 0 };
+    expect(graphQueryFacts({ rows: [], stats } as never)).toEqual([
+      { label: "Edges explored", value: "1,200" },
+      { label: "Changes", value: "0" },
+    ]);
+    const searched = { ...stats, search_calls: 1, search_candidates: 3, search_approximate: true };
+    expect(graphQueryFacts({ rows: [], stats: searched } as never)[2]).toEqual({
+      label: "Search seeds",
+      value: "3, ranked approximately",
+    });
+  });
+
+  it("copies the rows as tab-separated text", () => {
+    expect(
+      graphRowsText({
+        columns: ["n", "note"],
+        rows: [[node("a"), { type: "string", value: "two\nlines" }]],
+      } as never)
+    ).toBe("n\tnote\n:Doc a\ttwo lines");
+  });
+
+  it("shows the request a form sends, in the mode it was run in", () => {
+    const form = defaultGraphQueryForm();
+    expect(JSON.parse(graphQueryRawRequest(form, "explain") ?? "")).toEqual({
+      query: "EXPLAIN MATCH (n) RETURN n LIMIT 25",
+      parameters: {},
+    });
+    expect(graphQueryRawRequest({ ...form, parameters: "[" }, "run")).toBeNull();
+  });
+
+  it("offers a graph's first label and its relationship types as samples", () => {
+    const samples = graphQuerySamples({
+      labels: [{ name: "Doc", table: "docs" }],
+      relationships: [
+        {
+          name: "LINKS",
+          index: "links",
+          source_label: "Doc",
+          target_label: "Doc",
+          stored_type: "l",
+        },
+      ],
+    });
+    expect(samples.map((sample) => sample.statement)).toEqual([
+      "MATCH (n:`Doc`) RETURN n LIMIT 25",
+      "MATCH (a:`Doc`)-[r:`LINKS`]->(b:`Doc`) RETURN a, r, b LIMIT 25",
+    ]);
+    expect(samples.every((sample) => sample.description.length > 0)).toBe(true);
+    expect(graphQuerySamples(undefined)).toEqual([]);
   });
 });
 

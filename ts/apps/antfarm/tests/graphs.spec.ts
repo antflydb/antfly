@@ -142,7 +142,7 @@ test("a graph is created, read, changed and dropped", async ({ page }) => {
   expect(api.errors).toEqual([]);
 });
 
-test("a query is run with Cmd or Ctrl+Enter and read as a table, a graph, JSON and a plan", async ({
+test("a query is run with Cmd or Ctrl+Enter and read as a table, a graph, Raw and a plan", async ({
   page,
 }) => {
   const api = await install(page);
@@ -150,6 +150,9 @@ test("a query is run with Cmd or Ctrl+Enter and read as a table, a graph, JSON a
   await content(page).getByRole("link", { name: "Query graph" }).click();
   await expect(page).toHaveURL(/\/graph-query\?graph=citations$/);
   await expect(content(page).getByRole("heading", { level: 1, name: "Graph query" })).toBeVisible();
+  await expect(content(page).getByRole("table", { name: "Relationship types" })).toContainText(
+    "CITES"
+  );
   expect(api.asked).toEqual([]);
 
   await content(page).getByLabel("Statement").fill("MATCH (a)-[:CITES]->(b) RETURN a, b");
@@ -160,21 +163,48 @@ test("a query is run with Cmd or Ctrl+Enter and read as a table, a graph, JSON a
     "EXPLAIN MATCH (a)-[:CITES]->(b) RETURN a, b",
     "MATCH (a)-[:CITES]->(b) RETURN a, b",
   ]);
+  await expect(content(page).getByText("Edges explored")).toBeVisible();
 
   await rows.getByRole("button", { name: ":Paper paper-a" }).click();
   await expect(content(page).getByRole("heading", { name: "Node paper-a" })).toBeVisible();
 
   await content(page).getByRole("radio", { name: "Graph" }).click();
   await expect(page).toHaveURL(/view=graph/);
-  await content(page).getByRole("radio", { name: "JSON" }).click();
-  await expect(content(page).getByText('"graph_revision": "1"')).toBeVisible();
+  // Expanding adds to the drawing in place: it keeps where the drawing was moved to.
+  const drawing = content(page).getByRole("img", { name: "Graph of the result" });
+  await content(page).getByRole("button", { name: "Move right" }).click();
+  const moved = await drawing.getAttribute("viewBox");
+  await content(page).getByRole("button", { name: "Expand neighbors" }).click();
+  await expect(content(page).getByText(/Up to 50 rows of neighbors were added/)).toBeVisible();
+  expect(await drawing.getAttribute("viewBox")).toBe(moved);
 
-  await content(page).getByRole("button", { name: "More actions" }).click();
-  await page.getByRole("menuitem", { name: "Explain statement" }).click();
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/view=raw/);
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
+    '"graph_revision": "1"'
+  );
+
+  await content(page).getByRole("button", { name: "Explain statement" }).click();
   await expect(page).toHaveURL(/view=plan/);
   await expect(content(page).getByText('"operation": "match"')).toBeVisible();
   expect(api.asked.at(-1)?.query).toBe("EXPLAIN MATCH (a)-[:CITES]->(b) RETURN a, b");
   expect(api.errors).toEqual([]);
+});
+
+test("a sample statement of the graph is loaded and run", async ({ page }) => {
+  const api = await install(page);
+  await page.goto("/graph-query?graph=citations");
+  await content(page).getByRole("button", { name: "Load sample", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Relationships of type CITES/ }).click();
+  await expect(content(page).getByLabel("Statement")).toHaveValue(
+    "MATCH (a:`Paper`)-[r:`CITES`]->(b:`Paper`) RETURN a, r, b LIMIT 25"
+  );
+  expect(api.asked).toEqual([]);
+  await content(page).getByRole("button", { name: "Run query" }).click();
+  await expect(content(page).getByRole("table", { name: "Rows" })).toBeVisible();
+  expect(api.asked.at(-1)?.query).toBe(
+    "MATCH (a:`Paper`)-[r:`CITES`]->(b:`Paper`) RETURN a, r, b LIMIT 25"
+  );
 });
 
 test("a refused statement shows the server's diagnostic as data", async ({ page }) => {
