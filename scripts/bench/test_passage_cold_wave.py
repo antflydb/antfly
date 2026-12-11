@@ -133,6 +133,22 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             path.write_text(receipt)
             _, _, stats = db_wave(path, plan, 8)
             self.assertEqual(stats["profiled_ordinals"], [0])
+            # An ordinary caller can be slowest. Preserve the other caller's
+            # measured phases without attributing them to the ordinary caller.
+            profiled = receipt.replace(rows[1], rows[1].replace("db_ns=50", "db_ns=70"))
+            path.write_text(
+                profiled
+                + '\npassage_frozen_phases ordinal=0 warm=false profile={"hbc_scan_bandwidth_queue_ns":32}\n'
+            )
+            _, _, mixed = db_wave(path, plan, 8)
+            self.assertEqual(mixed["slowest_service_ordinal"], 1)
+            self.assertIsNone(mixed["slowest_service_profile"])
+            self.assertEqual(
+                mixed["caller_timings"][0]["profile"]["hbc_scan_bandwidth_queue_ns"], 32
+            )
+            self.assertEqual(
+                mixed["caller_timings"][1], dict(ordinal=1, service_ns=70, profile=None)
+            )
             for invalid in (
                 rows[1].replace("ok", "OrderedSourceOracleMismatch"),
                 rows[2],

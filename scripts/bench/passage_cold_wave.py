@@ -243,19 +243,23 @@ def db_wave(path, plan, width, *, warm=False):
     profiles = records("passage_frozen_phases")
     if profiles and [int(row["ordinal"]) for row in profiles] != profiled_ids:
         raise ValueError(f"{path}: phase profiles differ from profiled queries")
-    slowest_profile = next(
-        (
-            json.loads(row["profile"])
-            for row in profiles
-            if row["ordinal"] == slowest["ordinal"]
-        ),
-        None,
-    )
-    if slowest_profile is not None:
-        # Zig emits these counters on the query line beside the phase record.
-        for name in ("metadata_ns", "artifact_ns", "projected_ns", "queue_ns"):
-            if name in slowest:
-                slowest_profile[name] = int(slowest[name])
+    profiles_by_ordinal = {
+        row["ordinal"]: json.loads(row["profile"]) for row in profiles
+    }
+    caller_timings = []
+    for row in rows:
+        profile = profiles_by_ordinal.get(row["ordinal"])
+        if profile is not None:
+            for name in ("metadata_ns", "artifact_ns", "projected_ns", "queue_ns"):
+                if name in row:
+                    profile[name] = int(row[name])
+        caller_timings.append(
+            dict(
+                ordinal=int(row["ordinal"]),
+                service_ns=int(row["db_ns"]),
+                profile=profile,
+            )
+        )
     times = [(end - offset) / 1e9 for end, offset in zip(elapsed, offsets)]
     return (
         frozenset(row["ordinal"] for row in expected),
@@ -267,7 +271,8 @@ def db_wave(path, plan, width, *, warm=False):
             wave_s=wave_ns / 1e9,
             slowest_service_s=int(slowest["db_ns"]) / 1e9,
             slowest_service_ordinal=int(slowest["ordinal"]),
-            slowest_service_profile=slowest_profile,
+            slowest_service_profile=profiles_by_ordinal.get(slowest["ordinal"]),
+            caller_timings=caller_timings,
             arrival_offsets_s=[offset / 1e9 for offset in offsets],
             completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
             profiled_ordinals=profiled_ids,
