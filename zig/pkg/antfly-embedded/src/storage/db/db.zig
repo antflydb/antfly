@@ -35430,7 +35430,7 @@ pub const DB = struct {
         // The mark owns immutable primary/ANN/source leases. Scan before
         // taking apply; only setup, planning, and publication need that fence.
         if (self.local_execution.source_vectors.load(.acquire)) |source| try source.advanceMarkingSnapshot();
-        return self.runArtifactRepairMetadataMaintenanceAfterScan();
+        return self.admitArtifactRepairMetadataAfterScan(.drain);
     }
 
     fn runArtifactRepairMetadataMaintenanceAfterScan(self: *DB) !bool {
@@ -35440,24 +35440,30 @@ pub const DB = struct {
     }
 
     fn runScheduledArtifactRepairMetadataAfterScan(self: *DB) !bool {
+        return self.admitArtifactRepairMetadataAfterScan(.scheduled);
+    }
+
+    fn admitArtifactRepairMetadataAfterScan(self: *DB, mode: enum { scheduled, drain }) !bool {
         self.tryLockApplyForPortableRuntime() catch |err| switch (err) {
             error.WriterLocked => {
-                {
-                    // Registering writer intent here would block new readers
-                    // for the lifetime of an unrelated cold query.
+                const reason: []const u8 = reason: {
+                    // Writer intent blocks arriving readers until existing readers
+                    // finish. Inspect durable work before registering that intent.
                     try self.lockApplySharedForPortableRuntime();
                     defer self.core.unlockApplyShared();
-                    if (!self.artifactRepairMetadataRebuildPending() and !self.core.index_manager.graphOwnershipCleanupPending()) {
-                        const source = self.local_execution.source_vectors.load(.acquire) orelse return false;
-                        switch (source.backgroundCollectionAdmission()) {
-                            .idle => return false,
-                            .opportunistic => return true,
-                            .required => {},
-                        }
+                    if (self.artifactRepairMetadataRebuildPending()) break :reason "artifact_metadata_rebuild";
+                    if (self.core.index_manager.graphOwnershipCleanupPending()) break :reason "graph_ownership_cleanup";
+                    const source = self.local_execution.source_vectors.load(.acquire) orelse return false;
+                    switch (source.backgroundCollectionAdmission()) {
+                        .idle => if (mode == .scheduled or !source.collectionPending()) return false,
+                        .opportunistic => if (mode == .scheduled) return true,
+                        .required => {},
                     }
-                }
-                // Real durable work keeps fair writer admission. All mutable
-                // state is rechecked by the maintenance operations after entry.
+                    break :reason if (mode == .scheduled) "source_gc_scheduled" else "source_gc_drain";
+                };
+                // Recheck mutable state under exclusive admission.
+                const previous = types.write_stall_trace.enterActivity(reason);
+                defer _ = types.write_stall_trace.enterActivity(previous);
                 return self.runArtifactRepairMetadataMaintenanceAfterScan();
             },
             else => return err,
@@ -147012,27 +147018,30 @@ test "idle artifact metadata maintenance admits new readers" {
     try db.runArtifactRepairMetadataMaintenanceUntilIdle();
     const Turn = struct {
         db: *DB,
+        scheduled: bool,
         done: std.Io.Event = .unset,
         outcome: anyerror!bool = undefined,
         fn run(t: *@This()) void {
-            t.outcome = t.db.runScheduledArtifactRepairMetadataAfterScan();
+            t.outcome = if (t.scheduled) t.db.runScheduledArtifactRepairMetadataAfterScan() else t.db.runArtifactRepairMetadataMaintenancePass();
             t.done.set(std.testing.io);
         }
     };
-    var turn: Turn = .{ .db = &db };
-    db.core.lockApplyShared();
-    var held = true;
-    defer if (held) db.core.unlockApplyShared();
-    const worker = try std.Thread.spawn(.{}, Turn.run, .{&turn});
-    defer worker.join();
-    turn.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+    for ([_]bool{ false, true }) |scheduled| {
+        var turn: Turn = .{ .db = &db, .scheduled = scheduled };
+        db.core.lockApplyShared();
+        var held = true;
+        defer if (held) db.core.unlockApplyShared();
+        const worker = try std.Thread.spawn(.{}, Turn.run, .{&turn});
+        defer worker.join();
+        turn.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+            db.core.unlockApplyShared();
+            held = false;
+            return err;
+        };
+        try std.testing.expect(!try turn.outcome);
+        try std.testing.expect(db.core.tryLockApplyShared());
         db.core.unlockApplyShared();
-        held = false;
-        return err;
-    };
-    try std.testing.expect(!try turn.outcome);
-    try std.testing.expect(db.core.tryLockApplyShared());
-    db.core.unlockApplyShared();
+    }
 }
 
 test "owner schema reconciliation yields group admission behind live storage locks" {
