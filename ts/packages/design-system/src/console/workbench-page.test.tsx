@@ -1192,6 +1192,40 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
   });
 
+  it("says how it runs in the page's own sentence, when the page gives one", () => {
+    render(
+      page({
+        run: {
+          on: "typing",
+          request: "a",
+          how: "This page runs as you type, and again every 10 seconds.",
+        },
+      })
+    );
+    expect(document.querySelector('[data-slot="workbench-run"]')).toHaveTextContent(
+      "This page runs as you type, and again every 10 seconds."
+    );
+  });
+
+  it("switches between the button and running without it, and runs what the form holds each time it switches", () => {
+    vi.useFakeTimers();
+    const onRun = vi.fn();
+    const button = () => page({ run: { label: "Run search", request: "a" }, onRun });
+    const typing = () => page({ run: { on: "typing", request: "a" }, onRun });
+    const { rerender } = render(button());
+    act(() => vi.advanceTimersByTime(500));
+    expect(onRun).not.toHaveBeenCalled();
+    rerender(typing());
+    expect(screen.queryByRole("button", { name: "Run search" })).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(500));
+    expect(onRun).toHaveBeenCalledTimes(1);
+    rerender(button());
+    expect(screen.getByRole("button", { name: "Run search" })).toBeVisible();
+    rerender(typing());
+    act(() => vi.advanceTimersByTime(500));
+    expect(onRun).toHaveBeenCalledTimes(2);
+  });
+
   it("refuses a run button, another step, or no request", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     expect(() =>
@@ -1800,6 +1834,30 @@ describe("WorkbenchResult raw view", () => {
     expect(screen.queryByRole("group", { name: "Response" })).not.toBeInTheDocument();
     expect(screen.queryByText(before)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy request" })).toBeVisible();
+  });
+
+  it("shows the same request written another way after the request, each with its copy", async () => {
+    const user = userEvent.setup();
+    render(
+      page(
+        {},
+        {
+          raw: {
+            ...raw,
+            equivalents: [
+              { label: "SQL", value: "SELECT 1", note: "It returns the rows that hold a value." },
+            ],
+          },
+        }
+      )
+    );
+    await user.click(screen.getByRole("radio", { name: "Raw" }));
+    const request = screen.getByRole("group", { name: "Request" });
+    const sql = screen.getByRole("group", { name: "SQL" });
+    expect(sql).toHaveTextContent("SELECT 1");
+    expect(request.compareDocumentPosition(sql) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("It returns the rows that hold a value.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy SQL" })).toBeVisible();
   });
 
   it("has no control before the first run while the form holds no request", () => {

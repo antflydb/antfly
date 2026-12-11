@@ -307,8 +307,16 @@ export interface WorkbenchResultProps {
    * The template adds "Raw" as the last view and draws both as code. Give the
    * request whenever the form holds one, so it can be read before it is sent.
    * With `views`, the page keeps "raw" in the address as it keeps its own.
+   * `equivalents` are the same request written another way (the statement a
+   * query is equal to), shown after the request, each under its label and
+   * with an optional line saying how it differs. The label is written as its
+   * copy button reads it after "Copy": "SQL" reads "Copy SQL".
    */
-  raw?: { request?: string | null; response?: string | null };
+  raw?: {
+    request?: string | null;
+    response?: string | null;
+    equivalents?: Array<{ label: string; value: string; note?: string }>;
+  };
   /** Which part of a result in several parts is shown. A second control, under the bar. */
   parts?: WorkbenchParts;
   /**
@@ -776,6 +784,24 @@ export function WorkbenchResult({
           The request is shown here once the form holds one.
         </p>
       )}
+      {rawRequest
+        ? (raw?.equivalents ?? []).map((equivalent, at) => (
+            <div key={equivalent.label} className="flex min-w-0 flex-col gap-1.5">
+              <p id={`${requestId}-${at}`} className="text-sm font-medium text-foreground">
+                {equivalent.label}
+              </p>
+              {equivalent.note ? (
+                <p className="text-xs text-muted-foreground">{equivalent.note}</p>
+              ) : null}
+              <CodeValue
+                value={equivalent.value}
+                label={equivalent.label}
+                labelledBy={`${requestId}-${at}`}
+                copyName={equivalent.label}
+              />
+            </div>
+          ))
+        : null}
       {rawResponse ? (
         <div className="flex min-w-0 flex-col gap-1.5">
           <p id={responseId} className="text-sm font-medium text-foreground">
@@ -958,6 +984,13 @@ export interface WorkbenchRun {
    * in its place.
    */
   on?: "button" | "change" | "typing";
+  /**
+   * For a workbench that runs without the button: the one sentence its
+   * status line says about how it runs, when the page runs in another way as
+   * well ("This page runs as you type, and again every 10 seconds."). Left
+   * out, the line says how `on` runs.
+   */
+  how?: string;
   /**
    * The request the form holds now, as text. A workbench that runs without
    * the button runs when this changes and nothing is needed.
@@ -1204,6 +1237,11 @@ export function WorkbenchPage({
   const automatic = on !== "button" && !replaced && !needs && !run.unavailableReason;
   const request = run.request;
   const ran = useRef<string | undefined>(undefined);
+  // A page that turns the button back on, and later runs without it again,
+  // runs what the form holds at that moment.
+  useEffect(() => {
+    if (on === "button") ran.current = undefined;
+  }, [on]);
   useEffect(() => {
     if (!automatic || request === undefined || ran.current === request) return;
     const start = () => {
@@ -1311,9 +1349,10 @@ export function WorkbenchPage({
         {reason ??
           (running
             ? "Running."
-            : on === "typing"
-              ? "This page runs as you type."
-              : "This page runs when a field changes.")}
+            : run.how ||
+              (on === "typing"
+                ? "This page runs as you type."
+                : "This page runs when a field changes."))}
       </p>
     );
 

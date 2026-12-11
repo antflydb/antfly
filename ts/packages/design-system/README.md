@@ -561,7 +561,7 @@ previous result kept and marked while the next run loads and under a failure, an
 
 | Choice | Prop | Options |
 |--------|------|---------|
-| How it runs | `run.on`, on `WorkbenchPage` | `"button"` (default), with `run.label`. `"change"` runs when `run.request` changes, and `"typing"` after a pause of 400 ms. Both leave the label out, and a status line stands where the button would. |
+| How it runs | `run.on`, on `WorkbenchPage` | `"button"` (default), with `run.label`. `"change"` runs when `run.request` changes, and `"typing"` after a pause of 400 ms. Both leave the label out, and a status line stands where the button would; `run.how` is its sentence when the page also runs another way ("and again every 10 seconds"). A page may switch `run.on` as its state changes, and each switch away from the button runs what the form holds. |
 | Steps | `run.next`, `run.also` | One run (default). `run.next` is a second named step, held until the result has something in it. `run.also` is at most two plain buttons that run the same request another way. A page gives one of the two. |
 | Layout | `layout` | `"beside"` (default): the request beside the result where the content area is at least 960 pixels wide, and stacked below that, request first. `"stacked"`: the request over the result, at full width. `"conversation"`: the turns first and the request under them, where Enter in the text area sends (a text area under Options keeps Enter for new lines) and the turns follow the newest one. The three share one page column and one left edge. A conversation keeps its turns and its request to a reading width from that edge. |
 | First view, views | `views`, `raw`, `parts`, on `WorkbenchResult` | `views` holds two to four views of the same result, and the chosen one is in the address. `raw` adds "Raw" as the last view. `parts` is the second control, for a result in several parts. |
@@ -581,6 +581,7 @@ The frame's own parts:
   request whenever the form holds one, so "Raw" can be chosen before the first run. A page
   with `views` reads `raw` from the address as it reads its own views. Without `views`
   the control offers "Result" and "Raw" and keeps the choice on the page.
+  `raw.equivalents` shows the same request written another way (a query's SQL) after it.
 - **The previous result** is kept by the template. A page gives `children` when it has a
   result and leaves them out when it has none. While the request runs, and under a
   failure, the template shows the last result it was given, marked as from the previous
