@@ -8454,6 +8454,12 @@ test "retained split matrix native lookup benchmark" {
         try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
         std.debug.print("split_membership build_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, source.shared_catalog.?.membership.?.bytes() });
     }
+    if (std.mem.eql(u8, membership_mode, "admission")) {
+        const started = readWindowClock({});
+        try source.prepareSourceSegmentCatalog(null);
+        const filter = source.shared_catalog.?.membership orelse return error.ExpectedSegmentFilter;
+        std.debug.print("split_membership admission_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, filter.bytes() });
+    }
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
         for (opened.blocks, opened.store.manifest_segments) |block, segment| {
@@ -8533,4 +8539,58 @@ test "retained split matrix native lookup benchmark" {
             std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
         }
     }
+}
+
+test "retained split matrix native lookup benchmark checks filtered catalog succession" {
+    const a = std.testing.allocator;
+    var disk = lsm_backend.MemoryStorage.init(a);
+    defer disk.deinit();
+    const root = "/segment-membership";
+    var store = try Store.open(a, disk.storage(), root);
+    defer store.deinit();
+    var w = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 0, .float32);
+    defer w.deinit();
+    try w.appendVector("old", 0, 1, &.{1});
+    const bytes = try w.build();
+    defer a.free(bytes);
+    try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+    var first = try Store.openWithBlocks(a, disk.storage(), root);
+    defer first.deinit();
+    try first.prepareSourceSegmentCatalog(null);
+    try std.testing.expect(first.shared_catalog.?.membership == null);
+    try store.appendBatch(1, &.{
+        .{ .kind = .tombstone, .key = "old", .source_sequence = 1, .revision = 2 },
+        .{ .kind = .upsert, .key = "new", .source_sequence = 1, .revision = 1, .vector = &.{2} },
+    }, 1, .{});
+    {
+        var cp = try Store.openWithBlocks(a, disk.storage(), root);
+        defer cp.deinit();
+        try std.testing.expect(try cp.checkpointWalToDelta(true));
+    }
+    var second = try Store.openWithBlocksReusing(a, disk.storage(), root, &first);
+    defer second.deinit();
+    try second.prepareSourceSegmentCatalog(&first);
+    try std.testing.expect(second.shared_catalog.?.membership != null);
+    try std.testing.expect((try second.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
+    try std.testing.expect((try second.get("old", 0, 1)) == .vector);
+    try std.testing.expect((try first.get("old", 1, null)) == .vector);
+    try std.testing.expect((try first.get("new", 1, null)) == .missing);
+    try std.testing.expect((try second.get("new", 1, null)) == .vector);
+    var same = try second.clone(a);
+    defer same.deinit();
+    try same.prepareSourceSegmentCatalog(&second);
+    try std.testing.expectEqual(second.shared_catalog, same.shared_catalog);
+    try second.store.appendBatch(2, &.{.{ .kind = .upsert, .key = "old", .source_sequence = 2, .revision = 3, .vector = &.{3} }}, 2, .{});
+    {
+        var cp = try Store.openWithBlocks(a, disk.storage(), root);
+        defer cp.deinit();
+        try std.testing.expect(try cp.checkpointWalToDelta(true));
+    }
+    var third = try Store.openWithBlocksReusing(a, disk.storage(), root, &second);
+    defer third.deinit();
+    try third.prepareSourceSegmentCatalog(&second);
+    try std.testing.expect(third.shared_catalog != second.shared_catalog);
+    try std.testing.expect((try third.get("old", 2, 3)) == .vector);
+    try std.testing.expect((try same.get("old", 2, null)) == .tombstone);
+    try std.testing.expect((try third.get("new", 2, null)) == .vector);
 }

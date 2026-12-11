@@ -27,6 +27,16 @@ pub const Membership = struct {
     }
 
     pub fn build(alloc: std.mem.Allocator, readers: anytype, budget: usize) !?Membership {
+        return buildReusing(alloc, readers, budget, NoPrevious{});
+    }
+
+    const NoPrevious = struct {
+        pub fn copy(_: @This(), _: usize, _: []u64) bool {
+            return false;
+        }
+    };
+
+    pub fn buildReusing(alloc: std.mem.Allocator, readers: anytype, budget: usize, previous: anytype) !?Membership {
         const offsets_bytes = std.math.mul(usize, readers.len + 1, @sizeOf(usize)) catch return null;
         if (offsets_bytes > budget) return null;
         const limit = (budget - offsets_bytes) / @sizeOf(u64);
@@ -45,6 +55,7 @@ pub const Membership = struct {
         for (readers, 0..) |reader, i| {
             offsets[i + 1] = offsets[i] + wordCount(reader.count);
             const slice = words[offsets[i]..offsets[i + 1]];
+            if (previous.copy(i, slice)) continue;
             for (0..reader.count) |row| {
                 const hash = reader.indexHashAt(row);
                 slice[wordIndex(hash, slice.len)] |= mask(hash);
