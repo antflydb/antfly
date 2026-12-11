@@ -60,10 +60,12 @@ test("Knowledge graph builds the sample, draws it, and keeps it in the address",
     content(page).getByRole("heading", { level: 1, name: "Knowledge graph" })
   ).toBeVisible();
   await expect(content(page).getByRole("button", { name: "Build graph" })).toBeDisabled();
-  // Only the extractors that find relations are offered.
-  await content(page).getByRole("combobox", { name: "Model" }).click();
-  await expect(page.getByRole("option", { name: "mock-entities-only" })).toHaveCount(0);
-  await page.keyboard.press("Escape");
+  // Only the extractors that find relations are offered as the name is typed.
+  await expect(content(page).getByRole("combobox", { name: "Model" })).toHaveValue(
+    "mock-relations"
+  );
+  await expect(content(page).locator("datalist option")).toHaveCount(2);
+  await expect(content(page).locator('datalist option[value="mock-entities-only"]')).toHaveCount(0);
 
   await content(page).getByRole("button", { name: "Load sample", exact: true }).click();
   await expect(content(page).getByText("3 documents,")).toBeVisible();
@@ -208,21 +210,29 @@ test("Knowledge graph runs on the connection and model the address names", async
   expect(api.errors).toEqual([]);
 });
 
-test("Knowledge graph holds a model the connection does not list as finding relations", async ({
+test("Knowledge graph runs a model the connection does not list and shows the server's refusal", async ({
   page,
 }) => {
   const api = await installToolsApi(page, {
     models: { extractors },
-    operations: { extract: (body, route) => route.fulfill({ json: extract(body) }) },
+    operations: {
+      extract: (body, route) =>
+        body.model === "typed-relations"
+          ? route.fulfill({
+              status: 404,
+              json: { error: "MODEL_NOT_FOUND", message: "model not found" },
+            })
+          : route.fulfill({ json: extract(body) }),
+    },
   });
-  await page.goto("/tools/knowledge-graph?model=mock-entities-only");
+  await page.goto("/tools/knowledge-graph");
+  await content(page).getByRole("combobox", { name: "Model" }).fill("typed-relations");
   await content(page).getByRole("textbox", { name: "Text" }).fill("Ada met Charles");
-  await expect(
-    content(page).getByText(/does not list this model as one that finds relations/)
-  ).toBeVisible();
-  await expect(content(page).getByRole("button", { name: "Build graph" })).toBeDisabled();
-  await page.keyboard.press("Control+Enter");
-  expect(api.sent).toEqual([]);
+  await content(page).getByRole("button", { name: "Build graph" }).click();
+  await expect.poll(() => api.sent.length).toBe(1);
+  expect(api.sent[0]?.body.model).toBe("typed-relations");
+  await expect(content(page).getByText("MODEL_NOT_FOUND")).toBeVisible();
+  expect(api.errors.filter((error) => !error.includes("404"))).toEqual([]);
 });
 
 test("Knowledge graph sends a model that finds untyped entities the type ENTITY", async ({

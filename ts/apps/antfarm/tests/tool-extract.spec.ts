@@ -177,8 +177,9 @@ test("Extract keeps the last result under a failure and shows the server's messa
   await expect(table.getByRole("row")).toHaveCount(2);
 
   state.fail = true;
-  await content(page).getByRole("combobox", { name: "Extraction model" }).click();
-  await page.getByRole("option", { name: "mock-extractor-second" }).click();
+  await content(page)
+    .getByRole("combobox", { name: "Extraction model" })
+    .fill("not-listed-extractor");
   await content(page).getByRole("button", { name: "Extract entities" }).click();
   await expect(
     content(page).getByText("The model the request names was not found on this connection.")

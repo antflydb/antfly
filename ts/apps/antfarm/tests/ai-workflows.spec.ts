@@ -363,7 +363,12 @@ test.describe("AI workflow routes", () => {
 
     for (const [path, model] of deepLinks) {
       await page.goto(`${path}?model=${model}&connection=local-inference`);
-      await expect(page.getByText(model, { exact: true }).first()).toBeVisible();
+      // Extract and Knowledge graph take a typed name, so their model is the value of a field.
+      if (path === "/tools/extract" || path === "/tools/knowledge-graph") {
+        await expect(page.getByRole("combobox", { name: /model/i })).toHaveValue(model);
+      } else {
+        await expect(page.getByText(model, { exact: true }).first()).toBeVisible();
+      }
       expect(new URL(page.url()).searchParams.get("model")).toBe(model);
       expect(new URL(page.url()).searchParams.get("connection")).toBe("local-inference");
     }

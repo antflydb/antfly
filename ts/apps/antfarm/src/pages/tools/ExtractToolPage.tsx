@@ -150,10 +150,11 @@ export function ExtractToolPage() {
         <ConnectionField connection={connection} onChoose={run.cancel} />
         <ModelField
           label="Extraction model"
-          help="The model reads the text and finds what the labels or the schema name."
+          help="The model reads the text and finds what the labels or the schema name. Choose one the connection lists, or enter the name of another it can run."
           value={form.model}
           models={models}
           loading={loading}
+          typed
           onChange={(chosen) => {
             run.cancel();
             set({ model: chosen });

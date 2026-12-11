@@ -52,8 +52,6 @@ import { ConnectionField, ModelField, noModelNotice } from "./tool-parts";
 
 const RUN = "Build graph";
 const NO_EDGES = "The model found no relations between these entities.";
-const UNLISTED =
-  "The connection does not list this model as one that finds relations. Choose one it lists.";
 
 /** A list of labels, each removed by its own button, and a field that adds one. */
 function LabelsField({
@@ -360,8 +358,6 @@ export function KnowledgeGraphToolPage() {
   );
   const untyped = findsUntypedEntities(form.model, listed);
   const current = knowledgeGraphRequest(form, untyped);
-  const unlisted =
-    !loading && models.length > 0 && !!form.model.trim() && !models.includes(form.model.trim());
   const view = readView(address.params, KNOWLEDGE_GRAPH_VIEWS);
   const graph = useMemo(
     () => (run.result ? buildKnowledgeGraph(run.result.answer) : null),
@@ -377,7 +373,7 @@ export function KnowledgeGraphToolPage() {
   const model = run.result ? run.result.answer.model || run.result.sent.model : "";
 
   const runGraph = () => {
-    if (!current.request || unlisted) return;
+    if (!current.request) return;
     address.submit(run.refetch);
   };
 
@@ -402,7 +398,7 @@ export function KnowledgeGraphToolPage() {
       run={{
         label: RUN,
         running: run.isFetching,
-        needs: current.needs ?? (unlisted ? UNLISTED : null),
+        needs: current.needs,
       }}
       onRun={runGraph}
       onCancel={run.cancel}
@@ -420,10 +416,11 @@ export function KnowledgeGraphToolPage() {
         <ConnectionField connection={connection} onChoose={run.cancel} />
         <ModelField
           label="Model"
-          help="An extraction model that finds relations. GLiNER2 finds the entity and relation labels below; REBEL finds entities without types and names relations itself."
+          help="An extraction model that finds relations, chosen from those the connection lists or entered by name. GLiNER2 finds the entity and relation labels below; REBEL finds entities without types and names relations itself."
           value={form.model}
           models={models}
           loading={loading}
+          typed
           onChange={(chosenModel) => {
             run.cancel();
             set({ model: chosenModel });
