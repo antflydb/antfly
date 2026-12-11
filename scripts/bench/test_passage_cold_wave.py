@@ -108,6 +108,13 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 sample.write_text((primary if i == 3 else "") + receipt)
             with self.assertRaisesRegex(ValueError, "different primary eviction"):
                 compare(paths[:2], paths[2:], width=1, db_plan=plan)
+            for counts, reduced in (((7, 9, 6, 5), True), ((7, 9, 5, 7), False)):
+                for sample, count in zip(paths, counts, strict=True):
+                    sample.write_text(receipt.replace("reads=4", f"reads={count}"))
+                comparison = compare(paths[:2], paths[2:], width=1, db_plan=plan)
+                self.assertEqual(
+                    comparison["candidate_reads_below_control_range"], reduced
+                )
             scheduled = [dict(plan[0], arrival_offset_ns=10)]
             event = (
                 "passage_arrival ordinal=288 planned_ns=10 actual_ns=15 warm=false\n"

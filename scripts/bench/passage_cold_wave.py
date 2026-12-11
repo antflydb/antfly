@@ -425,6 +425,13 @@ def compare(
         cold_latency_passed=limits,
         all_waves_correct=comparable,
         candidate_below_control_range=improved,
+        candidate_reads_below_control_range=(
+            comparable
+            and max(w["physical_reads"] for w in new["waves"])
+            < min(w["physical_reads"] for w in old["waves"])
+            if db_plan is not None
+            else None
+        ),
         candidate_warm_latency_passed=(
             all(w["slowest_s"] <= 1 for w in new["warm_repeats"])
             if check_warm
@@ -520,7 +527,14 @@ if __name__ == "__main__":
         action="store_true",
         help="check the staggered eight-caller Zig opening with primary eviction, public profiling mix and a repeated 40 s control tail",
     )
+    parser.add_argument(
+        "--require-fewer-reads",
+        action="store_true",
+        help="require every candidate cold wave to issue fewer serving reads than the best control",
+    )
     args = parser.parse_args()
+    if args.require_fewer_reads and (not args.zig_plan or not args.oracle):
+        parser.error("--require-fewer-reads requires --zig-plan and --oracle")
     if bool(args.zig_plan) != bool(args.zig_input_receipt):
         parser.error("--zig-plan and --zig-input-receipt must be supplied together")
     paths = [p.resolve() for p in args.control + args.candidate]
@@ -559,6 +573,10 @@ if __name__ == "__main__":
             for wave in result[group]["waves"]
         )
     print(json.dumps(result, indent=2))
+    if (args.qualification_opening or args.require_fewer_reads) and not result[
+        "candidate_reads_below_control_range"
+    ]:
+        raise SystemExit(1)
     if (
         result.get("opening_workload_matched") is False
         or result.get("opening_control_signature_reproduced") is False
