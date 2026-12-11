@@ -12097,6 +12097,7 @@ fn implementationTests() type {
                 const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("index_cipher").?.string);
+                if (case.kind.usesShard()) try std.testing.expectEqual(@as(i64, payload.len), parsed.value.object.get("logical_bytes").?.integer);
                 if (case.kind == .source_vector_block) {
                     var wrong = request;
                     wrong.kind = .exact_vector_block;
@@ -12360,7 +12361,8 @@ fn implementationTests() type {
                     defer key.deinit();
                     break :block try frames.sealControl(a, &key, &control.encode(), frames.posting_manifest_magic);
                 } else block: {
-                    var control: vectorindex.vector_block_manifest.Manifest = .{ .base_generation = 1, .latest_generation = 1, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .shard_count = 1, .segments = &.{}, .score_precision = .authoritative_float32 };
+                    const segment: vectorindex.vector_block_manifest.Segment = .{ .generation = 1, .covered_source_sequence = 0, .shard_id = 0, .bytes = 25, .admission_checksum = 0 };
+                    var control: vectorindex.vector_block_manifest.Manifest = .{ .base_generation = 1, .latest_generation = 1, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .shard_count = 1, .segments = &.{segment}, .score_precision = .authoritative_float32 };
                     control.sealed_wals.count = 1;
                     control.sealed_wals.items[0] = .{ .generation = generation, .committed_bytes = first.len + second.len };
                     const plain = try control.encodeAlloc(a);
@@ -12384,6 +12386,15 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, 1), sealed.len);
                 try std.testing.expectEqual(@as(i64, generation), sealed[0].object.get("generation").?.integer);
                 try std.testing.expectEqual(@as(i64, first.len + second.len), sealed[0].object.get("committed_bytes").?.integer);
+                const segments = metadata.value.object.get("segments").?.array.items;
+                try std.testing.expectEqual(@as(usize, 1), segments.len);
+                try std.testing.expectEqual(@as(i64, 1), segments[0].object.get("generation").?.integer);
+                if (is_posting) {
+                    try std.testing.expect(segments[0].object.get("shard") == null);
+                } else {
+                    try std.testing.expectEqual(@as(i64, 0), segments[0].object.get("shard").?.integer);
+                    try std.testing.expectEqual(@as(i64, 25), segments[0].object.get("logical_bytes").?.integer);
+                }
                 try std.testing.expectEqualStrings(if (is_posting) "aes256-gcm" else "xchacha20-poly1305", metadata.value.object.get("control_cipher").?.string);
                 if (kind == .source_vector) {
                     var exact_control = control_request;

@@ -595,11 +595,16 @@ def test_directory_source_control_requires_original_name(
         ("duplicate_extent", "index_control_extent_mismatch"),
         ("extra_extent", "index_control_extent_mismatch"),
         ("unlinked_extent", "index_control_extent_mismatch"),
+        ("missing_segment", "index_control_segment_mismatch"),
+        ("wrong_segment_identity", "index_control_segment_mismatch"),
+        ("wrong_segment_descriptor", "index_control_segment_mismatch"),
+        ("duplicate_segment", "index_control_segment_mismatch"),
+        ("extra_segment", "index_control_segment_mismatch"),
         ("invalid_metadata", "invalid_identity"),
         ("changed_control", "source_changed"),
     ],
 )
-def test_index_control_requires_authenticated_extent_inventory(
+def test_index_control_requires_authenticated_member_inventory(
     tmp_path, monkeypatch, capsys, kind, mode, failure
 ):
     control = tmp_path / "CURRENT"
@@ -649,6 +654,37 @@ def test_index_control_requires_authenticated_extent_inventory(
             copy["control_ref"] = "control"
         copies.append(copy)
         wal_copies[segment] = copy
+    sharded = kind != "hbc_posting"
+    segment_descriptor = {
+        "generation": 9,
+        **({"shard": 2, "logical_bytes": 19} if sharded else {}),
+    }
+    segment_copies = {}
+    segment_ids = [] if mode == "missing_segment" else [9]
+    if mode == "duplicate_segment":
+        segment_ids.append(9)
+    if mode == "extra_segment":
+        segment_ids.append(10)
+    if mode == "wrong_segment_identity" or (
+        mode == "wrong_segment_descriptor" and not sharded
+    ):
+        segment_ids = [10]
+    for number, segment_id in enumerate(segment_ids):
+        path = tmp_path / f"{number}.segment"
+        path.write_bytes(b"retained")
+        entry = dict(
+            identity,
+            ref=f"segment-{number}",
+            path=path.name,
+            format="directory_index_artifact",
+            kind=retention.CONTROL_SEGMENT_KINDS[kind],
+            artifact_id=segment_id,
+            control_ref="control",
+        )
+        if sharded:
+            entry["shard"] = 2
+        segment_copies[path] = entry
+        copies.append(entry)
     inventory = tmp_path / "inventory.json"
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 
@@ -669,7 +705,29 @@ def test_index_control_requires_authenticated_extent_inventory(
                 control_cipher="aes256-gcm",
                 active_extent=active,
                 sealed_extents=[sealed],
+                segments=[segment_descriptor],
             )
+        elif source in segment_copies:
+            copy = segment_copies[source]
+            expected = [
+                "storage",
+                "verify-directory-index-artifact",
+                source,
+                envelope,
+                "primary",
+                str(keyring),
+                copy["kind"],
+                str(copy["artifact_id"]),
+                str(copy["shard"]) if sharded else index["index_name"],
+            ]
+            report = dict(
+                format=copy["format"],
+                artifact_id=copy["artifact_id"],
+                index_cipher="chacha20-poly1305",
+                logical_bytes=20 if mode == "wrong_segment_descriptor" else 19,
+            )
+            if sharded:
+                report["shard"] = copy["shard"]
         else:
             copy = wal_copies[source]
             expected = [
@@ -692,11 +750,11 @@ def test_index_control_requires_authenticated_extent_inventory(
             )
             if mode == "changed_control":
                 control.write_bytes(b"changed control")
-        if index:
+        if index and source not in segment_copies:
             expected.extend(("--index-name", index["index_name"]))
         assert command[1:] == expected
         report.update(
-            kind=kind,
+            kind=segment_copies[source]["kind"] if source in segment_copies else kind,
             size_bytes=8,
             store_id=("dd" if mode == "wrong_store" and source != control else "cc")
             * 16,
@@ -717,22 +775,23 @@ def test_index_control_requires_authenticated_extent_inventory(
             "aes256-gcm",
         ]
     ) == (2 if failure else 1)
-    result, *wal_results = json.loads(capsys.readouterr().out)["copies"]
+    result, *member_results = json.loads(capsys.readouterr().out)["copies"]
     if failure:
         assert result["reason"] == failure
         assert "active_extent" not in result
         assert all(
-            wal["reason"] == "index_control_unverified"
-            for wal, copy in zip(wal_results, copies[1:])
+            member["reason"] == "index_control_unverified"
+            for member, copy in zip(member_results, copies[1:])
             if "control_ref" in copy
         )
     else:
         assert result["status"] == "uses_retiring_archive_cipher"
         assert result["active_extent"] == active
         assert result["sealed_extents"] == [sealed]
+        assert result["segments"] == [segment_descriptor]
         assert all(
-            wal["status"] == "verified" and wal["control_ref"] == "control"
-            for wal in wal_results
+            member["status"] == "verified" and member["control_ref"] == "control"
+            for member in member_results
         )
 
 

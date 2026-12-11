@@ -268,9 +268,12 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
     const Extent = struct { generation: u64, committed_bytes: u64 };
+    const Segment = struct { generation: u64, shard: ?u32 = null, logical_bytes: ?u64 = null };
     var active: Extent = undefined;
     var sealed: [@max(posting.max_sealed_wals, vectorindex.vector_block_manifest.wal_extents.max_extents)]Extent = undefined;
     var sealed_count: usize = 0;
+    var segments: []Segment = &.{};
+    defer alloc.free(segments);
     const suite = switch (request.kind) {
         .exact_vector, .source_vector => block: {
             var owner = try retainedVectorOwner(&artifact.protection, request.kind, request.index_name);
@@ -283,6 +286,10 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
             for (manifest.sealed_wals.slice()) |extent| {
                 sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
                 sealed_count += 1;
+            }
+            segments = try alloc.alloc(Segment, manifest.segments.len);
+            for (manifest.segments, segments) |descriptor, *segment| {
+                segment.* = .{ .generation = descriptor.generation, .shard = descriptor.shard_id, .logical_bytes = descriptor.bytes };
             }
             break :block verified.suite;
         },
@@ -301,6 +308,8 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
                 sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
                 sealed_count += 1;
             }
+            segments = try alloc.alloc(Segment, control.segmentCount());
+            for (segments, 0..) |*segment, index| segment.* = .{ .generation = control.segment(index).generation };
             break :block verified.suite;
         },
     };
@@ -312,6 +321,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         .control_cipher = suite.name(),
         .active_extent = active,
         .sealed_extents = sealed[0..sealed_count],
+        .segments = segments,
         .size_bytes = artifact.file_stat.size,
         .sha256 = std.fmt.bytesToHex(digest, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
@@ -502,6 +512,7 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .shard = request.shard,
         .lsm_scope = request.lsm_scope,
         .size_bytes = size,
+        .logical_bytes = verified.logical_bytes,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),

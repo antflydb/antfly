@@ -1689,8 +1689,9 @@ length, including when formats coexist after a change of writer cipher.
 The corresponding encrypted `CURRENT` files have their own retention
 evidence, including the control cipher and the authenticated lengths and
 generations used to verify each extent. Retirement checks reconcile this
-inventory against the verified WAL files linked to the control and reject
-missing, duplicate or mismatched committed extents.
+inventory against the verified WAL and immutable segment files linked to
+the control. Each committed extent and listed segment needs one match.
+Vector blocks must also match the authenticated shard and plaintext length.
 Source-vector `CURRENT` files, WAL extents and immutable shard blocks
 use the source payload store's derived key. Retirement checks bind
 their evidence to that store even when the parent envelope and shard

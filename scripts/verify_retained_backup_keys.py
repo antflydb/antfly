@@ -52,6 +52,11 @@ INDEX_ARTIFACT_KINDS = (
     "lsm_run",
 )
 INDEX_LSM_SCOPES = ("text_catalog", "text_wal", "sparse", "hbc_compatibility")
+CONTROL_SEGMENT_KINDS = {
+    "exact_vector": "exact_vector_block",
+    "source_vector": "source_vector_block",
+    "hbc_posting": "hbc_posting_segment",
+}
 SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
 
 
@@ -101,7 +106,13 @@ def inventory(raw):
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
         if "control_ref" in copy and (
-            fmt != "directory_index_wal"
+            (
+                fmt != "directory_index_wal"
+                and (
+                    fmt != "directory_index_artifact"
+                    or copy.get("kind") not in CONTROL_SEGMENT_KINDS.values()
+                )
+            )
             or "disposition" in copy
             or not isinstance(copy["control_ref"], str)
             or not copy["control_ref"].strip()
@@ -810,6 +821,24 @@ def valid_wal_extent(extent, minimum_bytes):
     )
 
 
+def valid_control_segment(segment, sharded):
+    if not isinstance(segment, dict) or type(segment.get("generation")) is not int:
+        return False
+    if sharded:
+        return (
+            0 < segment["generation"] < 2**64
+            and type(segment.get("shard")) is int
+            and 0 <= segment["shard"] < 2**32
+            and type(segment.get("logical_bytes")) is int
+            and 0 < segment["logical_bytes"] < 2**64
+        )
+    return (
+        0 <= segment["generation"] < 2**64
+        and "shard" not in segment
+        and "logical_bytes" not in segment
+    )
+
+
 def verify_directory_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
@@ -939,13 +968,36 @@ def verify_directory_artifact(
                     generations and generations[-1] >= active["generation"]
                 ):
                     return {"status": "unverified", "reason": "invalid_identity"}
-                details.update(active_extent=active, sealed_extents=sealed)
+                segments = report["segments"]
+                sharded = copy["kind"] != "hbc_posting"
+                if (
+                    not isinstance(segments, list)
+                    or (not sharded and not segments)
+                    or not all(
+                        valid_control_segment(segment, sharded) for segment in segments
+                    )
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                segment_ids = [
+                    (segment["generation"], segment.get("shard"))
+                    for segment in segments
+                ]
+                if len(set(segment_ids)) != len(segment_ids):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details.update(
+                    active_extent=active, sealed_extents=sealed, segments=segments
+                )
         elif is_index:
             suite = report["index_cipher"]
             if suite not in RUN_CIPHERS.values():
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
             counts = {suite: 1}
             details = {"index_cipher": suite}
+            if "logical_bytes" in report:
+                length = report["logical_bytes"]
+                if type(length) is not int or not 0 <= length < 2**64:
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details["logical_bytes"] = length
         else:
             names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
             counts = {suite: report[name] for name, suite in names.items()}
@@ -1177,40 +1229,79 @@ def mark_unverified(result, reason):
     result.update(identity, status="unverified", reason=reason)
 
 
-def reconcile_index_control_extents(copies, results):
+def reconcile_index_control_members(copies, results):
     linked = {}
     for copy, result in zip(copies, results, strict=True):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
 
-    identity_fields = ("kind", "index_name", "envelope_sha256", "object_id")
+    identity_fields = ("index_name", "envelope_sha256", "object_id", "wrapping_key_id")
     for copy, control in zip(copies, results, strict=True):
         if copy["format"] != "directory_index_control" or "disposition" in copy:
             continue
-        extents = linked.get(copy["ref"], ())
+        members = linked.get(copy["ref"], ())
         if control["status"] != "unverified":
-            expected = {
+            expected_wals = {
                 e["generation"]: e["committed_bytes"]
                 for e in [*control["sealed_extents"], control["active_extent"]]
                 if e["committed_bytes"]
             }
-            actual = {
-                wal["generation"]: wal["committed_bytes"]
-                for inventory_entry, wal in extents
-                if wal["status"] != "unverified"
-                and inventory_entry["owner"] == copy["owner"]
-                and all(
-                    wal.get(field) == control.get(field) for field in identity_fields
+            expected_segments = {
+                (segment["generation"], segment.get("shard")): segment.get(
+                    "logical_bytes"
                 )
+                for segment in control["segments"]
             }
-            if expected == actual and len(actual) == len(extents):
-                for _, wal in extents:
-                    wal["control_ref"] = copy["ref"]
+            wals = [
+                (entry, member)
+                for entry, member in members
+                if entry["format"] == "directory_index_wal"
+            ]
+            segments = [
+                (entry, member)
+                for entry, member in members
+                if entry["format"] == "directory_index_artifact"
+            ]
+
+            def matches(inventory_entry, member, kind):
+                return (
+                    member["status"] != "unverified"
+                    and member["kind"] == kind
+                    and inventory_entry["owner"] == copy["owner"]
+                    and all(
+                        member.get(field) == control.get(field)
+                        for field in identity_fields
+                    )
+                )
+
+            actual_wals = {
+                wal["generation"]: wal["committed_bytes"]
+                for entry, wal in wals
+                if matches(entry, wal, control["kind"])
+            }
+            segment_kind = CONTROL_SEGMENT_KINDS[control["kind"]]
+            actual_segments = {
+                (segment["artifact_id"], segment.get("shard")): segment.get(
+                    "logical_bytes"
+                )
+                if segment_kind != "hbc_posting_segment"
+                else None
+                for entry, segment in segments
+                if matches(entry, segment, segment_kind)
+            }
+            if expected_wals != actual_wals or len(actual_wals) != len(wals):
+                mark_unverified(control, "index_control_extent_mismatch")
+            elif expected_segments != actual_segments or len(actual_segments) != len(
+                segments
+            ):
+                mark_unverified(control, "index_control_segment_mismatch")
+            else:
+                for _, member in members:
+                    member["control_ref"] = copy["ref"]
                 continue
-            mark_unverified(control, "index_control_extent_mismatch")
-        for _, wal in extents:
-            if wal["status"] != "unverified":
-                mark_unverified(wal, "index_control_unverified")
+        for _, member in members:
+            if member["status"] != "unverified":
+                mark_unverified(member, "index_control_unverified")
 
 
 def main(argv=None):
@@ -1367,7 +1458,7 @@ def main(argv=None):
         except OSError:
             pass
         mark_unverified(result, "source_changed")
-    reconcile_index_control_extents(copies, results)
+    reconcile_index_control_members(copies, results)
 
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
