@@ -201,11 +201,14 @@ fn expectCaughtUp(s: *Server, table: []const u8, before: u64) !void {
     var status = try s.frontier(table);
     const acknowledged = status.replay_target_sequence;
     try std.testing.expect(acknowledged > before);
+    var target = acknowledged;
     for (0..200) |_| {
-        if (status.replay_applied_sequence >= acknowledged and !status.rebuilding) break;
+        if (status.replay_applied_sequence >= target and !status.rebuilding) break;
         try io.sleep(.fromMilliseconds(50), .awake);
         status = try s.frontier(table);
-    } else {
+        target = @max(target, status.replay_target_sequence);
+    }
+    if (status.replay_applied_sequence < target or status.rebuilding) {
         std.debug.print("{s} replay stalled after writes stopped: applied={d} target={d} acknowledged={d}\n", .{ table, status.replay_applied_sequence, status.replay_target_sequence, acknowledged });
         const search_path = try std.mem.concat(a, u8, &.{ table, "/query" });
         defer a.free(search_path);
@@ -214,7 +217,7 @@ fn expectCaughtUp(s: *Server, table: []const u8, before: u64) !void {
             if (q.status != 503 or std.mem.indexOf(u8, q.body, "index_rebuilding") == null) return error.StallWithoutRebuildingSearchError;
             try io.sleep(.fromMilliseconds(250), .awake);
             const check = try s.frontier(table);
-            if (check.replay_applied_sequence != status.replay_applied_sequence or check.replay_target_sequence != acknowledged) return error.FrontierStillMoving;
+            if (check.replay_applied_sequence != status.replay_applied_sequence or check.replay_target_sequence != status.replay_target_sequence) return error.FrontierStillMoving;
         }
         return error.ReplayStalledWithPersistent503;
     }
