@@ -3221,10 +3221,12 @@ exact successor wrappers and committed receipt. Rotation preparation can
 publish the resealed primary, matching encrypted apply projection, and
 encrypted Raft WAL as a single durable candidate at the authorized cut.
 The candidate path includes the reservation sequence and sealed manifest
-digest. The routine checkpoint selector uses a separate path. Fleet-wide
-rotation still requires checking the successor wrappers at cutover,
-fencing the retiring owner, and persisting the new selection so restart
-and subsequent checkpoint recovery retain the authorized wrapping policy.
+digest. The routine checkpoint selector uses a separate path. The rotation
+verifier refreshes the signed reservation and checks the actual file and
+field wrapping IDs from the authenticated primary before accepting its
+receipt. Cutover still needs to fence the retiring owner, bind selection
+to current metadata authorization, and persist the wrapping policy across
+restart and subsequent checkpoint recovery.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
 IDs and committed receipt. It rejected a cut behind the captured commit
@@ -3235,6 +3237,15 @@ relational primary using only the successor wrappers. It verified fresh file and
 the original enrollment, row version and committed operation result.
 A mismatched successor key ID left the destination absent.
 [Native checkpoint qualification](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `074e53bfac03`
+rechecked the live reservation and accepted the authorized candidate. The
+substitution test used a primary at the same cut that passed ordinary
+checkpoint verification. The rotation verifier rejected its old wrappers. The
+exported storage kernel verifier rejected each wrong key ID independently
+and returned the exact receipt and conditional outcome for the authorized
+primary. A cancelled reservation prevented a later verification of the
+prepared candidate.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

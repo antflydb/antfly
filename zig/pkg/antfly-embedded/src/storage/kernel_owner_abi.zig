@@ -607,6 +607,12 @@ pub const ManagedFileVerifyCheckpointRequest = extern struct {
     operator_secret: BorrowedBytes,
 };
 
+pub const ManagedFileVerifyRotationRequest = extern struct {
+    checkpoint: ManagedFileVerifyCheckpointRequest,
+    file_key_id: BorrowedBytes,
+    field_key_id: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2663,6 +2669,12 @@ pub extern fn antfly_managed_file_stage_rotation(
 pub extern fn antfly_managed_file_verify_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileVerifyCheckpointRequest,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_rotation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyRotationRequest,
     out_receipt: *ManagedFileAppliedReceipt,
 ) callconv(.c) Status;
 

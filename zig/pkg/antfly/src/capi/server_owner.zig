@@ -4447,11 +4447,27 @@ pub fn managedFileStageRotation(owner: ?*anyopaque, request: *const kernel_owner
 }
 
 pub fn managedFileVerifyCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
+    return managedFileVerifyCheckpointImpl(owner, request, null, out_receipt);
+}
+
+pub fn managedFileVerifyRotation(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyRotationRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
+    const max = @import("antfly_local_sources").common_secret_contract.max_identity_bytes;
+    if (request.file_key_id.ptr == null or request.field_key_id.ptr == null or
+        request.file_key_id.len == 0 or request.file_key_id.len > max or
+        request.field_key_id.len == 0 or request.field_key_id.len > max)
+    {
+        out_receipt.* = .{};
+        return .invalid_argument;
+    }
+    return managedFileVerifyCheckpointImpl(owner, &request.checkpoint, .{ .file = request.file_key_id.slice(), .field = request.field_key_id.slice() }, out_receipt);
+}
+
+fn managedFileVerifyCheckpointImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, wrapping: ?managed_file_replica.ReplicaCheckpointWrappingIds, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) kernel_owner_abi.Status {
     out_receipt.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (!validCheckpointPath(request.path) or request.operator_secret.ptr == null or request.operator_secret.len < 32 or request.operator_secret.len > 4096) return .invalid_argument;
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
-    const receipt = (handle.owner.verifyCheckpoint(request.operator_secret.slice(), request.path.slice()) catch |err| return storageOwnerStatusFromError(err)) orelse return .ok;
+    const receipt = (handle.owner.verifyCheckpoint(request.operator_secret.slice(), request.path.slice(), wrapping) catch |err| return storageOwnerStatusFromError(err)) orelse return .ok;
     out_receipt.* = .{ .term = receipt.term, .index = receipt.index };
     if (receipt.proof) |proof| out_receipt.proof = .{ .digest = proof.digest, .outcome = @backingInt(proof.outcome) };
     return .ok;

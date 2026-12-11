@@ -97962,6 +97962,26 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, kernel_stage.destination, .{}));
     const stage_request = kernel_stage.kernelRequest(secret, live_rotation_ticket);
     try std.testing.expectEqual(.ok, abi.antfly_managed_file_stage_rotation(rotation_handle, &stage_request));
+    const verify_request: abi.ManagedFileVerifyRotationRequest = .{
+        .checkpoint = .{ .path = .fromSlice(kernel_stage.destination), .operator_secret = .fromSlice(secret) },
+        .file_key_id = .fromSlice(kernel_stage.file_key_id),
+        .field_key_id = .fromSlice(kernel_stage.field_key_id),
+    };
+    var verified_receipt: abi.ManagedFileAppliedReceipt = .{};
+    try std.testing.expectEqual(.ok, abi.antfly_managed_file_verify_rotation(rotation_handle, &verify_request, &verified_receipt));
+    try std.testing.expectEqual(receipt.index, verified_receipt.index);
+    try std.testing.expectEqual(receipt.term, verified_receipt.term);
+    if (receipt.proof) |proof| {
+        try std.testing.expectEqual(proof.digest, verified_receipt.proof.digest);
+        try std.testing.expectEqual(@backingInt(proof.outcome), verified_receipt.proof.outcome);
+    }
+    var wrong_verify = verify_request;
+    wrong_verify.file_key_id = .fromSlice("test");
+    try std.testing.expectEqual(.forbidden, abi.antfly_managed_file_verify_rotation(rotation_handle, &wrong_verify, &verified_receipt));
+    try std.testing.expectEqualDeep(@as(abi.ManagedFileAppliedReceipt, .{}), verified_receipt);
+    wrong_verify = verify_request;
+    wrong_verify.field_key_id = .fromSlice("field");
+    try std.testing.expectEqual(.forbidden, abi.antfly_managed_file_verify_rotation(rotation_handle, &wrong_verify, &verified_receipt));
     {
         const candidate_owner = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
             .checkpoint_path = kernel_stage.destination,
@@ -98007,7 +98027,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const rotation_root = try first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication);
     defer a.free(rotation_root);
     try std.testing.expectEqualStrings(rotation_path, rotation_root);
-    try first_host.replica.verifyCohortGeneration(a, io, rotation_reader, secret, rotation_root, rotation_selection, rotation_hard_state, stage_input.transfer_keys);
+    try first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication);
     try std.testing.expectError(error.PathAlreadyExists, first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ordinary_path, .{}));
     try std.testing.expectEqualDeep(selected_before_rotation, try rotation_reader.readCohortSelection(a, io, rotation.plan));
@@ -98025,6 +98045,25 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(receipt, (try candidate.appliedReceipt()).?);
     }
 
+    {
+        // A valid primary at the same receipt can still use the old wrappers.
+        const checkpoint_wire = @import("../../data/storage/managed_apply_snapshot.zig");
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = stage_input.transfer_keys.keyring_path };
+        const rotation_checkpoint_authority: checkpoint_wire.Authority = .{ .scope = stage_input.transfer_keys.scope, .provider = keyring.provider() };
+        const manifest = try rotation_checkpoint_authority.openCohortManifest(a, stage_input.cut, stage_input.sealed_manifest);
+        const old_primary = try std.fs.path.join(scratch, &.{ root_parent, "old-wrappers-rotation-primary.aflite" });
+        try rotation_owner.stageCheckpoint(secret, old_primary, archive_path, manifest, stage_input.transfer_keys);
+        const saved_primary = try std.fs.path.join(scratch, &.{ root_parent, "saved-rotation-primary.aflite" });
+        const rotated_primary = try std.fs.path.join(scratch, &.{ rotation_root, "primary.aflite" });
+        const cwd = std.Io.Dir.cwd();
+        try cwd.renamePreserve(rotated_primary, .cwd(), saved_primary, io);
+        try cwd.renamePreserve(old_primary, .cwd(), rotated_primary, io);
+        try first_host.replica.verifyCohortGeneration(a, io, rotation_reader, secret, rotation_root, rotation_selection, rotation_hard_state, stage_input.transfer_keys);
+        try std.testing.expectError(error.Forbidden, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication));
+        try cwd.renamePreserve(rotated_primary, .cwd(), old_primary, io);
+        try cwd.renamePreserve(saved_primary, .cwd(), rotated_primary, io);
+    }
+
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(serving_snapshot);
     {
@@ -98040,6 +98079,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
         const recovered_rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &receiver, .call = RotationCatalog.call };
         try std.testing.expectError(error.StoreRootEnrollmentChanged, rotation_reader.stageManagedFileRotation(a, io, rotation_owner, rotation_ticket.file, secret, recovered_rotation_catalog, .{}, stage_input));
+        var cancelled_publication = rotation_publication;
+        cancelled_publication.catalog = recovered_rotation_catalog;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, cancelled_publication));
         const cancelled_status = try receiver.managedTableFileControlJson(scratch, group, .{ .observe = cancel_rotation });
         try std.testing.expectEqual(.rotation_cancelled, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, cancelled_status, .{})).phase);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(scratch, group, .{ .preflight = reserve_rotation }));

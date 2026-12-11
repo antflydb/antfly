@@ -35,6 +35,7 @@ const ByteRange = local.storage_byte_range.ByteRange;
 const OrderedApplyReceipt = local.storage_db_types.OrderedApplyReceipt;
 const checkpoint_wire = @import("storage/managed_apply_snapshot.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+pub const ReplicaCheckpointWrappingIds = local.storage_lite_protected_documents.ReplicaCheckpointWrappingIds;
 
 const placement_mod = @import("../metadata/managed_primary_placement.zig");
 pub const StoragePlacement = placement_mod.StoragePlacement;
@@ -44,6 +45,19 @@ pub const CohortSelection = struct {
     cut: checkpoint_wire.CohortCut,
     manifest_sha256: [32]u8,
 };
+
+fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) !void {
+    const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+    const ticket = parsed.value;
+    try ticket.validate(a);
+    if (ticket.reporter != reporter or !std.meta.eql(ticket.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
+    const rotation = try ticket.entry.pendingRotation(sequence);
+    if (ticket.entry.installed.?.root.reporter_incarnation != reporter) return error.StoreRootEnrollmentChanged;
+    try rotation.requireWrappingKeys(wrapping.file, wrapping.field);
+    if (selection.cut.term != rotation.cut_term or selection.cut.index != rotation.cut_index or
+        !std.crypto.timing_safe.eql([32]u8, selection.manifest_sha256, rotation.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+}
 
 pub const Node = struct {
     node_id: u64,
@@ -198,19 +212,25 @@ pub const Node = struct {
     /// Resolve the current authorization before asking the storage owner
     /// to stage an encrypted candidate under its local successor wrappers.
     pub fn stageManagedFileRotation(self: Node, a: std.mem.Allocator, io: std.Io, owner: ManagedFileOwnerRef, mounted_ticket: managed_file.Ticket, operator_secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext, input: RotationStage) !void {
+        const encoded = try self.fetchManagedFileRotation(a, io, mounted_ticket, catalog, context, input.sequence);
+        defer a.free(encoded);
+        try owner.stageRotation(operator_secret, encoded, input);
+    }
+
+    fn fetchManagedFileRotation(self: Node, a: std.mem.Allocator, io: std.Io, mounted_ticket: managed_file.Ticket, catalog: ManagedFileCatalog, context: RequestContext, sequence: u64) ![]u8 {
         try context.ensureActive();
         const plan = mounted_ticket.entry.plan;
         const group = plan.group;
         const request = try self.managedFileRotationRequest(a, io, .{
             .metadata_group_id = group.metadata_group_id,
             .metadata_incarnation = group.metadata_incarnation,
-        }, group.group_id, mounted_ticket.reporter, input.sequence);
+        }, group.group_id, mounted_ticket.reporter, sequence);
         if (!std.meta.eql(request.identity, plan.identity)) return error.StoreRootEnrollmentChanged;
         const encoded = try catalog.call(catalog.ptr, a, context, .{ .managed_file_provision_ticket = request });
-        defer a.free(encoded);
+        errdefer a.free(encoded);
         if (encoded.len > managed_file.max_ticket_bytes) return error.CatalogCommandTooLarge;
         try context.ensureActive();
-        try owner.stageRotation(operator_secret, encoded, input);
+        return encoded;
     }
 
     pub fn managedRaftBootstrapRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
@@ -707,9 +727,9 @@ pub const ManagedFileOwner = struct {
         };
     }
 
-    pub fn verifyCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
+    pub fn verifyCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?AppliedReceipt {
         return switch (self.selected.owner) {
-            inline else => |owner| convertNativeReceipt(try owner.verifyReplicaCheckpoint(operator_secret, path)),
+            inline else => |owner| convertNativeReceipt(try owner.verifyReplicaCheckpoint(operator_secret, path, wrapping)),
         };
     }
 
@@ -750,18 +770,12 @@ pub const ManagedFileOwner = struct {
         if (ticket_bytes.len == 0 or ticket_bytes.len > managed_file.max_ticket_bytes or
             input.sealed_manifest.len == 0 or input.sealed_manifest.len > @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes)
             return error.InvalidManagedApplyIdentity;
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, ticket_bytes, .{ .duplicate_field_behavior = .@"error" });
-        defer parsed.deinit();
-        const ticket = parsed.value;
-        try ticket.validate(a);
-        if (ticket.reporter != self.reporter or !std.meta.eql(ticket.entry.plan, self.plan)) return error.StoreRootEnrollmentChanged;
-        const rotation = try ticket.entry.pendingRotation(input.sequence);
-        if (ticket.entry.installed.?.root.reporter_incarnation != self.reporter) return error.StoreRootEnrollmentChanged;
-        try rotation.requireWrappingKeys(input.file_key_id, input.field_key_id);
         var manifest_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &manifest_digest, .{});
-        if (input.cut.term != rotation.cut_term or input.cut.index != rotation.cut_index or
-            !std.crypto.timing_safe.eql([32]u8, manifest_digest, rotation.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        try requireRotationTicket(a, ticket_bytes, self.plan, self.reporter, input.sequence, .{
+            .cut = input.cut,
+            .manifest_sha256 = manifest_digest,
+        }, .{ .file = input.file_key_id, .field = input.field_key_id });
 
         var transfer = try self.checkpointKeyring(null, input.cut, input.transfer_keys);
         const authority: checkpoint_wire.Authority = .{ .scope = input.transfer_keys.scope, .provider = transfer.provider() };
@@ -1061,14 +1075,23 @@ pub const ManagedFileOwnerRef = struct {
         };
     }
 
-    pub fn verifyCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
-        if (!linked) return self.native.verifyCheckpoint(operator_secret, path);
+    pub fn verifyCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?AppliedReceipt {
+        if (!linked) return self.native.verifyCheckpoint(operator_secret, path, wrapping);
         const abi = @import("kernel_owner_abi");
         var result: abi.ManagedFileAppliedReceipt = .{};
-        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_verify_checkpoint(self.native, &.{
+        const request: abi.ManagedFileVerifyCheckpointRequest = .{
             .path = .fromSlice(path),
             .operator_secret = .fromSlice(operator_secret),
-        }, &result));
+        };
+        const status = if (wrapping) |ids|
+            abi.antfly_managed_file_verify_rotation(self.native, &.{
+                .checkpoint = request,
+                .file_key_id = .fromSlice(ids.file),
+                .field_key_id = .fromSlice(ids.field),
+            }, &result)
+        else
+            abi.antfly_managed_file_verify_checkpoint(self.native, &request, &result);
+        try kernel_errors.statusToError(status);
         return decodeCheckpointReceipt(result);
     }
 
@@ -2598,7 +2621,24 @@ pub const Replica = struct {
     /// The recipient's enrolled keys and the independently authorized cut
     /// must validate the primary, projection and WAL as one generation.
     pub fn verifyCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring) !void {
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, null);
+        defer opened.lease.deinit();
+        defer opened.replica.deinit();
+        try opened.requireSelection(selection, recipient_state);
+    }
+
+    /// Recheck the pending reservation and the authenticated wrapping IDs in
+    /// the published primary before the Raft installer can select the cut.
+    pub fn verifyCohortRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring, rotation: CohortRotation) !void {
+        const plan = rotation.ticket.entry.plan;
+        try Node.validateSelection(plan, selection);
+        const wrapping: ReplicaCheckpointWrappingIds = .{ .file = rotation.file_key_id, .field = rotation.field_key_id };
+        const encoded = try node.fetchManagedFileRotation(a, io, rotation.ticket, rotation.catalog, rotation.context, rotation.sequence);
+        defer a.free(encoded);
+        try requireRotationTicket(a, encoded, plan, rotation.ticket.reporter, rotation.sequence, selection, wrapping);
+        const root = try node.cohortRotationPath(a, selection, rotation.sequence);
+        defer a.free(root);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, wrapping);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, recipient_state);
@@ -2695,7 +2735,7 @@ pub const Replica = struct {
         if (expected.index < self.wal.store.hard_state.commit_index) return error.InvalidManagedApplyIdentity;
         const root = try node.cohortGenerationPath(a, selection);
         defer a.free(root);
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, null);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, self.wal.store.hard_state);
@@ -2714,7 +2754,7 @@ pub const Replica = struct {
         const plan = ticket.entry.plan;
         if (plan.group.group_id != expected.group or plan.replica_id != self.placement.record.replica_id or
             !std.meta.eql(plan.cohort_digest, @as(?[32]u8, expected.cohort))) return error.InvalidManagedApplyIdentity;
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, null);
         errdefer {
             opened.replica.deinit();
             opened.lease.deinit();
@@ -2745,15 +2785,15 @@ pub const Replica = struct {
         return .{ .lease = opened.lease, .replica = opened.replica, .primary = primary };
     }
 
-    fn openCheckedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring) !CheckedCohortGeneration {
+    fn openCheckedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, wrapping: ?ReplicaCheckpointWrappingIds) !CheckedCohortGeneration {
         const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const owner = self.row_owner orelse return error.InvalidManagedApplyIdentity;
-        return openCohortFor(a, io, node, self.placement, cohort, scope, root, expected, transfer, .{ .mounted = .{ .owner = owner, .secret = secret } });
+        return openCohortFor(a, io, node, self.placement, cohort, scope, root, expected, transfer, .{ .mounted = .{ .owner = owner, .secret = secret, .wrapping = wrapping } });
     }
 
     const CheckpointPrimary = union(enum) {
-        mounted: struct { owner: ManagedFileOwnerRef, secret: []const u8 },
+        mounted: struct { owner: ManagedFileOwnerRef, secret: []const u8, wrapping: ?ReplicaCheckpointWrappingIds },
         recovered: ManagedFileOwnerRef,
     };
 
@@ -2840,7 +2880,7 @@ pub const Replica = struct {
             .mounted => |mounted| receipt: {
                 const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
                 defer a.free(primary_path);
-                break :receipt try mounted.owner.verifyCheckpoint(mounted.secret, primary_path);
+                break :receipt try mounted.owner.verifyCheckpoint(mounted.secret, primary_path, mounted.wrapping);
             },
             .recovered => |opened| try opened.appliedReceipt(),
         };
