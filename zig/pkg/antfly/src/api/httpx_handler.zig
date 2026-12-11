@@ -14799,7 +14799,7 @@ test "httpx production path sheds 128 abandoned queries and preserves control re
 }
 
 /// Exercise the public lookup against the test's paused group-local owner.
-pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void {
+pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource, query: []const u8, expect_unavailable: bool) !void {
     const alloc = std.testing.allocator;
     var auth = try initTestAuthManager(alloc);
     try bindTestAuthManager(alloc, &auth);
@@ -14823,7 +14823,7 @@ pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void
         const header = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
         defer alloc.free(header);
         for ([_][]const u8{ "last", "other", "absent" }) |id| {
-            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}?consistency=stale", .{id});
+            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
             defer alloc.free(url);
             var request = try httpx.Request.init(alloc, .GET, url);
             defer request.deinit();
@@ -14832,11 +14832,17 @@ pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void
             defer ctx.deinit();
             var result = try handler.lookupKey(&ctx, "docs", id, .{});
             defer result.deinit();
+            if (expect_unavailable) {
+                try std.testing.expectEqual(@as(u16, 503), result.status.code);
+                try std.testing.expectEqualStrings("group leader unavailable", result.body.?);
+                continue;
+            }
             if (std.mem.eql(u8, own, id)) {
                 try std.testing.expectEqual(@as(u16, 200), result.status.code);
-                var row = try std.json.parseFromSlice(struct { tenant: []const u8 }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
                 defer row.deinit();
                 try std.testing.expectEqualStrings(tenant, row.value.tenant);
+                if (std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings("ack", row.value.title orelse return error.MissingAcknowledgedContents);
             } else {
                 try std.testing.expectEqual(@as(u16, 404), result.status.code);
                 try std.testing.expectEqualStrings("not found", result.body.?);

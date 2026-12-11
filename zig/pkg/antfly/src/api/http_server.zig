@@ -15676,6 +15676,10 @@ pub const ApiHttpServer = struct {
                 => {
                     const terminal_error = if (err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
                     const now_ns = clock.nowNs();
+                    if ((!retrying or terminal_error != last_readiness_error) and db_mod.types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_lookup phase=readiness_retry consistency={s} err={s} elapsed_ns={d}", .{
+                            @tagName(consistency), @errorName(err), now_ns -| start_ns,
+                        });
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.DeadlineExceeded;
                     const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return terminal_error;
                     if (sleep_ns == 0) return error.DeadlineExceeded;
