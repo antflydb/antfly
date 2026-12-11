@@ -123,9 +123,11 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   `use-density`, `use-generator-preference` and `use-api-config`.
 - A sentence never holds text from the server. Each noun's `*ErrorMessage` function
   chooses a sentence by status, and asks `sharedRequestError` first. The one place the
-  server's answer is shown is a workbench request written as JSON or as a statement that
-  was refused: it is data under the alert (`searchRefusalData` in `src/lib/search.ts`,
-  `sqlFailure` in `src/lib/sql.ts`, `graphQueryFailure` in `src/lib/graph-query.ts`).
+  server's answer is shown is a workbench request that was refused or failed: it is data
+  under the alert, through the result's `error.data`. Each workbench noun has the function
+  that reads it (`searchRefusalData` in `src/lib/search.ts`, `sqlFailure` in
+  `src/lib/sql.ts`, `graphQueryFailure` in `src/lib/graph-query.ts`, and the
+  `*FailureData` functions of the other workbenches).
 - Query defaults are in `src/lib/query-client.ts`. An answer with a 4xx status is not
   asked again, and a mutation is never sent twice. A mutation invalidates every query
   that shows what it changed.
