@@ -32355,6 +32355,8 @@ pub const IndexManager = struct {
         batch_options: StoreBatchOptions,
         recovery_session: ?*LeannRecoverySession,
     ) !void {
+        const timed = benchMetricsEnabled();
+        const prepare_started = if (timed) platform_time.monotonicNs() else 0;
         try validateDenseEmbeddingWriteSources(entry, writes);
         const keep_write = try self.alloc.alloc(bool, writes.len);
         defer self.alloc.free(keep_write);
@@ -32431,6 +32433,7 @@ pub const IndexManager = struct {
             for (reembedded_vectors.items) |v| self.alloc.free(v);
             reembedded_vectors.deinit(self.alloc);
         }
+        const preload_start = if (timed) platform_time.monotonicNs() else 0;
         if (try self.preloadDenseEmbeddingArtifactVectorsTxn(
             entry.config.name,
             entry.dims,
@@ -32444,6 +32447,7 @@ pub const IndexManager = struct {
         )) {
             if (unreadable_artifact_keys.items.len > 0) return error.ArtifactRepairRequired;
         }
+        const preload_end = if (timed) platform_time.monotonicNs() else 0;
         const stubs = try self.alloc.alloc(?*const ElidedDenseArtifact, if (elided_artifacts.items.len == 0) 0 else writes.len);
         defer self.alloc.free(stubs);
         @memset(stubs, null);
@@ -32464,9 +32468,12 @@ pub const IndexManager = struct {
                 write.doc_key;
             ordinal_doc_keys[write_index] = write.parent_doc_key orelse write.doc_key;
         }
+        const ordinal_start = if (timed) platform_time.monotonicNs() else 0;
         const prefetched_ordinals = try doc_identity.lookupOrdinalsTxnAlloc(self.alloc, store_txn, ordinal_doc_keys);
         defer self.alloc.free(prefetched_ordinals);
+        const mapping_start = if (timed) platform_time.monotonicNs() else 0;
         const prefetched_mappings = try self.lookupDenseVectorMappingsTxnAlloc(store_txn, entry.config.name, mapping_doc_keys);
+        const mapping_end = if (timed) platform_time.monotonicNs() else 0;
         defer self.alloc.free(prefetched_mappings);
         // Recover missing transient vectors as a batch. In particular, a
         // chunked document must be reconstructed once per batch, not once per
@@ -32603,6 +32610,8 @@ pub const IndexManager = struct {
                 start = end;
             }
         }
+        const presence_start = if (timed) platform_time.monotonicNs() else 0;
+        var presence_end: u64 = 0;
         {
             var existing_index_write_txn = try entry.index.beginRuntimeWriteTxn();
             defer existing_index_write_txn.abort();
@@ -32617,6 +32626,7 @@ pub const IndexManager = struct {
                 &metadata_presence_memo,
             );
 
+            if (timed) presence_end = platform_time.monotonicNs();
             for (writes, 0..) |write, write_index| {
                 if (!keep_write[write_index]) continue;
                 if (!std.mem.eql(u8, write.index_name, entry.config.name)) continue;
@@ -32715,6 +32725,15 @@ pub const IndexManager = struct {
                     continue;
                 }
             }
+        }
+
+        if (timed) {
+            std.log.info("antfly_bench_dense_prepare writes={d} new={d} existing={d} setup_ns={d} preload_ns={d} mapping_keys_ns={d} ordinal_ns={d} mapping_ns={d} recovery_ns={d} presence_ns={d} assemble_ns={d}", .{
+                writes.len,                       new_items.items.len,                         existing_items.items.len,
+                preload_start -| prepare_started, preload_end -| preload_start,                ordinal_start -| preload_end,
+                mapping_start -| ordinal_start,   mapping_end -| mapping_start,                presence_start -| mapping_end,
+                presence_end -| presence_start,   platform_time.monotonicNs() -| presence_end,
+            });
         }
 
         if (items.items.items.len == 0) {
