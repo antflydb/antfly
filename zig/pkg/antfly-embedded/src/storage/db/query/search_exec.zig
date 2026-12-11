@@ -19350,7 +19350,7 @@ fn searchDenseInternal(
         const ordinal_lookup_start = platform_time.monotonicNs();
         // Hydration retains explicit identity requirements and residual
         // predicates; post-processing also consumes the native ID constraints.
-        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, hit_vector_ids.items, hits.items);
+        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -20863,11 +20863,17 @@ fn lookupDenseHitDocOrdinals(
     executor: DenseSearchExecutor,
     vector_ids: []const u64,
     hits: []types.SearchHit,
+    profile: ?*DenseSearchProfile,
 ) !void {
     if (!denseHitPageNeedsDocOrdinals(req) or hits.len == 0) return;
     if (executor.lookup_doc_ordinals_for_vector_ids) |lookup_for_vector_ids| {
         if (req.index_name) |index_name| {
+            const start_ns = if (profile != null) platform_time.monotonicNs() else 0;
             const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation);
+            if (profile) |p| {
+                p.doc_ordinal_vector_ids += vector_ids.len;
+                p.doc_ordinal_vector_lookup_ns += platform_time.monotonicNs() - start_ns;
+            }
             defer alloc.free(ordinals);
             if (ordinals.len != hits.len) return error.InvalidDocIdentity;
             var missing_count: usize = 0;
@@ -20878,6 +20884,10 @@ fn lookupDenseHitDocOrdinals(
             if (missing_count == 0) return;
         }
     }
+    const fallback_start = if (profile != null) platform_time.monotonicNs() else 0;
+    defer if (profile) |p| {
+        p.doc_ordinal_fallback_lookup_ns += platform_time.monotonicNs() - fallback_start;
+    };
     if (executor.lookup_doc_ordinals) |lookup_many| {
         var doc_ids = try std.ArrayListUnmanaged([]const u8).initCapacity(alloc, hits.len);
         defer doc_ids.deinit(alloc);
@@ -20889,6 +20899,7 @@ fn lookupDenseHitDocOrdinals(
             hit_indexes.appendAssumeCapacity(i);
         }
         if (doc_ids.items.len == 0) return;
+        if (profile) |p| p.doc_ordinal_fallback_ids += doc_ids.items.len;
         const ordinals = try lookup_many(executor.ctx, alloc, doc_ids.items, req.identity_read_generation);
         defer alloc.free(ordinals);
         if (ordinals.len != doc_ids.items.len) return error.InvalidDocIdentity;
@@ -20897,6 +20908,7 @@ fn lookupDenseHitDocOrdinals(
     }
     for (hits) |*hit| {
         if (hit.doc_ordinal != null) continue;
+        if (profile) |p| p.doc_ordinal_fallback_ids += 1;
         hit.doc_ordinal = try lookupDenseHitDocOrdinal(alloc, req, executor, hit.id);
     }
 }
