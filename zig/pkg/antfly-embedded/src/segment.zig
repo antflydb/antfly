@@ -1647,9 +1647,7 @@ pub const SegmentReader = struct {
                     // before admission. A whole-section CRC would read all
                     // postings and defeat selective access.
                     if (section_type == .inverted_text and self.postings_loader != null) return bytes;
-                    // This synchronous mmap reader owns no executor. Its
-                    // per-section mutex only needs the blocking futex backend.
-                    try section.checksum_gate.verify(std.Io.Threaded.global_single_threaded.io(), &section.validation, Crc32, bytes, section.checksum);
+                    try section.checksum_gate.verify(&section.validation, Crc32, bytes, section.checksum);
                     return bytes;
                 }
             }
