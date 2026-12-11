@@ -8373,6 +8373,7 @@ test "retained split matrix native lookup benchmark" {
     var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), source_path);
     defer source.deinit();
     refs.external_payloads = &source;
+    const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
         for (opened.blocks, opened.store.manifest_segments) |block, segment| {
@@ -8381,7 +8382,9 @@ test "retained split matrix native lookup benchmark" {
             defer alloc.free(path);
             const f = try std.Io.Dir.cwd().openFile(io, path, .{});
             defer f.close(io);
-            pages += try bench.evictMappedFile(alloc, f, block.shared.payload.mapped.bytes);
+            const map = block.shared.payload.mapped.bytes;
+            pages += try bench.evictMappedFile(alloc, f, map);
+            if (sparse_payload and opened == &source) try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
         }
     }
     try std.testing.expect(pages > 0);
@@ -8440,7 +8443,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("retained_split wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        std.debug.print("retained_split random_payload={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ sparse_payload, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
             std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
