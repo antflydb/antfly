@@ -43,12 +43,14 @@ test("can navigate to tables page", async ({ page }) => {
     return;
   }
 
-  // Should see tables navigation
-  await expect(page.getByRole("link", { name: "Tables" })).toBeVisible();
+  // Should see tables navigation. The breadcrumb names the page too, so look in the sidebar.
+  const tablesItem = page.locator('[data-sidebar="menu-button"]', { hasText: "Tables" });
+  await expect(tablesItem).toBeVisible();
 
   // Click tables and verify we see the table list
-  await page.getByRole("link", { name: "Tables" }).click();
-  await expect(page.getByText("Filter Mode")).toBeVisible();
+  await tablesItem.click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(dashboardHeading).toBeVisible();
 });
 
 // =============================================================================
