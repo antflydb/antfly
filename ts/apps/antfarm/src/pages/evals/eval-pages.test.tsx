@@ -24,7 +24,7 @@ vi.mock("@/hooks/use-generator-preference", () => ({
   useGeneratorPreference: () => ({ dashboardGenerator: null }),
 }));
 // The provider and model fields of a generator belong to another screen.
-vi.mock("@/components/playground/GeneratorSelector", () => ({
+vi.mock("@/components/generator/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4o-mini" },
   formatGeneratorSummary: (config: { provider: string; model: string }) =>
     `${config.provider}/${config.model}`,

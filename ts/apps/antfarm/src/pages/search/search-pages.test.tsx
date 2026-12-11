@@ -18,7 +18,7 @@ vi.mock("@/hooks/use-generator-preference", () => ({
   useGeneratorPreference: () => ({ dashboardGenerator: null, setDashboardGenerator: () => {} }),
 }));
 // The choice of a model has its own tests. Here it stands as its name.
-vi.mock("@/components/playground/GeneratorSelector", () => ({
+vi.mock("@/components/generator/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4.1" },
   QUERY_BUILDER_PROVIDERS: [],
   getInheritedGeneratorLabels: () => ({ label: "Server default", description: "" }),

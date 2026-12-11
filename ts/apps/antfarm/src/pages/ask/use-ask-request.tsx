@@ -16,11 +16,11 @@ import {
 } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { chatGPTErrorMessage, useChatGPT } from "@/components/chatgpt-provider";
-import { getChatRequestGenerator } from "@/components/playground/chat-generator";
+import { getChatRequestGenerator } from "@/components/generator/chat-generator";
 import {
   formatGeneratorSummary,
   GENERATOR_DEFAULT_CONFIG,
-} from "@/components/playground/GeneratorSelector";
+} from "@/components/generator/GeneratorSelector";
 import { useGeneratorPreference } from "@/hooks/use-generator-preference";
 import { useIndexes } from "@/hooks/use-indexes";
 import {

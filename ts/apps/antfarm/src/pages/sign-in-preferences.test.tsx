@@ -22,7 +22,7 @@ const generator = vi.hoisted(() => ({
   setDashboardGenerator: vi.fn(),
 }));
 vi.mock("@/hooks/use-generator-preference", () => ({ useGeneratorPreference: () => generator }));
-vi.mock("@/components/playground/GeneratorSelector", () => ({
+vi.mock("@/components/generator/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-test" },
   GeneratorSelector: ({
     value,

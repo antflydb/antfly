@@ -24,12 +24,12 @@ import type { GeneratorConfig } from "@antfly/sdk";
 import { ChevronRight } from "lucide-react";
 import { type ReactNode, useId, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { getChatRequestGenerator } from "@/components/playground/chat-generator";
+import { getChatRequestGenerator } from "@/components/generator/chat-generator";
 import {
   formatGeneratorSummary,
   GENERATOR_DEFAULT_CONFIG,
   GeneratorSelector,
-} from "@/components/playground/GeneratorSelector";
+} from "@/components/generator/GeneratorSelector";
 import { useCreateEvalSet, useEvalSets, useEvaluation } from "@/hooks/use-eval-sets";
 import { useGeneratorPreference } from "@/hooks/use-generator-preference";
 import { useIndexes } from "@/hooks/use-indexes";

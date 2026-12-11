@@ -13,7 +13,7 @@ import { useId, useState } from "react";
 import {
   GENERATOR_DEFAULT_CONFIG,
   GeneratorSelector,
-} from "@/components/playground/GeneratorSelector";
+} from "@/components/generator/GeneratorSelector";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { DENSITIES, type Density, useDensity } from "@/hooks/use-density";
 import { useGeneratorPreference } from "@/hooks/use-generator-preference";

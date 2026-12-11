@@ -15,7 +15,7 @@ import { type ReactNode, useId } from "react";
 import {
   GENERATOR_DEFAULT_CONFIG,
   GeneratorSelector,
-} from "@/components/playground/GeneratorSelector";
+} from "@/components/generator/GeneratorSelector";
 import { ASK_LIMITS, ASK_TOOLS, type AskOptions, PLANNED_RETRIEVAL_LABEL } from "@/lib/ask";
 import type { SearchIndex } from "@/lib/search";
 

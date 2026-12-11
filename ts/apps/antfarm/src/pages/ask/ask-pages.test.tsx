@@ -34,7 +34,7 @@ vi.mock("@/components/chatgpt-provider", () => ({
   chatGPTErrorMessage: () => "The ChatGPT connection could not be completed. Try again.",
 }));
 // The choice of a model has its own tests. Here two buttons stand for it.
-vi.mock("@/components/playground/GeneratorSelector", () => ({
+vi.mock("@/components/generator/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4.1", temperature: 0.7 },
   formatGeneratorSummary: (config: { provider: string; model: string }) =>
     `${config.provider}/${config.model}`,

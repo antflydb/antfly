@@ -14,7 +14,7 @@ import {
   GeneratorSelector,
   getInheritedGeneratorLabels,
   QUERY_BUILDER_PROVIDERS,
-} from "@/components/playground/GeneratorSelector";
+} from "@/components/generator/GeneratorSelector";
 import { useGeneratorPreference } from "@/hooks/use-generator-preference";
 import { useIndexes } from "@/hooks/use-indexes";
 import { useSearch } from "@/hooks/use-search";

@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatGPTProvider, useChatGPT } from "./chatgpt-provider";
-import { GENERATOR_DEFAULT_CONFIG, GeneratorSelector } from "./playground/GeneratorSelector";
+import { GENERATOR_DEFAULT_CONFIG, GeneratorSelector } from "./generator/GeneratorSelector";
 
 const mock = vi.hoisted(() => ({
   owner: "alice" as "alice" | "bob",

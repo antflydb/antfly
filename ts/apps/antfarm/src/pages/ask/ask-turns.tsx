@@ -10,9 +10,9 @@ import type { GenerationConfidence } from "@antfly/sdk";
 import { ChevronRight } from "lucide-react";
 import { useId } from "react";
 import { MessageResponse } from "@/components/ai-elements/message";
-import { ReasoningChainCollapsible } from "@/components/playground/ReasoningChainCollapsible";
 import { ASK_STOPPED, type AskTurn, answerSource, formatPercent, turnDuration } from "@/lib/ask";
 import { formatScore, hitPreview, type SearchHit } from "@/lib/search";
+import { ReasoningChainCollapsible } from "./reasoning-chain";
 
 /** A link to a document's own address, opened in a new tab. */
 export function SourceLink({ href, children }: { href: string; children: string }) {
