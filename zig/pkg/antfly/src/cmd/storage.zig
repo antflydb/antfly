@@ -107,27 +107,40 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
-    if (std.mem.eql(u8, kind, "verify-raft-physical-generation")) {
+    const verify_ordinary_raft = std.mem.eql(u8, kind, "verify-raft-ordinary-state");
+    if (verify_ordinary_raft or std.mem.eql(u8, kind, "verify-raft-physical-generation")) {
         const physical = @import("../raft/storage/retained_physical_generation.zig");
         const path = iterator.next() orelse return error.InvalidArguments;
         const directory_keyring = iterator.next() orelse return error.InvalidArguments;
-        const field_keyring = iterator.next() orelse return error.InvalidArguments;
+        const field_keyring = if (verify_ordinary_raft) null else iterator.next() orelse return error.InvalidArguments;
         const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
         const max_bytes = try parseInputLimit(iterator);
         var buffer: [4096]u8 = undefined;
         var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
         const json = try reader.interface.allocRemaining(init.gpa, .limited(physical.descriptor_limit));
         defer init.gpa.free(json);
-        const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
-        defer parsed.deinit();
-        const report = try physical.verify(init.gpa, init.io, .{
-            .path = path,
-            .descriptor = parsed.value,
-            .directory_keyring = directory_keyring,
-            .field_keyring = field_keyring,
-            .transfer_keyring = transfer_keyring,
-            .max_bytes = max_bytes,
-        });
+        const report = if (verify_ordinary_raft) report: {
+            const parsed = try std.json.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
+            defer parsed.deinit();
+            break :report try physical.verifyOrdinary(init.gpa, init.io, .{
+                .path = path,
+                .descriptor = parsed.value,
+                .directory_keyring = directory_keyring,
+                .transfer_keyring = if (std.mem.eql(u8, transfer_keyring, "-")) null else transfer_keyring,
+                .max_bytes = max_bytes,
+            });
+        } else report: {
+            const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
+            defer parsed.deinit();
+            break :report try physical.verify(init.gpa, init.io, .{
+                .path = path,
+                .descriptor = parsed.value,
+                .directory_keyring = directory_keyring,
+                .field_keyring = field_keyring.?,
+                .transfer_keyring = transfer_keyring,
+                .max_bytes = max_bytes,
+            });
+        };
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
@@ -509,6 +522,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-managed-primary <file> <directory-keyring> <field-keyring> <document|relational> <primary-binding-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-ordinary-state <node> <directory-keyring> <transfer-keyring|-> [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});

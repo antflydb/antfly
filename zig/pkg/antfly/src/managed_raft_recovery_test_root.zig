@@ -37,6 +37,7 @@ test {
     _ = @import("raft/storage/managed_rollback_fixture.zig");
     _ = @import("raft/storage/ordinary_snapshot_upgrade_test.zig");
     _ = @import("raft/storage/retained_cohort_evidence.zig");
+    _ = @import("raft/storage/retained_physical_generation.zig");
 }
 
 /// Implementation source choices for this compilation root.

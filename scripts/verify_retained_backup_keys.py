@@ -66,10 +66,16 @@ RAFT_RETENTION_ARTIFACTS = (
     "raft_rotation_capture",
 )
 PHYSICAL_FORMAT = "raft_physical_generation"
+ORDINARY_STATE_FORMAT = "raft_ordinary_state"
+RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
+ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
 MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
-PHYSICAL_LOCAL_ROLES = {
+RAFT_STATE_LOCAL_ROLES = {
     "consensus_wal": "raft-log/state-wal/directory.key",
     "apply_sentinel": "managed-apply/data-apply-store/directory.key",
+}
+PHYSICAL_LOCAL_ROLES = {
+    **RAFT_STATE_LOCAL_ROLES,
     "cohort_manifest": "cohort.manifest",
     "primary_file": "primary.aflite",
     "primary_field": "primary.aflite",
@@ -121,7 +127,7 @@ def inventory(raw):
             "directory_manifest_artifact",
             "directory_index_artifact",
             *RAFT_RETENTION_ARTIFACTS,
-            PHYSICAL_FORMAT,
+            *RAFT_DIRECTORY_FORMATS,
             MANAGED_PRIMARY_FORMAT,
             "managed_afe",
             "native_repository",
@@ -144,7 +150,10 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid index WAL control reference at index {i}")
         for key, formats in {
-            "transfer_recovery_profile": ("raft_cohort_snapshot", PHYSICAL_FORMAT),
+            "transfer_recovery_profile": (
+                "raft_cohort_snapshot",
+                *RAFT_DIRECTORY_FORMATS,
+            ),
             "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
         }.items():
             if key in copy and (
@@ -190,8 +199,10 @@ def inventory(raw):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
-        if fmt == PHYSICAL_FORMAT:
-            physical_wrapper_locations(copy.get("descriptor"))
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            physical_wrapper_locations(
+                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
         if fmt == MANAGED_PRIMARY_FORMAT and (
             copy["kind"] not in ("document", "relational")
             or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
@@ -1227,7 +1238,7 @@ def verify_raft_retention_artifact(
     }
 
 
-def physical_wrapper_locations(descriptor):
+def physical_wrapper_locations(descriptor, *, ordinary=False):
     if not isinstance(descriptor, dict):
         raise ValueError("expected physical generation descriptor")
     group = descriptor.get("group")
@@ -1236,25 +1247,40 @@ def physical_wrapper_locations(descriptor):
         type(group) is not int
         or group <= 0
         or not isinstance(snapshots, list)
-        or not snapshots
+        or (not ordinary and not snapshots)
     ):
-        raise ValueError("invalid physical generation group or snapshots")
+        raise ValueError("invalid physical Raft group or snapshots")
+    if (
+        ordinary
+        and not snapshots
+        and (
+            descriptor.get("cohort") is not None or descriptor.get("scope") is not None
+        )
+    ):
+        raise ValueError("snapshot identity requires an ordinary snapshot")
     paths = set()
     for snapshot in snapshots:
         path = snapshot.get("path") if isinstance(snapshot, dict) else None
         if not isinstance(path, str) or not path or path in paths:
             raise ValueError("invalid physical snapshot path")
         paths.add(path)
+    local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
     return {
-        *PHYSICAL_LOCAL_ROLES.items(),
+        *local_roles.items(),
         ("apply_group", f"managed-apply/data-apply-groups/group-{group}/directory.key"),
         *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
     }
 
 
-def physical_generations(source):
+def physical_generations(source, *, ordinary=False):
     pending = [source]
     observed = []
+    if ordinary:
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            raise ValueError("expected an ordinary Raft node directory")
+        observed.append((source, file_generation(root)))
+        pending = [source / name for name in ORDINARY_STATE_TREES]
     while pending:
         path = pending.pop()
         info = path.lstat()
@@ -1281,34 +1307,47 @@ def managed_field_keyring(copy, args):
 def verify_physical_generation(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
-    transfer_profile = copy.get("transfer_recovery_profile")
-    field_profile = copy.get("field_recovery_profile")
-    transfer = (
-        args.keyring_profiles.get(transfer_profile, {}).get("keyring")
-        if transfer_profile is not None
-        else args.snapshot_transfer_keyring
-    )
-    field = managed_field_keyring(copy, args)
-    if transfer is None or field is None:
-        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    fmt = copy["format"]
+    ordinary = fmt == ORDINARY_STATE_FORMAT
     descriptor = copy["descriptor"]
+    if ordinary:
+        descriptor = {"cohort": None, "scope": None, **descriptor}
     command = [
         args.antfly,
         "storage",
-        "verify-raft-physical-generation",
+        f"verify-{fmt.replace('_', '-')}",
         source,
         keyring,
-        field,
-        transfer,
     ]
+    recovery_paths = {Path(keyring)}
+    field_profile = None
+    if not ordinary:
+        field_profile = copy.get("field_recovery_profile")
+        field = managed_field_keyring(copy, args)
+        if field is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.append(field)
+        recovery_paths.add(Path(field))
+
+    transfer_profile = None
+    if not ordinary or descriptor["snapshots"]:
+        transfer_profile = copy.get("transfer_recovery_profile")
+        transfer = (
+            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
+            if transfer_profile is not None
+            else args.snapshot_transfer_keyring
+        )
+        if transfer is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.append(transfer)
+        recovery_paths.add(Path(transfer))
+    else:
+        command.append("-")
     if args.max_input_bytes is not None:
         command.extend(("--max-input-bytes", str(args.max_input_bytes)))
     try:
-        observed = physical_generations(source)
-        observed.extend(
-            recovery_generation(path)
-            for path in {Path(keyring), Path(field), Path(transfer)}
-        )
+        observed = physical_generations(source, ordinary=ordinary)
+        observed.extend(recovery_generation(path) for path in recovery_paths)
         if (
             profile_generation is not None
             or transfer_profile is not None
@@ -1322,11 +1361,11 @@ def verify_physical_generation(
         )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
-        if report["format"] != PHYSICAL_FORMAT or report["descriptor"] != descriptor:
+        if report["format"] != fmt or report["descriptor"] != descriptor:
             return {"status": "unverified", "reason": "invalid_identity"}
         if report["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
-        locations = physical_wrapper_locations(descriptor)
+        locations = physical_wrapper_locations(descriptor, ordinary=ordinary)
         wrappers = report["wrappers"]
         for item in wrappers:
             candidate = (item["role"], item["path"])
@@ -1362,7 +1401,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
     if wants_cipher and fmt in (
         "directory_key",
-        PHYSICAL_FORMAT,
+        *RAFT_DIRECTORY_FORMATS,
         MANAGED_PRIMARY_FORMAT,
     ):
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
@@ -1397,6 +1436,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             PHYSICAL_FORMAT: args.directory_keyring,
+            ORDINARY_STATE_FORMAT: args.directory_keyring,
             MANAGED_PRIMARY_FORMAT: args.directory_keyring,
             "raft_cohort_snapshot": args.directory_keyring,
             "raft_cohort_selection": args.directory_keyring,
@@ -1407,7 +1447,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
-    if fmt == PHYSICAL_FORMAT:
+    if fmt in RAFT_DIRECTORY_FORMATS:
         return verify_physical_generation(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )

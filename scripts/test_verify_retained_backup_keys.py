@@ -2192,3 +2192,108 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
             "new",
             "old",
         ]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("without_snapshots", 1, "requires_key"),
+        ("verified_snapshot", 1, "requires_key"),
+        ("missing_snapshot_wrapper", 2, "incomplete_scan"),
+        ("changed_wal", 2, "source_changed"),
+    ],
+)
+def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    node = tmp_path / "node-4"
+    wal = node / "raft-log" / "state-wal"
+    wal.mkdir(parents=True)
+    (node / "managed-apply").mkdir()
+    (node / "snapshots").mkdir()
+    member = wal / "manifest.bin"
+    member.write_bytes(b"retained encrypted WAL manifest")
+    # Rotation artifacts have their own inventory entries.
+    (node / "cohort-rotation").mkdir()
+    (node / "cohort-rotation" / "opaque").symlink_to("missing")
+    directory_keys = tmp_path / "directory.keys"
+    transfer_keys = tmp_path / "transfer.keys"
+    directory_keys.write_text("{}")
+    with_snapshot = scenario in ("verified_snapshot", "missing_snapshot_wrapper")
+    descriptor = dict(
+        group=17, wal_owner="ordinary-wal", apply_scope="ab" * 16, snapshots=[]
+    )
+    if with_snapshot:
+        transfer_keys.write_text("{}")
+        relative = "snapshots/state-27-2.snap"
+        descriptor.update(
+            cohort="cd" * 32,
+            scope="ef" * 16,
+            snapshots=[dict(path=relative, cut=dict(index=27, term=2, donor=4))],
+        )
+        (node / relative).write_bytes(b"retained encrypted snapshot")
+    entry = dict(
+        ref="ordinary-state",
+        format="raft_ordinary_state",
+        path=node.name,
+        sha256="01" * 32,
+        descriptor=descriptor,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    locations = [
+        ("consensus_wal", "raft-log/state-wal/directory.key"),
+        ("apply_sentinel", "managed-apply/data-apply-store/directory.key"),
+        ("apply_group", "managed-apply/data-apply-groups/group-17/directory.key"),
+    ]
+    if with_snapshot:
+        locations.extend(
+            (role, relative)
+            for role in ("snapshot", "manifest", "projection", "primary")
+        )
+    if scenario == "missing_snapshot_wrapper":
+        locations.pop()
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-ordinary-state",
+            node,
+            str(directory_keys),
+            str(transfer_keys) if with_snapshot else "-",
+        ]
+        request = {"cohort": None, "scope": None, **descriptor}
+        assert json.loads(kwargs["input"]) == request
+        if scenario == "changed_wal":
+            member.write_bytes(b"replacement")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                dict(
+                    format=entry["format"],
+                    sha256=entry["sha256"],
+                    descriptor=request,
+                    files=5,
+                    wrappers=[
+                        dict(role=role, path=path, wrapping_key_id="old")
+                        for role, path in locations
+                    ],
+                )
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(directory_keys),
+        "--retiring-key",
+        "old",
+    ]
+    if with_snapshot:
+        args.extend(("--snapshot-transfer-keyring", str(transfer_keys)))
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result.get("reason", result["status"]) == expected

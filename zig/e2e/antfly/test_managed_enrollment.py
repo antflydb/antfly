@@ -3743,22 +3743,27 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "projection": "test",
         "primary": "test",
     }
-    digest = hashlib.sha256(b"antfly/raft/retained-physical-generation/v1\x00")
-    files = [
-        path
-        for path in generation.rglob("*")
-        if path.is_file() and not path.name.endswith((".lock", ".aflite-lock"))
-    ]
-    for member in sorted(
-        files, key=lambda path: path.relative_to(generation).as_posix()
-    ):
-        relative = member.relative_to(generation).as_posix().encode()
-        data = member.read_bytes()
-        digest.update(struct.pack(">IQ", len(relative), len(data)))
-        digest.update(relative)
-        digest.update(hashlib.sha256(data).digest())
-    assert physical["files"] == len(files)
-    assert physical["sha256"] == digest.hexdigest()
+
+    def tree_pin(root, members, domain):
+        digest = hashlib.sha256(domain + b"\x00")
+        files = [
+            path
+            for path in members
+            if path.is_file() and not path.name.endswith((".lock", ".aflite-lock"))
+        ]
+        for member in sorted(files, key=lambda path: path.relative_to(root).as_posix()):
+            relative = member.relative_to(root).as_posix().encode()
+            data = member.read_bytes()
+            digest.update(struct.pack(">IQ", len(relative), len(data)))
+            digest.update(relative)
+            digest.update(hashlib.sha256(data).digest())
+        return len(files), digest.hexdigest()
+
+    assert (physical["files"], physical["sha256"]) == tree_pin(
+        generation,
+        generation.rglob("*"),
+        b"antfly/raft/retained-physical-generation/v1",
+    )
 
     unexpected = generation / "snapshots/state-999999-1.snap"
     unexpected.touch(exist_ok=False)
@@ -3783,6 +3788,41 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     assert old_primary["sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
     assert old_primary["primary_file"]["wrapping_key_id"] == "test"
     assert old_primary["primary_field"]["wrapping_key_id"] == "test"
+
+    ordinary_descriptor = dict(
+        group=group,
+        wal_owner=record_key(replica / "raft-log/state-wal/directory.key"),
+        apply_scope=record_key(
+            replica / "managed-apply/data-apply-store/directory.key"
+        ).split("/")[-2],
+        cohort=None,
+        scope=None,
+        snapshots=[],
+    )
+    ordinary_state = verify(
+        "verify-raft-ordinary-state",
+        replica,
+        directory_keys,
+        "-",
+        descriptor=ordinary_descriptor,
+    )
+    assert ordinary_state["descriptor"] == ordinary_descriptor
+    assert (ordinary_state["files"], ordinary_state["sha256"]) == tree_pin(
+        replica,
+        (
+            path
+            for tree in ("raft-log", "managed-apply", "snapshots")
+            for path in (replica / tree).rglob("*")
+        ),
+        b"antfly/raft/retained-ordinary-state/v1",
+    )
+    assert {
+        item["role"]: item["wrapping_key_id"] for item in ordinary_state["wrappers"]
+    } == {
+        "consensus_wal": "test",
+        "apply_sentinel": "test",
+        "apply_group": "test",
+    }
 
     inventory = cluster.root / "rotation-key-audit.json"
     inventory.write_text(
@@ -3812,6 +3852,13 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
                         cohort=cohort,
                         scope=scope,
                         sequence=1,
+                    ),
+                    dict(
+                        ref="ordinary-state",
+                        format=ordinary_state["format"],
+                        path=str(replica),
+                        sha256=ordinary_state["sha256"],
+                        descriptor=ordinary_descriptor,
                     ),
                     dict(
                         ref="ordinary-primary",
@@ -3854,9 +3901,11 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         timeout=45,
     )
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
-    selector_result, capture_result, ordinary_result, physical_result = json.loads(
-        audit.stdout
-    )["copies"]
+    selector_result, capture_result, state_result, ordinary_result, physical_result = (
+        json.loads(audit.stdout)["copies"]
+    )
+    assert state_result["status"] == "requires_key"
+    assert state_result["wrappers"] == ordinary_state["wrappers"]
     assert ordinary_result["status"] == "requires_key"
     assert [item["wrapping_key_id"] for item in ordinary_result["wrappers"]] == [
         "test",

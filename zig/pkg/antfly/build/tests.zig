@@ -3971,6 +3971,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed cohort activation requires a valid response from every voter",
             "managed rotation readiness requires a fresh authenticated quorum",
             "retained cohort snapshot authenticates all four wrapping dependencies",
+            "retained ordinary Raft state audits all three owners",
             "retained cohort selection binds the actual wrapper and validated fence",
             "managed cohort checkpoint offers bind the enrolled sender channel and message type",
             "managed checkpoint proof",

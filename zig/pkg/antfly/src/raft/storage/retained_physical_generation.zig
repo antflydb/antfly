@@ -43,6 +43,11 @@ pub const CutIdentity = struct {
     }
 };
 
+pub const SnapshotMember = struct {
+    path: []const u8,
+    cut: CutIdentity,
+};
+
 pub const Descriptor = struct {
     group: u64,
     wal_owner: []const u8,
@@ -53,10 +58,24 @@ pub const Descriptor = struct {
     cohort: []const u8,
     scope: []const u8,
     base_cut: CutIdentity,
-    snapshots: []const struct {
-        path: []const u8,
-        cut: CutIdentity,
-    },
+    snapshots: []const SnapshotMember,
+};
+
+pub const OrdinaryDescriptor = struct {
+    group: u64,
+    wal_owner: []const u8,
+    apply_scope: []const u8,
+    cohort: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+    snapshots: []const SnapshotMember,
+};
+
+pub const OrdinaryInput = struct {
+    path: []const u8,
+    descriptor: OrdinaryDescriptor,
+    directory_keyring: []const u8,
+    transfer_keyring: ?[]const u8,
+    max_bytes: u64,
 };
 
 pub const Input = struct {
@@ -132,6 +151,10 @@ const Paths = struct {
     const primary = "primary.aflite";
     const manifest = "cohort.manifest";
     apply_group: []const u8,
+
+    fn init(a: A, group: u64) !Paths {
+        return .{ .apply_group = try std.fmt.allocPrint(a, "managed-apply/data-apply-groups/group-{d}", .{group}) };
+    }
 };
 
 pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
@@ -147,15 +170,8 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     const file_id = try decodeHex(16, desc.file_id);
     const cohort_digest = try decodeHex(32, desc.cohort);
     const transfer_scope = try decodeHex(16, desc.scope);
-    const paths: Paths = .{ .apply_group = try std.fmt.allocPrint(a, "managed-apply/data-apply-groups/group-{d}", .{desc.group}) };
-    var expected_snapshots = std.StringHashMapUnmanaged(CutIdentity){};
-    for (desc.snapshots) |member| {
-        try member.cut.validate();
-        try validateSnapshotPath(a, member.path, member.cut);
-        const entry = try expected_snapshots.getOrPut(a, member.path);
-        if (entry.found_existing) return error.InvalidManagedApplyIdentity;
-        entry.value_ptr.* = member.cut;
-    }
+    const paths = try Paths.init(a, desc.group);
+    const expected_snapshots = try inventorySnapshots(a, desc.snapshots);
 
     const root = try std.Io.Dir.cwd().openDir(io, input.path, .{ .iterate = true, .follow_symlinks = false });
     defer root.close(io);
@@ -163,24 +179,26 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
     var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.field_keyring };
     var transfer: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.transfer_keyring };
-    const apply_keys: projection.ManagedApplyKeys = .{ .node_scope = apply_scope, .io = io, .provider = directories.provider() };
     var scan: Scan = .{
         .a = a,
         .scratch = alloc,
         .io = io,
-        .input = input,
+        .path = input.path,
         .paths = paths,
         .expected_snapshots = expected_snapshots,
-        .cohort_digest = cohort_digest,
-        .transfer = .{ .scope = transfer_scope, .provider = transfer.provider() },
+        .snapshot_keys = .{
+            .group = desc.group,
+            .wal_owner = desc.wal_owner,
+            .cohort_digest = cohort_digest,
+            .scope = transfer_scope,
+            .directory_keyring = input.directory_keyring,
+            .transfer_keyring = input.transfer_keyring,
+        },
         .remaining = input.max_bytes,
     };
-    try scan.auditDirectoryKey(root, Paths.wal, "consensus_wal", .{ .owner = desc.wal_owner, .io = io, .provider = directories.provider() });
-    try scan.auditDirectoryKey(root, Paths.sentinel, "apply_sentinel", try apply_keys.directory(a, null));
-    try scan.auditDirectoryKey(root, paths.apply_group, "apply_group", try apply_keys.directory(a, desc.group));
-    try scan.auditManifest(root, desc.base_cut.cut(desc.group, cohort_digest));
+    try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
+    try scan.auditManifest(root, desc.base_cut.cut(desc.group, cohort_digest), .{ .scope = transfer_scope, .provider = transfer.provider() });
     try scan.walk(root, "");
-    if (scan.expected_snapshots.count() != 0) return error.InvalidSnapshot;
     const primary_member = for (scan.members.items) |member| {
         if (std.mem.eql(u8, member.path, Paths.primary)) break member;
     } else return error.InvalidManagedApplyIdentity;
@@ -198,52 +216,138 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .{ .role = "primary_field", .wrapping_key_id = primary.field_key, .path = primary_member.path },
     });
 
-    std.mem.sort(Member, scan.members.items, {}, struct {
-        fn lessThan(_: void, lhs: Member, rhs: Member) bool {
-            return std.mem.lessThan(u8, lhs.path, rhs.path);
-        }
-    }.lessThan);
-    var hash = Sha256.init(.{});
-    hash.update("antfly/raft/retained-physical-generation/v1\x00");
-    for (scan.members.items) |member| {
-        const after = try root.statFile(io, member.path, .{ .follow_symlinks = false });
-        if (!sameVersion(member.stat, after)) return error.SourceFileChanged;
-        var sizes: [12]u8 = undefined;
-        std.mem.writeInt(u32, sizes[0..4], @intCast(member.path.len), .big);
-        std.mem.writeInt(u64, sizes[4..12], member.stat.size, .big);
-        hash.update(&sizes);
-        hash.update(member.path);
-        hash.update(&member.sha256);
-    }
-    for (scan.directories.items) |dir| {
-        if (!sameVersion(dir.stat, try root.statFile(io, dir.path, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
-    }
-    const root_after = try std.Io.Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false });
-    if (!sameVersion(before, root_after)) return error.SourceFileChanged;
+    const digest = try scan.finishDigest(root, before, "antfly/raft/retained-physical-generation/v1\x00");
 
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "raft_physical_generation",
-        .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower),
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
         .descriptor = desc,
         .wrappers = scan.wrappers.items,
         .files = scan.members.items.len,
     }, .{});
 }
 
+/// Audit the ordinary node's three scoped storage trees. Rotation
+/// artifacts and the original primary are independently retained copies.
+pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const desc = input.descriptor;
+    if (desc.group == 0 or desc.snapshots.len > member_limit) return error.InvalidManagedApplyIdentity;
+    try local.common_secret_contract.validateName(desc.wal_owner);
+    const apply_scope = try decodeHex(16, desc.apply_scope);
+    const snapshot_keys: ?SnapshotKeys = if (desc.snapshots.len != 0) .{
+        .group = desc.group,
+        .wal_owner = desc.wal_owner,
+        .cohort_digest = try decodeHex(32, desc.cohort orelse return error.InvalidSnapshot),
+        .scope = try decodeHex(16, desc.scope orelse return error.InvalidSnapshot),
+        .directory_keyring = input.directory_keyring,
+        .transfer_keyring = input.transfer_keyring orelse return error.InvalidSnapshot,
+    } else null;
+    if (snapshot_keys == null and (desc.cohort != null or desc.scope != null)) return error.InvalidSnapshot;
+
+    const root = try std.Io.Dir.cwd().openDir(io, input.path, .{ .follow_symlinks = false });
+    defer root.close(io);
+    const before = try root.stat(io);
+    var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
+    var scan: Scan = .{
+        .a = a,
+        .scratch = alloc,
+        .io = io,
+        .path = input.path,
+        .paths = try Paths.init(a, desc.group),
+        .expected_snapshots = try inventorySnapshots(a, desc.snapshots),
+        .snapshot_keys = snapshot_keys,
+        .remaining = input.max_bytes,
+    };
+    // Walk these paths relative to the retained node directory. Anything
+    // under the scoped trees that lacks a known format fails the scan.
+    for ([_][]const u8{ "raft-log", "managed-apply", "snapshots" }) |name| {
+        const dir = try root.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        try scan.walk(dir, name);
+    }
+    try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
+    const digest = try scan.finishDigest(root, before, "antfly/raft/retained-ordinary-state/v1\x00");
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "raft_ordinary_state",
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .descriptor = desc,
+        .wrappers = scan.wrappers.items,
+        .files = scan.members.items.len,
+    }, .{});
+}
+
+fn inventorySnapshots(a: A, snapshots: []const SnapshotMember) !std.StringHashMapUnmanaged(CutIdentity) {
+    var result: std.StringHashMapUnmanaged(CutIdentity) = .{};
+    errdefer result.deinit(a);
+    for (snapshots) |member| {
+        try member.cut.validate();
+        try validateSnapshotPath(a, member.path, member.cut);
+        const entry = try result.getOrPut(a, member.path);
+        if (entry.found_existing) return error.InvalidManagedApplyIdentity;
+        entry.value_ptr.* = member.cut;
+    }
+    return result;
+}
+
+const SnapshotKeys = struct {
+    group: u64,
+    wal_owner: []const u8,
+    cohort_digest: [32]u8,
+    scope: [16]u8,
+    directory_keyring: []const u8,
+    transfer_keyring: []const u8,
+};
+
 const Scan = struct {
     a: A,
     scratch: A,
     io: std.Io,
-    input: Input,
+    path: []const u8,
     paths: Paths,
     expected_snapshots: std.StringHashMapUnmanaged(CutIdentity),
-    cohort_digest: [32]u8,
-    transfer: checkpoint.Authority,
+    snapshot_keys: ?SnapshotKeys,
     remaining: u64,
     wrappers: std.ArrayList(Wrapper) = .empty,
     members: std.ArrayList(Member) = .empty,
     directories: std.ArrayList(struct { path: []const u8, stat: std.Io.Dir.Stat }) = .empty,
     visited: usize = 0,
+
+    fn auditOwnerDirectories(self: *Scan, root: std.Io.Dir, group: u64, wal_owner: []const u8, apply_scope: [16]u8, provider: record.KeyProvider) !void {
+        const apply_keys: projection.ManagedApplyKeys = .{ .node_scope = apply_scope, .io = self.io, .provider = provider };
+        try self.auditDirectoryKey(root, Paths.wal, "consensus_wal", .{ .owner = wal_owner, .io = self.io, .provider = provider });
+        try self.auditDirectoryKey(root, Paths.sentinel, "apply_sentinel", try apply_keys.directory(self.a, null));
+        try self.auditDirectoryKey(root, self.paths.apply_group, "apply_group", try apply_keys.directory(self.a, group));
+    }
+
+    fn finishDigest(self: *Scan, root: std.Io.Dir, before: std.Io.Dir.Stat, domain: []const u8) ![32]u8 {
+        if (self.expected_snapshots.count() != 0) return error.InvalidSnapshot;
+        std.mem.sort(Member, self.members.items, {}, struct {
+            fn lessThan(_: void, lhs: Member, rhs: Member) bool {
+                return std.mem.lessThan(u8, lhs.path, rhs.path);
+            }
+        }.lessThan);
+        var hash = Sha256.init(.{});
+        hash.update(domain);
+        for (self.members.items) |member| {
+            const after = try root.statFile(self.io, member.path, .{ .follow_symlinks = false });
+            if (!sameVersion(member.stat, after)) return error.SourceFileChanged;
+            var sizes: [12]u8 = undefined;
+            std.mem.writeInt(u32, sizes[0..4], @intCast(member.path.len), .big);
+            std.mem.writeInt(u64, sizes[4..12], member.stat.size, .big);
+            hash.update(&sizes);
+            hash.update(member.path);
+            hash.update(&member.sha256);
+        }
+        for (self.directories.items) |dir| {
+            if (!sameVersion(dir.stat, try root.statFile(self.io, dir.path, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+        }
+        const root_after = try std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
+        if (!sameVersion(before, root_after)) return error.SourceFileChanged;
+        return hash.finalResult();
+    }
 
     fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
@@ -254,9 +358,9 @@ const Scan = struct {
         try self.wrappers.append(self.a, .{ .role = role, .wrapping_key_id = (try record.decode(encoded)).key_id, .path = member });
     }
 
-    fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut) !void {
+    fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {
         const encoded = try self.readMember(root, Paths.manifest, @import("snapshot_payload_store.zig").max_application_manifest_bytes);
-        _ = try self.transfer.openCohortManifest(self.a, cut, encoded);
+        _ = try transfer.openCohortManifest(self.a, cut, encoded);
         try self.wrappers.append(self.a, .{ .role = "cohort_manifest", .wrapping_key_id = (try record.decode(encoded)).key_id, .path = Paths.manifest });
     }
 
@@ -343,14 +447,15 @@ const Scan = struct {
     }
 
     fn auditSnapshot(self: *Scan, path: []const u8, expected: CutIdentity, size: u64) ![32]u8 {
-        const absolute = try std.fs.path.join(self.a, &.{ self.input.path, path });
+        const keys = self.snapshot_keys orelse return error.InvalidSnapshot;
+        const absolute = try std.fs.path.join(self.a, &.{ self.path, path });
         const report = try cohort.verify(self.scratch, self.io, .{
             .path = absolute,
-            .owner = self.input.descriptor.wal_owner,
-            .keyring = self.input.directory_keyring,
-            .transfer_keyring = self.input.transfer_keyring,
-            .cut = expected.cut(self.input.descriptor.group, self.cohort_digest),
-            .scope = self.transfer.scope,
+            .owner = keys.wal_owner,
+            .keyring = keys.directory_keyring,
+            .transfer_keyring = keys.transfer_keyring,
+            .cut = expected.cut(keys.group, keys.cohort_digest),
+            .scope = keys.scope,
             .max_bytes = size,
         });
         defer self.scratch.free(report);
@@ -442,4 +547,82 @@ fn decodeHex(comptime len: usize, bytes: []const u8) ![len]u8 {
 fn sameVersion(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
     return before.kind == after.kind and before.inode == after.inode and before.size == after.size and
         std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
+}
+
+test "retained ordinary Raft state audits all three owners and rejects unlisted files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const keyring_path = try std.fs.path.join(a, &.{ root, "keys.json" });
+    defer a.free(keyring_path);
+    const node = try std.fs.path.join(a, &.{ root, "node-4" });
+    defer a.free(node);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"wal-key","keys":[
+        \\{"id":"wal-key","key":"0101010101010101010101010101010101010101010101010101010101010101"},
+        \\{"id":"sentinel-key","key":"0202020202020202020202020202020202020202020202020202020202020202"},
+        \\{"id":"apply-key","key":"0303030303030303030303030303030303030303030303030303030303030303"}]}
+    });
+    const group = 31;
+    const apply_scope = @as([16]u8, @splat(9));
+    const scope_hex = std.fmt.bytesToHex(apply_scope, .lower);
+    const input: OrdinaryInput = .{
+        .path = node,
+        .descriptor = .{
+            .group = group,
+            .wal_owner = "ordinary-consensus-wal",
+            .apply_scope = &scope_hex,
+            .snapshots = &.{},
+        },
+        .directory_keyring = keyring_path,
+        .transfer_keyring = null,
+        .max_bytes = 1 << 20,
+    };
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+    const apply_keys: projection.ManagedApplyKeys = .{ .io = io, .provider = ring.provider(), .node_scope = apply_scope };
+    const sentinel = try apply_keys.directory(a, null);
+    defer a.free(sentinel.owner);
+    const projection_key = try apply_keys.directory(a, group);
+    defer a.free(projection_key.owner);
+    var material = try directory_key.Material.create(io);
+    defer material.deinit();
+    const owners = [_]struct { dir: []const u8, key: []const u8, managed: directory_key.Managed }{
+        .{ .dir = "node-4/raft-log/state-wal", .key = "wal-key", .managed = .{ .io = io, .owner = input.descriptor.wal_owner, .provider = ring.provider() } },
+        .{ .dir = "node-4/managed-apply/data-apply-store", .key = "sentinel-key", .managed = sentinel },
+        .{ .dir = "node-4/managed-apply/data-apply-groups/group-31", .key = "apply-key", .managed = projection_key },
+    };
+    for (owners) |owner| {
+        try tmp.dir.createDirPath(io, owner.dir);
+        var dir = try tmp.dir.openDir(io, owner.dir, .{});
+        defer dir.close(io);
+        ring.wrapping_key_id = owner.key;
+        const envelope = try material.wrap(a, io, owner.managed);
+        defer a.free(envelope);
+        try dir.writeFile(io, .{ .sub_path = directory_key.basename, .data = envelope });
+        try dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = "retained bytes" });
+    }
+    try tmp.dir.createDirPath(io, "node-4/snapshots");
+    try tmp.dir.createDirPath(io, "node-4/cohort-rotation");
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/cohort-rotation/independent", .data = "separate copy" });
+
+    const report = try verifyOrdinary(a, io, input);
+    defer a.free(report);
+    const Result = struct { format: []const u8, wrappers: []const Wrapper, files: usize };
+    const parsed = try std.json.parseFromSlice(Result, a, report, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("raft_ordinary_state", parsed.value.format);
+    try std.testing.expectEqual(@as(usize, 6), parsed.value.files);
+    try std.testing.expectEqual(@as(usize, 3), parsed.value.wrappers.len);
+    for (parsed.value.wrappers, owners) |wrapper, owner| try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
+
+    const extra = "node-4/snapshots/state-27-2.snap";
+    try tmp.dir.writeFile(io, .{ .sub_path = extra, .data = "unknown snapshot" });
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, verifyOrdinary(a, io, input));
+    try tmp.dir.deleteFile(io, extra);
+
+    try tmp.dir.deleteFile(io, "node-4/managed-apply/data-apply-groups/group-31/directory.key");
+    try std.testing.expectError(error.FileNotFound, verifyOrdinary(a, io, input));
 }

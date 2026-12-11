@@ -122,8 +122,8 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
-`raft_rotation_capture`, `raft_physical_generation`, `raft_managed_primary`
-or `native_repository`), and the lowercase
+`raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
+`raft_managed_primary` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -477,8 +477,24 @@ field keyring flags or per-copy profiles as for a physical generation.
 The file entry reports the page cipher. The field entry reports the
 field-key envelope cipher. Include the ordinary Raft and apply data in
 the retirement inventory.
-Ordinary replica roots and unrecognized staged layouts require
-separate evidence for those directories.
+Audit the ordinary node's consensus WAL, apply state, and local snapshots
+under a stopped node copy.
+
+```sh
+antfly storage verify-raft-ordinary-state NODE DIRECTORY_KEYRING \
+  TRANSFER_KEYRING < descriptor.json
+```
+
+Use a `raft_ordinary_state` inventory entry with the returned `sha256`.
+The descriptor contains `group`, `wal_owner`, `apply_scope`, and the
+complete `snapshots` list of relative paths and cuts. For retained cohort
+snapshots, supply the trusted transfer `scope` and `cohort` identity.
+Use `-` in place of the transfer keyring if the snapshot list is empty.
+The digest uses the generation file framing above and the domain
+`antfly/raft/retained-ordinary-state/v1`. It covers `raft-log/`,
+`managed-apply/`, and `snapshots/`. The original primary, selection
+records, captured transfers, and installed cohort generations each
+require their own inventory entries.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
