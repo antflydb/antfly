@@ -1,8 +1,7 @@
-import { Input, Label } from "@antfly/design-system";
-import { EntryPage, HiddenValueField } from "@antfly/design-system/console";
+import { Anty, Input, Label } from "@antfly/design-system";
+import { EntryPage, EntryShell, HiddenValueField } from "@antfly/design-system/console";
 import { useEffect, useId, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
-import { EntryShell } from "@/components/layout/entry-shell";
 import { getDefaultRoute } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
 import { SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
@@ -57,7 +56,18 @@ export function SignInPage() {
   };
 
   return (
-    <EntryShell>
+    <EntryShell
+      product="Antfarm"
+      mark={
+        <Anty
+          size={24}
+          eyeStyle="original"
+          float={false}
+          showShadow={false}
+          style={{ height: 24 }}
+        />
+      }
+    >
       <EntryPage
         title="Sign in to Antfly"
         sentence="Enter the username and the password of your account on this instance."

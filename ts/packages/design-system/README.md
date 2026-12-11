@@ -280,6 +280,9 @@ Parts a page or a shell uses beside its template:
   button is named for its row with `rowName`. The action's column stays at the right
   edge of the table while the other columns scroll under it, so the action is in reach
   at phone width.
+- **`EntryShell`** is the plain shell around an entry page shown before the person is
+  inside a scope. `product` is the product's name and `mark` its logo. `account` names
+  the signed-in account, and `onSignOut` adds "Sign out".
 
 ### Connect your router
 

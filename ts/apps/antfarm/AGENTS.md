@@ -25,7 +25,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   read it.
 - The shell is in `src/components/layout/`. `console.tsx` fills `ConsoleProvider` from
   `react-router-dom`. The header draws its breadcrumb with `HeaderBreadcrumb` from the
-  crumbs `navCrumbs` gives it. `entry-shell.tsx` is the plain shell around Sign in.
+  crumbs `navCrumbs` gives it. Sign in stands in
+  `EntryShell` from `@antfly/design-system/console`.
 
 ## Data
 

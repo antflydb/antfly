@@ -82,6 +82,7 @@ export {
   type EntryPageProps,
   type EntryRow,
 } from "./entry-page";
+export { EntryShell, type EntryShellProps } from "./entry-shell";
 export { readTextFilter, type TextFilter } from "./filtering";
 export {
   JsonEditable,
@@ -103,8 +104,8 @@ export {
   humanize,
   midSentence,
 } from "./format";
-export { HiddenValueField, type HiddenValueFieldProps } from "./hidden-value-field";
 export { HeaderBreadcrumb, type HeaderBreadcrumbProps } from "./header-breadcrumb";
+export { HiddenValueField, type HiddenValueFieldProps } from "./hidden-value-field";
 export { ListFilter, type ListFilterProps } from "./list-filter";
 export { ListPage, type ListPageProps } from "./list-page";
 export { PageError, type PageErrorProps } from "./page-error";
