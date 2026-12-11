@@ -378,35 +378,67 @@ export function documentsFromText(text: string): Json[] | null {
   return documents.length > 0 ? documents : null;
 }
 
-/**
- * Adds to a form the document types and fields found in documents. A document
- * names its type in `_type`, and one without it is of the type "default". A
- * field the form already has is left as it is. Returns the form and how many
- * fields were added.
- */
-export function addDetectedFields(
-  form: SchemaForm,
+/** A field found in documents: how many of its type's documents hold it, and a value it holds. */
+export interface DetectedField {
+  /** The document type, from `_type`, or "default". */
+  type: string;
+  name: string;
+  /** How many documents of the type hold the field. */
+  seen: number;
+  /** How many documents of the type there are. */
+  of: number;
+  /** The first value that is not null, or null when every value is. */
+  example: unknown;
+  /** True when the field was added to the form; false when the form had it. */
+  added: boolean;
+}
+
+/** The fields of documents, by document type, most often seen first. */
+function detect(
   documents: Json[]
-): { form: SchemaForm; added: number } {
-  const byType = new Map<string, Map<string, { seen: number; example: unknown }>>();
+): Map<string, { count: number; fields: Map<string, { seen: number; example: unknown }> }> {
+  const byType = new Map<
+    string,
+    { count: number; fields: Map<string, { seen: number; example: unknown }> }
+  >();
   for (const document of documents) {
     const typeName =
       typeof document._type === "string" && document._type ? document._type : "default";
-    const fields = byType.get(typeName) ?? new Map<string, { seen: number; example: unknown }>();
-    byType.set(typeName, fields);
+    const found = byType.get(typeName) ?? { count: 0, fields: new Map() };
+    byType.set(typeName, found);
+    found.count += 1;
     for (const [key, value] of Object.entries(document)) {
       if (key.startsWith("_") || RESERVED_FIELD_NAMES.includes(key)) continue;
-      const known = fields.get(key);
+      const known = found.fields.get(key);
       if (known) {
         known.seen += 1;
         if (known.example === null && value !== null) known.example = value;
       } else {
-        fields.set(key, { seen: 1, example: value });
+        found.fields.set(key, { seen: 1, example: value });
       }
     }
   }
+  return byType;
+}
 
+function fieldFrom(name: string, example: unknown): SchemaField {
+  const fieldType = jsonType(example);
+  return newField({ name, type: fieldType, indexTypes: indexTypesFor(fieldType, example) });
+}
+
+/**
+ * Adds to a form the document types and fields found in documents. A document
+ * names its type in `_type`, and one without it is of the type "default". A
+ * field the form already has is left as it is. Returns the form, how many
+ * fields were added, and every field found with how often it was seen.
+ */
+export function addDetectedFields(
+  form: SchemaForm,
+  documents: Json[]
+): { form: SchemaForm; added: number; detected: DetectedField[]; types: number } {
+  const byType = detect(documents);
   let added = 0;
+  const detected: DetectedField[] = [];
   const types = form.types.map((type) => ({ ...type, fields: [...type.fields] }));
   for (const [typeName, found] of byType) {
     let type = types.find((candidate) => candidate.name.trim() === typeName);
@@ -415,15 +447,37 @@ export function addDetectedFields(
       types.push(type);
     }
     const existing = new Set(type.fields.map((field) => field.name.trim()));
-    const fields = [...found.entries()].sort((a, b) => b[1].seen - a[1].seen);
-    for (const [name, { example }] of fields) {
-      if (existing.has(name)) continue;
-      const fieldType = jsonType(example);
-      type.fields.push(
-        newField({ name, type: fieldType, indexTypes: indexTypesFor(fieldType, example) })
-      );
+    const fields = [...found.fields.entries()].sort((a, b) => b[1].seen - a[1].seen);
+    for (const [name, { seen, example }] of fields) {
+      const isNew = !existing.has(name);
+      detected.push({ type: typeName, name, seen, of: found.count, example, added: isNew });
+      if (!isNew) continue;
+      type.fields.push(fieldFrom(name, example));
       added += 1;
     }
   }
-  return { form: { ...form, types }, added };
+  return { form: { ...form, types }, added, detected, types: byType.size };
+}
+
+/**
+ * The fields of one document type, read from documents in place of the ones
+ * it has. Every document is read as one of this type, whatever its `_type`.
+ * The fields searched together keep only the names that are still fields.
+ * Returns null when the documents hold no field.
+ */
+export function replaceFieldsFromDocuments(
+  type: SchemaDocumentType,
+  documents: Json[]
+): SchemaDocumentType | null {
+  const found = detect(documents.map((document) => ({ ...document, _type: "default" })));
+  const fields = [...(found.get("default")?.fields.entries() ?? [])].sort(
+    (a, b) => b[1].seen - a[1].seen
+  );
+  if (fields.length === 0) return null;
+  const names = new Set(fields.map(([name]) => name));
+  return {
+    ...type,
+    fields: fields.map(([name, { example }]) => fieldFrom(name, example)),
+    searchedTogether: type.searchedTogether.filter((name) => names.has(name)),
+  };
 }

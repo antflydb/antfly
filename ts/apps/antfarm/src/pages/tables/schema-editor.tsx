@@ -14,11 +14,18 @@ import {
   SelectValue,
   Textarea,
 } from "@antfly/design-system";
-import { FormField, JsonEditable, RepeatingGroup } from "@antfly/design-system/console";
+import {
+  FormField,
+  formatCount,
+  JsonEditable,
+  RecordsTable,
+  RepeatingGroup,
+} from "@antfly/design-system/console";
 import type { AntflyType, TableSchema } from "@antfly/sdk";
 import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import {
   addDetectedFields,
+  type DetectedField,
   documentsFromText,
   FIELD_TYPES,
   type FieldType,
@@ -26,6 +33,7 @@ import {
   newDocumentType,
   newField,
   parseSchemaJson,
+  replaceFieldsFromDocuments,
   type SchemaDocumentType,
   type SchemaField,
   type SchemaForm,
@@ -288,6 +296,7 @@ function DocumentTypeRow({
   const togetherId = useId();
   const searchable = searchableTogether(type);
   const named = type.name.trim() || "this document type";
+  const [importing, setImporting] = useState(false);
   return (
     <>
       <FormField label="Document type" htmlFor={nameId} className="sm:w-64">
@@ -327,6 +336,27 @@ function DocumentTypeRow({
             />
           )}
         </RepeatingGroup>
+        {importing ? (
+          <ImportFields
+            type={type}
+            onChange={onChange}
+            onDone={() => setImporting(false)}
+            disabled={disabled}
+          />
+        ) : (
+          <div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={disabled}
+              aria-label={`Import from JSON into the fields of ${named}`}
+              onClick={() => setImporting(true)}
+            >
+              Import from JSON
+            </Button>
+          </div>
+        )}
         {searchable.length > 0 ? (
           <FormField label="Fields searched together" htmlFor={togetherId} className="max-w-md">
             <MultiSelect
@@ -368,7 +398,11 @@ function DetectFromJson({
   const textId = useId();
   const fileId = useId();
   const [text, setText] = useState("");
-  const [result, setResult] = useState<{ ok: boolean; sentence: string } | null>(null);
+  const [result, setResult] = useState<{
+    ok: boolean;
+    sentence: string;
+    detected?: DetectedField[];
+  } | null>(null);
 
   const detect = () => {
     const documents = documentsFromText(text);
@@ -382,14 +416,16 @@ function DetectFromJson({
     }
     const detected = addDetectedFields(form, documents);
     onChange(detected.form);
+    const types = documentTypesSentence(detected.types);
     setResult({
       ok: true,
       sentence:
         detected.added === 0
-          ? "The form already has every field these documents hold."
+          ? `The form already has every field these documents hold. They are of ${types}.`
           : detected.added === 1
-            ? "1 field was added."
-            : `${detected.added} fields were added.`,
+            ? `1 field was added, from documents of ${types}.`
+            : `${detected.added} fields were added, from documents of ${types}.`,
+      detected: detected.detected,
     });
   };
 
@@ -447,6 +483,133 @@ function DetectFromJson({
             {result.sentence}
           </p>
         ) : null}
+      </div>
+      {result?.detected ? <DetectedFields fields={result.detected} /> : null}
+    </div>
+  );
+}
+
+/** The fields detection found: how often each was seen, a value it holds, and whether it was added. */
+export function DetectedFields({ fields }: { fields: DetectedField[] }) {
+  if (fields.length === 0) return null;
+  return (
+    <RecordsTable
+      label="Fields found"
+      rows={fields}
+      rowKey={(field) => `${field.type}\u0000${field.name}`}
+      columns={DETECTED_COLUMNS}
+    />
+  );
+}
+
+/** "documents of 2 document types". */
+export function documentTypesSentence(types: number): string {
+  return types === 1 ? "1 document type" : `${formatCount(types)} document types`;
+}
+
+/** An example value on one line, cut short. */
+function exampleText(value: unknown): string {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  if (text === undefined) return "";
+  return text.length > 60 ? `${text.slice(0, 59)}…` : text;
+}
+
+const DETECTED_COLUMNS = [
+  {
+    header: "Field",
+    cell: (field: DetectedField) => <span className="font-mono">{field.name}</span>,
+  },
+  { header: "Document type", cell: (field: DetectedField) => field.type },
+  {
+    header: "Seen in",
+    cell: (field: DetectedField) =>
+      `${formatCount(field.seen)} of ${formatCount(field.of)} ${field.of === 1 ? "document" : "documents"}`,
+  },
+  {
+    header: "Example",
+    cell: (field: DetectedField) =>
+      field.example === null ? (
+        <span className="text-muted-foreground">Only null</span>
+      ) : (
+        <span className="font-mono">{exampleText(field.example)}</span>
+      ),
+  },
+  {
+    header: "In the form",
+    cell: (field: DetectedField) => (field.added ? "Added" : "Already there"),
+  },
+];
+
+/**
+ * Reading one document type's fields from documents, in place of the fields it
+ * has. The change is to the form, which is saved or cancelled with the rest.
+ */
+function ImportFields({
+  type,
+  onChange,
+  onDone,
+  disabled,
+}: {
+  type: SchemaDocumentType;
+  onChange: (type: SchemaDocumentType) => void;
+  onDone: () => void;
+  disabled?: boolean;
+}) {
+  const textId = useId();
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const named = type.name.trim() || "this document type";
+
+  const replace = () => {
+    const documents = documentsFromText(text);
+    const next = documents ? replaceFieldsFromDocuments(type, documents) : null;
+    if (!next) {
+      setError(
+        documents
+          ? "These documents hold no field. Paste documents with at least one field."
+          : "No documents were found. Paste one JSON object, an array of them, or one object to a line."
+      );
+      return;
+    }
+    onChange(next);
+    onDone();
+  };
+
+  return (
+    <div className="flex w-full max-w-2xl flex-col gap-3">
+      <FormField
+        label={`Import fields of ${named} from JSON`}
+        htmlFor={textId}
+        description="Paste one or more documents. Their fields replace the fields of this document type."
+        error={error ?? undefined}
+      >
+        {(control) => (
+          <Textarea
+            {...control}
+            rows={4}
+            className="font-mono text-sm"
+            value={text}
+            disabled={disabled}
+            spellCheck={false}
+            onChange={(event) => {
+              setText(event.target.value);
+              setError(null);
+            }}
+          />
+        )}
+      </FormField>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          disabled={disabled || text.trim() === ""}
+          onClick={replace}
+        >
+          Replace fields
+        </Button>
+        <Button type="button" variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
       </div>
     </div>
   );

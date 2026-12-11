@@ -4,6 +4,7 @@ import {
   Danger,
   DangerAction,
   DetailPageError,
+  formatCount,
   SettingsPage,
   SettingsSection,
 } from "@antfly/design-system/console";
@@ -16,7 +17,7 @@ import {
   useSampleTableDocuments,
 } from "@/hooks/use-tables";
 import { isOutcomeUnknown } from "@/lib/api-request";
-import { addDetectedFields } from "@/lib/table-schema";
+import { addDetectedFields, type DetectedField } from "@/lib/table-schema";
 import {
   DROP_TABLE_CONSEQUENCE,
   DROP_TABLE_OUTCOME_UNKNOWN,
@@ -30,7 +31,12 @@ import {
   tableErrorMessage,
   tablePath,
 } from "@/lib/tables";
-import { SchemaFields, useSchemaEditor } from "./schema-editor";
+import {
+  DetectedFields,
+  documentTypesSentence,
+  SchemaFields,
+  useSchemaEditor,
+} from "./schema-editor";
 import { useTablePage } from "./use-table-page";
 
 const SCHEMA_DESCRIPTION =
@@ -50,7 +56,11 @@ function TableSettings({
   const recheck = useRecheckTable(table.name);
   const editor = useSchemaEditor(table.schema);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [detected, setDetected] = useState<{ ok: boolean; sentence: string } | null>(null);
+  const [detected, setDetected] = useState<{
+    ok: boolean;
+    sentence: string;
+    fields?: DetectedField[];
+  } | null>(null);
   const [confirmingDrop, setConfirmingDrop] = useState(false);
   // When it is not known whether a change was applied, nothing is sent again
   // until the table has been read again. `before` is the schema the table
@@ -128,14 +138,16 @@ function TableSettings({
       }
       const found = addDetectedFields(editor.form, documents);
       editor.setForm(found.form);
+      const read = `${formatCount(documents.length)} ${documents.length === 1 ? "document" : "documents"} of ${documentTypesSentence(found.types)}`;
       setDetected({
         ok: true,
         sentence:
           found.added === 0
-            ? `The form already has every field found in ${documents.length} documents.`
+            ? `The form already has every field found in ${read}.`
             : found.added === 1
-              ? `1 field was added from ${documents.length} documents.`
-              : `${found.added} fields were added from ${documents.length} documents.`,
+              ? `1 field was added from ${read}.`
+              : `${found.added} fields were added from ${read}.`,
+        fields: found.detected,
       });
     } catch (cause) {
       setDetected({ ok: false, sentence: tableErrorMessage("sample", cause) });
@@ -219,6 +231,7 @@ function TableSettings({
                     {detected.sentence}
                   </p>
                 ) : null}
+                {detected?.fields ? <DetectedFields fields={detected.fields} /> : null}
               </div>
             }
           />

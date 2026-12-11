@@ -315,7 +315,9 @@ describe("Create table", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Detect fields" }));
 
-    expect(await screen.findByText("2 fields were added.")).toBeTruthy();
+    expect(
+      await screen.findByText("2 fields were added, from documents of 1 document type.")
+    ).toBeTruthy();
     expect(screen.getByLabelText("Document type")).toHaveProperty("value", "order");
     expect(
       screen.getAllByLabelText("Field name").map((input) => (input as HTMLInputElement).value)
@@ -324,6 +326,61 @@ describe("Create table", () => {
     fireEvent.change(screen.getByLabelText("Detect from JSON"), { target: { value: "nope" } });
     fireEvent.click(screen.getByRole("button", { name: "Detect fields" }));
     expect((await screen.findByRole("alert")).textContent).toContain("No documents were found");
+  });
+
+  it("says how often each field was seen, with an example value", async () => {
+    fakeTablesServer();
+    renderConsole(ROUTES, "/tables/new");
+    fireEvent.change(screen.getByLabelText("Detect from JSON"), {
+      target: {
+        value: [
+          '{"_type":"order","total":12.5,"note":null}',
+          '{"_type":"order","total":3,"note":"rush"}',
+          '{"_type":"order","total":4}',
+          '{"_type":"refund","amount":1}',
+        ].join("\n"),
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Detect fields" }));
+    expect(
+      await screen.findByText("3 fields were added, from documents of 2 document types.")
+    ).toBeTruthy();
+    const found = screen.getByRole("table", { name: "Fields found" });
+    const row = (name: string) =>
+      within(found).getByText(name, { selector: "span" }).closest("tr") as HTMLElement;
+    expect(row("total").textContent).toContain("3 of 3 documents");
+    expect(row("total").textContent).toContain("12.5");
+    expect(row("note").textContent).toContain("2 of 3 documents");
+    expect(row("note").textContent).toContain("rush");
+    expect(row("amount").textContent).toContain("1 of 1 document");
+    expect(row("amount").textContent).toContain("refund");
+  });
+
+  it("replaces one document type's fields with the fields of pasted documents", async () => {
+    fakeTablesServer();
+    renderConsole(ROUTES, "/tables/new");
+    fireEvent.change(screen.getByLabelText("Detect from JSON"), {
+      target: { value: '{"_type":"order","total":12.5,"note":"rush"}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Detect fields" }));
+    await screen.findByText(/2 fields were added/);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Import from JSON into the fields of order" })
+    );
+    const box = screen.getByLabelText("Import fields of order from JSON");
+    fireEvent.change(box, { target: { value: "[]" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace fields" }));
+    expect(screen.getByText(/No documents were found/)).toBeTruthy();
+    expect(box.getAttribute("aria-invalid")).toBe("true");
+
+    fireEvent.change(box, { target: { value: '{"sku":"a-1","qty":2}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace fields" }));
+    expect(
+      screen.getAllByLabelText("Field name").map((input) => (input as HTMLInputElement).value)
+    ).toEqual(["sku", "qty"]);
+    expect(screen.getByLabelText("Document type")).toHaveProperty("value", "order");
+    expect(screen.queryByLabelText("Import fields of order from JSON")).toBeNull();
   });
 
   it("shows the same schema as JSON, and refuses to go back with JSON the form cannot show", async () => {
@@ -567,7 +624,14 @@ describe("Table settings", () => {
     });
     renderConsole(ROUTES, "/tables/orders/settings");
     fireEvent.click(await screen.findByRole("button", { name: "Detect from data" }));
-    expect(await screen.findByText("1 field was added from 1 documents.")).toBeTruthy();
+    expect(
+      await screen.findByText("1 field was added from 1 document of 1 document type.")
+    ).toBeTruthy();
+    const found = screen.getByRole("table", { name: "Fields found" });
+    const row = (name: string) =>
+      within(found).getByText(name, { selector: "span" }).closest("tr")?.textContent;
+    expect(row("title")).toContain("Already there");
+    expect(row("views")).toContain("Added");
     expect(
       screen.getAllByLabelText("Field name").map((input) => (input as HTMLInputElement).value)
     ).toEqual(["title", "views"]);
