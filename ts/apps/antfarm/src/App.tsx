@@ -39,9 +39,6 @@ import {
 import { ADD_SECRET_PATH } from "@/lib/secrets";
 import { CREATE_USER_PATH } from "@/lib/users";
 import { isExternalAuthMode } from "@/runtime-config";
-import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
-import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
-import AntflyRerankingPlaygroundPage from "./pages/AntflyRerankingPlaygroundPage";
 import { ArtifactPage } from "./pages/artifacts/ArtifactPage";
 import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
 import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
@@ -55,6 +52,9 @@ import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
 import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
 import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
+import { ChunkingExplorerPage } from "./pages/explorers/ChunkingExplorerPage";
+import { EmbeddingExplorerPage } from "./pages/explorers/EmbeddingExplorerPage";
+import { RerankingExplorerPage } from "./pages/explorers/RerankingExplorerPage";
 import GraphCatalogPage from "./pages/GraphCatalogPage";
 import { GraphIndexPage } from "./pages/graph-index/GraphIndexPage";
 import InferenceGatewayPage from "./pages/InferenceGatewayPage";
@@ -103,9 +103,6 @@ function SQLWorkbenchRoute() {
 /** The pages of a table that have a screen of their own. */
 const TABLE_SCREENS: Record<string, () => ReactNode> = {
   [TABLE_PAGES.evals]: () => <EvalsPlaygroundPage />,
-  [TABLE_PAGES.exploreEmbeddings]: () => <AntflyEmbeddingPlaygroundPage />,
-  [TABLE_PAGES.exploreReranking]: () => <AntflyRerankingPlaygroundPage />,
-  [TABLE_PAGES.exploreChunking]: () => <AntflyChunkingPlaygroundPage />,
 };
 
 /**
@@ -248,6 +245,18 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.graphIndex}`}
                         element={<GraphIndexPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.exploreEmbeddings}`}
+                        element={<EmbeddingExplorerPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.exploreReranking}`}
+                        element={<RerankingExplorerPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.exploreChunking}`}
+                        element={<ChunkingExplorerPage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

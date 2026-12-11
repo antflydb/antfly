@@ -35,9 +35,9 @@ const routes = [
   ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
   ["/tables/docs/evals", "Evaluate answers"],
-  ["/tables/docs/explore/embeddings", "Embedding Explorer"],
-  ["/tables/docs/explore/reranking", "Reranking Explorer"],
-  ["/tables/docs/explore/chunking", "Chunking Playground"],
+  ["/tables/docs/explore/embeddings", "Embedding explorer"],
+  ["/tables/docs/explore/reranking", "Reranking explorer"],
+  ["/tables/docs/explore/chunking", "Chunking explorer"],
 ] as const;
 
 const connections = {
@@ -179,7 +179,7 @@ async function installApiMocks(page: Page) {
     } else if (/\/db\/v1\/tables\/[^/]+\/indexes$/.test(url.pathname)) {
       await route.fulfill({
         json: [
-          { config: { name: "semantic", type: "embedding" }, status: {} },
+          { config: { name: "semantic", type: "embeddings" }, status: {} },
           { config: { name: "keywords", type: "full_text" }, status: {} },
         ],
       });
@@ -255,9 +255,11 @@ test.describe("AI workflow routes", () => {
       if (await reset.count())
         await reset.first().evaluate((button: HTMLButtonElement) => button.click());
       await expect(
-        page
-          .locator(".af-ai-workflow")
-          .or(page.getByRole("button", { name: /^(Ask question|Run pipeline)$/ }))
+        page.locator(".af-ai-workflow").or(
+          page.getByRole("button", {
+            name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents)$/,
+          })
+        )
       ).toBeVisible();
     });
   }
@@ -805,9 +807,7 @@ test.describe("AI workflow routes", () => {
     await expect(page.getByRole("button", { name: "Embed & Compare" })).toBeEnabled();
   });
 
-  test("changing table discards a deferred data search without clearing its query", async ({
-    page,
-  }) => {
+  test("changing table discards a deferred data search", async ({ page }) => {
     await page.addInitScript(() => {
       const originalFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
@@ -834,19 +834,22 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/tables/docs/explore/embeddings?index=semantic");
-    const query = page.getByLabel("Semantic Query");
-    await query.fill("keep this semantic query");
-    await page.getByRole("button", { name: "Search & Analyze" }).click();
-    await page.getByLabel("Table").click();
+    await page.goto("/tables/docs/explore/embeddings");
+    await page.getByLabel("Query", { exact: true }).fill("keep this semantic query");
+    await page.getByRole("button", { name: "Run search" }).click();
+    await expect(page.getByRole("button", { name: "Cancel request" })).toBeVisible();
+    // The table is changed in the sidebar, which opens the same page under the other table.
+    await page.getByRole("combobox").filter({ hasText: "docs" }).click();
     await page.getByRole("option", { name: "archive" }).click();
+    await expect(page).toHaveURL(/\/tables\/archive\/explore\/embeddings$/);
     await page.evaluate(() =>
       (window as Window & { __resolveTableQuery?: () => void }).__resolveTableQuery?.()
     );
 
-    await expect(query).toHaveValue("keep this semantic query");
-    await expect(page.getByText("1 hits")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Search & Analyze" })).toBeEnabled();
+    await expect(page.getByText("stale")).toHaveCount(0);
+    await expect(page.getByRole("table")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Cancel request" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Run search" })).toBeVisible();
   });
 
   test("chat keeps partial streamed text when stopped", async ({ page }) => {

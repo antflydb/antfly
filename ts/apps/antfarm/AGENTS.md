@@ -57,13 +57,18 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   index are the nouns to copy from for a workbench with a drawn result: a chart with its
   values as a table (`src/lib/time-series.ts`, `src/pages/time-series/`), and a working
   component of another package framed in a result (`src/lib/graph-index.ts`,
-  `src/pages/graph-index/`).
+  `src/pages/graph-index/`). The explorers are the pages to copy from for a workbench
+  that runs a model at the inference address: `src/lib/explorers.ts`,
+  `src/hooks/use-explorers.ts`, `src/pages/explorers/`, with `useAddressForm` for a form
+  that follows the request in the address.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
   refusal without its HTTP status (users). A refusal carries its HTTP status. A request a
   person can cancel takes the query's abort signal and passes it on.
   `useApiConnection` supplies the API address and the signed-in person's credentials, and
-  a query key starts with the API address.
+  a query key starts with the API address. A model is run with `apiRequest` and
+  `useInferenceConnection`, which is the inference address in use: the SDK client runs
+  models of the data API's own server alone.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
   in a prompt of its own. The shared client of `@antfly/sdk` is made with `sessionFetch`

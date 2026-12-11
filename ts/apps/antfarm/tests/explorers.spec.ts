@@ -1,0 +1,192 @@
+import { expect, type Page, test } from "@playwright/test";
+import { breadcrumb, content, installTablesApi } from "./tables-api";
+
+/**
+ * The three explorers of a table, end to end. The API is mocked: a search
+ * answers with three documents, the reranking model scores them in reverse,
+ * and the chunker cuts each text in two.
+ */
+
+const HITS = ["Ants build nests.", "Bees make honey.", "Wasps chew wood."].map((body, at) => ({
+  _id: `doc-${at}`,
+  _score: 0.9 - at * 0.1,
+  _source: { title: `Note ${at}`, body },
+}));
+
+async function install(page: Page, vector = true) {
+  const api = await installTablesApi(page, {
+    docs: {
+      documents: 3,
+      indexes: {
+        full_text_index_v0: { type: "full_text" },
+        ...(vector
+          ? { by_meaning: { type: "embeddings", embedder: { provider: "antfly", model: "mini" } } }
+          : {}),
+      },
+    },
+  });
+  const searches: Array<Record<string, unknown>> = [];
+  const inference: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const state = { inferenceOff: false };
+  await page.route("**/db/v1/tables/docs/query", (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    // The sidebar counts the table's documents at the same address.
+    if (body.count === true) {
+      return route.fulfill({ json: { responses: [{ status: 200, hits: { total: 3 } }] } });
+    }
+    searches.push(body);
+    return route.fulfill({
+      json: { responses: [{ status: 200, took: 2, hits: { hits: HITS } }] },
+    });
+  });
+  await page.route("**/ai/v1/rerank", (route) => {
+    const body = route.request().postDataJSON() as { documents: string[] };
+    inference.push({ path: "rerank", body });
+    if (state.inferenceOff) {
+      return route.fulfill({
+        status: 403,
+        json: { error: { code: "PublicInferenceDisabled", message: "set public_inference" } },
+      });
+    }
+    return route.fulfill({
+      json: {
+        model: "mock-rerank",
+        data: body.documents.map((_, index) => ({ index, score: 0.1 + index * 0.4 })),
+      },
+    });
+  });
+  await page.route("**/ai/v1/chunk", (route) => {
+    const body = route.request().postDataJSON() as { input: string };
+    inference.push({ path: "chunk", body });
+    const half = Math.floor(body.input.length / 2);
+    return route.fulfill({
+      json: {
+        model: "fixed",
+        data: [
+          { id: 0, text: body.input.slice(0, half), start_char: 0, end_char: half },
+          { id: 1, text: body.input.slice(half), start_char: half, end_char: body.input.length },
+        ],
+      },
+    });
+  });
+  return { ...api, searches, inference, state };
+}
+
+test("the embedding explorer ranks the documents nearest a query", async ({ page }) => {
+  const api = await install(page);
+  await page.goto("/tables/docs/explore/embeddings");
+  await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Embedding explorer/);
+  await expect(
+    content(page).getByRole("heading", { level: 1, name: "Embedding explorer" })
+  ).toBeVisible();
+  await expect(content(page).getByRole("button", { name: "Run search" })).toBeDisabled();
+  expect(api.searches).toEqual([]);
+
+  await content(page).getByLabel("Query").fill("insects");
+  await content(page).getByLabel("Query").press("ControlOrMeta+Enter");
+  const table = content(page).getByRole("table", { name: "Documents nearest the query" });
+  await expect(table.getByRole("row")).toHaveCount(4);
+  await expect(page).toHaveURL(/explore\/embeddings\?q=insects&index=by_meaning&limit=10$/);
+  expect(api.searches).toEqual([
+    { semantic_search: "insects", indexes: ["by_meaning"], limit: 10 },
+  ]);
+
+  await content(page).getByRole("radio", { name: "JSON" }).click();
+  await expect(page).toHaveURL(/view=json$/);
+  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
+
+  // The address holds the request and the view, and opening it runs the search again.
+  await page.reload();
+  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
+  await expect(content(page).getByLabel("Query")).toHaveValue("insects");
+  expect(api.errors).toEqual([]);
+});
+
+test("the embedding explorer offers Create index on a table with no vector index", async ({
+  page,
+}) => {
+  const api = await install(page, false);
+  await page.goto("/tables/docs/explore/embeddings");
+  await expect(content(page).getByText(/This table has no vector index/)).toBeVisible();
+  await content(page).getByRole("link", { name: "Create index" }).click();
+  await expect(page).toHaveURL(/\/tables\/docs\/indexes\/new$/);
+  expect(api.errors).toEqual([]);
+});
+
+test("the reranking explorer searches, reranks and says how far each document moved", async ({
+  page,
+}) => {
+  const api = await install(page);
+  await page.goto("/tables/docs/explore/reranking");
+  await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Reranking explorer/);
+  await content(page).getByLabel("Query").fill("insects");
+  await content(page).getByLabel("Reranking model").fill("mock-rerank");
+  await content(page).getByLabel("Field to rerank on").fill("body");
+  await content(page).getByRole("button", { name: "Rerank results" }).click();
+
+  const table = content(page).getByRole("table", { name: "Reranked documents" });
+  await expect(table.getByRole("row")).toHaveCount(4);
+  await expect(table.getByRole("row").nth(1)).toContainText("Up 2 places");
+  await expect(table.getByRole("row").nth(1)).toContainText("doc-2");
+  await expect(table.getByRole("row").nth(3)).toContainText("Down 2 places");
+  expect(api.inference).toEqual([
+    {
+      path: "rerank",
+      body: {
+        model: "mock-rerank",
+        query: "insects",
+        documents: ["Ants build nests.", "Bees make honey.", "Wasps chew wood."],
+      },
+    },
+  ]);
+  await expect(page).toHaveURL(/q=insects&index=by_meaning&model=mock-rerank&field=body&limit=10$/);
+  expect(api.errors).toEqual([]);
+});
+
+test("the reranking explorer says when the server runs no models for the console", async ({
+  page,
+}) => {
+  const api = await install(page, false);
+  api.state.inferenceOff = true;
+  await page.goto("/tables/docs/explore/reranking?q=insects&model=mock-rerank&limit=10");
+  await expect(content(page).getByText("Unable to rerank these results")).toBeVisible();
+  await expect(content(page).getByText(/public inference is turned off/)).toBeVisible();
+  await expect(content(page).getByText("set public_inference")).toHaveCount(0);
+  // Without a vector index the search is a full-text search.
+  expect(api.searches[0]).toEqual({ full_text_search: { query: "insects" }, limit: 10 });
+  api.state.inferenceOff = false;
+  await content(page).getByRole("button", { name: "Retry" }).click();
+  await expect(content(page).getByRole("table", { name: "Reranked documents" })).toBeVisible();
+});
+
+test("the chunking explorer cuts documents and gives the chunker configuration", async ({
+  page,
+}) => {
+  const api = await install(page);
+  await page.goto("/tables/docs/explore/chunking");
+  await expect(breadcrumb(page)).toHaveText(/Tables.*docs.*Chunking explorer/);
+  await content(page).getByLabel("Query").fill("insects");
+  await content(page).getByText("Options", { exact: true }).click();
+  await content(page).getByLabel("Documents", { exact: true }).fill("2");
+  await content(page).getByRole("button", { name: "Chunk documents" }).click();
+
+  await expect(content(page).getByRole("table", { name: "Chunks of doc-0" })).toBeVisible();
+  await expect(content(page).getByRole("table", { name: "Chunks of doc-1" })).toBeVisible();
+  await expect(
+    content(page)
+      .getByText(/6 chunks of 3 documents/)
+      .first()
+  ).toBeVisible();
+  expect(api.searches[0]).toEqual({ full_text_search: { query: "insects" }, limit: 2 });
+  expect(api.inference.map((request) => request.path)).toEqual(["chunk", "chunk", "chunk"]);
+
+  await content(page).getByRole("radio", { name: "Text" }).click();
+  await expect(page).toHaveURL(/view=text$/);
+  await expect(content(page).locator("mark").first()).toContainText("Ants");
+  await content(page).getByRole("radio", { name: "Configuration" }).click();
+  await expect(
+    content(page).getByRole("button", { name: "Copy chunker configuration" })
+  ).toBeVisible();
+  await expect(content(page).getByText('"strategy": "fixed"')).toBeVisible();
+  expect(api.errors).toEqual([]);
+});

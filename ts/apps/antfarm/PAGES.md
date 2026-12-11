@@ -620,23 +620,54 @@ table the page is under.
 
 ### Embedding explorer (`T/explore/embeddings`, Workbench)
 
-- **Request:** Index, Query, Limit.
+- **Request:** Index (a vector index of the table), Query, Limit.
 - **Run:** "Run search".
-- **Result:** the documents nearest the query, with Rank, Document and Score.
+- **Address:** the request that was run: `q`, `index` and `limit`; and the view (`view`).
+  An address that holds a request runs it.
+- **Result:** the documents nearest the query. Views: Table (Rank, Document, Score, with
+  a bar that shows each score as a share of the highest), JSON (each document with its
+  score, and what each index scored it where the server says).
+- **Header:** "Reset request" empties the form and the address.
+- A table with no vector index shows one sentence and "Create index" in place of the
+  request.
 
 ### Reranking explorer (`T/explore/reranking`, Workbench)
 
-- **Request:** Index, Query, Reranking model, Field to rerank on, Limit.
-- **Run:** "Rerank results".
-- **Result:** one row per document: Reranked position, Search position, Score, Document.
+- **Request:** Index (a vector index, or "Full-text search"), Query, Reranking model,
+  Field to rerank on, Limit.
+- **Reranking model:** a name, with the models the inference connection in use lists as
+  suggestions. The form starts with the first one. A connection that lists none says so.
+- **Field to rerank on:** the field whose text the model reads. Left empty, the model
+  reads the text fields a document holds.
+- **Run:** "Rerank results". One run searches, then has the model score each document
+  the search found.
+- **Address:** the request that was run: `q`, `index`, `model`, `field` and `limit`. An
+  address that holds a request runs it.
+- **Result:** one row per document: Reranked position, Search position, Change ("Up 2
+  places"), Rerank score, Search score, Document. The summary says how long the search
+  and the model took.
+- **Header:** "Reset request".
 
 ### Chunking explorer (`T/explore/chunking`, Workbench)
 
-- **Request:** Query (to pick documents from the table), Chunking model, target and
-  overlap tokens.
-- **Run:** "Chunk documents".
-- **Result:** the chunks of each document. Views: Table, Text, Configuration (the chunker
-  configuration as a code block, with copy).
+- **Request:** Query (to pick documents from the table), Chunking model ("Fixed token
+  size" or a model of the inference connection in use), Target tokens, and Overlap tokens
+  for the fixed token size chunker. Options: Index (how the query finds its documents),
+  Documents (how many are chunked, five at most), Document key (chunks that one document
+  in place of the ones the query finds), Separator (fixed token size) or Threshold (a
+  model), Most chunks.
+- **Run:** "Chunk documents". The text of a document is its text fields, or the whole
+  document as JSON. Each document is chunked by one request.
+- **Address:** the request that was run: `q`, `index` and `documents`, or `key`; `model`,
+  `target`, `overlap`, `separator`, `threshold` and `chunks`; and the view (`view`). An
+  address that holds a request runs it.
+- **Result:** the chunks of each document. Views: Table (Chunk, Tokens, Characters,
+  Text), Text (the document's text with each chunk marked and numbered), Configuration
+  (the chunker configuration as a code block, with copy).
+- **Header:** "Reset request". Text that is not in a table is chunked on Chunk text.
+
+The explorers run models at the inference address in use, which Preferences sets. When
+the server does not run models for the console, a run says so in its error.
 
 ## 5. Instance pages
 
