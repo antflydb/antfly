@@ -74,6 +74,41 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaisesRegex(ValueError, "manifest"):
                 load_db_plan(manifest, path)
 
+    def test_mixed_db_wave_preserves_order_and_checks_ordinary_results(self):
+        plan = [dict(ordinal=i, eligible=1000, candidates=200) for i in range(8)]
+        rows = [
+            (
+                "passage_frozen_query eligible=1000 candidates=200"
+                if i == 0
+                else "passage_unprofiled_query"
+            )
+            + f" ordinal={i} db_ns=50 from_release_ns=90 warm=false outcome=ok"
+            for i in range(8)
+        ]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "mix.log"
+            receipt = "\n".join(
+                [
+                    "passage_page_eviction pages=100",
+                    "passage_page_io reads=4 bytes=16384 warm=false",
+                    *rows,
+                    "passage_wave_memory process_peak_rss_kib=42 warm=false",
+                    "PASSAGE_PAGE_UNPROFILED callers=8 hits=100 wave_ns=90 warm=false",
+                    "1 passed; 0 skipped; 0 failed; 0 leaked.",
+                ]
+            )
+            path.write_text(receipt)
+            _, _, stats = db_wave(path, plan, 8)
+            self.assertEqual(stats["profiled_ordinals"], [0])
+            for invalid in (
+                rows[1].replace("ok", "OrderedSourceOracleMismatch"),
+                rows[2],
+                rows[1].replace("unprofiled_query", "frozen_query"),
+            ):
+                path.write_text(receipt.replace(rows[1], invalid))
+                with self.assertRaises(ValueError):
+                    db_wave(path, plan, 8)
+
     def test_zig_plan_must_agree_with_separate_source_oracle(self):
         plan = [dict(ordinal=0, expected_digest="a" * 64)]
         for oracle in ({}, {"0": "b" * 64}, {"0": "a" * 64, "1": "b" * 64}):
