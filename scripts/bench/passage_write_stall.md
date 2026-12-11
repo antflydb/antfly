@@ -790,3 +790,12 @@ All 1,024 writes acknowledged. During replacement, 93 of 93 scheduled active rea
 All frozen cold and warm rankings matched. Single-reader control waves took 0.101/0.438 s and candidate waves took 2.493/0.076 s. Eight-reader control waves took 13.855/0.332 s and candidate waves took 0.348/0.290 s. Both widths missed the comparison against the fastest control repetition. Only the singleton also missed the absolute latency gate. Its trace recorded 2.273 s from entering descriptor acquisition to joining an in-flight open of the requested group, then 0.107 s waiting for that open and 0.110 s in the kernel. The trace did not identify what occupied the first interval.
 
 On the matched VM at `25ae08d474`, the cold-reopen default and compact trees touched 67 and 422 leaf groups. The 1,024-row transactions took 13 and 30 ms in HBC. From final acknowledgement, targeted visibility took 280 and 382 ms, catch-up took 196 and 321 ms, and broad rank one took 293 and 394 ms. Both passed. Device reads from dispatch through freshness were 37 (909,312 bytes) and 40 (921,600 bytes). This fixture evicts before open and dispatch. Even with deeper routing it incurred little device I/O during replay compared with the retained split workload.
+
+To isolate payload consumption on the frozen 834-member plan, build `install-retained-split-bench` and point `ANTFLY_BENCH_SPLIT_PLAN`, `ANTFLY_BENCH_SPLIT_TABLE` and `ANTFLY_BENCH_DENSE_IO_DEVICE` at the private plan, stopped read-only table and measured device. Run the following on Linux, first with the prefetch variable unset, then twice with `ANTFLY_BENCH_SPLIT_PREFETCH=adaptive`, then once more with it unset.
+
+```sh
+ANTFLY_BENCH_SPLIT_LOCATIONS_READY=1 ANTFLY_BENCH_SPLIT_MEMBERSHIP=admission \
+  ./zig-out/bin/retained-split-bench --test-filter 'retained split matrix native lookup benchmark' --require-no-skips
+```
+
+This mode resolves all immutable locations before evicting the mapped files. On the matched VM at `045c292004`, cold payload times in run order were 2,222 / 8.97 / 9.13 / 50.04 ms. Demand issued 1,445 device reads and adaptive issued 856, each transferring 5,918,720 bytes. Both adaptive runs advised 55 cold windows and zero warm windows. All immediate repeats had zero device reads and every vector digest matched. The controls show considerable host-cache variability despite verified guest eviction. These measurements isolate the loader with known locations and exclude HBC mutation and owner admission.
