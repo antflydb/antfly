@@ -24,6 +24,7 @@ from passage_lifecycle import (
     observe,
     qualify,
     run_http,
+    write_bounded_plan,
 )
 
 row = {"id": "known", "tenant": "a", "page": "p"}
@@ -50,6 +51,20 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(list(batches[-1])[-1], marker["id"])
         self.assertEqual(rows[marker["id"]]["_embeddings"]["vec"], marker["vec"])
         self.assertEqual(rows[marker["id"]]["page"], marker["page"])
+
+    def test_zig_replay_plan_preserves_every_http_document_in_dispatch_order(self):
+        marker, batches = bounded_supplied_batches(dict(row, vec=[0.0] * 8), "export")
+        with TemporaryDirectory() as td:
+            path = Path(td) / "supplied.json"
+            write_bounded_plan(path, batches)
+            rows = json.loads(path.read_text())
+            self.assertEqual(
+                [(r["key"], json.loads(r["value"])) for r in rows],
+                [item for batch in batches for item in batch.items()],
+            )
+            self.assertEqual(rows[-1]["key"], marker["id"])
+            with self.assertRaises(FileExistsError):
+                write_bounded_plan(path, batches)
 
     def test_partial_trial_rejected_before_dispatch(self):
         from io import BytesIO
