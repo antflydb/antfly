@@ -49,7 +49,8 @@ fresh private directory beside the destination and removes the
 directory and its coordination files after use. The stripped macOS
 arm64 CLI `d1c97683554c` passed all four focused archive recovery cases,
 including retrying the same Lite destination after archive corruption.
-The patched Linux build still needs to repeat that case.
+The patched Linux build was stopped when the host ran low on disk
+space. Linux verification of the retry remains pending.
 [Archive recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
 The SDK shares private staging for portable restores into Lite files.
@@ -62,6 +63,11 @@ durable graph aliases, and SQL constraints after restore. The Go C ABI
 smoke test also replaced a Lite database between operations on an open
 connection and verified that new writes survived a reopen.
 [Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py) · [Go C ABI smoke test](../go/pkg/embedded/lite_cgo_test.go)
+
+The stripped macOS arm64 CLI `7ab67bf089f5` passed both Lite cipher and
+restore cases after adopting the shared staging code. The standalone
+server cases for that build could not start because the host fell below
+the disk admission threshold.
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
