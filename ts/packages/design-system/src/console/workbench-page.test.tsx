@@ -387,6 +387,36 @@ describe("WorkbenchPage", () => {
     expect(screen.getByRole("textbox", { name: "Query" })).toBeVisible();
   });
 
+  it("shows the server's message for a refused request as data under the alert, when given", () => {
+    const { rerender } = render(
+      page({}, { error: { title: "The search failed", message: "The server refused it." } })
+    );
+    const result = screen.getByRole("region", { name: "Result" });
+    expect(within(result).queryByRole("group")).not.toBeInTheDocument();
+
+    rerender(
+      page(
+        {},
+        {
+          error: {
+            title: "The search failed",
+            message: "The server refused it.",
+            data: { label: "Server message", value: '{"error":"unknown field limt"}' },
+          },
+        }
+      )
+    );
+    const alert = within(result).getByRole("alert");
+    const data = within(result).getByRole("group", { name: "Server message" });
+    expect(data).toHaveTextContent('{"error":"unknown field limt"}');
+    // The message is data: it is outside the alert, after it and before the retry.
+    expect(alert).not.toContainElement(data);
+    expect(alert.compareDocumentPosition(data) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const retry = within(result).getByRole("button", { name: "Retry" });
+    expect(data.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(result).getByRole("button", { name: "Copy server message" })).toBeVisible();
+  });
+
   it("shows one sentence and the fix in place of the request when something is missing", () => {
     const action: PageAction = { label: "Create index", href: "/tables/orders/indexes/new" };
     render(page({ missing: { sentence: "This table has no index to search.", action } }));

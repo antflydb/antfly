@@ -102,7 +102,15 @@ export interface WorkbenchResultProps {
    * Set when the request failed. The alert and a retry, which runs the request
    * again, are shown in place of the result.
    */
-  error?: { title: string; message?: string } | null;
+  error?: {
+    title: string;
+    message?: string;
+    /**
+     * The server's own message for a refused request, shown as data in a code
+     * block under the alert. Given only when the request was written as JSON.
+     */
+    data?: { label: string; value: string };
+  } | null;
   /** The shape of the result, shown while the request runs. Defaults to table rows. */
   skeleton?: ReactNode;
   /**
@@ -179,7 +187,12 @@ export function WorkbenchResult({
       <>
         {/* The earlier turns of an exchange stay above the turn that failed. */}
         {conversation && hasResult ? children : null}
-        <PageError title={error.title} message={error.message} onRetry={onRetry} />
+        <PageError
+          title={error.title}
+          message={error.message}
+          data={error.data}
+          onRetry={onRetry}
+        />
       </>
     );
   } else if (empty) {

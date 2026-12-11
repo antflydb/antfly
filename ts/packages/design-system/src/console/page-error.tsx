@@ -5,6 +5,7 @@ import { useId } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { CodeValue } from "./copy-value";
 import { BackLabel } from "./page-parts";
 import { ConsoleLink as Link } from "./provider";
 
@@ -13,6 +14,11 @@ export interface PageErrorProps {
   title: string;
   /** The reason, when one is known. */
   message?: string;
+  /**
+   * What the server answered, shown as data in a code block under the alert.
+   * For a request the person wrote as JSON, where the answer says what to fix.
+   */
+  data?: { label: string; value: string };
   onRetry: () => void;
   retrying?: boolean;
   /** A way out when retrying cannot help. */
@@ -23,6 +29,7 @@ export interface PageErrorProps {
 export function PageError({
   title,
   message,
+  data,
   onRetry,
   retrying = false,
   back,
@@ -37,6 +44,7 @@ export function PageError({
         <AlertTitle id={titleId}>{title}</AlertTitle>
         {message ? <AlertDescription>{message}</AlertDescription> : null}
       </Alert>
+      {data ? <CodeValue value={data.value} label={data.label} /> : null}
       <div className="flex flex-wrap gap-2">
         <Button
           type="button"

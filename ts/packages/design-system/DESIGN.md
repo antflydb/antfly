@@ -240,7 +240,8 @@ workbench creates nothing and is run many times.
   A result that arrives in parts is shown as it arrives.
 - A request that returns nothing says so in one sentence, in place of the result.
 - A failed request shows an alert with a retry in place of the result. The request stays
-  as it was filled in after a failure or a cancellation.
+  as it was filled in after a failure or a cancellation. When a request written as JSON
+  is refused, the workbench may show the server's message as data under the alert.
 - When something the workbench needs is missing or turned off (a table with no index of
   the kind being queried), the page shows one sentence and the action that fixes it, in
   place of the request and the result.

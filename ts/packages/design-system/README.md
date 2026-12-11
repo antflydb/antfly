@@ -290,6 +290,9 @@ Parts a page or a shell uses beside its template:
 - **`SettingsPage`'s `parents`** names what the object in the back link sits under, for
   an object the sidebar does not name by itself (a table's privacy). The breadcrumb then
   reads parent, object, page.
+- **`WorkbenchResult`'s `error.data`** shows the server's own message for a refused
+  request as data, in a code block under the alert, with a copy button. Give it only
+  when the request was written as JSON. `PageError` takes the same `data`.
 - **`Sidebar`** is a sheet over the page at phone width. It closes when a link in it is
   followed and when the path `ConsoleProvider` gives changes, so every console gets it.
 - **`EntryShell`** is the plain shell around an entry page shown before the person is
