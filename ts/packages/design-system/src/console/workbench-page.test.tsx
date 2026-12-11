@@ -203,6 +203,24 @@ describe("WorkbenchPage", () => {
     expect(within(result).queryByRole("status", { name: "Loading" })).not.toBeInTheDocument();
   });
 
+  it("keeps a result that arrived in parts in place when the run ends", () => {
+    const parts = (
+      <details>
+        <summary>Sources</summary>
+        <p>river-1</p>
+      </details>
+    );
+    const { rerender } = render(
+      page({ run: { label: "Run search", running: true } }, { partial: true, content: parts })
+    );
+    const opened = screen.getByText("Sources").closest("details") as HTMLDetailsElement;
+    opened.open = true;
+    rerender(page({}, { partial: true, content: parts }));
+    // It is the same element, still open: the result was not drawn again.
+    expect(screen.getByText("Sources").closest("details")).toBe(opened);
+    expect(opened.open).toBe(true);
+  });
+
   it("replaces the previous result with the new one, and says a line about it", () => {
     const { rerender } = render(page({}, { content: hits(["a"]), summary: "1 document in 3 ms" }));
     expect(screen.getAllByRole("table")).toHaveLength(1);

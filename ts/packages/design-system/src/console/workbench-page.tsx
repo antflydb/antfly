@@ -174,35 +174,36 @@ export function WorkbenchResult({
   const keepsWhileRunning = hasResult && (partial || !!conversation);
   const showsResult = hasResult && !error && !empty && (!running || keepsWhileRunning);
 
-  let body: ReactNode;
-  if (running) {
-    body = (
-      <>
-        {keepsWhileRunning ? children : null}
-        {partial ? null : (skeleton ?? <TableSkeleton rows={3} />)}
-      </>
+  // What is kept of the result: the parts that have arrived and the earlier
+  // turns of an exchange stay while the request runs, and the earlier turns
+  // stay above a turn that failed or returned nothing.
+  const kept = running
+    ? keepsWhileRunning
+    : error || empty
+      ? !!conversation && hasResult
+      : hasResult;
+  let after: ReactNode = null;
+  if (running) after = partial ? null : (skeleton ?? <TableSkeleton rows={3} />);
+  else if (error) {
+    after = (
+      <PageError
+        title={error.title}
+        message={error.message}
+        data={error.data}
+        onRetry={onRetry}
+      />
     );
-  } else if (error) {
-    body = (
-      <>
-        {/* The earlier turns of an exchange stay above the turn that failed. */}
-        {conversation && hasResult ? children : null}
-        <PageError
-          title={error.title}
-          message={error.message}
-          data={error.data}
-          onRetry={onRetry}
-        />
-      </>
-    );
-  } else if (empty) {
-    // The earlier turns of an exchange stay above the turn that returned nothing.
-    body = conversation && hasResult ? children : null;
-  } else if (hasResult) {
-    body = children;
-  } else {
-    body = <p className="text-sm text-muted-foreground">{before}</p>;
+  } else if (!empty && !hasResult) {
+    after = <p className="text-sm text-muted-foreground">{before}</p>;
   }
+  // The result stands in the same place in every state, so what a person
+  // opened inside it stays open when a run that arrived in parts ends.
+  const body = (
+    <>
+      {kept ? children : null}
+      {after}
+    </>
+  );
 
   const aside =
     (views && showsResult) || (conversation && hasResult) ? (
