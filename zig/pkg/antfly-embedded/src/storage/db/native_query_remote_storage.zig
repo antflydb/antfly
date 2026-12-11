@@ -289,6 +289,13 @@ pub const Reader = struct {
     fn readOnly(_: *anyopaque, _: []const u8) !void {
         return error.ReadOnly;
     }
+    /// Every file this view serves belongs to a sealed generation whose
+    /// manifest binds its exact contents, so it is already durable. Recovery
+    /// that fences a complete WAL before trusting its coverage succeeds here;
+    /// a path outside the generation is still rejected.
+    fn syncSealed(raw: *anyopaque, path: []const u8) !void {
+        _ = try cast(raw).file(path);
+    }
     fn writeOnly(_: *anyopaque, _: []const u8, _: []const u8) !void {
         return error.ReadOnly;
     }
@@ -337,7 +344,7 @@ pub const Reader = struct {
         return .{ .ranges = .{ .ptr = page, .length = entry.size, .read_into = PageSource.read, .close = PageSource.close } };
     }
     pub fn view(self: *Reader) storage.Storage {
-        return .{ .ptr = self, .vtable = &.{ .native_checkpoint_reference_alloc = checkpointReference, .acquire_lease = acquire, .create_dir_path = readOnly, .read_file_alloc = readFile, .read_file_range_alloc = readRange, .read_file_range_into = readRangeInto, .file_size = fileSize, .write_file_absolute = writeOnly, .rename_absolute = writeOnly, .delete_file_absolute = readOnly, .delete_tree = readOnly, .now_ns = now, .list_file_names_alloc = list, .open_immutable_source = openSource, .open_leased_immutable_source = openSource } };
+        return .{ .ptr = self, .vtable = &.{ .native_checkpoint_reference_alloc = checkpointReference, .acquire_lease = acquire, .create_dir_path = readOnly, .read_file_alloc = readFile, .read_file_range_alloc = readRange, .read_file_range_into = readRangeInto, .file_size = fileSize, .sync_contents_absolute = syncSealed, .write_file_absolute = writeOnly, .rename_absolute = writeOnly, .delete_file_absolute = readOnly, .delete_tree = readOnly, .now_ns = now, .list_file_names_alloc = list, .open_immutable_source = openSource, .open_leased_immutable_source = openSource } };
     }
 };
 

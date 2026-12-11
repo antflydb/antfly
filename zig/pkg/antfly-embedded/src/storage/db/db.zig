@@ -161823,6 +161823,9 @@ test "source vector migration converts legacy ANN generations in both modes" {
                     defer result.deinit();
                     try std.testing.expectEqualStrings("a", result.hits[0].id);
                     if (state.value.phase == .complete) break;
+                    // Reclamation runs primary GC, which backs off in real
+                    // time after a deferred attempt; let that pacing elapse.
+                    if (state.value.phase == .reclaiming) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
                     if (state.value.phase == .ready) try source.publishVectorMigration(request.job_id) else try source.advanceVectorMigration(request.job_id);
                 } else return error.VectorMigrationDidNotFinish;
             }
@@ -178765,7 +178768,10 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
     const packet = try scratch.alloc(u8, try decoder.calcSizeForSlice(encoded));
     try decoder.decode(packet, encoded);
     const recovered = try Source.decode(scratch, packet);
-    try std.testing.expectEqualDeep(source, recovered);
+    // Unbound changes carry no field-effect mode; the packet round-trips exactly.
+    try std.testing.expectEqualDeep(source.changes, recovered.changes);
+    try std.testing.expectEqual(source.digest, recovered.digest);
+    try std.testing.expectEqualSlices(u8, packet, try recovered.encode(scratch));
     const source_vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, 1, source_id, producer_versions, replacements);
     try std.testing.expectError(error.InvalidBatchRequest, db.resolveExternalTransaction(.{
         .txn_id = source_id,

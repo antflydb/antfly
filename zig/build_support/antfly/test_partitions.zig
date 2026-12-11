@@ -280,6 +280,9 @@ fn partition(b: *std.Build, executable: *std.Build.Step.Compile) ?*std.Build.Ste
             @import("../embedded/source_owner.zig").llvmBackend(tests.root_module.resolved_target.?.result),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The local partition executes on its own main thread. Preserve the
+    // consumer's stack reservation when moving tests into that executable.
+    artifact.stack_size = executable.stack_size orelse tests.stack_size;
     partitions.put(b.allocator, tests, artifact) catch @panic("OOM");
     return artifact;
 }
