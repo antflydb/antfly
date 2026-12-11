@@ -80970,8 +80970,11 @@ test "db dense filter hydration only looks up required hit ordinals" {
         req.limit = 10;
         harness.lookup_calls = 0;
         harness.seen_generation = null;
-        var result = try db_query_search.searchDense(alloc, req, .{ .vector = &.{ 0, 0 }, .k = 10 }, executor);
+        const profiled = try db_query_search.searchDenseProfiled(alloc, req, .{ .vector = &.{ 0, 0 }, .k = 10 }, executor);
+        var result = profiled.result;
         defer result.deinit();
+        try std.testing.expectEqual(case.lookups != 0, profiled.profile.doc_ordinal_vector_ids > 0);
+        try std.testing.expect(profiled.profile.doc_ordinal_vector_lookup_ns + profiled.profile.doc_ordinal_fallback_lookup_ns <= profiled.profile.doc_ordinal_lookup_ns);
         try std.testing.expectEqual(case.lookups, harness.lookup_calls);
         try std.testing.expectEqual(@as(?u64, if (case.lookups == 0) null else generation), harness.seen_generation);
         try std.testing.expectEqual(@as(u32, 2), result.total_hits);
@@ -161586,6 +161589,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             hbc_rerank_read_worker_wall_ns: u64 = 0,
             doc_key_resolve_ns: u64 = 0,
             doc_ordinal_lookup_ns: u64 = 0,
+            doc_ordinal_vector_ids: u64 = 0,
+            doc_ordinal_vector_lookup_ns: u64 = 0,
+            doc_ordinal_fallback_ids: u64 = 0,
+            doc_ordinal_fallback_lookup_ns: u64 = 0,
             result_finalize_ns: u64 = 0,
             hbc_leaves_explored: u64 = 0,
             hbc_native_leaf_scan_hits: u64 = 0,
