@@ -8151,11 +8151,7 @@ pub const HBCIndex = struct {
             @sizeOf(u64) + @sizeOf(usize) * 2;
         // Leave headroom for hash-table and ArrayList capacity growth so the
         // resource-accounted allocation remains below the advertised bound.
-        const bounded: usize = @intCast(@max(1, (self.bulkSplitVectorWorkspaceBudgetBytes() / 2) / bytes_per_entry));
-        // Unit tests exercise eviction with a small ring. Retained-workload
-        // benchmarks can select the same resource-derived limit as the server.
-        if (builtin.is_test and !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET")) return @min(bounded, 8);
-        return bounded;
+        return @intCast(@max(1, (self.bulkSplitVectorWorkspaceBudgetBytes() / 2) / bytes_per_entry));
     }
 
     fn bulkSplitVectorWorkspaceRebuildInterval(workspace: *const SplitVectorWorkspace) usize {
@@ -13705,39 +13701,38 @@ pub const HBCIndex = struct {
     ) !void {
         if (keys.len != values.len) return error.InvalidArgument;
         const Child = comptime txnLikeChild(@TypeOf(txn));
-        if (comptime Child == vectorindex_store.NamespaceReadTxn) {
-            if (txn.read_lease) |lease| {
-                if (namespace == .vecs and keys.len >= 2 and keys.len <= 256) {
-                    // Native rerank supplies sorted m: keys. Batch against this
-                    // transaction's posting generation, including delta deletes.
-                    var ids: [256]u64 = undefined;
-                    for (keys, 0..) |key, i| {
-                        const decoded = decodeVectorDerivedKey(key) orelse break;
-                        if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
-                        ids[i] = decoded.vector_id;
-                    } else {
-                        const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
-                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, &txn.value_lease);
-                    }
+        const read = comptime Child == vectorindex_store.NamespaceReadTxn;
+        const generation: *ExperimentalPostingReadGeneration = if (read) blk: {
+            const lease = txn.read_lease orelse return txn.getManySorted(namespace, keys, values);
+            break :blk @ptrCast(@alignCast(lease.ptr));
+        } else self.experimental_posting_mutation_base_generation orelse return txn.getManySorted(namespace, keys, values);
+        // Standalone control keeps the historical point lookups while
+        // retaining the same generation, workspace, and write scheduler.
+        const scalar_control = builtin.is_test and !read and platform.env.getenvBool("ANTFLY_BENCH_SCALAR_MUTATION_METADATA");
+        var start: usize = 0;
+        while (start < keys.len) {
+            const len = @min(256, keys.len - start);
+            const window = keys[start..][0..len];
+            const out = values[start..][0..len];
+            start += len;
+            if (namespace == .vecs and len >= 2 and !scalar_control) {
+                var ids: [256]u64 = undefined;
+                for (window, 0..) |key, i| {
+                    const decoded = decodeVectorDerivedKey(key) orelse break;
+                    if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
+                    ids[i] = decoded.vector_id;
+                } else {
+                    try PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..len], out, if (read) &txn.value_lease else &self.experimental_posting_mutation_value_lease, if (read) null else self);
+                    continue;
                 }
-                for (keys, values) |key, *value| {
-                    value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                }
-                return;
             }
-        } else if (self.experimental_posting_mutation_base_generation != null) {
-            for (keys, values) |key, *value| {
+            for (window, out) |key, *value| {
                 value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
             }
-            return;
         }
-        try txn.getManySorted(namespace, keys, values);
     }
 
     pub fn getNamespaced(self: *HBCIndex, txn: anytype, comptime namespace: Namespace, key: []const u8) ![]const u8 {
@@ -18821,15 +18816,25 @@ pub const HBCIndex = struct {
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
-            return readGenerationManySorted(self.generation, ids, values, null);
+            return readGenerationManySorted(self.generation, ids, values, null, null);
         }
 
-        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease) !void {
+        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease, mutation: ?*const HBCIndex) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
             if (ids.len == 0) return;
             var resolved: [256]bool = @splat(false);
+            // A writer sees staged replacements and tombstones ahead of its
+            // pinned generation. Read transactions never consult this map.
+            if (mutation) |owner| {
+                for (ids, 0..) |id, i| {
+                    if (owner.experimental_posting_captured_values.get(experimentalPostingValueKey(id, .vector_metadata))) |captured| {
+                        values[i] = if (captured) |blob| blob.bytes() else null;
+                        resolved[i] = true;
+                    }
+                }
+            }
             var generation: ?*ExperimentalPostingReadGeneration = first;
             while (generation) |current| : (generation = current.parent) {
                 for (ids, 0..) |id, i| {
@@ -35849,6 +35854,10 @@ test "streaming split vector workspace survives retirement and ring churn" {
 
     try idx.beginStreamingReplaySession();
     errdefer idx.abortStreamingReplaySession();
+    // Force eviction in this ring test without shrinking production-path
+    // benchmarks that link the same index through the Zig test runner.
+    try std.testing.expect(idx.bulk_split_vector_workspace.max_entries > 8);
+    idx.bulk_split_vector_workspace.max_entries = 8;
     for (1..65) |raw_id| {
         const vector_id: u64 = @intCast(raw_id);
         const transformed = [_]f32{ @floatFromInt(raw_id), @floatFromInt(raw_id + 1) };
@@ -37040,6 +37049,7 @@ test "detached posting metadata batch survives mutations tombstones and index de
     try idx.batchInsertWithMetadataOptions(&.{
         .{ .vector_id = 1, .metadata = "original-a", .vector = &.{ 1, 2 } },
         .{ .vector_id = 2, .metadata = "original-b", .vector = &.{ 3, 4 } },
+        .{ .vector_id = 4, .metadata = "inherited", .vector = &.{ 3, 4 } },
     }, .{});
     const Loader = struct {
         fn load(_: *anyopaque, a: Allocator, id: u64, _: []const u8) ![]f32 {
@@ -37058,6 +37068,28 @@ test "detached posting metadata batch survives mutations tombstones and index de
         try std.testing.expect(pinned.read_lease != null);
         try idx.beginExperimentalPostingMutationCapture();
         try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
+        {
+            var pending = try idx.beginRuntimeWriteTxn();
+            defer pending.abort();
+            var ids: [521]u64 = undefined;
+            var batch_values: [ids.len]?[]const u8 = undefined;
+            // Cross two bounded windows with repeated present, deleted and
+            // missing IDs. Verify both sides of the unpublished transaction.
+            for (&ids, 0..) |*id, i| id.* = 1 + i % 4;
+            try idx.getMetadataManySortedInTxnUncached(&pending, &ids, &batch_values);
+            for (ids, batch_values) |id, value| switch (id) {
+                1 => try std.testing.expectEqualStrings("replacement-a", value.?),
+                4 => try std.testing.expectEqualStrings("inherited", value.?),
+                else => try std.testing.expect(value == null),
+            };
+            try idx.getMetadataManySortedInTxnUncached(&pinned, &ids, &batch_values);
+            for (ids, batch_values) |id, value| switch (id) {
+                1 => try std.testing.expectEqualStrings("original-a", value.?),
+                2 => try std.testing.expectEqualStrings("original-b", value.?),
+                4 => try std.testing.expectEqualStrings("inherited", value.?),
+                else => try std.testing.expect(value == null),
+            };
+        }
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
         const ids = [_]u64{ 3, 2, 1, 2 };
         var values: [ids.len]?[]const u8 = undefined;

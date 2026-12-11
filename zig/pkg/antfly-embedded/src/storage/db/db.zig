@@ -121903,6 +121903,33 @@ test "passage replacement times final acknowledgement through autonomous dense c
         replacement_open = true;
         std.debug.print("passage_reopen evicted_pages={d} open_ns={d}\n", .{ pages, monotonicTimeNs() - opened });
     }
+    // Ordinary test DBs leave independent maintenance unscheduled. Exercise
+    // the resident owner's real cadence and work callbacks on the final DB
+    // address, alongside normal derived replay and the two freshness reads.
+    const Maintenance = struct {
+        var repair_turns: std.atomic.Value(u64) = .init(0);
+        var longest_ns: std.atomic.Value(u64) = .init(0);
+
+        fn run(raw: *anyopaque, work: independent_maintenance.Owner.Work) !bool {
+            if (work != .repair) return DB.independentMaintenanceRun(raw, work);
+            const started = monotonicTimeNs();
+            defer {
+                _ = longest_ns.fetchMax(monotonicTimeNs() - started, .monotonic);
+                _ = repair_turns.fetchAdd(1, .release);
+            }
+            return DB.independentMaintenanceRun(raw, work);
+        }
+    };
+    const scheduled_maintenance = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_MAINTENANCE");
+    if (scheduled_maintenance) {
+        Maintenance.repair_turns.store(0, .monotonic);
+        Maintenance.longest_ns.store(0, .monotonic);
+        var port = replacement.independentMaintenancePort();
+        port.run = Maintenance.run;
+        replacement.independent_maintenance.start(port);
+        if (replacement.independent_maintenance.future == null) return error.MissingIndependentMaintenance;
+        replacement.local_execution.source_checkpoint_owner.store(&replacement.independent_maintenance, .release);
+    }
     const accumulate = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_BACKLOG");
     var paused = if (accumulate) try replacement.executor.pauseWorker("vec") else false;
     defer if (paused) replacement.executor.resumeWorker("vec");
@@ -122016,6 +122043,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
             std.debug.print("passage_freshness_probe kind={s} attempts={d} first_dispatch_ns={d} first_service_ns={d} max_service_ns={d} last_miss_ns={?d} first_match_ns={?d}\n", .{
                 @tagName(probe.kind), probe.attempts, probe.first_dispatch_ns, probe.first_service_ns, probe.longest_service_ns, probe.last_miss_ns, probe.first_ns,
             });
+        }
+        if (scheduled_maintenance) {
+            const turns = Maintenance.repair_turns.load(.acquire);
+            std.debug.print("passage_scheduled_maintenance repair_turns={d} max_turn_ns={d}\n", .{ turns, Maintenance.longest_ns.load(.monotonic) });
+            if (turns == 0) return error.MissingCompletedRepairTurn;
         }
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
