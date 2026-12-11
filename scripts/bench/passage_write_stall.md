@@ -1565,3 +1565,40 @@ steady rate, those reads take about 21.1 s with the entire device budget;
 five seconds allows about 1,500 operations across both cgroups. This
 quantifies the fixed-rate fixture. It does not establish a device limit for
 uncapped deployment or the critical path of an individual request.
+
+### Opening-wave device attribution with recovery paused
+
+On the retained 4-vCPU, 8-GiB VM, prime the 23.8 MB vector directory, pause
+the recovery peer and run the eight frozen arrivals under the shared 300
+read-IOPS limit. In one 21.409 s cold wave, the serving cgroup recorded 6,439
+reads and 89,391,104 bytes. Recovery recorded zero reads. All eight ordered
+top-100 ID and page projections matched their scoped oracle. The immediate
+warm wave required zero serving reads.
+
+Record disk-wide Linux `block_rq_issue` read events, including kernel worker
+threads. Match their sectors to immutable-file extents using the partition
+start offset. For binaries emitting `passage_io_interval`, use the monotonic
+counter boundaries to reconcile accounting and the release/last-response
+boundaries to isolate query execution. This historical binary used a window
+reconstructed from the cold-wave duration and timestamped output.
+
+| Storage file class | Issued read requests | Bytes |
+|---|---:|---:|
+| Immutable source-vector blocks | 3,841 | 26,357,760 |
+| Dense posting segments | 935 | 33,665,024 |
+| Primary store | 929 | 26,959,872 |
+| Text index | 587 | 2,404,352 |
+| Total | 6,292 | 89,387,008 |
+
+Issued requests and cgroup reads differ by 147 operations and one 4 KiB
+page in aggregate bytes. The file classification measures device traffic.
+Primary-store reads can serve multiple query stages. The task-scoped trace
+captured only 1,448 issued requests in a separate wave and substantially
+underrepresented source-vector reads.
+
+Source-vector blocks accounted for 61% of issued operations. The earlier
+address-sharing control above shows how much duplicate payload access can
+cost on these candidates. A full DB comparison must retain each key's artifact
+identity and test the same ordered results, including sparse and warm controls.
+Even eliminating all source-vector I/O in the traced wave leaves 2,451 issued
+reads across the other files, above a five-second budget at 300 read IOPS.
