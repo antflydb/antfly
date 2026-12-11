@@ -87,12 +87,22 @@ pub const InitialChildRequest = struct {
     child_table_name: []const u8,
     child_group_id: u64,
     action: InitialChildAction,
+    request_mldsa87: bool = false,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "request_mldsa87") and !self.request_mldsa87;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../metadata/store_root_enrollment.zig").writeFields(self, writer);
+    }
 
     pub fn validate(self: InitialChildRequest, group_id: u64) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0 or
             self.child_group_id == 0 or self.child_group_id != group_id or
             self.child_table_name.len == 0 or self.child_table_name.len > 256 or
-            !std.unicode.utf8ValidateSlice(self.child_table_name)) return error.InvalidGenerationPublication;
+            !std.unicode.utf8ValidateSlice(self.child_table_name) or
+            (self.request_mldsa87 and self.action == .cancel)) return error.InvalidGenerationPublication;
     }
 };
 
@@ -113,6 +123,8 @@ pub const InitialChildReceipt = struct {
     applied_index: u64,
 
     pub fn validate(self: InitialChildReceipt, request: InitialChildRequest) !void {
+        if (request.request_mldsa87 and (self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
+            return error.InvalidGenerationPublication;
         if (self.root_attestation) |proof| try proof.verify(self.digest());
         if (!std.mem.eql(u8, &self.plan_id, &request.plan_id) or
             self.child_table_id != request.child_table_id or

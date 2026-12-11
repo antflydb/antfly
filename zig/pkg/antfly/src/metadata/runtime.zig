@@ -1312,6 +1312,10 @@ pub fn runFromIterator(
                 if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
             else
                 false,
+            .require_initial_child_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_INITIAL_CHILD")) |value|
+                if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+            else
+                false,
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,

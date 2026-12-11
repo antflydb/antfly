@@ -20,6 +20,11 @@ const std = @import("std");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 pub const Attestation = @import("owner_root_attestation.zig").Proof("antfly/initial-child-root-receipt/v1");
+pub const pq_required_marker = "mldsa87";
+
+pub fn pqRequiredKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:initial-child-mldsa87", .{group});
+}
 
 test "initial child physical attestation binds logical receipt and replica generation" {
     const seed: [32]u8 = @splat(9);

@@ -1883,6 +1883,7 @@ pub const ApiHttpServerConfig = struct {
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
     require_replication_bootstrap_mldsa87: bool = false,
+    require_initial_child_mldsa87: bool = false,
     hot_standby_admin_executor: ?hot_standby_http_operation.Executor = null,
     /// Dedicated HA administration credential. This is intentionally separate
     /// from native user authentication and other internal admin surfaces.
@@ -7654,6 +7655,7 @@ pub const ApiHttpServer = struct {
                     .child_table_name = value.child_table_name,
                     .child_group_id = child.group_id,
                     .action = child.action,
+                    .request_mldsa87 = child.action != .cancel and (value.request_mldsa87 or self.cfg.require_initial_child_mldsa87),
                 };
                 const receipt = try self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context);
                 try receipt.validate(request);

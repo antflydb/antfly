@@ -3885,12 +3885,15 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         },
         .apply_fk_initial_create => |bytes| {
             const Parent = struct { support_after: ?struct { schema_json: []const u8 } = null };
-            const Header = struct { plan: ?struct {
-                expected_incarnation: ?[32]u8 = null,
-                command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
-                support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
-                parents: []const Parent = &.{},
-            } = null };
+            const Header = struct {
+                plan: ?struct {
+                    expected_incarnation: ?[32]u8 = null,
+                    command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
+                    support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
+                    parents: []const Parent = &.{},
+                } = null,
+                child_receipt: ?struct { root_attestation: ?struct { mldsa87: ?[]const u8 = null } = null } = null,
+            };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
@@ -3902,6 +3905,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
                 if (plan.support_schema_format != null or fk_generation_publication.hasStampedSupport(plan.parents))
                     required = @max(required, metadata_topology_protocol.guarded_publication_version);
             }
+            if (parsed.value.child_receipt) |receipt| if (receipt.root_attestation) |proof| {
+                if (proof.mldsa87 != null) required = @max(required, metadata_topology_protocol.initial_child_mldsa87_version);
+            };
         },
         .apply_fk_generation_publication, .apply_restore_staging => |bytes| {
             const Header = struct { plan: ?@import("restore_staging.zig").PlanGuard = null };
@@ -4006,6 +4012,8 @@ test "relation mutation admission requires guarded plan decoders only for incarn
         try std.testing.expectEqual(@max(base, metadata_topology_protocol.guarded_generation_admission_version), try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, command));
     }
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_initial_create = "{\"plan\":{}}" })) < metadata_topology_protocol.guarded_generation_admission_version);
+    const hybrid_child: metadata_storage.TransitionCommand = .{ .apply_fk_initial_create = "{\"child_receipt\":{\"root_attestation\":{\"mldsa87\":\"signature\"}}}" };
+    try std.testing.expectEqual(metadata_topology_protocol.initial_child_mldsa87_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid_child));
 }
 
 test "table admission rejects managed primary keys in native and catalog commands" {
