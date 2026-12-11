@@ -375,15 +375,6 @@ select::placeholder {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .af-dashboard [data-slot="sidebar-inner"] {
-    scroll-behavior: auto;
-    animation-duration: 0.01ms;
-    animation-iteration-count: 1;
-    transition-duration: 0.01ms;
-  }
-}
-
 /* Antfarm-specific animation keyframes */
 @layer utilities {
   @keyframes gentle-pulse {

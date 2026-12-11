@@ -43,6 +43,9 @@
   series are told apart by color alone.
 - A `CatalogEntry` with `unavailableReason` stays in the order of the keyboard, marked
   `aria-disabled` and described by its reason, and cannot be followed.
+- `dashboard.css` honours `prefers-reduced-motion: reduce` on a page that holds
+  `.af-dashboard`: transitions and animations end at once and scrolling jumps, in the page
+  and in the menus, dialogs and popovers it opens.
 - `SkipToContent` and `ConsoleContent` are new: a "Skip to content" link, shown when it
   has the focus, and the region it leads to.
 - `ConfirmDialog` hands the focus back to the control that opened it. When that control
