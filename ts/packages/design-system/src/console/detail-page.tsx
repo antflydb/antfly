@@ -124,6 +124,7 @@ function RangeSelect({ range }: { range: PageRange }): React.JSX.Element {
   const { navigate } = useConsole();
   const id = useId();
   return (
+    // design-system: allow field-wrapper because the range sits in the page header with its label beside it, and FormField puts the label over its control
     <div className="flex items-center gap-2">
       <Label htmlFor={id} className="whitespace-nowrap">
         Time range

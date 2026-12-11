@@ -306,8 +306,8 @@ export function Chart({
                 {kind === "bar" ? (
                   <span
                     aria-hidden="true"
-                    className="size-2 rounded-full"
-                    style={{ backgroundColor: seriesColor(index) }}
+                    className="size-2 rounded-full bg-(--swatch)"
+                    style={{ "--swatch": seriesColor(index) } as React.CSSProperties}
                   />
                 ) : (
                   // The same color and pattern as the series' line.
