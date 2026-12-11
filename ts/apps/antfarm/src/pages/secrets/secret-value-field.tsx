@@ -1,5 +1,5 @@
-import { Alert, AlertDescription, Checkbox, Input, Label } from "@antfly/design-system";
-import { useId, useState } from "react";
+import { Alert, AlertDescription } from "@antfly/design-system";
+import { HiddenValueField } from "@antfly/design-system/console";
 import { sendsValueUnencrypted } from "@/lib/secrets";
 
 /**
@@ -19,11 +19,6 @@ export function SecretValueField({
   /** What is wrong with the value, shown under the field. */
   error?: string | null;
 }) {
-  const id = useId();
-  const showId = useId();
-  const errorId = useId();
-  const [shown, setShown] = useState(false);
-
   return (
     <div className="flex max-w-md flex-col gap-3">
       {sendsValueUnencrypted(window.location) ? (
@@ -34,34 +29,7 @@ export function SecretValueField({
           </AlertDescription>
         </Alert>
       ) : null}
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={id}>{label}</Label>
-        <Input
-          id={id}
-          type={shown ? "text" : "password"}
-          autoComplete="off"
-          spellCheck={false}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? errorId : undefined}
-        />
-        {error ? (
-          <p id={errorId} className="text-sm text-destructive">
-            {error}
-          </p>
-        ) : null}
-      </div>
-      <div className="flex items-center gap-2">
-        <Checkbox
-          id={showId}
-          checked={shown}
-          onCheckedChange={(checked) => setShown(checked === true)}
-        />
-        <Label htmlFor={showId} className="font-normal">
-          Show value
-        </Label>
-      </div>
+      <HiddenValueField label={label} value={value} onChange={onChange} error={error} />
     </div>
   );
 }

@@ -322,6 +322,8 @@ carries the rest of the path, naming objects by name and never by ID.
 - **Loading** is a skeleton in the shape of the content. **Errors** are an alert with a
   retry, in place of the content that failed.
 - **Limits are stated at the control**, before the person hits them.
+- **A secret or a password is hidden as it is typed.** A labelled checkbox under the field
+  shows it ("Show value", "Show password").
 - **Permission is stated at the control.** A control the person may not use is shown
   disabled, with one line saying who can use it. A page they may not read shows one
   notice in place of its content. Navigation items are never hidden by role. When the

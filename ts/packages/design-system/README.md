@@ -255,6 +255,13 @@ loading. `ConfirmDialog`, `SecretRevealDialog`, `CopyValue`, `StatusLabel`, `Una
 `RepeatingGroup`, `JsonEditable` and the formatters (`formatDate`, `formatBytes`,
 `humanize`) are the shared parts.
 
+Parts a page or a shell uses beside its template:
+
+- **`HiddenValueField`** is the field a secret or a password is typed into. The value is
+  hidden as it is typed, and a labelled checkbox under the field shows it. `showLabel`
+  sets the checkbox's words ("Show password"), and `autoComplete` says what a browser may
+  fill in. It has no icon button.
+
 ### Connect your router
 
 The templates draw links and change the address through `ConsoleProvider`. Give it your

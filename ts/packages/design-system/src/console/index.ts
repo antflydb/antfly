@@ -100,6 +100,7 @@ export {
   humanize,
   midSentence,
 } from "./format";
+export { HiddenValueField, type HiddenValueFieldProps } from "./hidden-value-field";
 export { ListPage, type ListPageProps } from "./list-page";
 export { PageError, type PageErrorProps } from "./page-error";
 export { PageInRange } from "./page-in-range";
