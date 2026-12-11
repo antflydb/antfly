@@ -966,3 +966,20 @@ Run `zig test pkg/antfly-embedded/src/common/section_checksum.zig -lc` from `zig
 The instrumented eight-caller wave also exposed repeated positional reads from the local LSM sorted-batch path. On the busiest file descriptor, the control trace contained 55,916 read entries over 807 distinct offset/length pairs (372.5 MB requested). Of those, 55,450 stacks passed through the sorted snapshot directory lookup and direct compressed-prefix block lookup. With posting read-ahead the same path accounted for 61,039 of 61,654 sampled reads. Kernel page caching, tracing overhead and lost events prevent converting these counts to storage latency or physical bytes.
 
 Run `filtered-passage-bench --suite-filter 'sorted local passage probes reuse a compressed block within the batch' --require-no-skips` to exercise that LSM path with in-memory storage. The unmodified reader loaded one compressed block 24 times for 24 sorted hits. The changed reader loaded it twice: a direct prefix lookup for the first key and a decoded block for subsequent keys. At most one block stays pinned by the batch between lookups. Its returned values remain owned by the probe. The regression also checks a missing key, a newer deletion and a newer value. Corpus speedup must be measured independently.
+
+Across 32 independently evicted database waves comparing checksum coalescing with its parent, all ordered scoped results matched. Default mapping eight-caller p95 was 5.430 s before and 5.432 s after. With posting read-ahead it was 5.211 s before and 5.216 s after. The single-reader change was within 6 ms for both policies. Checksum coalescing removed duplicate work in the regression without a measurable improvement to the end-to-end cold tail.
+
+To check whether local LSM batch reuse reduces logical reads in the retained fixture, wrap each binary in the same Linux shell. Start a new process for each trial. The shell waits for the benchmark child before reading its counters, which include DB open, the cold and warm waves, shutdown, and the shell's own activity. Keep the existing per-wave device counters and source-oracle checks. Kernel page-cache hits count toward process reads and can leave device I/O unchanged.
+
+```sh
+sh -c '
+  "$@"
+  rc=$?
+  while read -r name value; do
+    case "$name" in rchar:|syscr:) echo "process_io ${name%:}=$value";; esac
+  done < "/proc/$$/io"
+  exit "$rc"
+' sh ./filtered-passage-bench --suite-filter 'filtered passage page projects top 100' --require-no-skips
+```
+
+On the two local Debug builds containing batch-local block reuse, the paused replacement acknowledged all 1,024 supplied rows while its applied sequence remained at 1. Main completed 54 overlapping known-positive reads. After the last acknowledgement it observed the targeted result at 461 ms, sequence 33 at 487 ms and broad rank one at 507 ms. The v0.3.x build completed 59 overlapping reads and observed those milestones at 472, 509 and 520 ms. Both used the synthetic one-seed fixture and a process allocator on macOS. The retained Linux trial separately measures cold reopen and catch-up on the populated replacement shard.
