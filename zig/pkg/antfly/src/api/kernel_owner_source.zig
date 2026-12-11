@@ -568,6 +568,43 @@ const ColdOwnerOverlapFixture = struct {
     }
 };
 
+test "startup reconciliation keeps an admitted busy owner for the next read and idle retirement" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = ProvisionedKernelOwnerSource.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const descriptor = ColdOwnerOverlapFixture.descriptor(1);
+    var pin = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .exclusive_if_idle, .transient, .{});
+    defer pin.deinit();
+    try std.testing.expect(pin.exclusive);
+    var ack = try pin.owner().batchJson("docs", "{\"inserts\":{\"marker\":{\"page\":\"persisted-page\"}},\"sync_level\":\"write\"}");
+    ack.deinit();
+    const original = pin.entry;
+    pin.releaseStartupPreparation(true, true);
+    try std.testing.expectEqual(@as(usize, 1), source.ownerCountForTest());
+    var next = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+    defer next.deinit();
+    try std.testing.expect(next.entry == original);
+    try std.testing.expect(!next.entry.resident);
+    var found = try next.owner().lookupJson("docs", "{\"key\":\"marker\",\"include_all_fields\":true}");
+    defer found.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "persisted-page") != null);
+    next.requestTransientRetirement();
+    next.deinit();
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+    // An unpromoted candidate cannot be carried across a failed publication
+    // fence. An admitted reconciliation error must also retire the new owner.
+    var stale = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .{});
+    stale.releaseStartupPreparation(true, true);
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+    var failed = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .exclusive_if_idle, .transient, .{});
+    failed.releaseStartupPreparation(true, false);
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+}
+
 test "query joins cold owner recovery after stale descriptor close during peer open" {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
@@ -1231,6 +1268,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             lock(&self.source.mutex.state);
             self.entry.retired = true;
             self.source.mutex.unlock();
+        }
+
+        fn releaseStartupPreparation(self: *Lease, opened_transient: bool, retry: bool) void {
+            // Promotion checks the catalog, generation and restore fences.
+            // A busy storage pass after promotion still needs this owner for
+            // the next inspection. Releasing the exclusive lease admits a
+            // foreground reader without closing and reopening the same root.
+            // Keep it transient so a completed idle pass can retire it.
+            if (opened_transient and !(retry and self.exclusive)) self.requestTransientRetirement();
+            self.deinit();
         }
 
         fn requestTransientRetirement(self: *Lease) void {
@@ -3311,14 +3358,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view());
         var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
         var opened_transient = false;
+        var retry_preparation = false;
         defer if (shared) |*pin| {
             // Successful publication transfers the lease below. On every other
             // exit the pin still fences the root through physical retirement.
             const fence = repair_options.startup_publication.?;
             if (fence.abandon) |abandon| abandon(fence.ptr);
             report(trace_id, group_id, "release_preparation_pin");
-            if (opened_transient) pin.requestTransientRetirement();
-            pin.deinit();
+            pin.releaseStartupPreparation(opened_transient, retry_preparation);
             report(trace_id, group_id, "released_preparation_pin");
         };
         var staged_result: ?abi.ReconcileResult = null;
@@ -3358,7 +3405,11 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return err;
             };
             if (publication.failure) |err| return err;
-            if (staged_result.?.state == .busy) return .{ .result = .{ .state = .busy } };
+            if (staged_result.?.state == .busy) {
+                retry_preparation = true;
+                if (opened_transient and pin.exclusive) report(trace_id, group_id, "retry_prepared_owner");
+                return .{ .result = .{ .state = .busy } };
+            }
             std.debug.assert(pin.exclusive);
         } else if (repair_options.startup_publication != null and !try publication.begin()) {
             return .{ .result = .{ .state = .busy } };
@@ -3640,7 +3691,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
             if (hooks.before_close) |before_close| before_close(hooks.ptr);
         };
+        const trace_close = db_types.write_stall_trace.enabled();
+        if (trace_close) std.log.info("antfly_stall_owner_close group={d} phase=begin at_ns={d}", .{ entry.group_id, platform_time.monotonicNs() });
         entry.owner.deinit();
+        if (trace_close) std.log.info("antfly_stall_owner_close group={d} phase=end at_ns={d}", .{ entry.group_id, platform_time.monotonicNs() });
         switch (resume_lock) {
             .lifecycle => lock(&self.mutex),
             .state => lock(&self.mutex.state),
