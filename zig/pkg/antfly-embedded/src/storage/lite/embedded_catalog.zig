@@ -27,13 +27,19 @@ pub const RetiredGeneration = struct {
     /// A null suffix names the first file allocated to the table.
     version: ?[16]u8,
     keys: @import("protected_documents.zig").GenerationKeyDependencies,
+    cancelled_rekey: ?struct { operation_id: [16]u8, source_file_id: [16]u8 } = null,
+
+    pub fn jsonStringify(self: RetiredGeneration, writer: anytype) !void {
+        if (self.cancelled_rekey) |cancelled| return writer.write(.{ .version = self.version, .keys = self.keys, .cancelled_rekey = cancelled });
+        return writer.write(.{ .version = self.version, .keys = self.keys });
+    }
 };
 
 pub const RetiredGenerations = struct {
     files: []const RetiredGeneration,
     tag: [32]u8 = @splat(0),
 
-    pub fn authenticate(self: RetiredGenerations, a: A, policy: @import("protected_documents.zig").Policy, active_version: [16]u8, secret: []const u8) ![32]u8 {
+    pub fn authenticate(self: RetiredGenerations, a: A, policy: @import("protected_documents.zig").Policy, active_version: ?[16]u8, secret: []const u8) ![32]u8 {
         const body = try std.json.Stringify.valueAlloc(a, self.files, .{});
         defer a.free(body);
         var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
@@ -42,7 +48,7 @@ pub const RetiredGenerations = struct {
         var table: [8]u8 = undefined;
         std.mem.writeInt(u64, &table, policy.table_id, .little);
         mac.update(&table);
-        mac.update(&active_version);
+        mac.update(&(active_version orelse @as([16]u8, @splat(0))));
         mac.update(body);
         var tag: [32]u8 = undefined;
         mac.final(&tag);
@@ -91,6 +97,20 @@ pub const Protection = struct {
 
     pub fn requireStable(self: Protection) !void {
         if (self.field_rekey) |job| if (job.rows_copied == null) return error.FileBusy;
+    }
+
+    pub fn activeFileVersion(self: Protection) ?[16]u8 {
+        return if (self.file_rotation) |rotation| rotation.version else null;
+    }
+
+    pub fn appendRetiredFile(self: *Protection, a: A, previous: ?RetiredGenerations, file: RetiredGeneration, secret: []const u8) !void {
+        const old_files = if (previous) |history| history.files else &.{};
+        const files = try a.alloc(RetiredGeneration, old_files.len + 1);
+        @memcpy(files[0..old_files.len], old_files);
+        files[old_files.len] = file;
+        var history: RetiredGenerations = .{ .files = files };
+        history.tag = try history.authenticate(a, self.policy, self.activeFileVersion(), secret);
+        self.retired_generations = history;
     }
 
     pub fn jsonStringify(self: Protection, writer: anytype) !void {
@@ -232,15 +252,24 @@ pub fn validate(a: A, catalog: Catalog) !void {
 }
 
 fn validateRetiredGenerations(a: A, protection: Protection, history: RetiredGenerations) !void {
-    const active = protection.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
     if (history.files.len == 0) return error.InvalidEmbeddedTableCatalog;
     var versions: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
     defer versions.deinit(a);
-    try versions.put(a, active.version, {});
+    try versions.put(a, protection.activeFileVersion() orelse @splat(0), {});
+    if (protection.field_rekey) |job| if (job.rows_copied == null)
+        try versions.put(a, job.successor.file_id, {});
+    var cancellations: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+    defer cancellations.deinit(a);
     for (history.files) |retired| {
         if (retired.version) |version| if (std.mem.allEqual(u8, &version, 0)) return error.InvalidEmbeddedTableCatalog;
         if (std.mem.allEqual(u8, &retired.keys.file_id, 0)) return error.InvalidEmbeddedTableCatalog;
         if ((try versions.getOrPut(a, retired.version orelse @splat(0))).found_existing) return error.InvalidEmbeddedTableCatalog;
+        if (retired.cancelled_rekey) |cancelled| {
+            if (!std.meta.eql(retired.version, @as(?[16]u8, retired.keys.file_id)) or
+                std.mem.allEqual(u8, &cancelled.operation_id, 0) or std.mem.allEqual(u8, &cancelled.source_file_id, 0) or
+                std.mem.eql(u8, &cancelled.source_file_id, &retired.keys.file_id) or
+                (try cancellations.getOrPut(a, cancelled.operation_id)).found_existing) return error.InvalidEmbeddedTableCatalog;
+        }
         inline for (.{ retired.keys.file_wrapping_key_id, retired.keys.field_wrapping_key_id }) |key_id|
             @import("../../common/secret_contract.zig").validateName(key_id) catch return error.InvalidEmbeddedTableCatalog;
     }
@@ -319,7 +348,7 @@ test "managed embedded catalog binds retired files to the active suffix" {
     defer parsed.deinit();
     const restored = parsed.value.tables[0].protection.?.retired_generations.?;
     try std.testing.expectEqual(history.tag, try restored.authenticate(a, protection.policy, active, secret));
-    try std.testing.expect(!std.meta.eql(history.tag, try restored.authenticate(a, protection.policy, @splat(9), secret)));
+    try std.testing.expect(!std.meta.eql(history.tag, try restored.authenticate(a, protection.policy, @as([16]u8, @splat(9)), secret)));
     files[0].keys.field_wrapping_key_id = "different";
     try std.testing.expect(!std.meta.eql(history.tag, try history.authenticate(a, protection.policy, active, secret)));
     files[0].version = active;

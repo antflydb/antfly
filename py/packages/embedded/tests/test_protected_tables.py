@@ -966,6 +966,32 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             ("active", "file"),
             ("pending", "file"),
         ]
+        abandoned_version = inventory[1]["version"]
+        abandoned_path = child.parent / f"{policy['table_id']}-{abandoned_version}.aflite"
+        deploy("old", ["old"])
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "deferred"
+        assert abandoned_path.is_file()
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+            "version": abandoned_version,
+            "role": "cancelled",
+            "presence": "file",
+        }
+        table.delete(token("write", roles[1:2]), "absent")
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        deploy("old", ["old", "new"])
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**request)
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**{**request, "field_key_id": "old"}, cancel=True)
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "removed"
+        assert not abandoned_path.exists()
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "absent"
+        cancelled_request = request.copy()
+        request["operation_id"] = secrets.token_hex(16)
+        assert table.rekey_field(**request)["rows_copied"] == 1
 
     # A valid older image has the same file ID and keys, but is missing this operation's freeze.
     frozen_image = tmp_path / "frozen.aflite"
@@ -996,6 +1022,8 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         result = table.rekey_field(**{**request, "max_rows": 8})
         assert result["complete"] and result["rows_copied"] == 3 and result["file_id"] != original["file_id"]
         assert table.rekey_field(**request) == result
+        cleanup_retry = table.rekey_field(**cancelled_request, cancel=True)
+        assert cleanup_retry["cleanup"] == "absent" and cleanup_retry["file_id"] == result["file_id"]
         successor = {
             **original,
             "file_id": result["file_id"],
@@ -1003,7 +1031,8 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             "field_wrapping_key_id": "new",
         }
         assert table.key_dependencies(operator_secret=secret) == successor
-        (predecessor,) = table.policy()["retired_generations"]["files"]
+        abandoned, predecessor = table.policy()["retired_generations"]["files"]
+        assert bytes(abandoned["version"]).hex() == abandoned_version
         assert predecessor["version"] is None
         assert bytes(predecessor["keys"]["file_id"]).hex() == original["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"

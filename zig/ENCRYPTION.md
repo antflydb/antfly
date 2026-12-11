@@ -3085,8 +3085,8 @@ interrupted publication still require filesystem reconciliation.
 Call `table.file_inventory(operator_secret=secret)` on the writable directory
 root to compare its catalog with local file entries. It
 separately shows active files, recorded predecessors, pending successors,
-and untracked generation filenames. It reports missing entries and
-unexpected types, including symlinks. For a recorded predecessor,
+cancelled successors and untracked generation filenames. It reports
+missing entries and unexpected types, including symlinks. For a recorded predecessor,
 `table.verify_retired_file(version, operator_secret=secret)` checks the
 file ID, cipher and both historical wrapping keys against the cutover
 record. New cutovers also pin the SHA-256 digest of the authenticated file
@@ -3211,10 +3211,18 @@ withdrawing either wrapping key.
 A cold integrity check and both wrapping-key checks precede the catalog switch.
 A completed retry returns the committed file ID and row count. Before publication,
 passing `cancel=True` with the original request releases the source for writes.
-Provision space for a complete successor. Cancellation and publication can leave
-encrypted files on disk. Retained backups and those files can still require
-their older wrapping keys. The inventory and reclaim operation cover recorded
-predecessors. Cluster-wide migration, automatic cleanup of abandoned candidates
+That catalog commit preserves the cancelled operation and successor's
+reservation ID. Cleanup verifies the file against that signed enrollment
+and both requested wrappers, then uses the same file and reader locks as
+predecessor reclamation. `cleanup="deferred"` means the source has been
+released and cleanup can be retried. Restore the successor's wrapping keys
+if needed and retry `cancel=True` with the original request. A retry can
+finish after a later rekey publishes another generation.
+The macOS arm64 library with SHA-256 prefix `ae7eede7ab59` removed
+an idle successor during cancellation. Its SDK tests also removed a
+candidate after reopening and restoring the missing successor keys.
+Retain space for the successor through publication or cleanup.
+Cluster-wide migration, cleanup of untracked staging files,
 and historical ciphertext retirement require separate work.
 [Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
 

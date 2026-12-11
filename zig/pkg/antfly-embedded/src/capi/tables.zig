@@ -454,19 +454,13 @@ pub const RotationScope = enum { file, field };
 /// Include the authenticated predecessor in the same catalog write that
 /// publishes the successor. The caller owns the temporary allocations.
 pub fn rememberRetiredGeneration(a: std.mem.Allocator, previous: catalog.Protection, next: *catalog.Protection, owner: protected.Owner, secret: []const u8) !void {
-    const successor = next.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
-    const old_files = if (previous.retired_generations) |history| history.files else &.{};
-    const files = try a.alloc(catalog.RetiredGeneration, old_files.len + 1);
-    @memcpy(files[0..old_files.len], old_files);
-    files[old_files.len] = .{
-        .version = if (previous.file_rotation) |rotation| rotation.version else null,
+    if (next.file_rotation == null) return error.InvalidEmbeddedTableCatalog;
+    try next.appendRetiredFile(a, previous.retired_generations, .{
+        .version = previous.activeFileVersion(),
         .keys = switch (owner) {
             inline else => |t| try t.generationKeyDependencies(a, secret),
         },
-    };
-    var history: catalog.RetiredGenerations = .{ .files = files };
-    history.tag = try history.authenticate(a, next.policy, successor.version, secret);
-    next.retired_generations = history;
+    }, secret);
 }
 
 /// The caller holds the root mutation guard. The destination stays private

@@ -82,8 +82,7 @@ pub const Mount = struct {
             if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
         }
         if (desc.retired_generations) |history| {
-            const active = desc.file_rotation orelse return error.InvalidEmbeddedTableCatalog;
-            const expected = try history.authenticate(self.disk.alloc, desc.policy, active.version, self.secret);
+            const expected = try history.authenticate(self.disk.alloc, desc.policy, desc.activeFileVersion(), self.secret);
             if (!std.crypto.timing_safe.eql([32]u8, expected, history.tag)) return error.Forbidden;
         }
         if (desc.enrollment_tag) |tag| {
@@ -129,7 +128,7 @@ pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
 const GenerationVersion = [16]u8;
 const unsuffixed_generation: GenerationVersion = @splat(0);
 const GenerationPresence = enum { missing, file, unexpected_type };
-const GenerationRole = enum { active, retired, pending, untracked };
+const GenerationRole = enum { active, retired, pending, cancelled, untracked };
 const GenerationEntry = struct {
     version: ?[]const u8,
     role: GenerationRole,
@@ -170,7 +169,7 @@ pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.P
     const retired = try findRetiredGeneration(protection, version);
     const path = try generationPath(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, id, version);
     defer handle.alloc.free(path);
-    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired.keys, secret);
+    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret);
 }
 
 fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVersion) !catalog.RetiredGeneration {
@@ -182,14 +181,25 @@ fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVer
 }
 
 pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: [32]u8, secret: []const u8) !bool {
-    const authority = handle.protected_authority orelse return error.Forbidden;
-    const cfg = try authority.config(protection);
     const retired = try findRetiredGeneration(protection, version);
     const recorded = retired.keys.file_envelope_sha256 orelse return error.InvalidProtectedFieldPolicy;
     if (!std.crypto.timing_safe.eql([32]u8, recorded, digest)) return error.SourceFileChanged;
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+}
+
+pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8) !bool {
+    const retired = try findRetiredGeneration(protection, generation.version);
+    if (retired.cancelled_rekey == null or !std.meta.eql(retired.cancelled_rekey, generation.cancelled_rekey))
+        return error.InvalidProtectedFieldPolicy;
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+}
+
+fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8) !bool {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
     const a = handle.alloc;
     const io = authority.io.io();
-    const path = try generationPath(a, handle.embedded_path orelse return error.InvalidArgument, id, version);
+    const path = try generationPath(a, handle.embedded_path orelse return error.InvalidArgument, id, file.version);
     defer a.free(path);
     // An interrupted unlink can leave the file absent before its parent is
     // synced. Establish durability on retry while retaining the signed record.
@@ -198,16 +208,17 @@ pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.
         try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
         return false;
     }
-    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, retired.keys, secret);
+    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret);
     try native.reclaimRetiredDataFile(a, io, path, verified);
     return true;
 }
 
 const native = @import("../storage/lite/native.zig");
 
-fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, keys: values.GenerationKeyDependencies, secret: []const u8) !std.Io.File.Stat {
+fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8) !std.Io.File.Stat {
     const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (initial.kind != .file) return error.SourceFileChanged;
+    const keys = file.keys;
     var cfg = base;
     cfg.enrolled_file_id = keys.file_id;
     cfg.file_cipher = keys.file_cipher;
@@ -216,6 +227,7 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     cfg.enrollment = .{ .confirmed = receipt.tag };
     const owner = openRecordedFile(a, io, path, cfg, schema) catch |err| switch (err) {
         error.InvalidProtectedFieldPolicy => legacy: {
+            if (file.cancelled_rekey != null) return err;
             cfg.enrollment = .legacy;
             break :legacy try openRecordedFile(a, io, path, cfg, schema);
         },
@@ -274,7 +286,7 @@ pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Prot
     try files.append(a, try generationEntry(a, &seen, active, .active));
     if (protection.retired_generations) |history| {
         for (history.files) |retired|
-            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, .retired));
+            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, if (retired.cancelled_rekey != null) .cancelled else .retired));
     }
     if (protection.field_rekey) |job| {
         if (job.rows_copied == null) try files.append(a, try generationEntry(a, &seen, job.successor.file_id, .pending));

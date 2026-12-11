@@ -680,7 +680,7 @@ one protected table. Use the writable directory root and supply its
 operator secret. The JSON response contains
 `table_id` and `file_generations`. Each entry has a `version` (null for
 the original filename, or the 32-character lowercase hexadecimal suffix),
-a `role` (`active`, `retired`, `pending` or `untracked`), and a
+a `role` (`active`, `retired`, `pending`, `cancelled` or `untracked`), and a
 `presence` (`file`, `missing` or `unexpected_type`). Release the buffer
 with `antfly_buffer_free`. Python exposes the same report as
 `table.file_inventory(operator_secret=secret)`.
@@ -709,6 +709,10 @@ characters each), `file_key_id` and `field_key_id`. Optional `max_rows` is
 `cancelled` and the currently published `file_id`. Release its buffer with
 `antfly_buffer_free`. Retry the same operation after reopening and configuring
 the authority. Set `cancel` to true to release the source before publication.
+If the request cancels a recorded reservation, the response includes
+`cleanup` with `removed`, `absent` or `deferred`. A deferred cleanup
+leaves the reservation in the authenticated file inventory. Repeat the
+original cancellation request when the keys and file leases are available.
 [Managed field data-key replacement](ENCRYPTION.md#replacing-the-managed-field-data-key)
 
 The embedded database archive and the single-table Lite CLI archive use
