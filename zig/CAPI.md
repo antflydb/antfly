@@ -685,6 +685,14 @@ a `role` (`active`, `retired`, `pending` or `untracked`), and a
 with `antfly_buffer_free`. Python exposes the same report as
 `table.file_inventory(operator_secret=secret)`.
 
+Use `antfly_db_protected_verify_retired_file` with the writer root and
+operator secret to authenticate a recorded predecessor. Pass the inventory
+suffix or an empty slice for the original filename. The owner checks the
+file ID, cipher and both wrapping keys, and compares the authenticated file
+envelope with its cutover digest when present. Python exposes this as
+`table.verify_retired_file(version, operator_secret=secret)`, where
+`version=None` selects the original file.
+
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement
 for one named table on a writable directory root. Supply the operator secret
 and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal

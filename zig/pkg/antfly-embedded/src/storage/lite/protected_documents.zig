@@ -36,6 +36,20 @@ pub const GenerationKeyDependencies = struct {
     file_cipher: @import("file_cipher.zig").Suite,
     file_wrapping_key_id: []const u8,
     field_wrapping_key_id: []const u8,
+    file_envelope_sha256: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: GenerationKeyDependencies, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "file_id", "file_cipher", "file_wrapping_key_id", "field_wrapping_key_id" }) |field| {
+            try writer.objectField(field);
+            try writer.write(@field(self, field));
+        }
+        if (self.file_envelope_sha256) |digest| {
+            try writer.objectField("file_envelope_sha256");
+            try writer.write(digest);
+        }
+        try writer.endObject();
+    }
 };
 const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
@@ -90,6 +104,14 @@ pub const EnrollmentReservation = struct {
 pub const EnrollmentReceipt = struct {
     file_id: [16]u8,
     tag: [32]u8,
+
+    pub fn expectedForEmbedded(a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, file_id: [16]u8) !EnrollmentReceipt {
+        if (secret.len < 32) return error.Forbidden;
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        const binding = try bindingForOwner(policy, description, issuer, schema, null);
+        return .{ .file_id = file_id, .tag = signEnrollment(secret, binding, file_id) };
+    }
 
     pub fn verify(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !void {
         return self.verifyForOwner(a, policy, issuer, schema, secret, null);
@@ -1482,12 +1504,36 @@ pub const Table = opaque {
         if (!envelope.identity.eql(s.keyIdentity())) return error.CorruptInput;
         const file_wrapping_key_id = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
         errdefer a.free(file_wrapping_key_id);
+        var envelope_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(generation.envelope, &envelope_digest, .{});
         return .{
             .file_id = generation.cipher.file_id,
             .file_cipher = generation.cipher.suite,
             .file_wrapping_key_id = file_wrapping_key_id,
             .field_wrapping_key_id = try a.dupe(u8, envelope.key_id),
+            .file_envelope_sha256 = envelope_digest,
         };
+    }
+
+    pub fn verifyGenerationKeyDependencies(self: *Table, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        if (!std.mem.eql(u8, &generation.cipher.file_id, &expected.file_id) or
+            generation.cipher.suite != expected.file_cipher or
+            !std.mem.eql(u8, try State.fileWrappingId(generation.envelope), expected.file_wrapping_key_id)) return error.SourceFileChanged;
+        if (expected.file_envelope_sha256) |recorded| {
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(generation.envelope, &actual, .{});
+            if (!std.crypto.timing_safe.eql([32]u8, recorded, actual)) return error.SourceFileChanged;
+        }
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        if (!std.mem.eql(u8, (try record.decode(field)).key_id, expected.field_wrapping_key_id)) return error.SourceFileChanged;
+        return s.connection.backend.native_docstore.?.file.file.stat(s.io);
     }
 
     pub fn signedEnrollment(self: *Table, operator_secret: []const u8) !EnrollmentReceipt {
@@ -1879,6 +1925,10 @@ pub const ColumnTable = opaque {
 
     pub fn generationKeyDependencies(self: *ColumnTable, a: A, operator_secret: []const u8) !GenerationKeyDependencies {
         return self.table().generationKeyDependencies(a, operator_secret);
+    }
+
+    pub fn verifyGenerationKeyDependencies(self: *ColumnTable, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
+        return self.table().verifyGenerationKeyDependencies(operator_secret, expected);
     }
 
     pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {

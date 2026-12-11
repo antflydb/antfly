@@ -246,6 +246,13 @@ class ProtectedTable:
         (result,) = protected_call(self._root, "protected_inventory_files", self._name, operator_secret, outputs=1)
         return decode_json_response(result, False)
 
+    def verify_retired_file(self, version: str | None, *, operator_secret: bytes) -> None:
+        """Authenticate a recorded predecessor and its historical file and field wrappers."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        suffix = b"" if version is None else encode_text(version)
+        protected_call(self._root, "protected_verify_retired_file", self._name, operator_secret, suffix)
+
     def rekey_field(
         self,
         operation_id: str,

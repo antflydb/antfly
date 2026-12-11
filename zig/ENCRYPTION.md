@@ -3086,9 +3086,17 @@ Call `table.file_inventory(operator_secret=secret)` on the writable directory
 root to compare its catalog with local file entries. It
 separately shows active files, recorded predecessors, pending successors,
 and untracked generation filenames. It reports missing entries and
-unexpected types, including symlinks. The report covers local paths and
-directory entry types. Authenticate file contents and check independently
-retained copies before retiring a wrapping key.
+unexpected types, including symlinks. For a recorded predecessor,
+`table.verify_retired_file(version, operator_secret=secret)` checks the
+file ID, cipher and both historical wrapping keys against the cutover
+record. New cutovers also pin the SHA-256 digest of the authenticated file
+key envelope so a different generation with the same file and wrapping
+key IDs fails verification. Use `version=None` for the original filename.
+Check independently retained copies before retiring a wrapping key.
+On macOS arm64, library SHA-256 prefix `e7ac60dd0572` rejected a substituted
+file with matching IDs, a symlink and unavailable historical keys. It also
+verified a predecessor created by library `3cf0cb5ce253` before file envelope
+digests were recorded, then appended and verified a fingerprinted cutover.
 The macOS arm64 embedded library with SHA-256 prefix `b520d5807ac2`
 passed the successive rewrap, cold reopen and data-key replacement archive
 tests. File rewrap recorded the field wrapper while its key was unavailable.

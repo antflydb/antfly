@@ -122,8 +122,8 @@ pub const Owner = union(enum) {
 };
 
 pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
-    if (record.protection.?.file_rotation) |v| return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}-{x}.aflite", .{ base, record.id, &v.version });
-    return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, record.id });
+    const version = if (record.protection.?.file_rotation) |v| v.version else null;
+    return generationPath(a, base, record.id, version);
 }
 
 const GenerationVersion = [16]u8;
@@ -136,21 +136,76 @@ const GenerationEntry = struct {
     presence: GenerationPresence,
 };
 
+fn generationPath(a: A, base: []const u8, id: u64, version: ?GenerationVersion) ![]u8 {
+    if (version) |suffix| return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}-{x}.aflite", .{ base, id, &suffix });
+    return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, id });
+}
+
+pub fn decodeGenerationVersion(hex: []const u8) !?GenerationVersion {
+    if (hex.len == 0) return null;
+    if (hex.len != 32) return error.InvalidArgument;
+    for (hex) |c| {
+        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidArgument;
+    }
+    var version: GenerationVersion = undefined;
+    _ = try std.fmt.hexToBytes(&version, hex);
+    if (std.mem.eql(u8, &version, &unsuffixed_generation)) return error.InvalidArgument;
+    return version;
+}
+
 fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
     const suffix = ".aflite";
     if (!std.mem.startsWith(u8, name, stem) or !std.mem.endsWith(u8, name, suffix)) return null;
     if (name.len == stem.len + suffix.len) return unsuffixed_generation;
     if (name.len != stem.len + 1 + 32 + suffix.len or name[stem.len] != '-') return null;
     const hex = name[stem.len + 1 ..][0..32];
-    for (hex) |c| {
-        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
-    }
-    var version: GenerationVersion = undefined;
-    _ = std.fmt.hexToBytes(&version, hex) catch return null;
-    if (std.mem.eql(u8, &version, &unsuffixed_generation)) return null;
-    return version;
+    return decodeGenerationVersion(hex) catch null;
 }
 
+/// Verify the exact retired path and the dependency record signed at cutover.
+/// Historical files can use either authenticated enrollment layout.
+pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8) !void {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    var cfg = try authority.config(protection);
+    const history = protection.retired_generations orelse return error.UndefinedTable;
+    const retired = for (history.files) |file| {
+        if (std.meta.eql(file.version, version)) break file;
+    } else return error.FileNotFound;
+    const a = handle.alloc;
+    const io = authority.io.io();
+    const path = try generationPath(a, handle.embedded_path orelse return error.InvalidArgument, id, version);
+    defer a.free(path);
+    const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.SourceFileChanged;
+    const keys = retired.keys;
+    cfg.enrolled_file_id = keys.file_id;
+    cfg.file_cipher = keys.file_cipher;
+    cfg.file_wrapping_key_id = keys.file_wrapping_key_id;
+    const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, protection.relational_schema, secret, keys.file_id);
+    cfg.enrollment = .{ .confirmed = receipt.tag };
+    const owner = openRecordedFile(a, io, path, cfg, protection.relational_schema) catch |err| switch (err) {
+        error.InvalidProtectedFieldPolicy => legacy: {
+            cfg.enrollment = .legacy;
+            break :legacy try openRecordedFile(a, io, path, cfg, protection.relational_schema);
+        },
+        else => return err,
+    };
+    defer owner.close();
+    const opened = switch (owner) {
+        inline else => |table| try table.verifyGenerationKeyDependencies(secret, keys),
+    };
+    const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (!sameGeneration(initial, opened) or !sameGeneration(opened, observed)) return error.SourceFileChanged;
+}
+
+fn sameGeneration(left: std.Io.File.Stat, right: std.Io.File.Stat) bool {
+    return right.kind == .file and left.inode == right.inode and left.size == right.size and std.meta.eql(left.mtime, right.mtime);
+}
+
+fn openRecordedFile(a: A, io: std.Io, path: []const u8, cfg: values.Config, schema: ?[]const u8) !Owner {
+    if (schema) |definition| return .{ .relational = try values.ColumnTable.open(a, io, path, cfg, definition, true) };
+    return .{ .document = try values.Table.open(a, io, path, cfg, true) };
+}
 const ObservedGenerations = std.AutoHashMapUnmanaged(GenerationVersion, GenerationPresence);
 
 fn generationEntry(a: A, seen: *ObservedGenerations, version: GenerationVersion, role: GenerationRole) !GenerationEntry {

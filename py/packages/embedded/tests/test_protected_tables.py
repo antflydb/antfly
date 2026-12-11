@@ -736,6 +736,19 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
         active = bytes(table.policy()["file_rotation"]["version"]).hex()
         previous = bytes(second["version"]).hex()
+        table.verify_retired_file(None, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(previous, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(active, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secrets.token_bytes(32))
+        deploy("file", "old", ["old", "new"])
+        table.verify_retired_file(previous, operator_secret=secret)
+        deploy("field", "old", ["old"])
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secret)
+        deploy("field", "new", ["new"])
         unexpected = "a3" * 16
         candidate = "b4" * 16
         (files / f"{prefix}-{unexpected}.aflite").mkdir()
@@ -745,6 +758,12 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         first_path = files / f"{prefix}.aflite"
         moved_path = first_path.with_suffix(".saved")
         first_path.replace(moved_path)
+        # Two physical generations can share the same file ID and wrap IDs.
+        # Copying the active file to the old name must still fail verification.
+        shutil.copyfile(files / f"{prefix}-{active}.aflite", first_path)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secret)
+        first_path.unlink()
         expected_inventory = {
             "table_id": int(prefix),
             "file_generations": [
@@ -764,8 +783,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             first_path.symlink_to(moved_path.name)
             expected_inventory["file_generations"][1]["presence"] = "unexpected_type"
             assert table.file_inventory(operator_secret=secret) == expected_inventory
+            with pytest.raises(af.errors.AntflyError):
+                table.verify_retired_file(None, operator_secret=secret)
             first_path.unlink()
         moved_path.replace(first_path)
+        table.verify_retired_file(None, operator_secret=secret)
 
 
 @pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
@@ -959,6 +981,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert bytes(predecessor["keys"]["file_id"]).hex() == original["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "old"
+        table.verify_retired_file(None, operator_secret=secret)
         db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
 
     deploy("new", ["new"])
