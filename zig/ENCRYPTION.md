@@ -3272,11 +3272,22 @@ recovery runner at SHA-256 prefix `134a3afa696e` simulated lost replies
 after committing both proofs. It recovered the selected generation,
 rejected a tampered ML-DSA-87 signature, accepted a forward snapshot with
 the selection proof, and rejected a later snapshot install that omitted
-the proof. The journal still needs a successor transition and a retained
-rotation floor to allow another successful rotation safely.
+the proof. Bootstrap tickets retain the committed wrapping policy after
+acknowledgment. Startup requires a sealed selection at that rotation
+sequence with the committed wrapping digest and a checkpoint at or after
+the cutover. The original cut must match the committed manifest. A
+missing selection or a valid older selection recovered from a disk
+snapshot blocks the mount. The journal retains the committed decision
+across metadata snapshot installs. Rollback protection requires both a
+metadata server that includes the committed intent and a data server that
+enforces it during mount. Another successful rotation requires a successor
+transition that carries forward the committed floor. The macOS arm64
+recovery runner at SHA-256 prefix `14fe78f9313b` rejected a missing local
+selection and a replayed selection from the same root. It reopened the
+committed generation and accepted a newer checkpoint with the same
+wrapping policy.
 Later checkpoint receivers carry forward the selected rotation sequence
-and wrapping digest. The
-storage owner reads the wrapping IDs from the authenticated local
+and wrapping digest. The storage owner reads the wrapping IDs from the authenticated local
 primary and uses them explicitly when staging the replacement. Both a
 newly staged checkpoint and a retained candidate must pass the wrapping
 digest check before selection.

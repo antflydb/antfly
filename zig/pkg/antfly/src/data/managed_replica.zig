@@ -2310,6 +2310,7 @@ pub const Replica = struct {
     }
 
     pub fn openBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !Replica {
+        try requireCommittedRotation(ticket.file.entry, null);
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
         var replica = try openBoundPlacement(a, io, node, admission.placement, admission.cohort.voters, null);
@@ -2945,6 +2946,23 @@ pub const Replica = struct {
         }
     };
 
+    /// A previously valid selection can be replayed by restoring the local
+    /// disk. Metadata's committed intent also binds the earliest acceptable
+    /// checkpoint, since a later checkpoint can inherit the same wrapping.
+    fn requireCommittedRotation(entry: managed_file.Entry, selected: ?CohortSelection) !void {
+        const floor = entry.committedRotation() orelse return;
+        const selection = selected orelse return error.InvalidManagedApplyIdentity;
+        const pin = selection.rotation orelse return error.InvalidManagedApplyIdentity;
+        if (pin.sequence != floor.sequence or
+            !std.crypto.timing_safe.eql([32]u8, pin.wrapping_sha256, floor.wrapping_sha256) or
+            selection.cut.index < floor.cut_index or selection.cut.term < floor.cut_term)
+            return error.InvalidManagedApplyIdentity;
+        if (selection.cut.index == floor.cut_index and
+            (selection.cut.term != floor.cut_term or
+                !std.crypto.timing_safe.eql([32]u8, selection.manifest_sha256, floor.manifest_sha256)))
+            return error.InvalidManagedApplyIdentity;
+    }
+
     /// Consult the durable selection before opening any legacy owner. The
     /// current bootstrap ticket supplies the recipient and voter enrollment.
     pub fn openSelectedBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection) !Replica {
@@ -2958,9 +2976,13 @@ pub const Replica = struct {
     /// selects the recorded successor. Cancellation restores the predecessor.
     pub fn resumeFencedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
         const plan = ticket.file.entry.plan;
-        const record = (try node.readCohortSelectionRecord(a, io, plan)) orelse return;
-        const fence = record.rotation_fence orelse
-            return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, record.selection(), catalog, context);
+        const record = (try node.readCohortSelectionRecord(a, io, plan)) orelse
+            return requireCommittedRotation(ticket.file.entry, null);
+        const fence = record.rotation_fence orelse {
+            const selected = record.selection();
+            try requireCommittedRotation(ticket.file.entry, selected);
+            return confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selected, catalog, context);
+        };
         const selection = record.selection();
         const pin = selection.rotation.?;
         const parsed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
@@ -3004,7 +3026,7 @@ pub const Replica = struct {
     fn confirmSelectedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, catalog: ManagedFileCatalog, context: RequestContext) !void {
         const reservation = (ticket.file.entry.rotation orelse return).request;
         const pin = selection.rotation orelse return;
-        if (!reservation.confirm_selection or pin.sequence != reservation.sequence) return;
+        if (!reservation.confirm_selection or pin.sequence != reservation.sequence or ticket.file.entry.hasRotationSelection()) return;
         const authorized = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer authorized.deinit();
         const decision = try authorized.value.entry.rotationDecision(a, pin.sequence);
@@ -3025,6 +3047,7 @@ pub const Replica = struct {
     /// Open an unpublished owner for the exact prepared cut. The caller
     /// retains the old owner and publishes the selection only at cutover.
     pub fn openCheckpointBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState) !Replica {
+        try requireCommittedRotation(ticket.file.entry, selection);
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
         var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);

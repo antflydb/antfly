@@ -468,6 +468,7 @@ pub const BootstrapTicket = struct {
             plan.group.group_id != request.range_group or !std.meta.eql(plan.identity, request.identity))
             return error.StoreRootEnrollmentChanged;
         try self.file.validate(a);
+        try self.file.entry.validateRotation(a);
         if (self.cohort_json.len == 0 or self.cohort_json.len > replica_cohort.max_bytes or
             !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
             return error.StoreRootEnrollmentChanged;
@@ -765,9 +766,13 @@ pub const Entry = struct {
         return .{ .pending = state.request };
     }
 
+    pub fn committedRotation(self: Entry) ?Rotation {
+        const state = self.rotation orelse return null;
+        return if (state.cutover != null) state.request else null;
+    }
+
     pub fn hasRotationCutover(self: Entry) bool {
-        const state = self.rotation orelse return false;
-        return state.cutover != null;
+        return self.committedRotation() != null;
     }
 
     pub fn hasHybridRotationCutover(self: Entry) bool {
