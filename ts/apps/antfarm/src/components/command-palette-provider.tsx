@@ -8,14 +8,25 @@ import {
   CommandSeparator,
   Spinner,
 } from "@antfly/design-system";
-import { FileInput, HelpCircle, type LucideIcon, Plus, SunMoon, Upload } from "lucide-react";
+import {
+  Bot,
+  FileInput,
+  HelpCircle,
+  type LucideIcon,
+  Plus,
+  RefreshCw,
+  Search,
+  SunMoon,
+  Table as TableIcon,
+  Upload,
+} from "lucide-react";
 import * as React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useTheme } from "@/hooks/use-theme";
 import { instanceNav, tableNav } from "@/lib/navigation";
-import { CREATE_TABLE_PATH, parseTableRoute, tablePagePath } from "@/lib/routes";
+import { CREATE_TABLE_PATH, parseTableRoute, tablePagePath, tablePath } from "@/lib/routes";
 import { type SemanticResult, semanticSearch } from "@/lib/semantic-search";
 
 interface CommandPaletteContextType {
@@ -50,7 +61,7 @@ function instanceEntries(): PaletteEntry[] {
   return entries;
 }
 
-/** A table's entries: its sidebar items, and the three things most often done to a table. */
+/** A table's entries: its sidebar items, and what is done to a table from its Overview. */
 function tableEntries(table: string): PaletteEntry[] {
   return [
     ...tableNav(table).flatMap((group) => group.items),
@@ -72,6 +83,46 @@ function tableEntries(table: string): PaletteEntry[] {
       label: "Create index",
       href: tablePagePath(table, "createIndex"),
     },
+    {
+      id: "reprocess-table",
+      icon: RefreshCw,
+      label: "Reprocess table",
+      href: tablePagePath(table, "reprocess"),
+    },
+  ];
+}
+
+/**
+ * Outside any table, the entries for the table last opened, each named with
+ * the table, so the palette reaches it from any page.
+ */
+function lastTableEntries(table: string): PaletteEntry[] {
+  return [
+    { id: "last-table-overview", icon: TableIcon, label: `Open ${table}`, href: tablePath(table) },
+    {
+      id: "last-table-search",
+      icon: Search,
+      label: `Search ${table}`,
+      href: tablePagePath(table, "search"),
+    },
+    {
+      id: "last-table-ask",
+      icon: Bot,
+      label: `Ask ${table}`,
+      href: tablePagePath(table, "ask"),
+    },
+    {
+      id: "last-table-upload",
+      icon: Upload,
+      label: `Upload documents to ${table}`,
+      href: tablePagePath(table, "uploadDocuments"),
+    },
+    {
+      id: "last-table-create-index",
+      icon: Plus,
+      label: `Create index for ${table}`,
+      href: tablePagePath(table, "createIndex"),
+    },
   ];
 }
 
@@ -88,7 +139,16 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
 
   const table = isProductEnabled("antfly") ? (parseTableRoute(pathname)?.table ?? null) : null;
   const instance = React.useMemo(instanceEntries, []);
-  const inTable = React.useMemo(() => (table === null ? [] : tableEntries(table)), [table]);
+  // The table last opened in this tab, kept in memory only.
+  const [lastTable, setLastTable] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (table !== null) setLastTable(table);
+  }, [table]);
+  const inTable = React.useMemo(
+    () =>
+      table !== null ? tableEntries(table) : lastTable !== null ? lastTableEntries(lastTable) : [],
+    [table, lastTable]
+  );
 
   const toggle = React.useCallback(() => {
     setIsOpen((prev) => !prev);
@@ -227,9 +287,11 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
             </CommandGroup>
           )}
 
-          {table !== null && (
+          {inTable.length > 0 && (
             <>
-              <CommandGroup heading={table}>{inTable.map(entryItem)}</CommandGroup>
+              <CommandGroup heading={`Current table: ${table ?? lastTable}`}>
+                {inTable.map(entryItem)}
+              </CommandGroup>
               <CommandSeparator />
             </>
           )}

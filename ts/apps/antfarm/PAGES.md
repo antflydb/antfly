@@ -75,9 +75,12 @@ the footer then holds "Preferences" alone, as a link.
 
 **Breadcrumbs** name the sidebar item, the table, the page and the object, by name.
 
-**Command palette** (⌘K). It lists the sidebar items of the instance and "Create table",
-and inside a table the sidebar items of that table plus "Upload documents", "Add
-document" and "Create index". It also holds "Toggle theme" and matches a typed phrase to
+**Command palette** (⌘K). It lists the sidebar items of the instance and "Create table".
+Inside a table, a group "Current table: {table}" lists the sidebar items of that table
+plus "Upload documents", "Add document", "Create index" and "Reprocess table". On a page
+outside any table, the same group holds the table last opened in this tab: "Open
+{table}", "Search {table}", "Ask {table}", "Upload documents to {table}" and "Create
+index for {table}". It also holds "Toggle theme" and matches a typed phrase to
 the closest pages. Every entry is a link to a page's own route.
 
 **Connection status.** When the server cannot be reached, the shell shows one alert under

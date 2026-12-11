@@ -80,10 +80,11 @@ describe("the command palette", () => {
     expect(commandIndex.commands.map((command) => command.label).sort()).toEqual(shown.sort());
   });
 
-  it("adds the table's sidebar items and its three actions inside a table", () => {
+  it("adds the table's sidebar items and its actions inside a table, under Current table", () => {
     const dialog = openPalette("/tables/docs/search");
+    expect(within(dialog).getByText("Current table: docs")).toBeTruthy();
     const list = entries(dialog);
-    expect(list.slice(0, 18)).toEqual([
+    expect(list.slice(0, 19)).toEqual([
       "Overview",
       "Indexes",
       "Artifacts",
@@ -102,8 +103,32 @@ describe("the command palette", () => {
       "Upload documents",
       "Add document",
       "Create index",
+      "Reprocess table",
     ]);
     expect(list).toContain("Secrets");
+  });
+
+  it("keeps the table last opened under Current table on a page outside it", () => {
+    const dialog = openPalette("/tables/docs/search");
+    fireEvent.click(within(dialog).getByRole("option", { name: "Secrets" }));
+    expect(screen.getByTestId("address").textContent).toBe("/secrets");
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    const again = screen.getByRole("dialog");
+    expect(within(again).getByText("Current table: docs")).toBeTruthy();
+    expect(entries(again).slice(0, 5)).toEqual([
+      "Open docs",
+      "Search docs",
+      "Ask docs",
+      "Upload documents to docs",
+      "Create index for docs",
+    ]);
+    fireEvent.click(within(again).getByRole("option", { name: "Search docs" }));
+    expect(screen.getByTestId("address").textContent).toBe("/tables/docs/search");
+  });
+
+  it("has no Current table before a table is opened", () => {
+    const dialog = openPalette("/secrets");
+    expect(within(dialog).queryByText(/Current table/)).toBeNull();
   });
 
   it("has none of the entries that led to removed routes", () => {
