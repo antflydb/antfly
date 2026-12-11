@@ -104,6 +104,7 @@ pub const Repository = struct {
     store: Store,
     limits: cut.Limits = .{},
     background_warming: bool = false,
+    linked_aliases: bool,
     warming_max_bytes: u64 = 256 * 1024 * 1024,
     retained_limits: cut.Limits = .{ .max_cuts = 4096 },
     owned_collection: CollectionState,
@@ -130,11 +131,19 @@ pub const Repository = struct {
         mutex: std.atomic.Mutex = .unlocked,
         collector: ?linked_gc.Collector = null,
         namespace: ?Namespace = null,
+        // A pass without a complete upload sweep can inspect linked entries.
+        // Keep that scan separate from the durable cursor for complete passes.
+        linked_budget_positions: std.AutoHashMapUnmanaged(Namespace, [64]u8) = .empty,
         pending: std.atomic.Value(bool) = .init(false),
         pub fn init(a: A, io: std.Io) CollectionState {
             return .{ .a = a, .io = io };
         }
         pub fn deinit(self: *CollectionState) void {
+            self.resetLinks();
+            self.linked_budget_positions.deinit(self.a);
+            self.linked_budget_positions = .empty;
+        }
+        fn resetLinks(self: *CollectionState) void {
             if (self.collector) |*value| value.deinit();
             self.collector = null;
             self.namespace = null;
@@ -207,7 +216,7 @@ pub const Repository = struct {
     }
     pub fn init(a: A, config: ?*const local.common_config.Config, secrets: ?*local.common_secrets.FileStore, deployment: local.common_config.DeploymentMode, base_dir: ?[]const u8) !Repository {
         const indexes = if (config) |value| value.lake_indexes else local.common_config.Config.LakeIndexConfig{};
-        return .{ .a = a, .owned_collection = .{ .a = a }, .chunks = .{ .a = a, .max_bytes = if (config) |value| if (value.lake_cache.enabled) @intCast(@min(value.lake_cache.max_memory_bytes / 4, 32 * 1024 * 1024)) else 0 else 16 * 1024 * 1024 }, .store = try Store.openNative(a, config, secrets, false, deployment, base_dir), .limits = .{ .max_cuts = indexes.query_cursors.max_native_cuts, .max_bytes = indexes.query_cursors.max_native_retained_bytes }, .warming_max_bytes = indexes.query_cursors.max_native_warm_bytes, .retained_limits = .{ .max_cuts = indexes.query_cursors.max_durable_native_cuts, .max_bytes = indexes.query_cursors.max_durable_native_bytes }, .background_warming = indexes.nativeSnapshotWarmingEnabled(deployment) };
+        return .{ .a = a, .owned_collection = .{ .a = a }, .chunks = .{ .a = a, .max_bytes = if (config) |value| if (value.lake_cache.enabled) @intCast(@min(value.lake_cache.max_memory_bytes / 4, 32 * 1024 * 1024)) else 0 else 16 * 1024 * 1024 }, .store = try Store.openNative(a, config, secrets, false, deployment, base_dir), .limits = .{ .max_cuts = indexes.query_cursors.max_native_cuts, .max_bytes = indexes.query_cursors.max_native_retained_bytes }, .warming_max_bytes = indexes.query_cursors.max_native_warm_bytes, .retained_limits = .{ .max_cuts = indexes.query_cursors.max_durable_native_cuts, .max_bytes = indexes.query_cursors.max_durable_native_bytes }, .background_warming = indexes.nativeSnapshotWarmingEnabled(deployment), .linked_aliases = deployment == .standalone or deployment == .embedded };
     }
     pub fn deinit(self: *Repository) void {
         self.chunks.deinit();
@@ -348,8 +357,21 @@ pub const Repository = struct {
         var guard = try linkedLock(a, io, parent, cancellation);
         var guarded = true;
         defer if (guarded) guard.deinit();
-        try self.reserveLocal(a, io, root, request, namespace, true, cancellation);
         const target = try self.linkedRoot(a, request, namespace);
+        if (try linkedAliasExists(a, io, target)) return error.CatalogGenerationChanged;
+        if (try self.readManifestIfPresent(a, request, namespace, cancellation)) |bytes| {
+            // The cache that completed a cross-device publication can retry
+            // it idempotently. A different capture cannot replace that commit.
+            if (!try self.localCommit(a, io, root, request, namespace)) return error.CatalogGenerationChanged;
+            const manifest = try checkedManifest(a, bytes, request, namespace);
+            _ = try self.validateManifestAuthority(a, manifest, request, namespace);
+            if (proof) |out| if (try linkedProof(a, io, root, request, namespace, cancellation)) |local_proof| {
+                if (manifest.sequence != local_proof.sequence) return error.CatalogGenerationChanged;
+                out.* = .{ .sequence = manifest.sequence, .digest = local_proof.digest, .manifest_checksum = manifestChecksum(bytes) };
+            };
+            return true;
+        }
+        try self.reserveLocal(a, io, root, request, namespace, true, cancellation);
         var durable: objectstore.durable_directory.Cache = .{};
         defer durable.deinit(a);
         try durable.ensure(a, io, std.fs.path.dirname(target).?);
@@ -451,12 +473,19 @@ pub const Repository = struct {
         if (@max(retained, physical.expires_ms) < request.expires_ms) return error.CatalogGenerationChanged;
         return .{ .root = physical_root, .request = physical, .retained_until_ms = request.expires_ms };
     }
-    /// Bind a new logical cursor to the unchanged physical generation behind
-    /// `previous`: one small alias record and, at most once per retention
-    /// step, a longer horizon on the physical bucket. No files are linked and
-    /// no budget entry is added; the physical generation's entry stays until
-    /// its bucket is collected.
-    fn aliasLinked(self: *Repository, a: A, io: std.Io, previous: cut.Request, request: cut.Request, namespace: Namespace, proof: port.ReuseProof, cancellation: Cancellation) !?port.ReuseProof {
+    fn linkedAliasExists(a: A, io: std.Io, root: []const u8) !bool {
+        const path = try std.fmt.allocPrint(a, "{s}.alias", .{root});
+        defer a.free(path);
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+    /// Bind a new logical cursor to the unchanged generation behind `previous`.
+    /// Local deployments write an alias and extend its physical bucket's
+    /// retention as needed. The generation's budget entry stays until GC.
+    fn reuseLinked(self: *Repository, a: A, io: std.Io, previous: cut.Request, request: cut.Request, namespace: Namespace, proof: port.ReuseProof, cancellation: Cancellation) !?port.ReuseProof {
         var guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
         defer guard.deinit();
         const source = (self.resolveLinked(a, io, previous, namespace) catch |err| switch (err) {
@@ -469,15 +498,37 @@ pub const Repository = struct {
         }) orelse return null;
         if (!std.meta.eql(held, proof)) return null;
         if (try self.resolveLinked(a, io, request, namespace)) |existing| {
-            // A retried reuse finds its own alias. Anything else is another binding.
-            if (!std.mem.eql(u8, existing.root, source.root)) return error.CatalogGenerationChanged;
-            return held;
+            if (std.mem.eql(u8, existing.root, source.root)) return held;
+            // Direct links produced by a previous release or by shared
+            // deployments have their own manifest checksum, but an unchanged
+            // cut still carries the same fenced owner proof.
+            if (!std.mem.eql(u8, existing.request.id, request.id) or existing.request.expires_ms != request.expires_ms) return error.CatalogGenerationChanged;
+            const existing_proof = (try linkedGenerationProof(a, io, existing, namespace, cancellation)) orelse return error.CatalogGenerationChanged;
+            if (existing_proof.sequence != held.sequence or !std.mem.eql(u8, &existing_proof.digest, &held.digest)) return error.CatalogGenerationChanged;
+            return existing_proof;
+        }
+        // Chunked publication is also an immutable binding in a filesystem
+        // repository (for example after cross-device link fallback).
+        if (try self.readManifestIfPresent(a, request, namespace, cancellation) != null) return error.CatalogGenerationChanged;
+        const target = try self.linkedRoot(a, request, namespace);
+        var durable: objectstore.durable_directory.Cache = .{};
+        defer durable.deinit(a);
+        // Shared deployments can move a cursor to an older peer during a
+        // rolling upgrade. Those peers require a direct linked generation and
+        // their collectors do not understand alias retention.
+        if (!self.linked_aliases) {
+            try self.reserveLocal(a, io, source.root, request, namespace, true, cancellation);
+            try durable.ensure(a, io, std.fs.path.dirname(target).?);
+            linkGenerationAs(a, io, source.root, target, source.request, request, namespace, source.retained_until_ms, cancellation) catch |err| {
+                try cancellation.check();
+                if (previous.expires_ms <= cut.nowMs()) return null;
+                return err;
+            };
+            return linkedProof(a, io, target, request, namespace, cancellation);
         }
         // Retention first: a crash before the alias only over-retains.
         try linked_gc.extendRetention(a, io, std.fs.path.dirname(source.root).?, request.expires_ms);
-        const alias_path = try std.fmt.allocPrint(a, "{s}.alias", .{try self.linkedRoot(a, request, namespace)});
-        var durable: objectstore.durable_directory.Cache = .{};
-        defer durable.deinit(a);
+        const alias_path = try std.fmt.allocPrint(a, "{s}.alias", .{target});
         try durable.ensure(a, io, std.fs.path.dirname(alias_path).?);
         const checksum = std.fmt.bytesToHex(held.manifest_checksum, .lower);
         const bytes = try std.json.Stringify.valueAlloc(a, LinkedAlias{ .namespace = namespace, .id = request.id, .table_id = request.table_id, .expires_ms = request.expires_ms, .indexes = request.indexes, .physical_id = source.request.id, .physical_expires_ms = source.request.expires_ms, .manifest_checksum = &checksum }, .{});
@@ -592,8 +643,8 @@ pub const Repository = struct {
         try cancellation.check();
         const parent = try self.linkedNamespace(state.a, namespace);
         defer state.a.free(parent);
-        if (state.collector) |value| if (!state.namespace.?.eql(namespace) or !std.mem.eql(u8, value.root, parent)) state.deinit();
-        errdefer state.deinit();
+        if (state.collector) |value| if (!state.namespace.?.eql(namespace) or !std.mem.eql(u8, value.root, parent)) state.resetLinks();
+        errdefer state.resetLinks();
         if (state.collector == null) {
             const io = state.io orelse self.store.opened.fs_client.?.io;
             try fs.createDirPathPortable(io, parent);
@@ -605,7 +656,7 @@ pub const Repository = struct {
             // Another collector may have advanced the durable trash between
             // our pages. Reopen discovery; no private cursor is authority.
             error.FileNotFound => {
-                state.deinit();
+                state.resetLinks();
                 state.pending.store(true, .release);
                 return .{ .complete = false };
             },
@@ -646,6 +697,24 @@ pub const Repository = struct {
         try cancellation.check();
         return try a.dupe(u8, result.body);
     }
+    fn commitChunkedManifest(self: *Repository, a: A, request: cut.Request, namespace: Namespace, manifest: []const u8, cancellation: Cancellation) !objectstore.PutResult {
+        var linked_guard: ?cut.Guard = null;
+        defer if (linked_guard) |*guard| guard.deinit();
+        linked_check: {
+            const filesystem = self.store.opened.fs_client orelse break :linked_check;
+            const io = filesystem.io;
+            linked_guard = try linkedLock(a, io, try self.linkedNamespace(a, namespace), cancellation);
+            const root = try self.linkedRoot(a, request, namespace);
+            if (try linkedAliasExists(a, io, root)) return error.CatalogGenerationChanged;
+            std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ root, "query-cut.json" }), .{}) catch |err| switch (err) {
+                error.FileNotFound => break :linked_check,
+                else => return err,
+            };
+            return error.CatalogGenerationChanged;
+        }
+        const bridge: TokenBridge = .{ .token = cancellation };
+        return self.store.opened.client.putObject(self.store.opened.bucket, try self.key(a, request, namespace), manifest, .{ .if_none_match = true, .cancellation = bridge.object() });
+    }
     fn checkedManifest(a: A, bytes: []const u8, request: cut.Request, namespace: Namespace) !Manifest {
         try request.validate(cut.nowMs());
         const manifest = std.json.parseFromSliceLeaky(Manifest, a, bytes, .{ .allocate = .alloc_always }) catch return error.CatalogGenerationChanged;
@@ -681,13 +750,15 @@ pub const Repository = struct {
         // passes that hit their bound keep the fast collection cadence.
         var backlog = false;
         defer if (backlog) state.pending.store(true, .release);
-        // The ledger gates new cursors. Release entries whose linked buckets
-        // are already gone on every pass, before deletion work can take the
-        // whole budget; otherwise steady traffic starves admission.
-        backlog = try self.releaseReclaimedBudget(state.io, namespace, now, budget, false, cancellation);
+        // Ledger reclamation has its own inspection budget, including when
+        // another phase uses its entire allowance. Advance its persisted
+        // cursor once per pass so two phases cannot skip alternating entries.
         const links = try self.collectLinked(state, namespace, now, budget, cancellation);
-        if (!links.complete or links.visited == budget) return false;
-        defer state.deinit();
+        if (!links.complete or links.visited == budget) {
+            if (self.store.opened.fs_client != null) backlog = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
+            return false;
+        }
+        defer state.resetLinks();
         const remaining_budget = budget - links.visited;
         const Visitor = struct {
             store: *artifacts.ArtifactStore,
@@ -704,6 +775,7 @@ pub const Repository = struct {
         const cut_identity = try @import("native_retained_cut.zig").storeIdentity(self.a, self.store.locator);
         const descriptors = try @import("native_retained_cut.zig").collectBounded(&store, namespace.table_id, cut_identity, now, remaining_budget, cancellation);
         if (descriptors == remaining_budget) {
+            if (self.store.opened.fs_client != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
             backlog = true;
             return true;
         }
@@ -716,6 +788,7 @@ pub const Repository = struct {
             else => return err,
         };
         if (visitor.deleted >= remaining_budget) {
+            if (self.store.opened.fs_client != null) _ = try self.releaseLinkedBudget(state, namespace, now, budget, cancellation);
             backlog = true;
             return true;
         }
@@ -742,13 +815,32 @@ pub const Repository = struct {
                 return err;
             };
         }
-        if (try self.releaseReclaimedBudget(state.io, namespace, now, remaining, uploads_complete, cancellation)) backlog = true;
+        backlog = if (uploads_complete)
+            try self.releaseReclaimedBudget(state.io, namespace, now, budget, null, cancellation)
+        else if (self.store.opened.fs_client != null)
+            try self.releaseLinkedBudget(state, namespace, now, budget, cancellation)
+        else
+            false;
         try cancellation.check();
         return true;
     }
+    fn releaseLinkedBudget(self: *Repository, state: *CollectionState, namespace: Namespace, now: u64, max_entries: usize, cancellation: Cancellation) !bool {
+        var after = state.linked_budget_positions.get(namespace);
+        const backlog = try self.releaseReclaimedBudget(state.io, namespace, now, max_entries, &after, cancellation);
+        if (after) |position| {
+            // The ledger admits at most 4096 live reservations. Bound positions
+            // even when namespaces disappear and their scans never run again.
+            if (state.linked_budget_positions.count() == 4096 and !state.linked_budget_positions.contains(namespace)) state.linked_budget_positions.clearRetainingCapacity();
+            try state.linked_budget_positions.put(state.a, namespace, position);
+        } else {
+            _ = state.linked_budget_positions.remove(namespace);
+        }
+        return backlog;
+    }
+
     /// Returns whether the pass released entries and left expired ones
     /// unvisited, so collection should come back soon.
-    fn releaseReclaimedBudget(self: *Repository, io: ?std.Io, namespace: Namespace, now: u64, max_entries: usize, uploads_complete: bool, cancellation: Cancellation) !bool {
+    fn releaseReclaimedBudget(self: *Repository, io: ?std.Io, namespace: Namespace, now: u64, max_entries: usize, linked_after: ?*?[64]u8, cancellation: Cancellation) !bool {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
@@ -757,19 +849,22 @@ pub const Repository = struct {
         const scan = try store.scan(a, namespace, cancellation);
         var entries: std.ArrayList(retention_budget.Entry) = .empty;
         for (scan.entries) |entry| {
-            if (!entry.namespace.eql(namespace)) continue;
+            if (!entry.namespace.eql(namespace) or (!entry.linked and linked_after != null)) continue;
             const horizon = if (entry.linked) @as(u64, 30_000) else 3 * cache_window_ms + 30_000;
             if (entry.expires_ms +| horizon >= now) continue;
             try entries.append(a, entry);
         }
-        if (entries.items.len == 0) return false;
+        if (entries.items.len == 0) {
+            if (linked_after) |after| after.* = null;
+            return false;
+        }
         std.mem.sort(retention_budget.Entry, entries.items, {}, struct {
             fn less(_: void, left: retention_budget.Entry, right: retention_budget.Entry) bool {
                 return std.mem.lessThan(u8, &left.id, &right.id);
             }
         }.less);
         var start: usize = 0;
-        if (scan.after) |after| {
+        if (if (linked_after) |after| after.* else scan.after) |after| {
             while (start < entries.items.len and !std.mem.lessThan(u8, &after, &entries.items[start].id)) start += 1;
             if (start == entries.items.len) start = 0;
         }
@@ -799,7 +894,6 @@ pub const Repository = struct {
                 }
             }
             if (!entry.linked) {
-                if (!uploads_complete) continue;
                 const request: cut.Request = .{ .id = &entry.id, .table_id = namespace.table_id, .expires_ms = entry.expires_ms };
                 var manifest = self.store.opened.client.getObject(self.store.opened.bucket, try self.key(a, request, namespace), .{ .max_response_bytes = max_manifest_bytes, .cancellation = bridge.object() }) catch |err| switch (err) {
                     error.FileNotFound, error.NotFound, error.ObjectNotFound => {
@@ -811,7 +905,12 @@ pub const Repository = struct {
                 manifest.deinit(self.store.opened.client.allocator);
             }
         }
-        if (last) |after| try store.releaseBatch(self.a, proven.items, .{ .namespace = namespace, .expected_after = scan.after, .after = after }, cancellation);
+        if (linked_after) |partial| {
+            try store.releaseBatch(self.a, proven.items, null, cancellation);
+            partial.* = last;
+        } else if (last) |after| {
+            try store.releaseBatch(self.a, proven.items, .{ .namespace = namespace, .expected_after = scan.after, .after = after }, cancellation);
+        }
         return proven.items.len != 0 and entries.items.len > max_entries;
     }
     fn ownerPrefix(self: *Repository, a: A) ![]u8 {
@@ -1166,8 +1265,7 @@ pub const Repository = struct {
         const manifest = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = pinned.sequence, .files = files.items }, .{});
         if (manifest.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         try cancellation.check();
-        const bridge: TokenBridge = .{ .token = cancellation };
-        var result = self.store.opened.client.putObject(self.store.opened.bucket, try self.key(a, request, namespace), manifest, .{ .if_none_match = true, .cancellation = bridge.object() }) catch |err| {
+        var result = self.commitChunkedManifest(a, request, namespace, manifest, cancellation) catch |err| {
             try cancellation.check();
             switch (err) {
                 error.PreconditionFailed, error.ConditionalCheckFailed => {
@@ -1239,8 +1337,7 @@ pub const Repository = struct {
             if (!std.mem.eql(u8, &scope.domain, &authority) or scope.fencingToken() < request.expires_ms or scope.fencingToken() > request.expires_ms +| 3 * cache_window_ms) return error.CatalogGenerationChanged;
         };
         try self.reserveInventory(a, request, namespace, checkpoint.files, false, cancellation);
-        const bridge: TokenBridge = .{ .token = cancellation };
-        var published = self.store.opened.client.putObject(self.store.opened.bucket, try self.key(a, request, namespace), manifest, .{ .if_none_match = true, .cancellation = bridge.object() }) catch |err| {
+        var published = self.commitChunkedManifest(a, request, namespace, manifest, cancellation) catch |err| {
             try cancellation.check();
             if (err != error.PreconditionFailed and err != error.ConditionalCheckFailed) return err;
             if (!std.mem.eql(u8, manifest, try self.readManifest(a, request, namespace, cancellation))) return error.CatalogGenerationChanged;
@@ -1319,7 +1416,7 @@ pub const Repository = struct {
         const a = arena.allocator();
         if (self.store.opened.fs_client != null) {
             var receiver = try executor.receive();
-            if (try self.aliasLinked(a, receiver.io(), previous, request, namespace, proof, cancellation)) |renewed| return renewed;
+            if (try self.reuseLinked(a, receiver.io(), previous, request, namespace, proof, cancellation)) |renewed| return renewed;
         }
         const bytes = self.readManifest(a, previous, namespace, cancellation) catch |err| switch (err) {
             error.CatalogGenerationChanged => return null,
@@ -1344,8 +1441,7 @@ pub const Repository = struct {
         if (replacement.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         _ = try checkedManifest(a, replacement, request, namespace);
         try cancellation.check();
-        const bridge: TokenBridge = .{ .token = cancellation };
-        var published = self.store.opened.client.putObject(self.store.opened.bucket, try self.key(a, request, namespace), replacement, .{ .if_none_match = true, .cancellation = bridge.object() }) catch |err| {
+        var published = self.commitChunkedManifest(a, request, namespace, replacement, cancellation) catch |err| {
             try cancellation.check();
             if (err != error.PreconditionFailed and err != error.ConditionalCheckFailed) return err;
             if (!std.mem.eql(u8, replacement, try self.readManifest(a, request, namespace, cancellation))) return error.CatalogGenerationChanged;
@@ -1786,6 +1882,30 @@ test "external lake native linked reuse aliases one physical generation without 
         defer a.free(value);
         try std.testing.expectEqualStrings("{\"amount\":1}", value);
     }
+
+    const competing: cut.Request = .{ .id = &@as([64]u8, @splat('d')), .table_id = 7, .expires_ms = third.expires_ms, .create = true };
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"amount\":2}" }} });
+    try db.captureQueryCut(competing, .none);
+    const competing_root = try cut.pathAlloc(scratch, root, competing.id);
+    const rebound = try std.fs.path.join(scratch, &.{ directory.path(), "competing" });
+    try Repository.linkGenerationAs(scratch, io, competing_root, rebound, competing, third, namespace, competing.expires_ms, .none);
+    try std.testing.expectError(error.CatalogGenerationChanged, restarted.capability().publish(io, rebound, third, namespace, .none));
+    try std.testing.expectError(error.CatalogGenerationChanged, restarted.commitChunkedManifest(scratch, third, namespace, "competing manifest", .none));
+    try std.testing.expect(try restarted.capability().reference(io, third, namespace, undefined, .none));
+
+    const chunked: cut.Request = .{ .id = &@as([64]u8, @splat('e')), .table_id = 7, .expires_ms = third.expires_ms, .create = true };
+    var committed = try restarted.commitChunkedManifest(scratch, chunked, namespace, "existing chunked binding", .none);
+    defer committed.deinit(restarted.store.opened.client.allocator);
+    const generation = (try restarted.resolveLinked(scratch, io, third, namespace)).?;
+    const proof = (try Repository.linkedGenerationProof(scratch, io, generation, namespace, .none)).?;
+    try std.testing.expectError(error.CatalogGenerationChanged, restarted.capability().reuse(io, third, chunked, namespace, proof, .none));
+    try std.testing.expect(!try Repository.linkedAliasExists(scratch, io, try restarted.linkedRoot(scratch, chunked, namespace)));
+
+    restarted.linked_aliases = false;
+    const legacy: cut.Request = .{ .id = &@as([64]u8, @splat('f')), .table_id = 7, .expires_ms = third.expires_ms, .create = true };
+    const legacy_proof = (try restarted.capability().reuse(io, third, legacy, namespace, proof, .none)).?;
+    try std.testing.expectEqual(legacy_proof, (try restarted.capability().reuse(io, third, legacy, namespace, proof, .none)).?);
+    try cut.validate(scratch, io, try restarted.linkedRoot(scratch, legacy, namespace), legacy, namespace, .none);
 
     // Retention that no longer covers the alias makes it unreadable.
     const retention_path = try std.fs.path.join(scratch, &.{ bucket, linked_gc.retention_file });
@@ -2536,11 +2656,21 @@ test "external lake native filesystem falls back to chunks across devices and re
     const restored = try std.fs.path.join(scratch, &.{ directory.path(), "chunk-restored" });
     try repository.capability().recover(io, restored, request, namespace, .none);
     try cut.validate(a, io, restored, request, namespace, .none);
-    // A linked generation stays lazy when the new cache cannot hardlink it.
-    try repository.capability().publish(io, source, request, namespace, .none);
+    // Retrying the chunked publication preserves the committed transport and
+    // returns the same proof even after hard links are available again.
+    try std.testing.expectEqual(warmed.proof.?, (try capability.publishReusable(io, source, request, namespace, .none)).?);
+    const original_link = try repository.linkedRoot(scratch, request, namespace);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, original_link, .{}));
+
+    // A separate linked generation stays lazy when it cannot fill the cache.
+    var linked_request = request;
+    linked_request.id = &@as([64]u8, @splat('c'));
+    const linked_source = try std.fs.path.join(scratch, &.{ directory.path(), "linked-source" });
+    try Repository.linkGenerationAs(scratch, io, source, linked_source, request, linked_request, namespace, request.expires_ms, .none);
+    try capability.publish(io, linked_source, linked_request, namespace, .none);
     const copied = try std.fs.path.join(scratch, &.{ directory.path(), "copy-restored" });
-    try std.testing.expectError(error.CrossDevice, repository.capability().recover(cross_device_io, copied, request, namespace, .none));
-    var linked_reader = (try repository.capability().openRead(cross_device_io, copied, request, namespace, .none)).?;
+    try std.testing.expectError(error.CrossDevice, capability.recover(cross_device_io, copied, linked_request, namespace, .none));
+    var linked_reader = (try capability.openRead(cross_device_io, copied, linked_request, namespace, .none)).?;
     defer linked_reader.deinit();
     const bytes = try linked_reader.view.readFileAlloc(a, try std.fmt.allocPrint(scratch, "{s}/data.tbl", .{copied}), 64);
     defer a.free(bytes);
@@ -3053,14 +3183,21 @@ test "external lake native budget release is not starved by bounded collection w
     const expires = cut.nowMs() + 1000;
     // Three linked generations whose buckets are already collected.
     for (0..3) |i| try store.reserve(a, .{ .id = @splat(@intCast('a' + i)), .namespace = namespace, .expires_ms = expires, .bytes = 1, .inventory = @splat(@intCast(i)), .linked = true }, .none);
+    // This entry sorts first but cannot be inspected until upload collection
+    // completes. It must not consume the linked ledger inspection allowance.
+    try store.reserve(a, .{ .id = @splat('0'), .namespace = namespace, .expires_ms = expires, .bytes = 1, .inventory = @splat(4), .linked = false }, .none);
     var state = Repository.CollectionState.init(a, io);
     defer state.deinit();
+    const now = expires + 3 * cache_window_ms + 30_001;
     // One unit of work per pass. Link collection alone used to take it, so
     // the ledger never shrank while traffic kept the other phases busy.
-    _ = try repository.collectBounded(&state, namespace, expires + 30_001, 1, .none);
-    try std.testing.expectEqual(@as(usize, 2), (try store.scan(scratch, namespace, .none)).entries.len);
+    _ = try repository.collectBounded(&state, namespace, now, 1, .none);
+    const after_first = try store.scan(scratch, namespace, .none);
+    try std.testing.expectEqual(@as(usize, 3), after_first.entries.len);
+    try std.testing.expectEqual(@as(?[64]u8, null), after_first.after);
+    try std.testing.expectEqual(@as([64]u8, @splat('a')), state.linked_budget_positions.get(namespace).?);
     try std.testing.expect(state.hasPending());
-    for (0..4) |_| _ = try repository.collectBounded(&state, namespace, expires + 30_001, 1, .none);
+    for (0..12) |_| _ = try repository.collectBounded(&state, namespace, now, 1, .none);
     try std.testing.expectEqual(@as(usize, 0), (try store.scan(scratch, namespace, .none)).entries.len);
 }
 
@@ -3102,7 +3239,7 @@ test "external lake native durable budget spans namespaces and survives owner re
     // Expiry alone does not release storage capacity; maintenance must attest
     // that the physical generation and retired trash have both disappeared.
     const io = std.testing.io;
-    _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, true, .none);
+    _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, null, .none);
     try std.testing.expectEqual(@as(usize, 0), (try other.snapshot(scratch, .none)).len);
     try other.reserve(a, next, .none);
 }
@@ -3221,14 +3358,14 @@ test "external lake native budget reclamation advances past leased cohorts acros
     try std.testing.expect(try lease.tryLock(io, .shared));
     defer lease.unlock(io);
     // The entire first inspection budget is consumed by one leased cohort.
-    _ = try repository.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
+    _ = try repository.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, null, .none);
     try std.testing.expectEqual(@as(usize, 5), (try store.snapshot(scratch, .none)).len);
     try std.testing.expectEqual(@as([64]u8, @splat('b')), (try store.scan(scratch, namespace, .none)).after.?);
     // A new adapter must resume from the persisted cursor, not begin at a/b.
     var reopened = try Repository.init(a, null, null, .standalone, directory.path());
     defer reopened.deinit();
     reopened.retained_limits = repository.retained_limits;
-    _ = try reopened.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, true, .none);
+    _ = try reopened.releaseReclaimedBudget(io, namespace, expires + 30_001, 2, null, .none);
     const remaining = try store.snapshot(scratch, .none);
     try std.testing.expectEqual(@as(usize, 3), remaining.len);
     for (remaining) |entry| try std.testing.expect(entry.id[0] == '0' or entry.id[0] == 'a' or entry.id[0] == 'b');
@@ -3260,7 +3397,7 @@ test "external lake native budget reclaims a batch with constant ledger IO" {
     defer fault.deinit();
     repository.store.opened.client = fault.client();
     defer repository.store.opened.client = backing;
-    _ = try repository.releaseReclaimedBudget(std.testing.io, namespace, expires + 30_001, 128, true, .none);
+    _ = try repository.releaseReclaimedBudget(std.testing.io, namespace, expires + 30_001, 128, null, .none);
     // One scan snapshot, one fresh CAS read, and one conditional write for
     // the entire batch; physical filesystem checks do not fetch the ledger.
     try std.testing.expectEqual(@as(u64, 2), fault.get_attempts);

@@ -1632,10 +1632,18 @@ pub const Store = struct {
         if (size > max_segment_bytes) return error.PostingSegmentTooLarge;
         const owned = try self.alloc.alignedAlloc(u8, .@"8", @intCast(size));
         errdefer self.alloc.free(owned);
-        self.storage.readFileRangeInto(self.alloc, path, 0, owned) catch |err| return switch (err) {
-            error.FileNotFound => error.MissingPostingSegment,
-            else => err,
-        };
+        // Storage without a direct range reader allocates a temporary buffer
+        // for each read. Cap that buffer independently of the segment size.
+        const read_size = if (self.storage.vtable.read_file_range_into != null) owned.len else 1024 * 1024;
+        var offset: usize = 0;
+        while (offset < owned.len) {
+            const end = offset + @min(read_size, owned.len - offset);
+            self.storage.readFileRangeInto(self.alloc, path, offset, owned[offset..end]) catch |err| return switch (err) {
+                error.FileNotFound => error.MissingPostingSegment,
+                else => err,
+            };
+            offset = end;
+        }
         return owned;
     }
 
@@ -1742,10 +1750,6 @@ pub const OpenedWithSegment = struct {
         self.* = undefined;
     }
 };
-
-fn boundedReadLimit(max_bytes: usize) usize {
-    return std.math.add(usize, max_bytes, 1) catch std.math.maxInt(usize);
-}
 
 fn atomicReplace(alloc: Allocator, storage: lsm_backend.Storage, path: []const u8, contents: []const u8) !void {
     try generation_publication.replaceImmutable(alloc, storage, path, contents);

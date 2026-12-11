@@ -3431,6 +3431,7 @@ pub const Adapter = struct {
         // A database of only external tables has no native rows to pin; its
         // cut rejects native scans exactly as a cohort that omits the table.
         if (native_tables == 0) {
+            try self.context.ensureActive();
             self.statistics_reads_started = true;
             return @import("retained_snapshot.zig").Shared.create(self.server.alloc, EmptyNativeCohort.snapshot(), &self.server.txn_sessions.snapshot_retirement);
         }

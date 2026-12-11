@@ -38,7 +38,10 @@ pub fn readRetention(a: A, io: std.Io, bucket: []const u8) !?u64 {
         else => return err,
     };
     defer a.free(bytes);
-    const parsed = std.json.parseFromSlice(Retention, a, bytes, .{}) catch return error.CatalogGenerationChanged;
+    const parsed = std.json.parseFromSlice(Retention, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.CatalogGenerationChanged,
+    };
     defer parsed.deinit();
     if (parsed.value.version != 1) return error.CatalogGenerationChanged;
     return parsed.value.retain_until_ms;
