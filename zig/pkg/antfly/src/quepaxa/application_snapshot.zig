@@ -47,7 +47,7 @@ pub const Snapshot = struct {
     }
 
     pub fn seal(a: std.mem.Allocator, cut: Cut, images: Images, results: []const u8, key: [32]u8) ![]u8 {
-        if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0 or results.len == 0)
+        if (cut.index == 0 or cut.index != images.index or images.projection.len == 0 or images.native.len == 0)
             return error.InvalidApplicationSnapshot;
         const bytes = try a.alloc(u8, try encodedSize(images.projection.len, images.native.len, results.len));
         const header = bytes[0..header_len];
@@ -79,7 +79,7 @@ pub const Snapshot = struct {
         const native_len = try sizeFrom(header[72..80]);
         const results_len = try sizeFrom(header[80..88]);
         const total = encodedSize(projection_len, native_len, results_len) catch return error.InvalidApplicationSnapshot;
-        if (index == 0 or projection_len == 0 or native_len == 0 or results_len == 0 or bytes.len != total)
+        if (index == 0 or projection_len == 0 or native_len == 0 or bytes.len != total)
             return error.InvalidApplicationSnapshot;
         const tag_at = total - tag_len;
         const tag = bytes[tag_at..][0..tag_len].*;
@@ -111,3 +111,16 @@ pub const Snapshot = struct {
         return mac.finalResult();
     }
 };
+
+test "application snapshot at imported base has an empty post-import result journal" {
+    const a = std.testing.allocator;
+    const cut: Snapshot.Cut = .{ .group = 3, .application = 7, .index = 701, .prefix = @splat(4) };
+    const images: Snapshot.Images = .{ .index = cut.index, .projection = "metadata", .native = "rows" };
+    const key: [32]u8 = @splat(9);
+    const bytes = try Snapshot.seal(a, cut, images, &.{}, key);
+    defer a.free(bytes);
+    const opened = try Snapshot.open(bytes, key, bytes.len);
+    try std.testing.expectEqualDeep(cut, opened.cut);
+    try std.testing.expectEqualDeep(images, opened.images);
+    try std.testing.expectEqual(0, opened.results.len);
+}
