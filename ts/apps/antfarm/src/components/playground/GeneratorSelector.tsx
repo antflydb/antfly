@@ -252,7 +252,12 @@ export function GeneratorSelector({
 
   return (
     <div className={cn("space-y-4", className)}>
-      <RadioGroup value={mode} onValueChange={handleModeChange} className="gap-2">
+      <RadioGroup
+        value={mode}
+        onValueChange={handleModeChange}
+        className="gap-2"
+        aria-label="Generator"
+      >
         <FieldLabel htmlFor={defaultId} className="cursor-pointer">
           <Field orientation="horizontal" className="gap-3">
             <RadioGroupItem value="default" id={defaultId} />
