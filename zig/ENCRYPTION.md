@@ -2813,6 +2813,10 @@ replay and follower promotion recover the same result. A write grant allows
 private value replacement, and reading the previous value requires a
 decrypt grant.
 Public point reads project only the public columns from the packed row.
+Pgwire can also project a permitted protected column when an exact `_id`
+predicate is narrowed by conjunctive public scalar filters. The filters
+and the projection use the same returned row. Conditions on protected
+columns remain unavailable through this path.
 Public update preimages read that projection and the optimistic version in
 one snapshot. They can do so while the field key provider is unavailable.
 The conditional Raft encoding distinguishes insert-if-absent, a write or

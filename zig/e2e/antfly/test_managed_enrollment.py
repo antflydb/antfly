@@ -3634,6 +3634,7 @@ def test_clustered_relational_column_replacement(
     )
     assert route is not None, cluster.debug_logs()
     readback = "SELECT notes, attachment, visits FROM column_records WHERE _id = %s"
+    readback_filter = readback + " AND visits >= %s"
     public_filter = "SELECT visits FROM column_records WHERE _id = %s AND visits >= %s"
     url = cluster.metadata_public_urls[origin - 1] + "/sql"
     update = "UPDATE column_records SET notes = $1::bytea WHERE _id = $2"
@@ -3661,6 +3662,8 @@ def test_clustered_relational_column_replacement(
         )
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             writes.execute(readback, (row_key,), prepare=True)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            writes.execute(readback_filter, (row_key, 2), prepare=True)
         assert (
             writes.execute(
                 "UPDATE column_records SET notes = %s, visits = 2 WHERE _id = %s",
@@ -3700,6 +3703,18 @@ def test_clustered_relational_column_replacement(
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (notes_marker, attachment, 2)
         ]
+        assert reads.execute(
+            readback_filter, (row_key, 2), prepare=True
+        ).fetchall() == [(notes_marker, attachment, 2)]
+        assert (
+            reads.execute(readback_filter, (row_key, 3), prepare=True).fetchall() == []
+        )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT notes FROM column_records WHERE _id = %s AND notes = %s",
+                (row_key, notes_marker),
+                prepare=True,
+            )
         secondary = reads.execute(
             "SELECT attachment FROM column_records WHERE _id = %s",
             (row_key,),

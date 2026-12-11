@@ -25,9 +25,8 @@ const ManagedOperation = local.storage_managed_operation;
 const protected = local.storage_lite_protected_documents;
 const row_log = @import("../../../data/managed_row_log.zig");
 
-/// Only direct columns in one top-level exact-key SELECT can request
-/// plaintext. Other statements keep the protected column outside their
-/// bindings, including wildcard projections, subqueries and materialization.
+/// Direct projections in a top-level point SELECT can request plaintext.
+/// Public scalar filters can narrow that read through the same row snapshot.
 pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
     if (statement != .select) return &.{};
     const select = statement.select;
@@ -35,11 +34,28 @@ pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sq
         select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
         select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
         select.locking != null or select.limit != null or select.offset != null) return &.{};
-    if (!exactKey(select.predicate)) return &.{};
+    if (pointReadPredicate(select.predicate orelse return &.{}, 32) != .point) return &.{};
     for (select.columns) |column| {
         if (column.field.len == 0 or column.wildcard or column.expression != null) return &.{};
     }
     return select.columns;
+}
+
+const PointPredicate = enum { point, filter, unsupported };
+
+fn pointReadPredicate(predicate: *const local.sql_ast.Predicate, budget: usize) PointPredicate {
+    if (budget == 0) return .unsupported;
+    return switch (predicate.*) {
+        .comparison => if (exactKey(predicate)) .point else .filter,
+        .is_null => .filter,
+        .conjunction => |both| block: {
+            const left = pointReadPredicate(both.left, budget - 1);
+            const right = pointReadPredicate(both.right, budget - 1);
+            if (left == .unsupported or right == .unsupported) break :block .unsupported;
+            break :block if (left == .point or right == .point) .point else .filter;
+        },
+        else => .unsupported,
+    };
 }
 
 pub const PointWrite = ManagedOperation.Ticket.Action;
