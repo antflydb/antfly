@@ -25,7 +25,7 @@ const OpeningPlan = [8][opening_leaves]u16;
 
 const Plane = enum { original, posting, centroid, together };
 
-const Presence = enum { scalar, batched, resident_filter };
+const Presence = enum { scalar, batched, resident_filter, resident_layer_filters };
 const Membership = @import("vector_segment_membership.zig").Membership;
 
 fn memberHash(id: u64) u64 {
@@ -108,6 +108,7 @@ const Caller = struct {
     presence: ?Presence = null,
     membership: ?*const Membership = null,
     base_probes: usize = 0,
+    delta_membership: ?*const Membership = null,
 
     plane: Plane,
     segment: *vi.posting_segment.VerifiedReader,
@@ -138,7 +139,21 @@ const Caller = struct {
             } else {
                 var values: [256]?[]const u8 = @splat(null);
                 var resolved: [256]bool = @splat(false);
-                try vi.posting_segment.resolveMetadataDeltas(self.deltas, window, &values, &resolved);
+                var delta_ids: [256]u64 = undefined;
+                const to_resolve = if (self.delta_membership) |m| blk: {
+                    var count: usize = 0;
+                    for (window) |id| {
+                        const hash = memberHash(id);
+                        for (0..self.deltas.len) |layer| {
+                            if (!m.mayContain(layer, hash)) continue;
+                            delta_ids[count] = id;
+                            count += 1;
+                            break;
+                        }
+                    }
+                    break :blk delta_ids[0..count];
+                } else window;
+                if (to_resolve.len != 0) try vi.posting_segment.resolveMetadataDeltas(self.deltas, to_resolve, values[0..to_resolve.len], resolved[0..to_resolve.len]);
                 if (std.mem.indexOfScalar(bool, &resolved, true) != null) return error.UnexpectedPresence;
                 var possible: [256]u64 = undefined;
                 var n: usize = 0;
@@ -344,8 +359,9 @@ test "cold posting directory traversal benchmark" {
     if (depth > 4 or (depth != 0 and !metadata_only)) return error.InvalidDeltaDepth;
     var hashes: std.ArrayListUnmanaged(u64) = .empty;
     defer hashes.deinit(a);
+    const base_filter = presence == .resident_filter or presence == .resident_layer_filters;
     const size = blk: {
-        const segment = try buildSegment(plane != .original, singleton_count, presence != null, if (presence == .resident_filter) &hashes else null);
+        const segment = try buildSegment(plane != .original, singleton_count, presence != null, if (base_filter) &hashes else null);
         defer a.free(segment);
         try file.writeStreamingAll(io, segment);
         try file.sync(io);
@@ -353,7 +369,7 @@ test "cold posting directory traversal benchmark" {
     };
     var membership: ?Membership = null;
     defer if (membership) |*m| m.deinit(a);
-    if (presence == .resident_filter) {
+    if (base_filter) {
         const started = clock.monotonicNs();
         const input = BuildHashes{ .hashes = hashes.items, .count = hashes.items.len };
         membership = try Membership.build(a, &[_]BuildHashes{input}, 1024 * 1024) orelse return error.MembershipBudgetExceeded;
@@ -363,6 +379,10 @@ test "cold posting directory traversal benchmark" {
         std.debug.print("POSTING_BASE_MEMBERSHIP rows={d} bytes={d} temporary_hash_bytes={d} build_from_hashes_ns={d}\n", .{ hashes.items.len, membership.?.bytes(), hashes.capacity * @sizeOf(u64), built_ns });
         hashes.clearAndFree(a);
     }
+    var layer_hashes: [4]std.ArrayListUnmanaged(u64) = @splat(.empty);
+    defer for (&layer_hashes) |*layer| layer.deinit(a);
+    var delta_membership: ?Membership = null;
+    defer if (delta_membership) |*m| m.deinit(a);
     var files: [4]std.Io.File = undefined;
     var sizes: [4]usize = undefined;
     var opened: usize = 0;
@@ -373,7 +393,9 @@ test "cold posting directory traversal benchmark" {
         const value = [1]u8{@intCast(i + 1)};
         for (1..rows * leaves / 8 + 1) |k| {
             const deleted = (k + i + 1) % 2 == 0;
-            try writer.appendValueBorrowedAt(if (presence != null) 16 * k - 1 else 8 * k, if (deleted) .vector_metadata_tombstone else .vector_metadata, i + 1, &value);
+            const id = if (presence != null) 16 * k - 1 else 8 * k;
+            if (presence == .resident_layer_filters) try layer_hashes[i].append(a, memberHash(id));
+            try writer.appendValueBorrowedAt(id, if (deleted) .vector_metadata_tombstone else .vector_metadata, i + 1, &value);
         }
         const bytes = try writer.build();
         defer a.free(bytes);
@@ -383,6 +405,18 @@ test "cold posting directory traversal benchmark" {
         sizes[i] = bytes.len;
         try files[i].writeStreamingAll(io, bytes);
         try files[i].sync(io);
+    }
+    if (presence == .resident_layer_filters and depth != 0) {
+        var layers: [4]BuildHashes = undefined;
+        for (layer_hashes[0..depth], layers[0..depth]) |hash_list, *layer| layer.* = .{ .hashes = hash_list.items, .count = hash_list.items.len };
+        const started = clock.monotonicNs();
+        delta_membership = try Membership.build(a, layers[0..depth], 1024 * 1024) orelse return error.MembershipBudgetExceeded;
+        const elapsed = clock.monotonicNs() - started;
+        for (layer_hashes[0..depth], 0..) |hash_list, i| {
+            for (hash_list.items) |hash| if (!delta_membership.?.mayContain(i, hash)) return error.FalseNegativeMembership;
+        }
+        std.debug.print("POSTING_DELTA_MEMBERSHIP layers={d} bytes={d} build_from_hashes_ns={d}\n", .{ depth, delta_membership.?.bytes(), elapsed });
+        for (&layer_hashes) |*layer| layer.clearAndFree(a);
     }
     for ([_]Mode{ .random, .checksum, .directory, .normal, .normal, .directory, .checksum, .random }) |mode| {
         if ((presence != null or std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS") != null) and mode != .checksum) continue;
@@ -481,7 +515,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }

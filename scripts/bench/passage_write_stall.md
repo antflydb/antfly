@@ -1434,3 +1434,36 @@ cold waves of 2.40–2.51 s versus 2.41–2.51 s with the existing window order.
 All four read 23,605,248 bytes. The single-caller broad cases issued 268 reads
 in both arms. Eight-caller sparse waves issued three reads in both arms.
 These results do not support changing production metadata ordering.
+
+#### Negative metadata lookups during replacement
+
+In the fixed 1,024-write backlog, 2,048 metadata checks and memo population
+took 7.24/7.72 s in scalar/batched mode. The 1,024 reverse mapping checks
+took 5.4/7.6 ms. The standalone posting fixture can isolate these misses:
+set `ANTFLY_BENCH_POSTING_PRESENCE=resident_layer_filters` with four deltas
+and one caller. Each immutable delta gets a membership filter built from all
+its row hashes, including deletions. A probe that may hit any delta goes
+through ordinary newest-first resolution. The fixture checks every stored
+hash before eviction. Filters remain resident in this experiment.
+
+On local Linux with a 300-IOPS limit, the base-filter control took 4.50–7.09 s
+and issued 1,367 reads / 5,861,376 bytes. Adding the four delta filters took
+0.98–1.31 s and issued 295 reads / 1,470,464 bytes across four cold samples.
+The delta filters occupied 220,456 bytes total. These times exclude filter
+construction and cover absent IDs only. A production decision also needs
+positive lookup costs and generation-open measurements on the retained shard.
+
+To compile just this test from `zig/` without the database or server:
+
+```sh
+zig test -OReleaseFast -target aarch64-linux-musl -lc --test-no-exec \
+  --test-filter 'cold posting directory traversal benchmark' \
+  --dep antfly_vectorindex --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/posting_directory_reads_bench.zig \
+  --dep antfly_hash --dep antfly_vector --dep antfly_platform \
+  -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
+  --dep protobuf --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig \
+  -Mprotobuf=lib/protobuf/src/root.zig -Mantfly_tile=lib/tile/src/mod.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig \
+  -femit-bin=/tmp/posting-reads -fstrip
+```
