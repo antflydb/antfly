@@ -13,7 +13,20 @@ A page that needs something this document does not allow is a reason to change t
 document first, not to make an exception on the page.
 
 The grammar applies to every Antfly app surface. It is implemented as page templates, one
-for each page type.
+for each page type, in `@antfly/design-system/console`:
+
+| Page type | Template |
+|-----------|----------|
+| List | `ListPage` |
+| Detail | `DetailPage` |
+| Create | `CreatePage` |
+| Settings | `SettingsPage` |
+| Catalog | `CatalogPage`, or `Catalog` under a `ListPage` |
+| Entry | `EntryPage` |
+| Workbench | `WorkbenchPage` |
+
+A template owns its layout and accepts only its own sections, and it throws when a page
+breaks a rule it can check. The rules a template cannot check are still rules.
 
 ## Nouns
 

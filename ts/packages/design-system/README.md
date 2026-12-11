@@ -69,6 +69,8 @@ export function SignInCard() {
 - `./charts` — chart helpers and Recharts wrappers
 - `./charts.css` — chart CSS variables for custom renderers
 - `./dashboard.css` — light dashboard/status CSS contract for shared layout hooks
+- `./console`: the console page templates, their router provider, and the list sorting
+  and paging helpers (see [Console pages](#console-pages))
 - `./templates` — reserved for documented composition templates
 - `./examples` — reserved for non-canonical examples
 - `./fonts/*` — raw Aeonik TTFs if you need to serve them yourself
@@ -233,6 +235,147 @@ export function AccessDenied() {
 [`DESIGN.md`](DESIGN.md) is the grammar for Antfly's consoles: the seven page types and
 the rules for actions, confirmations, permissions, errors, empty and loading states,
 tables and wording. Read it before building a console page. It ships in the package.
+
+`@antfly/design-system/console` holds one template for each page type. A page is built
+from its template and does not compose its own layout.
+
+| Page type | Template | Its sections |
+|-----------|----------|--------------|
+| List | `ListPage` | `LinkTable` or `RecordsTable`, and optionally a `Catalog` |
+| Detail | `DetailPage` | `DetailAlert`, `Facts`, `Charts`, `Related`, `Log`, `Activity`, `Danger` |
+| Create | `CreatePage` | `Step`, `Operation` |
+| Settings | `SettingsPage` | `SettingsSection`, `Danger` |
+| Catalog | `CatalogPage` | `Catalog`, `CatalogGroup`, `CatalogEntry` |
+| Entry | `EntryPage` | none: it takes its rows and actions as props |
+| Workbench | `WorkbenchPage` | `WorkbenchRequest`, `WorkbenchResult` |
+
+A template throws when a page gives it a child that is not one of its sections, or breaks
+a rule it can check. Each page type has a skeleton (`ListPageSkeleton` and the rest) for
+loading. `ConfirmDialog`, `SecretRevealDialog`, `CopyValue`, `StatusLabel`, `Unavailable`,
+`RepeatingGroup`, `JsonEditable` and the formatters (`formatDate`, `formatBytes`,
+`humanize`) are the shared parts.
+
+### Connect your router
+
+The templates draw links and change the address through `ConsoleProvider`. Give it your
+router's link, a `navigate` function and the current path, once, at the root of the app.
+`navigate` is called for changes that stay on the page (a sort order, a time range, a
+result view), so it must keep the scroll position. Without a provider the templates use
+plain anchors and the browser's history.
+
+Next.js:
+
+```tsx
+"use client";
+
+import { ConsoleProvider } from "@antfly/design-system/console";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { type ReactNode, useCallback } from "react";
+
+export function Console({ children }: { children: ReactNode }) {
+  const router = useRouter();
+  const navigate = useCallback(
+    (href: string, options?: { replace?: boolean }) =>
+      options?.replace
+        ? router.replace(href, { scroll: false })
+        : router.push(href, { scroll: false }),
+    [router]
+  );
+  return (
+    <ConsoleProvider Link={Link} navigate={navigate} pathname={usePathname()}>
+      {children}
+    </ConsoleProvider>
+  );
+}
+```
+
+React Router, whose link takes `to`:
+
+```tsx
+import { type ConsoleLinkProps, ConsoleProvider } from "@antfly/design-system/console";
+import { type ReactNode, useCallback } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+
+function RouterLink({ href, ...props }: ConsoleLinkProps) {
+  return <Link to={href} {...props} />;
+}
+
+export function Console({ children }: { children: ReactNode }) {
+  const go = useNavigate();
+  const navigate = useCallback(
+    (href: string, options?: { replace?: boolean }) =>
+      go(href, { replace: options?.replace, preventScrollReset: true }),
+    [go]
+  );
+  return (
+    <ConsoleProvider Link={RouterLink} navigate={navigate} pathname={useLocation().pathname}>
+      {children}
+    </ConsoleProvider>
+  );
+}
+```
+
+Addresses given to the templates are paths inside the app. A router that serves the app
+under a base path adds it in its own link and `navigate`.
+
+### A list that sorts and pages in the address
+
+```tsx
+import {
+  LinkTable,
+  ListPage,
+  ListPagination,
+  PageInRange,
+  sortDate,
+  sortList,
+  wholeListPage,
+} from "@antfly/design-system/console";
+
+const PAGE_SIZE = 20;
+
+export function TablesPage({ tables, searchParams }: Props) {
+  const sorted = sortList(
+    tables,
+    { name: (table) => table.name, created: (table) => sortDate(table.createdAt) },
+    searchParams,
+    "/tables"
+  );
+  const { page, pageCount, outOfRange } = wholeListPage(searchParams, tables.length, PAGE_SIZE);
+  return (
+    <ListPage
+      title="Tables"
+      create={{ label: "Create table", href: "/tables/new" }}
+      empty="No tables yet. A table holds the documents you search."
+      pagination={{ page, pageCount, hrefForPage: sorted.hrefForPage }}
+    >
+      <LinkTable
+        label="Tables"
+        rows={sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)}
+        rowKey={(table) => table.name}
+        href={(table) => `/tables/${table.name}`}
+        name={(table) => table.name}
+        columns={[{ header: "Created", sortKey: "created", cell: (table) => table.created }]}
+        sort={sorted.sort}
+      />
+    </ListPage>
+  );
+}
+```
+
+Render `<PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />` beside the
+page to rewrite an address that names a page the list does not have. `searchParams` is
+anything with a `get(name)` method: `useSearchParams()` in Next.js, `useSearchParams()[0]`
+in React Router.
+
+`DataTable` in the main entry is the general table. It takes the same order and page as
+controlled state (`sorting`, `onSortingChange`, `pagination`, `onPaginationChange`), and
+sorts by the same rule.
+
+### Tests
+
+The package is tested with Vitest and Testing Library: `pnpm --filter
+@antfly/design-system test`. Tests sit beside the code as `*.test.tsx`.
 
 ## Migration Guidance
 
