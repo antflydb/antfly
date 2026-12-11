@@ -186,15 +186,26 @@ export function graphIndexPath(table: string): string {
   return tablePagePath(table, "graphIndex");
 }
 
+/** The page's own views. The template adds Raw after them. */
 export const GRAPH_VIEWS = [
-  { value: "table", label: "Table" },
   { value: "graph", label: "Graph" },
+  { value: "table", label: "Table" },
 ];
 
-export type GraphView = "table" | "graph";
+export type GraphView = "graph" | "table" | "raw";
 
+/** The view an address names. The graph is the first view, and needs no word in the address. */
 export function readGraphView(params: URLSearchParams): GraphView {
-  return params.get("view") === "graph" ? "graph" : "table";
+  const view = params.get("view");
+  return view === "table" || view === "raw" ? view : "graph";
+}
+
+/** The address of a request, run, in a view. */
+export function graphHref(table: string, request: string, view: string): string {
+  const params = new URLSearchParams(request);
+  if (view !== "graph") params.set("view", view);
+  const query = params.toString();
+  return query ? `${graphIndexPath(table)}?${query}` : graphIndexPath(table);
 }
 
 /** The request a form holds, as the address keeps it. */
@@ -252,43 +263,84 @@ export function graphQueryKey(apiUrl: string, table: string, request: string) {
   return [apiUrl, "tables", table, "graph-index", request] as const;
 }
 
-/** Runs one query against a graph index. Null when the server answered with no result. */
+/** The body of the query request that runs one graph query, as it is sent. */
+export function graphQueryBody(request: GraphQuery) {
+  return { graph_queries: { [QUERY_NAME]: request }, limit: 10 };
+}
+
+/** What a run of a graph query brought back. */
+export interface GraphAnswer {
+  /** Null when the server answered with no result. */
+  result: GraphResult | null;
+  /** How long the server took, in milliseconds, when it says. */
+  took: number | null;
+  /** The whole answer, as JSON. */
+  json: string;
+}
+
+/** Runs one query against a graph index. */
 export async function runGraphQuery(
   api: TablesApi,
   table: string,
   request: GraphQuery,
   signal?: AbortSignal
-): Promise<GraphResult | null> {
-  const answer = await api.client.tables.query(
-    table,
-    { graph_queries: { [QUERY_NAME]: request }, limit: 10 },
-    { signal }
-  );
+): Promise<GraphAnswer> {
+  const answer = await api.client.tables.query(table, graphQueryBody(request), { signal });
   const response = answer?.responses?.[0];
   const status = (response as { status?: unknown } | undefined)?.status;
   // An answer can carry the refusal of its one request inside it.
   if (typeof status === "number" && status >= 400) {
     throw new ApiRequestError(`HTTP ${status}`, status, response);
   }
-  return response?.graph_results?.[QUERY_NAME] ?? null;
+  const took = (response as { took?: unknown } | undefined)?.took;
+  return {
+    result: response?.graph_results?.[QUERY_NAME] ?? null,
+    took: typeof took === "number" ? took : null,
+    json: JSON.stringify(answer ?? null, null, 2),
+  };
 }
 
-/** A few keys of the table's documents, to start a query from. */
-export async function sampleKeys(
+/** How many sample documents the page offers to start from. */
+export const SAMPLE_KEYS_SHOWN = 5;
+
+/** The fields a sample is named by, the same that name a node. */
+const NAMING_FIELDS = ["title", "name", "label"];
+
+/** A document of the table to start a query from: its key, and its title when it has one. */
+export interface SampleDocument {
+  key: string;
+  title: string | null;
+}
+
+/** The first few documents of the table, to start a query from. */
+export async function sampleDocuments(
   api: TablesApi,
   table: string,
   signal?: AbortSignal
-): Promise<string[]> {
+): Promise<SampleDocument[]> {
   const answer = await api.client.tables.query(
     table,
-    { filter_query: { match_all: {} }, limit: 20 },
+    { filter_query: { match_all: {} }, limit: SAMPLE_KEYS_SHOWN, fields: NAMING_FIELDS },
     { signal }
   );
-  return (answer?.responses?.[0]?.hits?.hits ?? []).map((hit) => hit._id).filter(Boolean);
+  return (answer?.responses?.[0]?.hits?.hits ?? [])
+    .filter((hit) => hit._id)
+    .slice(0, SAMPLE_KEYS_SHOWN)
+    .map((hit) => {
+      const source = (hit._source ?? {}) as Record<string, unknown>;
+      const named = NAMING_FIELDS.map((field) => source[field]).find(
+        (value): value is string => typeof value === "string" && value.trim() !== ""
+      );
+      return { key: hit._id, title: named ?? null };
+    });
 }
 
-/** How many of the sample keys the page offers. */
-export const SAMPLE_KEYS_SHOWN = 5;
+/** How a sample document is offered under "Load sample". */
+export function sampleOf(document: SampleDocument): { name: string; description: string } {
+  return document.title
+    ? { name: document.title, description: `Starts from the key ${document.key}.` }
+    : { name: shortKey(document.key), description: `Starts from the key ${document.key}.` };
+}
 
 // The nodes and edges of a result.
 
@@ -460,11 +512,10 @@ export const GRAPH_INDEX_EMPTY = "This query reaches no documents.";
 export const NO_GRAPH_INDEX =
   "This table has no graph index. A graph index holds the edges between documents.";
 
-export type GraphAction = "query" | "keys" | "load";
+export type GraphAction = "query" | "load";
 
 const FALLBACK: Record<GraphAction, string> = {
   query: "The query could not be run. Retry in a moment.",
-  keys: "The keys could not be loaded. Try again in a moment.",
   load: "The table's indexes could not be loaded. Retry in a moment.",
 };
 
@@ -484,4 +535,33 @@ export function graphErrorMessage(action: GraphAction, error: unknown): string {
   }
   if (status === 503) return "The server is busy. Try again in a moment.";
   return FALLBACK[action];
+}
+
+/**
+ * What the server said when it refused a query, shown as data under the
+ * alert, or null when it said nothing a person can act on.
+ */
+export function graphFailureData(error: unknown): string | null {
+  const status = statusOfError(error);
+  if (status === null || status < 400 || status >= 500 || status === 401 || status === 403) {
+    return null;
+  }
+  const body = (error as { body?: unknown }).body;
+  if (body === undefined || body === null || body === "") return null;
+  if (typeof body === "string") return body.trim() || null;
+  const said = (body as { error?: unknown }).error;
+  return typeof said === "string" && said.trim() ? said : JSON.stringify(body, null, 2);
+}
+
+/** One line about the index, under its field: how many edges, and whether it is being rebuilt. */
+export function indexHelpOf(index: GraphIndex | undefined): string {
+  if (!index) return "";
+  return [
+    index.totalEdges === null
+      ? ""
+      : `${index.totalEdges.toLocaleString("en-US")} ${index.totalEdges === 1 ? "edge" : "edges"}.`,
+    index.rebuilding ? "This index is being rebuilt, so a result can be incomplete." : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }

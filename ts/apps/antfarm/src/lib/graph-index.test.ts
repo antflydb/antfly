@@ -5,6 +5,7 @@ import {
   defaultGraphForm,
   type GraphForm,
   graphErrorMessage,
+  graphFailureData,
   graphIndexes,
   graphParams,
   graphRequestKey,
@@ -137,7 +138,9 @@ describe("the address of a query to a graph index", () => {
   it("holds no request without a start key, and reads the view", () => {
     expect(readGraphForm(new URLSearchParams("index=graph_idx"))).toBeNull();
     expect(readGraphView(new URLSearchParams("view=graph"))).toBe("graph");
-    expect(readGraphView(new URLSearchParams(""))).toBe("table");
+    expect(readGraphView(new URLSearchParams("view=table"))).toBe("table");
+    expect(readGraphView(new URLSearchParams("view=raw"))).toBe("raw");
+    expect(readGraphView(new URLSearchParams(""))).toBe("graph");
   });
 });
 
@@ -281,11 +284,24 @@ describe("what a failed request of Graph index says", () => {
     expect(graphErrorMessage("query", new ApiRequestError("HTTP 404", 404))).toBe(
       "This table or its graph index no longer exists."
     );
-    expect(graphErrorMessage("keys", new ApiRequestError("HTTP 500", 500))).toBe(
-      "The keys could not be loaded. Try again in a moment."
+    expect(graphErrorMessage("query", new ApiRequestError("HTTP 500", 500))).toBe(
+      "The query could not be run. Retry in a moment."
     );
     expect(graphErrorMessage("load", new ApiRequestError("HTTP 503", 503))).toBe(
       "The server is busy. Try again in a moment."
     );
+  });
+
+  it("shows what the server said when it refused a query, and nothing for a failure it did not explain", () => {
+    expect(graphFailureData(new ApiRequestError("HTTP 400", 400, "invalid query request\n"))).toBe(
+      "invalid query request"
+    );
+    expect(
+      graphFailureData(
+        new ApiRequestError("HTTP 400", 400, { status: 400, error: "no such index" })
+      )
+    ).toBe("no such index");
+    expect(graphFailureData(new ApiRequestError("HTTP 500", 500, "boom"))).toBeNull();
+    expect(graphFailureData(new ApiRequestError("HTTP 403", 403, "denied"))).toBeNull();
   });
 });

@@ -104,10 +104,14 @@ function graphServer(result: unknown = NODES, status = 200) {
     if (state.status !== 200) return { status: state.status, body: { error: "secret detail" } };
     return {
       status: 200,
-      body: { responses: [{ status: 200, graph_results: { explorer: state.result } }] },
+      body: { responses: [{ status: 200, took: 3, graph_results: { explorer: state.result } }] },
     };
   });
   return { server, asked, state };
+}
+
+function facts(): string {
+  return document.querySelector('[data-slot="workbench-facts"]')?.textContent ?? "";
 }
 
 async function ready() {
@@ -129,13 +133,20 @@ describe("Graph index", () => {
     expect(screen.getByRole("link", { name: "View index" }).getAttribute("href")).toBe(
       "/tables/papers/indexes/graph_idx"
     );
+    expect(screen.getByRole("button", { name: "Refresh counts" })).toBeTruthy();
+    // The option that draws the edges is in the form, not behind Options.
+    expect(
+      (screen.getByLabelText("Return the path to every document") as HTMLInputElement).closest(
+        "details"
+      )
+    ).toBeNull();
     expect(
       screen.getByText("Run the query to see the documents it reaches and the edges between them.")
     ).toBeTruthy();
     expect(asked).toEqual([]);
   });
 
-  it("traverses from a start key, keeps the request in the address, and lists nodes and edges", async () => {
+  it("traverses from a start key, keeps the request in the address, and draws the graph with its edges", async () => {
     const { asked } = graphServer();
     renderConsole(ROUTES, "/tables/papers/graph-index");
     await ready();
@@ -143,7 +154,7 @@ describe("Graph index", () => {
     fireEvent.click(screen.getByLabelText("cites (2)"));
     fireEvent.keyDown(screen.getByLabelText("Start key"), { key: "Enter", ctrlKey: true });
 
-    const nodes = await screen.findByRole("table", { name: "Nodes" });
+    expect((await screen.findByTestId("force-graph")).textContent).toContain("2 nodes / 1 edges");
     expect(address()).toBe("/tables/papers/graph-index?index=graph_idx&start=alice&type=cites");
     expect(asked).toEqual([
       {
@@ -158,29 +169,70 @@ describe("Graph index", () => {
         },
       },
     ]);
+    // The graph, what is known about the chosen document and the edges are one view.
+    const edges = screen.getByRole("list", { name: "Edges" });
+    expect(within(edges).getByText("alice to Bob's paper")).toBeTruthy();
+    expect(within(edges).getByText("cites, weight 0.8")).toBeTruthy();
+    expect(screen.getByText(/Select a document in the graph/)).toBeTruthy();
+    expect(facts()).toContain("Nodes2");
+    expect(facts()).toContain("Edges1");
+    expect(facts()).toContain("3 ms");
+    expect(screen.getByRole("button", { name: "Copy result" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Table" }));
+    const nodes = await screen.findByRole("table", { name: "Nodes" });
+    expect(address()).toBe(
+      "/tables/papers/graph-index?index=graph_idx&start=alice&type=cites&view=table"
+    );
     expect(within(nodes).getByText("alice (start)")).toBeTruthy();
     expect(within(nodes).getByText("Bob's paper")).toBeTruthy();
-    const edges = screen.getByRole("table", { name: "Edges" });
-    expect(within(edges).getByText("cites")).toBeTruthy();
-    expect(within(edges).getByText("0.8")).toBeTruthy();
-    expect(screen.getAllByText("2 nodes and 1 edge.").length).toBeGreaterThan(0);
+    const table = screen.getByRole("table", { name: "Edges" });
+    expect(within(table).getByText("cites")).toBeTruthy();
+    expect(within(table).getByText("0.8")).toBeTruthy();
+    expect(screen.queryByTestId("force-graph")).toBeNull();
   });
 
-  it("draws the same result as a graph, keeps the view in the address, and opens a document", async () => {
+  it("opens what is known about a document chosen in the graph, beside the drawing", async () => {
     graphServer();
     renderConsole(ROUTES, "/tables/papers/graph-index?index=graph_idx&start=alice");
-    await screen.findByRole("table", { name: "Nodes" });
-    fireEvent.click(screen.getByRole("radio", { name: "Graph" }));
-    expect((await screen.findByTestId("force-graph")).textContent).toContain("2 nodes / 1 edges");
-    expect(address()).toBe("/tables/papers/graph-index?index=graph_idx&start=alice&view=graph");
-    expect(screen.queryByRole("table", { name: "Nodes" })).toBeNull();
-
+    await screen.findByTestId("force-graph");
     fireEvent.click(screen.getByRole("button", { name: "Node Bob's paper" }));
     expect(screen.getByRole("heading", { name: "Bob's paper" })).toBeTruthy();
     expect(screen.getByRole("group", { name: "Document bob" }).textContent).toContain(
       "Bob's paper"
     );
     expect(screen.getByText("alice, then bob")).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Edges" })).toBeTruthy();
+  });
+
+  it("reads the request before it is run, and the answer after", async () => {
+    const { asked } = graphServer();
+    renderConsole(ROUTES, "/tables/papers/graph-index");
+    await ready();
+    fireEvent.change(screen.getByLabelText("Start key"), { target: { value: "alice" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain('"graph_queries"');
+    expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+    expect(asked).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Run query" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Response" }).textContent).toContain('"took": 3')
+    );
+    expect(address()).toBe("/tables/papers/graph-index?index=graph_idx&start=alice&view=raw");
+  });
+
+  it("reads the index's counts again on Refresh counts", async () => {
+    const { server } = graphServer();
+    renderConsole(ROUTES, "/tables/papers/graph-index");
+    await ready();
+    const reads = () =>
+      server.requests.filter(
+        (request) => request.method === "GET" && request.path.endsWith("/tables/papers/indexes")
+      ).length;
+    const before = reads();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh counts" }));
+    await waitFor(() => expect(reads()).toBe(before + 1));
   });
 
   it("asks for the best path between two keys", async () => {
@@ -204,7 +256,7 @@ describe("Graph index", () => {
       ROUTES,
       "/tables/papers/graph-index?index=graph_idx&mode=path&start=alice&target=bob&objective=min_weight_sum&depth=4"
     );
-    await screen.findByRole("table", { name: "Edges" });
+    await screen.findByRole("list", { name: "Edges" });
     expect(asked[0]).toEqual({
       index: "graph_idx",
       shortest_path: {
@@ -217,29 +269,32 @@ describe("Graph index", () => {
     });
     expect((screen.getByLabelText("Target key") as HTMLInputElement).value).toBe("bob");
     expect(screen.getAllByText("1 path, 2 nodes and 1 edge.").length).toBeGreaterThan(0);
+    expect(facts()).toContain("Paths1");
     // A path has no limit and returns its own path.
     expect(screen.queryByLabelText("Limit")).toBeNull();
   });
 
-  it("loads sample keys, and uses one as the start key", async () => {
+  it("offers the first documents of the table as samples, and loading one fills the start key", async () => {
     const server = fakeTablesServer({
       papers: { ...PAPERS, documents: [{ title: "a" }, { title: "b" }] },
     });
     renderConsole(ROUTES, "/tables/papers/graph-index");
     await ready();
-    fireEvent.click(screen.getByRole("button", { name: "Load sample keys" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Use key doc-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Load sample: b" }));
     expect((screen.getByLabelText("Start key") as HTMLInputElement).value).toBe("doc-1");
-    expect(
-      server.requests.filter((request) => request.path.endsWith("/tables/papers/query"))
-    ).toHaveLength(1);
+    const reads = server.requests.filter((request) =>
+      request.path.endsWith("/tables/papers/query")
+    );
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.body).toMatchObject({ limit: 5, fields: ["title", "name", "label"] });
+    expect(screen.getByRole("button", { name: "Load sample" })).toBeTruthy();
   });
 
   it("says a query reaches no documents", async () => {
     graphServer({ kind: "nodes", nodes: [], stats: { returned_items: 0, truncated: false } });
     renderConsole(ROUTES, "/tables/papers/graph-index?index=graph_idx&start=nobody");
     expect(await screen.findByText("This query reaches no documents.")).toBeTruthy();
-    expect(screen.queryByRole("radio", { name: "Graph" })).toBeNull();
+    expect(screen.queryByTestId("force-graph")).toBeNull();
   });
 
   it("says the server refused a query, and runs it again on retry", async () => {
@@ -251,10 +306,13 @@ describe("Graph index", () => {
         "The server did not accept this query. Check the keys, the depth and the edge types."
       )
     ).toBeTruthy();
-    expect(screen.queryByText(/secret detail/)).toBeNull();
+    // The server's own words are shown as data under the alert.
+    expect(screen.getByRole("group", { name: "Server response" }).textContent).toContain(
+      "secret detail"
+    );
     state.status = 200;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await screen.findByRole("table", { name: "Nodes" });
+    await screen.findByTestId("force-graph");
     expect(asked).toHaveLength(2);
   });
 

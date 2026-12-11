@@ -631,27 +631,33 @@ them.
 
 ### Graph index (`T/graph-index`, Workbench)
 
-- **Request:** Graph index, Mode (Neighbors, Traverse, Path), Start key with "Load sample
-  keys", Target key (Path), Depth (Traverse and Path), Limit (Neighbors and Traverse),
-  Best path (Path), Minimum weight, Edge types. Options: "Return the path to every
-  document" (Neighbors and Traverse).
-- **"Load sample keys"** reads the keys of a few of the table's documents and offers the
-  first five, each a button that puts the key in Start key.
+- **Header:** "Load sample" offers the first five documents of the table, each named by
+  its title (or its key) with the key it starts from; loading one puts its key in Start
+  key and does not run. "Refresh counts" reads the table's indexes again, with the edge
+  counts. "View index" opens the chosen index, which shows its configuration.
+- **Request:** Graph index, Mode (Neighbors, Traverse, Path), Start key, Target key
+  (Path), Depth (Traverse and Path), Limit (Neighbors and Traverse), Best path (Path),
+  Minimum weight, Edge types, and "Return the path to every document" (Neighbors and
+  Traverse). Nothing is behind Options.
 - **Graph index** says how many edges the index holds, and that a result can be
   incomplete while the index is rebuilt. Each edge type is named with its count.
 - **Run:** "Run query".
 - **Address:** the request that was run: `index`, `mode`, `start`, `target`, `depth`,
   `limit`, `objective`, `weight`, `type` (one for each edge type) and `paths`; and the
-  view (`view`). An address that holds a request runs it.
-- **Result:** Views: Table (the nodes with their key, name, table, depth and path, and
-  the edges with their ends, type and weight), Graph (the working graph, where a
-  document opens its key, depth, path and document as JSON).
-- **Header:** "View index" opens the chosen index, which shows its configuration.
+  view (`view`: `table` or `raw`; the graph needs none). An address that holds a request
+  runs it.
+- **Result:** facts Nodes, the time, Edges and, for a path, Paths. Views: Graph (the drawn
+  graph; under it what is known about the chosen document, its key, depth, path and
+  document as JSON, or a sentence asking to choose one; and the first 40 edges with their
+  ends, type and weight), Table (the nodes with their key, name, table, depth and path,
+  and the first 200 edges), Raw (the query request as sent, readable before a run, and
+  the whole answer). "Copy result" copies the result as JSON. The drawing keeps its pan
+  and zoom when the query runs again, a document is chosen or the counts are refreshed.
 - A table with no graph index shows one sentence and "Create index" in place of the
   request.
 - **Choices:** runs: on the button / steps: one run / layout: beside / first view: Graph
-  (the drawn graph with its inspector) / views: Graph, Table, Raw / comparing: none /
-  samples: the first five document keys of the table.
+  (the drawn graph with its inspector and edges) / views: Graph, Table, Raw / comparing:
+  none / samples: the first five document keys of the table.
 
 ### Eval sets (`T/evals`, List)
 

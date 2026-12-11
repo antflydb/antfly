@@ -1,7 +1,7 @@
 import { CodeValue, RecordsTable } from "@antfly/design-system/console";
 import { ForceGraph, type GraphData, type GraphNode } from "@antfly/graph";
 import type { GraphResult } from "@antfly/sdk";
-import { useId, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import {
   formatWeight,
   type GraphView,
@@ -13,6 +13,12 @@ import {
 
 /** The most edges the table of edges shows. A result with more says how many it holds. */
 const MOST_EDGES_SHOWN = 200;
+
+/** The most edges listed under the drawn graph. The Table view lists more. */
+const MOST_EDGES_LISTED = 40;
+
+const NO_EDGES =
+  'This result holds no edges. Check "Return the path to every document" under Options to see the edges between them.';
 
 const NODE_COLORS = {
   start: { label: "Start", color: "var(--chart-1)" },
@@ -81,9 +87,23 @@ function NodeFacts({ node }: { node: ResultNode }) {
   );
 }
 
+/** What a node shows when the pointer rests on it. */
+function nodeTooltip(node: GraphNode<ResultNode>) {
+  return (
+    <div className="space-y-1">
+      <div className="font-medium">{node.label}</div>
+      <div className="text-xs text-muted-foreground">{node.metadata?.key}</div>
+      {node.metadata?.depth !== undefined ? (
+        <div className="text-xs">Depth {node.metadata.depth}</div>
+      ) : null}
+    </div>
+  );
+}
+
 /**
- * The result of a query to a graph index: its nodes and edges as two tables,
- * or drawn as a graph whose nodes open what is known about them.
+ * The result of a query to a graph index: drawn as a graph with what is known
+ * about the chosen document and the edges, or its nodes and edges as two
+ * tables. The drawing keeps its pan and zoom when the query runs again.
  */
 export function GraphResultViews({
   result,
@@ -97,6 +117,7 @@ export function GraphResultViews({
   const [chosen, setChosen] = useState<string | null>(null);
   const byId = useMemo(() => new Map(graph.nodes.map((node) => [node.id, node])), [graph.nodes]);
   const selected = chosen ? (byId.get(chosen) ?? null) : null;
+  const choose = useCallback((node: GraphNode<ResultNode>) => setChosen(node.id), []);
   const drawn = useMemo<GraphData<ResultNode>>(
     () => ({
       nodes: graph.nodes.map((node) => ({
@@ -121,28 +142,22 @@ export function GraphResultViews({
   }
 
   if (view === "graph") {
+    const listed = graph.edges.slice(0, MOST_EDGES_LISTED);
     return (
-      <div className="flex flex-col gap-4" data-slot="graph-view">
+      <div className="flex flex-col gap-6" data-slot="graph-view">
         <figure className="flex flex-col gap-2">
-          <div className="h-[560px] overflow-hidden rounded-md border">
+          <div className="h-[480px] overflow-hidden rounded-md border">
             <ForceGraph
               data={drawn}
               colorConfig={NODE_COLORS}
-              minHeight={560}
+              minHeight={480}
               className="border-0"
+              keepViewport
               showLegend
               showMinimap
               showSearch
-              onNodeClick={(node: GraphNode<ResultNode>) => setChosen(node.id)}
-              renderTooltip={(node) => (
-                <div className="space-y-1">
-                  <div className="font-medium">{node.label}</div>
-                  <div className="text-xs text-muted-foreground">{node.metadata?.key}</div>
-                  {node.metadata?.depth !== undefined ? (
-                    <div className="text-xs">Depth {node.metadata.depth}</div>
-                  ) : null}
-                </div>
-              )}
+              onNodeClick={choose}
+              renderTooltip={nodeTooltip}
             />
           </div>
           <figcaption className="text-xs text-muted-foreground">
@@ -150,7 +165,43 @@ export function GraphResultViews({
             about it. The Table view lists the same documents and edges.
           </figcaption>
         </figure>
-        {selected ? <NodeFacts node={selected} /> : null}
+        {selected ? (
+          <NodeFacts node={selected} />
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Select a document in the graph to see its key, its depth, the path to it and its
+            document.
+          </p>
+        )}
+        <Titled
+          title="Edges"
+          note={
+            graph.edges.length > listed.length
+              ? `The first ${listed.length} of ${graph.edges.length.toLocaleString("en-US")} edges. The Table view lists more.`
+              : undefined
+          }
+        >
+          {listed.length > 0 ? (
+            <ul aria-label="Edges" className="flex flex-col divide-y divide-border border-y">
+              {listed.map((edge) => (
+                <li
+                  key={edge.id}
+                  className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-1.5 text-sm"
+                >
+                  <span className="min-w-0 break-words">
+                    {byId.get(edge.source)?.label ?? shortKey(edge.source)} to{" "}
+                    {byId.get(edge.target)?.label ?? shortKey(edge.target)}
+                  </span>
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {[edge.type, `weight ${formatWeight(edge.weight)}`].filter(Boolean).join(", ")}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">{NO_EDGES}</p>
+          )}
+        </Titled>
       </div>
     );
   }
@@ -220,10 +271,7 @@ export function GraphResultViews({
             ]}
           />
         ) : (
-          <p className="text-sm text-muted-foreground">
-            This result holds no edges. Check "Return the path to every document" under Options to
-            see the edges between them.
-          </p>
+          <p className="text-sm text-muted-foreground">{NO_EDGES}</p>
         )}
       </Titled>
     </div>

@@ -3,21 +3,27 @@
  * HTTP status the page's sentence is chosen by.
  */
 
-import type { GraphQuery, GraphResult } from "@antfly/sdk";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { GraphQuery } from "@antfly/sdk";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTablesApi } from "@/hooks/use-tables";
-import { graphQueryKey, runGraphQuery, sampleKeys } from "@/lib/graph-index";
+import {
+  type GraphAnswer,
+  graphQueryKey,
+  runGraphQuery,
+  type SampleDocument,
+  sampleDocuments,
+} from "@/lib/graph-index";
 
 /**
  * The result of one query to a graph index. Nothing is asked until a request
- * is given: the request the address holds. `result` is undefined until the
- * answer arrives, and null when the server answered with no result.
+ * is given: the request the address holds. `answer` is undefined until it
+ * arrives.
  */
 export function useGraphQuery(
   table: string,
   request: GraphQuery | null
 ): {
-  result: GraphResult | null | undefined;
+  answer: GraphAnswer | undefined;
   isFetching: boolean;
   isError: boolean;
   error: unknown;
@@ -40,7 +46,7 @@ export function useGraphQuery(
     retry: false,
   });
   return {
-    result: request ? query.data : undefined,
+    answer: request ? query.data : undefined,
     isFetching: query.isFetching,
     isError: query.isError,
     error: query.error,
@@ -49,8 +55,18 @@ export function useGraphQuery(
   };
 }
 
-/** Loads a few keys of the table's documents, to start a query from. */
-export function useSampleKeys(table: string) {
+/**
+ * The first few documents of the table, offered under "Load sample". A table
+ * whose documents cannot be read offers none.
+ */
+export function useSampleDocuments(table: string): SampleDocument[] {
   const api = useTablesApi();
-  return useMutation({ mutationFn: () => sampleKeys(api, table) });
+  const query = useQuery({
+    queryKey: [api.connection.apiUrl, "tables", table, "graph-index", "samples"],
+    queryFn: ({ signal }) => sampleDocuments(api, table, signal),
+    enabled: table !== "",
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: false,
+  });
+  return query.data ?? [];
 }

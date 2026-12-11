@@ -71,7 +71,7 @@ async function install(page: Page) {
               hits: {
                 total: { value: 2, relation: "exact" },
                 hits: [
-                  { _id: "paper-a", _score: 1, _source: {} },
+                  { _id: "paper-a", _score: 1, _source: { title: "Rivers of the north" } },
                   { _id: "paper-b", _score: 1, _source: {} },
                 ],
               },
@@ -89,7 +89,7 @@ async function install(page: Page) {
   return { ...api, asked };
 }
 
-test("a graph index is traversed from a sample key and read as tables and as a graph", async ({
+test("a graph index is traversed from a sample and read as a graph and as tables", async ({
   page,
 }) => {
   const api = await install(page);
@@ -99,15 +99,17 @@ test("a graph index is traversed from a sample key and read as tables and as a g
   const run = content(page).getByRole("button", { name: "Run query" });
   await expect(run).toBeDisabled();
 
-  await content(page).getByRole("button", { name: "Load sample keys" }).click();
-  await content(page).getByRole("button", { name: "Use key paper-a" }).click();
+  // The first documents of the table are offered as samples; one fills Start key.
+  await content(page).getByRole("button", { name: "Load sample: Rivers of the north" }).click();
   await expect(content(page).getByLabel("Start key")).toHaveValue("paper-a");
   await content(page).getByLabel("Start key").press("ControlOrMeta+Enter");
 
-  const nodes = content(page).getByRole("table", { name: "Nodes" });
-  await expect(nodes.getByRole("row")).toHaveCount(4);
-  await expect(nodes).toContainText("Snow melt and flow");
-  await expect(content(page).getByRole("table", { name: "Edges" }).getByRole("row")).toHaveCount(3);
+  // The first view is the drawn graph with what is known about a document and the edges.
+  await expect(content(page).locator('[data-slot="graph-view"]')).toBeVisible();
+  await expect(content(page).locator(".react-flow__node")).toHaveCount(3);
+  const edges = content(page).getByRole("list", { name: "Edges" });
+  await expect(edges.getByRole("listitem")).toHaveCount(2);
+  await expect(edges).toContainText("Snow melt and flow to A history of the port");
   await expect(content(page).getByText("3 nodes and 2 edges.").first()).toBeVisible();
   await expect(page).toHaveURL(/\/tables\/papers\/graph-index\?index=citations&start=paper-a$/);
   expect(api.asked[0]).toMatchObject({
@@ -115,15 +117,45 @@ test("a graph index is traversed from a sample key and read as tables and as a g
     traverse: { start: { keys: ["paper-a"] }, max_depth: 2, limit: 100, include_paths: true },
   });
 
-  await content(page).getByRole("radio", { name: "Graph" }).click();
-  await expect(page).toHaveURL(/start=paper-a&view=graph$/);
-  await expect(content(page).locator('[data-slot="graph-view"]')).toBeVisible();
-  await expect(content(page).getByText("Snow melt and flow").first()).toBeVisible();
+  await content(page).locator(".react-flow__node").filter({ hasText: "A history" }).click();
+  await expect(content(page).getByRole("heading", { name: "A history of the port" })).toBeVisible();
+
+  await content(page).getByRole("radio", { name: "Table" }).click();
+  await expect(page).toHaveURL(/start=paper-a&view=table$/);
+  const nodes = content(page).getByRole("table", { name: "Nodes" });
+  await expect(nodes.getByRole("row")).toHaveCount(4);
+  await expect(nodes).toContainText("Snow melt and flow");
+  await expect(content(page).getByRole("table", { name: "Edges" }).getByRole("row")).toHaveCount(3);
 
   // The address holds the request and the view, and opening it runs the query again.
   await page.reload();
-  await expect(content(page).locator('[data-slot="graph-view"]')).toBeVisible();
+  await expect(content(page).getByRole("table", { name: "Nodes" })).toBeVisible();
   expect(api.asked).toHaveLength(2);
+  expect(api.errors).toEqual([]);
+});
+
+test("running a graph again keeps the pan and zoom the person chose", async ({ page }) => {
+  const api = await install(page);
+  await page.goto("/tables/papers/graph-index?index=citations&start=paper-a");
+  const viewport = content(page).locator(".react-flow__viewport");
+  await expect(content(page).locator(".react-flow__node")).toHaveCount(3);
+  // The first graph is fitted to the frame once.
+  await page.waitForTimeout(600);
+  const fitted = await viewport.getAttribute("style");
+  const pane = content(page).locator(".react-flow__pane");
+  const box = await pane.boundingBox();
+  if (!box) throw new Error("the graph has no pane");
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, -400);
+  await page.waitForTimeout(400);
+  const zoomed = await viewport.getAttribute("style");
+  expect(zoomed).not.toBe(fitted);
+
+  await content(page).locator(".react-flow__node").first().click();
+  await content(page).getByRole("button", { name: "Run query" }).click();
+  await expect.poll(() => api.asked.length).toBe(2);
+  await page.waitForTimeout(600);
+  expect(await viewport.getAttribute("style")).toBe(zoomed);
   expect(api.errors).toEqual([]);
 });
 
@@ -141,16 +173,16 @@ test("a table with no graph index says so and offers Create index", async ({ pag
   expect(api.errors).toEqual([]);
 });
 
-test("Graph index fits a phone in both views", async ({ page }) => {
+test("Graph index fits a phone in every view", async ({ page }) => {
   const api = await install(page);
   await page.setViewportSize({ width: 390, height: 844 });
-  for (const view of ["", "&view=graph"]) {
+  for (const view of ["", "&view=table", "&view=raw"]) {
     await page.goto(`/tables/papers/graph-index?index=citations&start=paper-a${view}`);
-    await expect(content(page).getByText("3 nodes and 2 edges.").first()).toBeVisible();
+    await expect(content(page).getByRole("radio", { name: "Raw" })).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth
     );
-    expect(overflow, `view ${view || "table"}`).toBeLessThanOrEqual(1);
+    expect(overflow, `view ${view || "graph"}`).toBeLessThanOrEqual(1);
   }
   expect(api.errors).toEqual([]);
 });

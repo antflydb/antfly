@@ -1,5 +1,4 @@
 import {
-  Button,
   Checkbox,
   Input,
   Label,
@@ -8,7 +7,6 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Spinner,
 } from "@antfly/design-system";
 import {
   FormField,
@@ -20,7 +18,7 @@ import {
 import type { GraphPathObjective } from "@antfly/sdk";
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useGraphQuery, useSampleKeys } from "@/hooks/use-graph-index";
+import { useGraphQuery, useSampleDocuments } from "@/hooks/use-graph-index";
 import { useIndexes } from "@/hooks/use-indexes";
 import {
   defaultGraphForm,
@@ -34,11 +32,14 @@ import {
   type GraphIndex,
   type GraphMode,
   graphErrorMessage,
+  graphFailureData,
+  graphHref,
   graphIndexes,
-  graphIndexPath,
   graphParams,
+  graphQueryBody,
   graphRequestKey,
   graphSummary,
+  indexHelpOf,
   NO_GRAPH_INDEX,
   PATH_OBJECTIVES,
   readGraphForm,
@@ -46,10 +47,10 @@ import {
   requestOfForm,
   resultGraph,
   resultIsEmpty,
-  SAMPLE_KEYS_SHOWN,
-  shortKey,
+  sampleOf,
 } from "@/lib/graph-index";
 import { createIndexPath, indexPath } from "@/lib/indexes";
+import { formatSearchTime } from "@/lib/search";
 import type { Table } from "@/lib/tables";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
 import { GraphResultViews } from "./graph-results";
@@ -101,57 +102,18 @@ function Check({
   );
 }
 
-/**
- * "Load sample keys": the keys of a few of the table's documents, each a
- * button that puts the key in "Start key".
- */
-function SampleKeys({ table, onUse }: { table: string; onUse: (key: string) => void }) {
-  const sample = useSampleKeys(table);
-  const keys = (sample.data ?? []).slice(0, SAMPLE_KEYS_SHOWN);
-  return (
-    <div className="flex flex-col items-start gap-2" data-slot="sample-keys">
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={() => sample.mutate()}
-        disabled={sample.isPending}
-        aria-busy={sample.isPending || undefined}
-      >
-        {sample.isPending ? <Spinner aria-hidden="true" /> : null}
-        Load sample keys
-      </Button>
-      {sample.isError && !sample.isPending ? (
-        <p role="alert" className="text-sm text-destructive">
-          {graphErrorMessage("keys", sample.error)}
-        </p>
-      ) : null}
-      {sample.isSuccess && keys.length === 0 ? (
-        <p className="text-xs text-muted-foreground">This table holds no documents.</p>
-      ) : null}
-      {keys.length > 0 ? (
-        <ul aria-label="Sample keys" className="flex flex-wrap gap-1.5">
-          {keys.map((key) => (
-            <li key={key}>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="font-mono text-xs"
-                aria-label={`Use key ${key}`}
-                onClick={() => onUse(key)}
-              >
-                {shortKey(key)}
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
-  );
-}
-
-function GraphIndexWorkbench({ table, indexes }: { table: string; indexes: GraphIndex[] }) {
+function GraphIndexWorkbench({
+  table,
+  indexes,
+  onRefresh,
+  refreshing,
+}: {
+  table: string;
+  indexes: GraphIndex[];
+  /** Reads the table's indexes again, with their counts. */
+  onRefresh: () => void;
+  refreshing: boolean;
+}) {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const view = readGraphView(params);
@@ -194,60 +156,41 @@ function GraphIndexWorkbench({ table, indexes }: { table: string; indexes: Graph
       return;
     }
     written.current = key;
-    const next = new URLSearchParams(key);
-    if (view !== "table") next.set("view", view);
-    navigate(`${graphIndexPath(table)}?${next.toString()}`, { preventScrollReset: true });
+    navigate(graphHref(table, key, view), { preventScrollReset: true });
   };
 
-  const result = query.result;
+  const samples = useSampleDocuments(table).map((document) => ({
+    ...sampleOf(document),
+    onSelect: () => set({ startKey: document.key }),
+  }));
+
+  const answer = query.answer;
+  const result = answer?.result;
   const graph = useMemo(
     () => resultGraph(result ?? null, ran?.startKey.trim() ?? ""),
     [result, ran]
   );
   const failed = query.isError && !query.isFetching;
   const nothing = !failed && result !== undefined && resultIsEmpty(result, graph);
-  const drawable = result?.kind === "nodes" || result?.kind === "paths";
-
-  const viewHref = (value: string) => {
-    const next = new URLSearchParams(params);
-    if (value === "table") next.delete("view");
-    else next.set("view", value);
-    const queryString = next.toString();
-    return queryString ? `${graphIndexPath(table)}?${queryString}` : graphIndexPath(table);
-  };
-
-  const indexHelp = index
-    ? [
-        index.totalEdges === null
-          ? ""
-          : `${index.totalEdges.toLocaleString("en-US")} ${index.totalEdges === 1 ? "edge" : "edges"}.`,
-        index.rebuilding ? "This index is being rebuilt, so a result can be incomplete." : "",
-      ]
-        .filter(Boolean)
-        .join(" ")
-    : "";
+  const failureData = failed ? graphFailureData(query.error) : null;
+  const indexHelp = indexHelpOf(index);
+  const paths = result?.kind === "paths" ? result.paths.length : null;
 
   return (
     <WorkbenchPage
       title="Graph index"
       description={GRAPH_INDEX_DESCRIPTION}
       parents={[tableCrumb(table)]}
-      actions={index ? [{ label: "View index", href: indexPath(table, index.name) }] : undefined}
+      samples={samples}
+      actions={[
+        { label: "Refresh counts", onSelect: onRefresh, pending: refreshing },
+        ...(index ? [{ label: "View index", href: indexPath(table, index.name) }] : []),
+      ]}
       run={{ label: RUN, running: query.isFetching, needs: current.needs }}
       onRun={run}
       onCancel={query.cancel}
     >
-      <WorkbenchRequest
-        options={
-          form.mode === "path" ? undefined : (
-            <Check
-              label="Return the path to every document"
-              checked={form.includePaths}
-              onChange={(includePaths) => set({ includePaths })}
-            />
-          )
-        }
-      >
+      <WorkbenchRequest>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="Graph index" help={indexHelp || undefined}>
             {({ id, describedBy }) => (
@@ -307,7 +250,6 @@ function GraphIndexWorkbench({ table, indexes }: { table: string; indexes: Graph
             />
           )}
         </Field>
-        <SampleKeys table={table} onUse={(startKey) => set({ startKey })} />
         {form.mode === "path" ? (
           <Field label="Target key" help="The key of the document the path ends at.">
             {({ id, describedBy }) => (
@@ -421,20 +363,60 @@ function GraphIndexWorkbench({ table, indexes }: { table: string; indexes: Graph
             </div>
           </fieldset>
         ) : null}
+        {form.mode === "path" ? null : (
+          <Check
+            label="Return the path to every document"
+            checked={form.includePaths}
+            onChange={(includePaths) => set({ includePaths })}
+          />
+        )}
       </WorkbenchRequest>
       <WorkbenchResult
         before={GRAPH_INDEX_BEFORE}
         summary={result ? graphSummary(result, graph) : undefined}
+        ran={
+          answer
+            ? {
+                count: {
+                  label: "Nodes",
+                  value: graph.nodes.length.toLocaleString("en-US"),
+                },
+                time: answer.took === null ? undefined : formatSearchTime(answer.took),
+                more: [
+                  { label: "Edges", value: graph.edges.length.toLocaleString("en-US") },
+                  ...(paths === null
+                    ? []
+                    : [{ label: "Paths", value: paths.toLocaleString("en-US") }]),
+                ],
+              }
+            : undefined
+        }
         empty={nothing ? GRAPH_INDEX_EMPTY : null}
         error={
           failed
             ? {
                 title: "Unable to run this query",
                 message: graphErrorMessage("query", query.error),
+                data: failureData ? { label: "Server response", value: failureData } : undefined,
               }
             : null
         }
-        views={drawable ? { value: view, options: GRAPH_VIEWS, hrefFor: viewHref } : undefined}
+        views={{
+          value: view,
+          options: GRAPH_VIEWS,
+          hrefFor: (next) => graphHref(table, addressKey, next),
+        }}
+        raw={{
+          request: current.request
+            ? JSON.stringify(graphQueryBody(current.request), null, 2)
+            : null,
+          response: answer?.json ?? null,
+        }}
+        copy={
+          result && !nothing
+            ? { label: "Copy result", value: JSON.stringify(result, null, 2) }
+            : undefined
+        }
       >
         {result && !nothing ? (
           <GraphResultViews result={result} graph={graph} view={view} />
@@ -482,7 +464,14 @@ function GraphIndexOf({ table }: { table: Table }) {
       </WorkbenchPage>
     );
   }
-  return <GraphIndexWorkbench table={table.name} indexes={indexes} />;
+  return (
+    <GraphIndexWorkbench
+      table={table.name}
+      indexes={indexes}
+      onRefresh={() => void loaded.refetch()}
+      refreshing={loaded.isFetching}
+    />
+  );
 }
 
 /** Graph index: the edges between the documents of one table, followed from a key. */
