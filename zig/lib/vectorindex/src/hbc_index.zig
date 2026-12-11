@@ -2863,7 +2863,9 @@ fn searchProfiledRequestAttempt(
 
     hbc_runtime.beginSearchEpoch(self);
     defer hbc_runtime.endSearchEpoch(self);
-    if (use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
+    // Flat routing already selected its posting frontier. Warming the HBC
+    // routing tree here would read and verify nodes outside that frontier.
+    if (!use_flat_routing and use_search_cache and comptime @hasDecl(Index, "pinUpperTreeCache")) {
         try self.pinUpperTreeCache(&txn);
     }
     var filter_state = try search_types.RequestFilterState.init(self.alloc, req);

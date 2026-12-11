@@ -23472,6 +23472,45 @@ test "hbc old snapshot metadata cannot poison the current cache generation" {
     try expectCachedMetadata(&idx, 1, "snapshot:new");
 }
 
+test "flat routed search leaves the unrelated upper tree cold" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+
+    var idx = try HBCIndex.open(alloc, path, .{
+        .dims = 2,
+        .metric = .l2_squared,
+        .leaf_size = 2,
+        .branching_factor = 2,
+        .use_quantization = true,
+        .centroid_directory_mode = .flat_exact,
+        .max_pinned_tree_nodes = 8,
+        .pinned_tree_depth = 2,
+    });
+    defer idx.close();
+    for (1..17) |i| try idx.insert(i, &.{ @floatFromInt(i), 1 });
+    try std.testing.expect(idx.metadata.node_count > 1);
+    idx.clearNodeCache();
+    idx.clearQuantizedCache();
+
+    // Exercise the normal cached search entry point. Count only upper-tree
+    // pins; the selected postings may legitimately populate other caches.
+    var flat = try idx.searchWithRequest(.{ .query = &.{ 8, 1 }, .k = 1, .search_effort = 0.5 });
+    defer flat.deinit();
+    try std.testing.expectEqual(@as(u64, 8), flat.items.items[0].vector_id);
+    try std.testing.expectEqual(@as(usize, 0), idx.pinned_node_cache.count());
+    try std.testing.expectEqual(@as(usize, 0), idx.pinned_quantized_cache.count());
+
+    idx.config.centroid_directory_mode = .hbc;
+    var tree = try idx.searchWithRequest(.{ .query = &.{ 8, 1 }, .k = 1, .search_effort = 0.5 });
+    defer tree.deinit();
+    try std.testing.expectEqual(@as(u64, 8), tree.items.items[0].vector_id);
+    try std.testing.expect(idx.pinnedNodeCached(idx.publishedRootNode()));
+}
+
 test "hbc old snapshot cannot repopulate pinned upper tree after publication" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
