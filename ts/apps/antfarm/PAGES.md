@@ -1001,7 +1001,7 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 | Tool | Request | Run | Result |
 |---|---|---|---|
 | Chunk text | Model, target and overlap tokens, separator, threshold, max chunks, text | "Chunk text" | Chunks. Views: Table, Text |
-| Extract | Mode (entities or structured data), model, thresholds, labels or schema, text | "Extract entities" or "Extract data" | Views: Table (Entity, Label, Confidence, Position), Text, JSON |
+| Extract | Mode (entities or structured data), model, text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
 | Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Score, Document |
 | Knowledge graph | Model, threshold, entity and relation labels, text | "Build graph" | Views: Table (nodes and edges), Graph |
 | Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
@@ -1014,11 +1014,12 @@ as a draft.
 - **Chunk text.** runs: on the button / steps: one run / layout: beside / first view: Text
   (the text with each chunk marked, and the chunks listed) / views: Text, Table, Raw /
   comparing: none / samples: Technical documentation, Wikipedia excerpt, Legal contract.
-- **Extract.** runs: on the button, and the confidence threshold filters the entities
-  shown without a run / steps: one run / layout: beside / first view: Text (the text with
-  each entity marked, or the extracted data) / views: Text, Table, JSON, Raw / comparing:
-  none / samples: Tech news, Scientific text, Product review for entities, and People and
-  companies for structured data.
+- **Extract.** runs: on the button, and the lowest confidence shown filters the entities
+  without a run / steps: one run / layout: beside / first view: Text (the text with each
+  entity marked, its legend, the count of each label and the entity table; or the values
+  of each structure, marked in the text when the model gave their spans) / views: Text,
+  Table, JSON, Raw / comparing: none / samples: Tech news, Scientific text, Product review
+  for entities, and People and companies for structured data.
 - **Rerank.** runs: on the button / steps: one run / layout: beside / first view: Table
   (with score bars) / views: Table, Raw / comparing: before and after inside one result:
   each document's original position beside its rank / samples: Photosynthesis.

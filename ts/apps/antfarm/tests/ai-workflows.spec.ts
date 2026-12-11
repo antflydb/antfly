@@ -25,7 +25,7 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 
 const routes = [
   ["/tools/chunk", "Chunking Playground"],
-  ["/tools/extract", "Extraction Playground"],
+  ["/tools/extract", "Extract"],
   ["/tools/rerank", "Rerank"],
   ["/tools/knowledge-graph", "Knowledge Graph Playground"],
   ["/tools/embed", "Embedding Playground"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))
@@ -271,7 +271,7 @@ test.describe("AI workflow routes", () => {
   test("captures light, dark, and mobile workflow layouts", async ({ page }, testInfo) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/tools/extract");
-    await expect(page.getByRole("heading", { name: "Extraction Playground" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Extract", exact: true })).toBeVisible();
     await testInfo.attach("ai-workflow-light", {
       body: await page.screenshot({ fullPage: true }),
       contentType: "image/png",
@@ -303,10 +303,15 @@ test.describe("AI workflow routes", () => {
     });
 
     await page.setViewportSize({ width: 390, height: 844 });
-    const configurationPanel = page.locator(".af-ai-panel").filter({ hasText: "Configuration" });
-    await expect(configurationPanel).toBeVisible();
+    const request = page.getByRole("form", { name: "Request" });
+    await expect(request.getByRole("button", { name: "Extract entities" })).toBeVisible();
     expect(
-      await configurationPanel.evaluate((panel) => panel.scrollWidth - panel.clientWidth)
+      await request.evaluate((region) => region.scrollWidth - region.clientWidth)
+    ).toBeLessThanOrEqual(1);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+      )
     ).toBeLessThanOrEqual(1);
     await testInfo.attach("ai-workflow-mobile", {
       body: await page.screenshot({ fullPage: true }),

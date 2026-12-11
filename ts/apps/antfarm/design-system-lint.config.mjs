@@ -8,7 +8,6 @@ export default {
   legacy: [
     "src/pages/ChunkingPlaygroundPage.tsx",
     "src/pages/EmbeddingPlaygroundPage.tsx",
-    "src/pages/ExtractionPlaygroundPage.tsx",
     "src/pages/InferenceGatewayPage.tsx",
     "src/pages/KnowledgeGraphPlaygroundPage.tsx",
     "src/pages/ReaderPlaygroundPage.tsx",

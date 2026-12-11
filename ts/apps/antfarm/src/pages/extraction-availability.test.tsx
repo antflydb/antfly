@@ -1,7 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import ExtractionPlaygroundPage from "./ExtractionPlaygroundPage";
 import KnowledgeGraphPlaygroundPage from "./KnowledgeGraphPlaygroundPage";
 
 const mocks = vi.hoisted(() => ({ models: ["gliner2"], request: vi.fn() }));
@@ -37,7 +36,6 @@ afterEach(() => {
 });
 
 describe.each([
-  ["extraction", ExtractionPlaygroundPage],
   ["graph", KnowledgeGraphPlaygroundPage],
 ] as const)("%s playground availability", (_, Page) => {
   it.each([

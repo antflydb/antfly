@@ -54,7 +54,6 @@ import { ConnectionsPage } from "./pages/connections/ConnectionsPage";
 import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
 import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
-import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
 import { AddEvalItemPage } from "./pages/evals/AddEvalItemPage";
 import { CreateEvalSetPage } from "./pages/evals/CreateEvalSetPage";
 import { EvalItemsPage } from "./pages/evals/EvalItemsPage";
@@ -99,6 +98,7 @@ import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
+import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
 import { RerankToolPage } from "./pages/tools/RerankToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
@@ -330,7 +330,7 @@ function AppContent() {
                       />
                       <Route path={GATEWAY_PATH} element={<InferenceGatewayPage />} />
                       <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
-                      <Route path={TOOLS.extract} element={<ExtractionPlaygroundPage />} />
+                      <Route path={TOOLS.extract} element={<ExtractToolPage />} />
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
                       <Route
                         path={TOOLS.knowledgeGraph}
