@@ -135473,26 +135473,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
     const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
     var replacement_options = options;
     if (frozen_shard) |path| {
-        const io = std.testing.io;
-        var src = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-        defer src.close(io);
-        try src.access(io, "source-vectors", .{});
-        const resolved = try src.realPathFileAlloc(io, ".", a);
-        defer a.free(resolved);
-        const scratch = replacement_dir.path();
-        if (std.mem.startsWith(u8, scratch, resolved) and
-            (scratch.len == resolved.len or resolved.len == 1 or scratch[resolved.len] == std.fs.path.sep))
-            return error.SourceContainsBenchmarkScratch;
-        try std.Io.Dir.cwd().createDirPath(io, replacement_dir.path());
-        var dst = try std.Io.Dir.cwd().openDir(io, replacement_dir.path(), .{});
-        defer dst.close(io);
-        var walker = try src.walk(a);
-        defer walker.deinit();
-        while (try walker.next(io)) |entry| switch (entry.kind) {
-            .directory => try dst.createDirPath(io, entry.path),
-            .file => try src.copyFile(entry.path, dst, entry.path, io, .{}),
-            else => return error.UnsupportedFrozenShardEntry,
-        };
+        try copyFrozenPassageShard(a, path, replacement_dir.path());
         replacement_options.prefer_existing_identity_namespace = true;
         replacement_options.table_storage = null;
     }
@@ -161402,6 +161383,28 @@ test "document write progresses while vector writer waits for WAL capacity" {
     try std.testing.expectEqualStrings("vector", hits.hits[0].id);
 }
 
+fn copyFrozenPassageShard(a: std.mem.Allocator, path: []const u8, scratch: []const u8) !void {
+    const io = std.testing.io;
+    var src = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer src.close(io);
+    try src.access(io, "source-vectors", .{});
+    const resolved = try src.realPathFileAlloc(io, ".", a);
+    defer a.free(resolved);
+    if (std.mem.startsWith(u8, scratch, resolved) and
+        (scratch.len == resolved.len or resolved.len == 1 or scratch[resolved.len] == std.fs.path.sep))
+        return error.SourceContainsBenchmarkScratch;
+    try std.Io.Dir.cwd().createDirPath(io, scratch);
+    var dst = try std.Io.Dir.cwd().openDir(io, scratch, .{});
+    defer dst.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => try dst.createDirPath(io, entry.path),
+        .file => try src.copyFile(entry.path, dst, entry.path, io, .{}),
+        else => return error.UnsupportedFrozenShardEntry,
+    };
+}
+
 test "filtered passage page projects top 100 with bounded source reads" {
     const frozen = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_SHARD");
     const manifest = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_QUERIES");
@@ -161441,7 +161444,19 @@ test "filtered passage page projects top 100 with bounded source reads" {
     } else null;
     var tmp = try TestDirectory.init("passage-page");
     defer tmp.cleanup();
-    const path = frozen orelse std.mem.span(tmp.path().ptr);
+    const owner_mode = platform.env.getenv("ANTFLY_BENCH_PASSAGE_OWNER_MODE");
+    const writer = if (owner_mode) |mode| blk: {
+        if (std.mem.eql(u8, mode, "writer")) break :blk true;
+        if (std.mem.eql(u8, mode, "readonly")) break :blk false;
+        return error.InvalidPassageOwnerMode;
+    } else false;
+    const scratch_path = std.mem.span(tmp.path().ptr);
+    // Both explicit modes operate on a new private copy. Opening the retained
+    // source with workers enabled could replay state and invalidate later arms.
+    const path = if (frozen != null and owner_mode != null) blk: {
+        try copyFrozenPassageShard(a, frozen.?, scratch_path);
+        break :blk scratch_path;
+    } else frozen orelse scratch_path;
     var opts: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false, .table_storage = .{ .dense_embeddings = .vector_store } };
     if (frozen != null) {
         opts.open_mode = .query_readonly;
@@ -161519,6 +161534,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     defer Advice.configure("control") catch unreachable;
     const before_open = try Device.baseline();
+    if (owner_mode != null) {
+        opts.open_mode = if (writer) .writer else .query_readonly;
+        opts.start_index_workers = writer;
+        opts.start_optional_runtimes = writer;
+        std.debug.print("passage_owner mode={s} start_index_workers={} copied={}\n", .{ @tagName(opts.open_mode), opts.start_index_workers, frozen != null });
+    }
     const open_start = platform_time.monotonicNs();
     var db = try DB.open(a, path, opts);
     defer db.close();
