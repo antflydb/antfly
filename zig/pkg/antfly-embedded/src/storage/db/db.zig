@@ -161412,6 +161412,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         vector: [768]f32,
         filter: []const u8,
         expected_digest: []const u8,
+        arrival_offset_ns: u64 = 0,
         eligible: u64,
         candidates: u64,
     };
@@ -161430,6 +161431,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
             if (parsed[0].ordinal != 0) return error.InvalidFrozenWave;
         } else if (width != 1 or parsed.len != 1) return error.InvalidFrozenWave;
         for (parsed, 0..) |q, n| {
+            if ((n == 0 and q.arrival_offset_ns != 0) or
+                (n > 0 and q.arrival_offset_ns < parsed[n - 1].arrival_offset_ns) or
+                q.arrival_offset_ns > 60 * std.time.ns_per_s) return error.InvalidFrozenArrivalSchedule;
             if (q.expected_digest.len != 64 or q.candidates < 100) return error.InvalidFrozenWave;
             for (parsed[0..n]) |prev| if (prev.ordinal == q.ordinal) return error.InvalidFrozenWave;
         }
@@ -161514,6 +161518,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads, last.bytes - first.bytes });
     }
     const Wave = struct {
+        release_ns: u64 = 0,
         width: usize,
         admission: ?std.Io.Semaphore,
         arrived: std.atomic.Value(usize) = .init(0),
@@ -161523,6 +161528,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const Reader = struct {
         db: *DB,
         wave: *Wave,
+        dispatched_ns: u64 = 0,
         finished_ns: u64 = 0,
         queued_ns: u64 = 0,
         target: usize,
@@ -161567,6 +161573,15 @@ test "filtered passage page projects top 100 with bounded source reads" {
             };
         }
         fn check(r: *@This()) !void {
+            if (r.frozen_query) |query| {
+                const deadline = r.wave.release_ns + query.arrival_offset_ns;
+                while (true) {
+                    const now = platform_time.monotonicNs();
+                    if (now >= deadline) break;
+                    try std.testing.io.sleep(.fromNanoseconds(deadline - now), .awake);
+                }
+            }
+            r.dispatched_ns = platform_time.monotonicNs();
             var vector: [768]f32 = @splat(0);
             vector[0] = @floatFromInt(r.target);
             vector[1] = 1;
@@ -161668,6 +161683,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             }
             wave.ready.waitUncancelable(std.testing.io);
             released_ns = platform_time.monotonicNs();
+            wave.release_ns = released_ns;
         }
         var slowest = readers[0];
         var last_ns: u64 = 0;
@@ -161692,6 +161708,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             repetition != 0,
         });
         for (readers[0..width]) |r| if (r.frozen_query) |q| {
+            std.debug.print("passage_arrival ordinal={d} planned_ns={d} actual_ns={d} warm={}\n", .{ q.ordinal, q.arrival_offset_ns, r.dispatched_ns -| released_ns, repetition != 0 });
             std.debug.print("passage_frozen_phases ordinal={d} warm={} profile={f}\n", .{ q.ordinal, repetition != 0, std.json.fmt(r.phases, .{}) });
             std.debug.print("passage_frozen_query ordinal={d} db_ns={d} queue_ns={d} from_release_ns={d} metadata_ns={d} artifact_ns={d} projected_ns={d} candidates={d} eligible={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.queued_ns, r.finished_ns -| released_ns, r.metadata, r.artifact, r.projection, r.candidates, r.eligible, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
         };
