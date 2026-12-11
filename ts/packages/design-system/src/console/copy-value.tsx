@@ -1,8 +1,9 @@
 "use client";
 
 import { Check, Copy } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
 import { midSentence } from "./format";
 
 export interface CopyValueProps {
@@ -85,9 +86,10 @@ export interface CodeValueProps {
 }
 
 /**
- * A value shown whole, wrapped in a bordered mono block, with a copy button
- * that has a visible label. Used where a value is too long or too important to
- * cut to one line.
+ * A value shown whole in a code block, with a copy button that has a visible
+ * label. Used where a value is too long or too important to cut to one line.
+ * The block is the design system's code block. Its own copy control is an
+ * icon that shows on hover, so the labelled button stands under it instead.
  */
 export function CodeValue({
   value,
@@ -96,22 +98,21 @@ export function CodeValue({
   copyName,
 }: CodeValueProps): React.JSX.Element {
   const { copied, copy } = useCopy(value);
-  const valueId = useId();
   const name = copyName ?? midSentence(label);
 
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
-      <pre
-        id={valueId}
-        role="group"
-        aria-label={labelledBy ? undefined : label}
-        aria-labelledby={labelledBy}
-        // biome-ignore lint/a11y/noNoninteractiveTabindex: a long value scrolls, so it must be reachable by keyboard
-        tabIndex={0}
-        className="max-h-64 w-full overflow-auto rounded-md border bg-muted/30 px-3 py-2 font-mono text-sm break-all whitespace-pre-wrap"
-      >
-        {value}
-      </pre>
+      <CodeBlock>
+        <CodeBlockContent
+          role="group"
+          aria-label={labelledBy ? undefined : label}
+          aria-labelledby={labelledBy}
+          wrap
+          className="max-h-64 px-3 py-2 break-all"
+        >
+          {value}
+        </CodeBlockContent>
+      </CodeBlock>
       <Button type="button" variant="outline" size="sm" onClick={copy}>
         {copied ? "Copied" : `Copy ${name}`}
       </Button>

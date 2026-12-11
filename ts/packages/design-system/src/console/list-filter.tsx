@@ -1,9 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { cn } from "@/lib/utils";
 import { useConsole } from "./provider";
 
 export interface ListFilterProps {
@@ -46,22 +45,23 @@ export function ListFilter({
   }, [value]);
 
   return (
-    <div className={cn("flex flex-col gap-1.5", className)} data-slot="list-filter">
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        id={id}
-        type="search"
-        className="w-64 max-w-full"
-        autoComplete="off"
-        spellCheck={false}
-        value={text}
-        onChange={(event) => {
-          const next = event.target.value;
-          setText(next);
-          written.current = next;
-          navigate(hrefFor(next), { replace: true });
-        }}
-      />
+    <div className={className} data-slot="list-filter">
+      <Field className="w-64 max-w-full gap-1.5">
+        <FieldLabel htmlFor={id}>{label}</FieldLabel>
+        <Input
+          id={id}
+          type="search"
+          autoComplete="off"
+          spellCheck={false}
+          value={text}
+          onChange={(event) => {
+            const next = event.target.value;
+            setText(next);
+            written.current = next;
+            navigate(hrefFor(next), { replace: true });
+          }}
+        />
+      </Field>
     </div>
   );
 }

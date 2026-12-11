@@ -1,16 +1,78 @@
 "use client";
 
 /**
- * Two parts a form may hold, in a create step, a settings section or a
- * workbench request: a repeating group of inputs, and the switch that shows the
- * form's values as JSON.
+ * The parts a form may hold, in a create step, a settings section or a
+ * workbench request: a field with its label, a repeating group of inputs, and
+ * the switch that shows the form's values as JSON.
  */
 
 import { type ReactNode, useEffect, useId, useRef } from "react";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+
+/** What ties a control to the label, the line and the error of its field. */
+export interface FormFieldControl {
+  id: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: true;
+}
+
+export interface FormFieldProps {
+  /** Names the control: "Statement", "Chunk size". */
+  label: ReactNode;
+  /** One line under the control saying what it takes. */
+  description?: string;
+  /** What is wrong with the value, in the page's own words. */
+  error?: string | null;
+  /**
+   * The control. A function is given the `id` and the ARIA attributes to
+   * spread on it. A control that has an id already is given as it is, with
+   * that id in `htmlFor`.
+   */
+  children: ReactNode | ((control: FormFieldControl) => ReactNode);
+  /** The id of a control that is given as it is. */
+  htmlFor?: string;
+  className?: string;
+}
+
+/**
+ * One control of a form with its label over it, then the line that says what
+ * it takes and what is wrong with it. It is the design system's field, at the
+ * spacing the consoles use, with the label and the messages tied to the
+ * control.
+ */
+export function FormField({
+  label,
+  description,
+  error,
+  children,
+  htmlFor,
+  className,
+}: FormFieldProps): React.JSX.Element {
+  const ownId = useId();
+  const id = htmlFor ?? ownId;
+  const descriptionId = `${id}-description`;
+  const errorId = `${id}-error`;
+  const describedBy = [description ? descriptionId : null, error ? errorId : null]
+    .filter(Boolean)
+    .join(" ");
+  const control: FormFieldControl = {
+    id,
+    ...(describedBy ? { "aria-describedby": describedBy } : {}),
+    ...(error ? { "aria-invalid": true as const } : {}),
+  };
+  return (
+    <Field className={cn("min-w-0 gap-1.5", className)} data-invalid={error ? true : undefined}>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {typeof children === "function" ? children(control) : children}
+      {description ? <FieldDescription id={descriptionId}>{description}</FieldDescription> : null}
+      {error ? <FieldError id={errorId}>{error}</FieldError> : null}
+    </Field>
+  );
+}
 
 export interface RepeatingGroupProps<Item> {
   /** Names the group for assistive technology, usually the plural noun: "Fields". */
@@ -200,7 +262,7 @@ export function JsonEditable({
   return (
     <div className="flex w-full min-w-0 flex-col gap-4" data-slot="json-editable">
       <div className="flex flex-col gap-1">
-        <div className="flex items-center gap-2">
+        <Field orientation="horizontal" className="w-fit gap-2">
           <Switch
             id={switchId}
             checked={editing}
@@ -208,8 +270,8 @@ export function JsonEditable({
             disabled={disabled}
             aria-describedby={refused ? refusedId : undefined}
           />
-          <Label htmlFor={switchId}>Edit as JSON</Label>
-        </div>
+          <FieldLabel htmlFor={switchId}>Edit as JSON</FieldLabel>
+        </Field>
         {refused ? (
           <p id={refusedId} role="alert" className="max-w-2xl text-sm text-destructive">
             {refused}
@@ -217,8 +279,8 @@ export function JsonEditable({
         ) : null}
       </div>
       {editing ? (
-        <div className="flex flex-col gap-2">
-          <Label htmlFor={editorId} className="sr-only">{`${label} as JSON`}</Label>
+        <Field className="gap-2">
+          <FieldLabel htmlFor={editorId} className="sr-only">{`${label} as JSON`}</FieldLabel>
           <Textarea
             id={editorId}
             value={json}
@@ -232,11 +294,11 @@ export function JsonEditable({
             className="font-mono text-sm"
           />
           {error ? (
-            <p id={errorId} role="alert" className="max-w-2xl text-sm text-destructive">
+            <FieldError id={errorId} className="max-w-2xl">
               {error}
-            </p>
+            </FieldError>
           ) : null}
-        </div>
+        </Field>
       ) : (
         children
       )}

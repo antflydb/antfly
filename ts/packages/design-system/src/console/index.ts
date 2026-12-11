@@ -85,6 +85,9 @@ export {
 export { EntryShell, type EntryShellProps } from "./entry-shell";
 export { readTextFilter, type TextFilter } from "./filtering";
 export {
+  FormField,
+  type FormFieldControl,
+  type FormFieldProps,
   JsonEditable,
   type JsonEditableProps,
   RepeatingGroup,

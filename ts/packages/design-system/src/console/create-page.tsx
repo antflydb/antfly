@@ -20,6 +20,7 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -511,8 +512,8 @@ export function StepChecklist({
 
   return (
     <div className="flex max-w-2xl flex-col gap-3" data-slot="step-checklist">
-      <div className="grid max-w-md gap-2">
-        <Label htmlFor={searchId}>Search {noun.many}</Label>
+      <Field className="max-w-md gap-2">
+        <FieldLabel htmlFor={searchId}>Search {noun.many}</FieldLabel>
         <Input
           id={searchId}
           type="search"
@@ -521,7 +522,7 @@ export function StepChecklist({
           autoComplete="off"
           disabled={disabled}
         />
-      </div>
+      </Field>
       <fieldset className="min-w-0">
         <legend className="sr-only">{label}</legend>
         {shown.length === 0 ? (

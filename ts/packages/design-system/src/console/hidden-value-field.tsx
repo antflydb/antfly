@@ -2,8 +2,8 @@
 
 import { useId, useState } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 
 export interface HiddenValueFieldProps {
@@ -52,8 +52,8 @@ export function HiddenValueField({
 
   return (
     <div className={cn("flex min-w-0 flex-col gap-3", className)} data-slot="hidden-value-field">
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={id}>{label}</Label>
+      <Field className="gap-1.5">
+        <FieldLabel htmlFor={id}>{label}</FieldLabel>
         <Input
           id={id}
           name={name}
@@ -69,25 +69,22 @@ export function HiddenValueField({
           aria-describedby={note ? noteId : undefined}
         />
         {note ? (
-          <p
-            id={noteId}
-            className={cn("text-sm", error ? "text-destructive" : "text-muted-foreground")}
-          >
+          <FieldDescription id={noteId} className={cn(error && "text-destructive")}>
             {note}
-          </p>
+          </FieldDescription>
         ) : null}
-      </div>
-      <div className="flex items-center gap-2">
+      </Field>
+      <Field orientation="horizontal" className="w-fit gap-2">
         <Checkbox
           id={showId}
           checked={shown}
           onCheckedChange={(checked) => setShown(checked === true)}
           disabled={disabled}
         />
-        <Label htmlFor={showId} className="font-normal">
+        <FieldLabel htmlFor={showId} className="font-normal">
           {showLabel}
-        </Label>
-      </div>
+        </FieldLabel>
+      </Field>
     </div>
   );
 }

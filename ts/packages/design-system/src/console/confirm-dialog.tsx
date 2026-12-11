@@ -11,8 +11,8 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { CodeValue } from "./copy-value";
 
@@ -191,12 +191,12 @@ export function ConfirmDialog({
         ) : null}
 
         {confirmName !== undefined ? (
-          <div className="grid gap-2">
-            <Label htmlFor={inputId}>
+          <Field className="gap-2">
+            <FieldLabel htmlFor={inputId}>
               <span>
                 Type <span className="font-mono">{confirmName}</span> to confirm.
               </span>
-            </Label>
+            </FieldLabel>
             <Input
               id={inputId}
               value={typed}
@@ -205,12 +205,12 @@ export function ConfirmDialog({
               autoComplete="off"
               spellCheck={false}
             />
-          </div>
+          </Field>
         ) : null}
 
         {proof ? (
-          <div className="grid gap-2">
-            <Label htmlFor={proofId}>Your password</Label>
+          <Field className="gap-2">
+            <FieldLabel htmlFor={proofId}>Your password</FieldLabel>
             <Input
               ref={proofRef}
               id={proofId}
@@ -231,15 +231,11 @@ export function ConfirmDialog({
               aria-invalid={!!shownProofError}
               aria-describedby={shownProofError ? `${proofErrorId} ${proofHelpId}` : proofHelpId}
             />
-            {shownProofError ? (
-              <p id={proofErrorId} role="alert" className="text-sm text-destructive">
-                {shownProofError}
-              </p>
-            ) : null}
-            <p id={proofHelpId} className="text-sm text-muted-foreground">
+            {shownProofError ? <FieldError id={proofErrorId}>{shownProofError}</FieldError> : null}
+            <FieldDescription id={proofHelpId}>
               {proofHelp ?? "Enter your password to confirm that it is you."}
-            </p>
-          </div>
+            </FieldDescription>
+          </Field>
         ) : null}
 
         <AlertDialogFooter>

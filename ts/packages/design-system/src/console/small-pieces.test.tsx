@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
   CatalogPageSkeleton,
+  CodeValue,
   CopyValue,
   CreatePageSkeleton,
   DetailPageSkeleton,
@@ -23,6 +24,25 @@ describe("console small pieces", () => {
     const label = screen.getByText("Degraded");
     expect(label).toHaveAttribute("data-status", "warn");
     expect(label.querySelector('[data-slot="status-dot"]')).toHaveAttribute("data-kind", "warn");
+  });
+
+  it("shows a value whole in the design system's code block, with a labelled copy button", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(<CodeValue value={'{"limit": 10}'} label="Filter" copyName="JSON" />);
+
+    const block = screen.getByRole("group", { name: "Filter" });
+    expect(block).toHaveAttribute("data-slot", "code-block-content");
+    expect(block.closest('[data-slot="code-block"]')).not.toBeNull();
+    expect(block).toHaveTextContent('{"limit": 10}');
+    // A long value scrolls, so the block can be reached by keyboard.
+    expect(block).toHaveAttribute("tabindex", "0");
+    // The one copy control is the button with its words. The block's icon is left out.
+    expect(document.querySelector('[data-slot="code-block-copy-button"]')).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Copy JSON" }));
+    expect(writeText).toHaveBeenCalledWith('{"limit": 10}');
+    expect(screen.getByRole("button", { name: "Copied" })).toBeVisible();
   });
 
   it("copies a value with a control that has a text label", async () => {

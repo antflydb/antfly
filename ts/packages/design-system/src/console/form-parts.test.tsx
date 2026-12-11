@@ -5,6 +5,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   CreatePage,
+  FormField,
   JsonEditable,
   RecordsTable,
   RepeatingGroup,
@@ -58,6 +59,39 @@ function Fields({
     </RepeatingGroup>
   );
 }
+
+describe("FormField", () => {
+  it("is the design system's field, with the label tied to the control it is given", () => {
+    render(<FormField label="Statement">{(control) => <textarea {...control} />}</FormField>);
+    const control = screen.getByLabelText("Statement");
+    expect(control.tagName).toBe("TEXTAREA");
+    expect(control).not.toHaveAttribute("aria-describedby");
+    expect(control).not.toHaveAttribute("aria-invalid");
+    expect(control.closest('[data-slot="field"]')).not.toBeNull();
+    expect(screen.getByText("Statement")).toHaveAttribute("data-slot", "field-label");
+  });
+
+  it("ties the line and the error to the control, and marks it as wrong", () => {
+    render(
+      <FormField label="Chunk size" description="In characters." error="Enter a number.">
+        {(control) => <input {...control} />}
+      </FormField>
+    );
+    const control = screen.getByLabelText("Chunk size");
+    expect(control).toHaveAttribute("aria-invalid", "true");
+    expect(control).toHaveAccessibleDescription("In characters. Enter a number.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a number.");
+  });
+
+  it("labels a control that has an id of its own", () => {
+    render(
+      <FormField label="Topic" htmlFor="topic">
+        <input id="topic" />
+      </FormField>
+    );
+    expect(screen.getByLabelText("Topic")).toHaveAttribute("id", "topic");
+  });
+});
 
 describe("RepeatingGroup", () => {
   it("is a row of inputs for each item, a remove on each, and one add after the last", () => {

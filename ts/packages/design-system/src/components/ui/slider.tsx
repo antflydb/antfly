@@ -11,6 +11,8 @@ function Slider({
   value,
   min = 0,
   max = 100,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
   ...props
 }: React.ComponentProps<typeof SliderPrimitive.Root>) {
   const _values = React.useMemo(
@@ -25,6 +27,8 @@ function Slider({
       value={value}
       min={min}
       max={max}
+      aria-label={_values.length === 1 ? undefined : ariaLabel}
+      aria-labelledby={_values.length === 1 ? undefined : ariaLabelledBy}
       className={cn(
         "relative flex w-full touch-none items-center select-none data-[disabled]:opacity-50 data-[orientation=vertical]:h-full data-[orientation=vertical]:min-h-44 data-[orientation=vertical]:w-auto data-[orientation=vertical]:flex-col",
         className
@@ -51,6 +55,10 @@ function Slider({
         <SliderPrimitive.Thumb
           data-slot="slider-thumb"
           key={index}
+          // The thumb is the control a screen reader lands on, so a slider
+          // with one thumb gives it the name the slider was given.
+          aria-label={_values.length === 1 ? ariaLabel : undefined}
+          aria-labelledby={_values.length === 1 ? ariaLabelledBy : undefined}
           className={cn(
             // square ink-bordered handle — sits on top of the amber range,
             // bg-background gives high contrast in both light and dark modes
