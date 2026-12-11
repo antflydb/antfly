@@ -24,6 +24,8 @@ export function useTimeSeries(
   refresh: boolean
 ): {
   result: SeriesResult | undefined;
+  /** When the result shown arrived, in milliseconds since the epoch. */
+  answeredAt: number;
   isFetching: boolean;
   /** True while the first answer to this request is on its way. */
   isLoading: boolean;
@@ -50,6 +52,7 @@ export function useTimeSeries(
   });
   return {
     result: request ? query.data : undefined,
+    answeredAt: query.dataUpdatedAt,
     isFetching: query.isFetching,
     isLoading: query.isLoading,
     isError: query.isError,

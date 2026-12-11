@@ -605,24 +605,29 @@ them.
 ### Time series (`T/time-series`, Workbench)
 
 - **Request:** Timestamp field, Measurement, Group by, Interval, Start, End, Dimension
-  filters (a repeating group of a field and a value). Options: Alignment origin, "Show a
-  missing measurement as zero" and "Run the query again every 10 seconds".
+  filters (a repeating group of a field and a value), "Show a missing measurement as zero"
+  and "Refresh every 10 seconds". Options: Alignment origin.
 - **Interval:** a length such as `30s`, `5m` or `1h`, or a calendar unit (minute, hour,
   day, week, month, quarter, year), which follows UTC. The alignment origin applies to a
   length alone.
 - **Run:** "Run query". It is held until the form holds a whole request, and says what
-  is missing.
+  is missing. While "Refresh every 10 seconds" is on, the page runs what the form holds
+  after a pause in typing, and the request of the address again every 10 seconds, and a
+  status line says so in place of the button.
 - **Address:** the request that was run: `timestamp`, `measurement`, `group`,
   `interval`, `origin`, `start`, `end`, `filter` (one for each dimension filter) and
-  `fill`. An address that holds a request runs it.
-- **Result:** up to 20 series. One chart per series with its unit, each with its values
-  as a table (UTC bucket, Count, Average, Min, Max) that is drawn while it is open, a
-  hundred buckets at a time; then the JSON and SQL requests and the query profile as code
-  blocks. A series with a missing measurement breaks its line there.
+  `fill`; and the view (`view`). An address that holds a request runs it.
+- **Result:** facts: Series, Time, Buckets, and while the refresh is on, Updated. Up to 20
+  series, one chart per series with its unit, each with its values as a table (UTC
+  bucket, Count, Average, Min, Max) that is drawn while it is open, a hundred buckets at a
+  time. A series with a missing measurement breaks its line there. "Copy series" copies
+  the series as JSON. Raw holds the request as JSON and as SQL, with a line saying how
+  the two differ, and the answer with its query profile.
 - A refresh runs the request of the address again and keeps the result in place.
-- **Choices:** runs: on the button, and again every 10 seconds when the option is on /
-  steps: one run / layout: beside / first view: Charts (one drawn chart for each series,
-  with its values as a table) / views: Charts, Raw / comparing: none / samples: none.
+- **Choices:** runs: on the button, and while "Refresh every 10 seconds" is on, as the
+  person types, after a short pause, and again every 10 seconds / steps: one run /
+  layout: beside / first view: Charts (one drawn chart for each series, with its values
+  as a table) / views: Charts, Raw / comparing: none / samples: none.
 
 ### Graph index (`T/graph-index`, Workbench)
 

@@ -148,10 +148,56 @@ describe("Time series", () => {
     fireEvent.click(within(chart).getByRole("button", { name: "Hide values of sensor" }));
     expect(within(chart).queryByRole("table")).toBeNull();
 
-    expect(screen.getAllByText("1 series, 2 buckets.").length).toBeGreaterThan(0);
-    expect(screen.getByRole("group", { name: "JSON request" }).textContent).toContain("readings");
-    expect(screen.getByRole("group", { name: "SQL request" }).textContent).toContain("temperature");
-    expect(screen.getByRole("group", { name: "Query profile" }).textContent).toContain("shards");
+    // What ran is the facts at the start of the result bar.
+    const facts = document.querySelector('[data-slot="workbench-facts"]') as HTMLElement;
+    expect(facts.textContent).toContain("Series1");
+    expect(facts.textContent).toContain("Buckets2");
+    expect(screen.getByRole("button", { name: "Copy series" })).toBeTruthy();
+
+    // Raw holds the request as JSON and as SQL, and the answer with its profile.
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(address()).toBe(`${ADDRESS}&view=raw`);
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain("readings");
+    expect(screen.getByRole("group", { name: "SQL" }).textContent).toContain("temperature");
+    expect(screen.getByRole("group", { name: "Response" }).textContent).toContain("shards");
+    expect(screen.queryByRole("heading", { name: "sensor" })).toBeNull();
+  });
+
+  it("reads the request as JSON and as SQL before it is run", async () => {
+    const { asked } = seriesServer();
+    renderConsole(ROUTES, "/tables/readings/time-series");
+    await ready();
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain("observed_at");
+    expect(screen.getByRole("group", { name: "SQL" }).textContent).toContain("temperature");
+    expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+    expect(asked).toEqual([]);
+  });
+
+  it("keeps the previous result on screen while a changed request runs", async () => {
+    let sent = false;
+    const { asked } = seriesServer();
+    renderConsole(ROUTES, ADDRESS);
+    await screen.findByRole("heading", { name: "sensor" });
+    const answered = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: Request | string | URL, init?: RequestInit) => {
+      const request = typeof input === "object" && "signal" in input ? input : null;
+      if (!request || !new URL(request.url).pathname.endsWith("/db/v1/query")) {
+        return answered(input, init);
+      }
+      sent = true;
+      // The answer never arrives, so the run stays running.
+      return new Promise<Response>(() => undefined);
+    });
+    fireEvent.change(screen.getByLabelText("Interval"), { target: { value: "1m" } });
+    fireEvent.click(await ready());
+    expect(await screen.findByRole("button", { name: "Cancel request" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "sensor" })).toBeTruthy();
+    expect(
+      screen.getByText("This result is from the previous run. The next one is loading.")
+    ).toBeTruthy();
+    expect(sent).toBe(true);
+    expect(asked).toHaveLength(1);
   });
 
   it("holds the run button and says what the request still needs", async () => {
@@ -230,7 +276,10 @@ describe("Time series", () => {
         "The server did not accept this query. Check the field names, the interval and the range."
       )
     ).toBeTruthy();
-    expect(screen.queryByText(/secret detail/)).toBeNull();
+    // The server's own answer is shown as data under the alert's sentence.
+    expect(screen.getByRole("group", { name: "Server response" }).textContent).toContain(
+      "secret detail"
+    );
     refuse = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByRole("heading", { name: "sensor" });
@@ -243,15 +292,41 @@ describe("Time series", () => {
     await screen.findByRole("heading", { name: "sensor" });
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      fireEvent.click(screen.getByLabelText("Run the query again every 10 seconds"));
+      // The refresh is a field of the request, in view.
+      fireEvent.click(screen.getByLabelText("Refresh every 10 seconds"));
       await vi.advanceTimersByTimeAsync(10_500);
       await waitFor(() => expect(asked.length).toBeGreaterThanOrEqual(2));
-      // The result stays, and the run button does not turn into a cancel.
+      // The result stays, and the run button gives way to a line that says how the page runs.
       expect(screen.getByRole("heading", { name: "sensor" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Run query" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Run query" })).toBeNull();
+      expect(
+        screen.getByText("This page runs as you type, and again every 10 seconds.")
+      ).toBeTruthy();
+      expect(document.querySelector('[data-slot="workbench-facts"]')?.textContent).toContain(
+        "Updated"
+      );
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("runs a changed request after a pause while the refresh is on, and on the button once it is off", async () => {
+    const { asked } = seriesServer();
+    renderConsole(ROUTES, ADDRESS);
+    await screen.findByRole("heading", { name: "sensor" });
+    fireEvent.click(screen.getByLabelText("Refresh every 10 seconds"));
+    fireEvent.change(screen.getByLabelText("Interval"), { target: { value: "1m" } });
+    await waitFor(() => expect(address()).toContain("interval=1m"));
+    await waitFor(() => expect(JSON.stringify(asked.at(-1))).toContain('"fixed_interval":"1m"'));
+    const before = asked.length;
+    fireEvent.click(screen.getByLabelText("Refresh every 10 seconds"));
+    fireEvent.change(screen.getByLabelText("Interval"), { target: { value: "2m" } });
+    const run = await ready();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(asked).toHaveLength(before);
+    expect(address()).toContain("interval=1m");
+    fireEvent.click(run);
+    await waitFor(() => expect(address()).toContain("interval=2m"));
   });
 
   it("says a table is not there", async () => {

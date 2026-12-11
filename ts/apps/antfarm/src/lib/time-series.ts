@@ -179,6 +179,10 @@ export function requestOfForm(
   return { request, needs: null };
 }
 
+/** What the SQL request is, beside the JSON request, as Raw says it. */
+export const SQL_NOTE =
+  "The same query as SQL. It returns the buckets that hold a measurement, where the JSON request returns every bucket of the range.";
+
 /** The same query as the JSON and the SQL the API takes, as text. */
 export function requestTexts(request: SeriesRequest): { json: string; sql: string } {
   return {
@@ -238,6 +242,21 @@ export function readTimeSeriesForm(params: URLSearchParams): TimeSeriesForm | nu
   };
 }
 
+export const TIME_SERIES_VIEWS = [{ value: "charts", label: "Charts" }];
+
+/** The view the address names: "charts", the first, or "raw". */
+export function readTimeSeriesView(params: URLSearchParams): string {
+  return params.get("view") === "raw" ? "raw" : "charts";
+}
+
+/** This page's address with a request and a view. */
+export function timeSeriesHref(table: string, request: string, view: string): string {
+  const params = new URLSearchParams(request);
+  if (view !== "charts") params.set("view", view);
+  const query = params.toString();
+  return query ? `${timeSeriesPath(table)}?${query}` : timeSeriesPath(table);
+}
+
 /** The request part of an address, as one string. */
 export function timeSeriesRequestKey(params: URLSearchParams): string {
   const held = readTimeSeriesForm(params);
@@ -254,6 +273,10 @@ export interface SeriesResult {
   series: Series[];
   /** How the server ran the query, when it says. */
   profile: unknown;
+  /** How long the query took, in milliseconds, when the server says. */
+  took: number | null;
+  /** The answer as it arrived, as indented JSON. */
+  json: string;
 }
 
 /** Runs one time-series query. */
@@ -263,7 +286,12 @@ export async function runSeries(
   signal?: AbortSignal
 ): Promise<SeriesResult> {
   const answer = await api.client.series(request, { signal });
-  return { series: answer.series, profile: answer.result.profile ?? null };
+  return {
+    series: answer.series,
+    profile: answer.result.profile ?? null,
+    took: typeof answer.result.took === "number" ? answer.result.took : null,
+    json: JSON.stringify(answer.result, null, 2),
+  };
 }
 
 // How a series is drawn.
@@ -359,10 +387,15 @@ export function formatMeasurement(value: number | null | undefined): string {
   return value.toLocaleString("en-US", { maximumFractionDigits: 6 });
 }
 
+/** The most buckets a series of a result holds. */
+export function mostBuckets(result: SeriesResult): number {
+  return result.series.reduce((most, series) => Math.max(most, series.points.length), 0);
+}
+
 /** One line about a result: "2 series, 24 buckets each." */
 export function seriesSummary(result: SeriesResult): string {
   const count = result.series.length;
-  const buckets = result.series.reduce((most, series) => Math.max(most, series.points.length), 0);
+  const buckets = mostBuckets(result);
   const series = count === 1 ? "1 series" : `${count} series`;
   const each = count === 1 ? "" : " each";
   return `${series}, ${buckets === 1 ? "1 bucket" : `${buckets} buckets`}${each}.`;
@@ -375,6 +408,25 @@ export const TIME_SERIES_DESCRIPTION = `Measurements of this table over time, in
 export const TIME_SERIES_BEFORE = "Run the query to see each series as a chart and as a table.";
 
 export const TIME_SERIES_EMPTY = "No measurements match this query.";
+
+/** How the status line says the page runs while the refresh is on. */
+export const REFRESH_HOW = "This page runs as you type, and again every 10 seconds.";
+
+/**
+ * What the server answered a refused query with, as text to show as data
+ * under the alert, or null when it said nothing a person can act on. A query
+ * the server took and then refused carries the server's words in its error.
+ */
+export function timeSeriesFailureData(error: unknown): string | null {
+  if (error instanceof Error && error.name === "AntflyResponseError") return error.message;
+  const status = statusOfError(error);
+  if (status === null || status < 400 || status >= 500 || status === 401 || status === 403) {
+    return null;
+  }
+  const body = (error as { body?: unknown }).body;
+  if (body === undefined || body === null || body === "") return null;
+  return typeof body === "string" ? body : JSON.stringify(body, null, 2);
+}
 
 /** What to say when a time-series query fails. The sentence never holds text from the server. */
 export function timeSeriesErrorMessage(error: unknown): string {

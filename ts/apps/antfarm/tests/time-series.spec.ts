@@ -95,7 +95,9 @@ test("a time-series query is filled in, run, and read as charts and tables", asy
   await expect(page).toHaveURL(/interval=5m&start=2026-11-06T12%3A00%3A00Z.*filter=site%3Anorth$/);
   expect(api.asked).toHaveLength(1);
   expect(JSON.stringify(api.asked[0])).toContain("north");
-  await expect(content(page).getByText("2 series, 3 buckets each.").first()).toBeVisible();
+  const facts = content(page).locator('[data-slot="workbench-facts"]');
+  await expect(facts).toContainText("Series2");
+  await expect(facts).toContainText("Buckets3");
   await expect(
     content(page).getByRole("img", { name: "Average of temperature over time for sensor-b" })
   ).toBeVisible();
@@ -105,13 +107,12 @@ test("a time-series query is filled in, run, and read as charts and tables", asy
   await expect(values.getByRole("row")).toHaveCount(4);
   await expect(values.getByRole("row", { name: /12:05:00Z/ })).toContainText("No value");
 
-  await expect(content(page).getByRole("group", { name: "JSON request" })).toContainText(
-    "readings"
-  );
-  await expect(content(page).getByRole("group", { name: "SQL request" })).toContainText(
-    "temperature"
-  );
-  await expect(content(page).getByRole("group", { name: "Query profile" })).toContainText("shards");
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/filter=site%3Anorth&view=raw$/);
+  await expect(content(page).getByRole("group", { name: "Request" })).toContainText("readings");
+  await expect(content(page).getByRole("group", { name: "SQL" })).toContainText("temperature");
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("shards");
+  await content(page).getByRole("radio", { name: "Charts" }).click();
 
   // The address holds the request, and opening it runs the query again.
   await page.reload();
@@ -132,10 +133,32 @@ test("a refused time-series query says so and is run again on retry", async ({ p
       "The server did not accept this query. Check the field names, the interval and the range."
     )
   ).toBeVisible();
-  await expect(content(page).getByText("unknown field")).toHaveCount(0);
+  await expect(content(page).getByRole("group", { name: "Server response" })).toContainText(
+    "unknown field"
+  );
   api.state.refuse = false;
   await content(page).getByRole("button", { name: "Retry" }).click();
   await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
+});
+
+test("with the refresh on, a changed field runs the query without the button", async ({ page }) => {
+  const api = await install(page);
+  await page.goto(
+    "/tables/readings/time-series?timestamp=observed_at&measurement=temperature&interval=5m&start=2026-11-06T12%3A00%3A00Z&end=2026-11-06T12%3A15%3A00Z"
+  );
+  await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
+  await content(page).getByLabel("Refresh every 10 seconds").check();
+  await expect(content(page).getByRole("button", { name: "Run query" })).toHaveCount(0);
+  await expect(
+    content(page).getByText("This page runs as you type, and again every 10 seconds.")
+  ).toBeVisible();
+  await content(page).getByLabel("Interval", { exact: true }).fill("1m");
+  await expect(page).toHaveURL(/interval=1m/);
+  await expect.poll(() => JSON.stringify(api.asked.at(-1))).toContain('"fixed_interval":"1m"');
+  await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
+  await content(page).getByLabel("Refresh every 10 seconds").uncheck();
+  await expect(content(page).getByRole("button", { name: "Run query" })).toBeVisible();
+  expect(api.errors).toEqual([]);
 });
 
 test("Time series fits a phone", async ({ page }) => {

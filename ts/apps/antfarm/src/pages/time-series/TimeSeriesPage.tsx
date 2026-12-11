@@ -1,30 +1,37 @@
 import { Checkbox, Input, Label } from "@antfly/design-system";
 import {
-  CodeValue,
   FormField,
+  formatDateTimeSeconds,
   RepeatingGroup,
   WorkbenchPage,
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTimeSeries } from "@/hooks/use-time-series";
+import { formatSearchTime } from "@/lib/search";
 import type { Table } from "@/lib/tables";
 import {
   defaultTimeSeriesForm,
+  mostBuckets,
   newDimensionFilter,
+  REFRESH_HOW,
   readTimeSeriesForm,
+  readTimeSeriesView,
   requestOfForm,
   requestTexts,
+  SQL_NOTE,
   seriesSummary,
   TIME_SERIES_BEFORE,
   TIME_SERIES_DESCRIPTION,
   TIME_SERIES_EMPTY,
+  TIME_SERIES_VIEWS,
   type TimeSeriesForm,
   timeSeriesErrorMessage,
+  timeSeriesFailureData,
+  timeSeriesHref,
   timeSeriesParams,
-  timeSeriesPath,
   timeSeriesRequestKey,
 } from "@/lib/time-series";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
@@ -85,18 +92,6 @@ function Check({
   );
 }
 
-function Block({ title, children }: { title: string; children: ReactNode }) {
-  const titleId = useId();
-  return (
-    <section aria-labelledby={titleId} className="flex min-w-0 flex-col gap-2">
-      <h3 id={titleId} className="text-sm font-medium text-foreground">
-        {title}
-      </h3>
-      {children}
-    </section>
-  );
-}
-
 function TimeSeries({ table }: { table: Table }) {
   const name = table.name;
   const [params] = useSearchParams();
@@ -122,6 +117,7 @@ function TimeSeries({ table }: { table: Table }) {
 
   const query = useTimeSeries(name, ranRequest, refresh);
   const current = requestOfForm(name, form);
+  const view = readTimeSeriesView(params);
   // A run a person started shows as running. One the refresh started keeps the result in place.
   const [started, setStarted] = useState(false);
   useEffect(() => {
@@ -138,50 +134,46 @@ function TimeSeries({ table }: { table: Table }) {
       return;
     }
     written.current = key;
-    navigate(`${timeSeriesPath(name)}?${key}`, { preventScrollReset: true });
+    // A run the page starts as the person types replaces the address, so the
+    // history holds the requests a person ran and not each pause in typing.
+    navigate(timeSeriesHref(name, key, view), { preventScrollReset: true, replace: refresh });
   };
 
   const set = (patch: Partial<TimeSeriesForm>) => setForm((held) => ({ ...held, ...patch }));
   const result = query.result;
   const failed = query.isError && !query.isFetching;
   const nothing = !failed && result !== undefined && result.series.length === 0;
-  const texts = useMemo(() => (ranRequest ? requestTexts(ranRequest) : null), [ranRequest]);
-  const refreshId = useId();
+  // Raw shows the request the form holds, so it can be read before it is sent.
+  const texts = current.request ? requestTexts(current.request) : null;
+  const failureData = failed ? timeSeriesFailureData(query.error) : null;
 
   return (
     <WorkbenchPage
       title="Time series"
       description={TIME_SERIES_DESCRIPTION}
       parents={[tableCrumb(name)]}
-      run={{ label: RUN, running, needs: current.needs }}
+      run={
+        refresh
+          ? {
+              on: "typing",
+              how: REFRESH_HOW,
+              request: timeSeriesParams(form).toString(),
+              running,
+              needs: current.needs,
+            }
+          : { label: RUN, running, needs: current.needs }
+      }
       onRun={run}
       onCancel={query.cancel}
     >
       <WorkbenchRequest
         options={
-          <>
-            <Field
-              label="Alignment origin"
-              help="Where buckets of a fixed length are counted from, as a time with a time zone. Optional."
-              value={form.origin}
-              onChange={(origin) => set({ origin })}
-            />
-            <Check
-              label="Show a missing measurement as zero"
-              checked={form.fillZero}
-              onChange={(fillZero) => set({ fillZero })}
-            />
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id={refreshId}
-                checked={refresh}
-                onCheckedChange={(value) => setRefresh(value === true)}
-              />
-              <Label htmlFor={refreshId} className="font-normal">
-                Run the query again every 10 seconds
-              </Label>
-            </div>
-          </>
+          <Field
+            label="Alignment origin"
+            help="Where buckets of a fixed length are counted from, as a time with a time zone. Optional."
+            value={form.origin}
+            onChange={(origin) => set({ origin })}
+          />
         }
       >
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -265,16 +257,57 @@ function TimeSeries({ table }: { table: Table }) {
             </RepeatingGroup>
           </div>
         </fieldset>
+        <div className="flex flex-col gap-3">
+          <Check
+            label="Show a missing measurement as zero"
+            checked={form.fillZero}
+            onChange={(fillZero) => set({ fillZero })}
+          />
+          <Check label="Refresh every 10 seconds" checked={refresh} onChange={setRefresh} />
+        </div>
       </WorkbenchRequest>
       <WorkbenchResult
         title="Series"
         before={TIME_SERIES_BEFORE}
         summary={result ? seriesSummary(result) : undefined}
+        ran={
+          result
+            ? {
+                count: { label: "Series", value: result.series.length.toLocaleString("en-US") },
+                time: result.took === null ? undefined : formatSearchTime(result.took),
+                more: [
+                  { label: "Buckets", value: mostBuckets(result).toLocaleString("en-US") },
+                  ...(refresh && query.answeredAt
+                    ? [{ label: "Updated", value: formatDateTimeSeconds(query.answeredAt) }]
+                    : []),
+                ],
+              }
+            : undefined
+        }
         empty={nothing ? TIME_SERIES_EMPTY : null}
         error={
           failed
-            ? { title: "Unable to run this query", message: timeSeriesErrorMessage(query.error) }
+            ? {
+                title: "Unable to run this query",
+                message: timeSeriesErrorMessage(query.error),
+                data: failureData ? { label: "Server response", value: failureData } : undefined,
+              }
             : null
+        }
+        views={{
+          value: view,
+          options: TIME_SERIES_VIEWS,
+          hrefFor: (next) => timeSeriesHref(name, addressKey, next),
+        }}
+        raw={{
+          request: texts?.json ?? null,
+          equivalents: texts ? [{ label: "SQL", value: texts.sql, note: SQL_NOTE }] : undefined,
+          response: result?.json ?? null,
+        }}
+        copy={
+          result && !nothing
+            ? { label: "Copy series", value: JSON.stringify(result.series, null, 2) }
+            : undefined
         }
       >
         {result && !nothing ? (
@@ -286,32 +319,6 @@ function TimeSeries({ table }: { table: Table }) {
                 measurement={ran?.measurement.trim() ?? ""}
               />
             ))}
-            {texts ? (
-              <>
-                <Block title="JSON request">
-                  <p className="text-xs text-muted-foreground">
-                    The query as the API takes it. It returns every bucket of the range, also the
-                    ones with no measurement.
-                  </p>
-                  <CodeValue value={texts.json} label="JSON request" copyName="JSON request" />
-                </Block>
-                <Block title="SQL request">
-                  <p className="text-xs text-muted-foreground">
-                    The same query as SQL. It returns the buckets that hold a measurement.
-                  </p>
-                  <CodeValue value={texts.sql} label="SQL request" copyName="SQL request" />
-                </Block>
-              </>
-            ) : null}
-            {result.profile ? (
-              <Block title="Query profile">
-                <CodeValue
-                  value={JSON.stringify(result.profile, null, 2)}
-                  label="Query profile"
-                  copyName="query profile"
-                />
-              </Block>
-            ) : null}
           </div>
         ) : undefined}
       </WorkbenchResult>

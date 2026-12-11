@@ -11,6 +11,7 @@ import {
   seriesSummary,
   type TimeSeriesForm,
   timeSeriesErrorMessage,
+  timeSeriesFailureData,
   timeSeriesParams,
   timeSeriesRequestKey,
 } from "./time-series";
@@ -180,8 +181,9 @@ describe("how a series is drawn", () => {
 
   it("says how much a result holds", () => {
     const one = { key: "a", points: points([1, 2]) };
-    expect(seriesSummary({ series: [one], profile: null })).toBe("1 series, 2 buckets.");
-    expect(seriesSummary({ series: [one, one], profile: null })).toBe("2 series, 2 buckets each.");
+    const result = { profile: null, took: null, json: "{}" };
+    expect(seriesSummary({ ...result, series: [one] })).toBe("1 series, 2 buckets.");
+    expect(seriesSummary({ ...result, series: [one, one] })).toBe("2 series, 2 buckets each.");
   });
 });
 
@@ -196,5 +198,20 @@ describe("what a failed time-series query says", () => {
     expect(timeSeriesErrorMessage(new Error("Time-series query failed (500): boom"))).toMatch(
       /^The server could not run this query\./
     );
+  });
+
+  it("gives the server's own answer to a refused query as data", () => {
+    expect(
+      timeSeriesFailureData(new ApiRequestError("HTTP 400", 400, { error: "unknown field" }))
+    ).toBe('{\n  "error": "unknown field"\n}');
+    const refused = new Error("Time-series query failed (400): no field observed");
+    refused.name = "AntflyResponseError";
+    expect(timeSeriesFailureData(refused)).toBe(refused.message);
+    expect(
+      timeSeriesFailureData(new ApiRequestError("HTTP 403", 403, { error: "who" }))
+    ).toBeNull();
+    expect(
+      timeSeriesFailureData(new ApiRequestError("HTTP 500", 500, { error: "boom" }))
+    ).toBeNull();
   });
 });
