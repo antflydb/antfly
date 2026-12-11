@@ -22,7 +22,6 @@ from pathlib import Path
 
 from passage_rerank_oracle import score_plan, verify
 
-
 OPENING_ARRIVALS_NS = (
     0,
     507116079,
@@ -50,16 +49,23 @@ def device_stats(lines, device, *, before=False):
     return None
 
 
-def parse_wave(lines, device, ordinal, *, scheduled=False):
-    first, second = lines.index("BEFORE"), lines.index("AFTER")
-    prior = device_stats(lines[first + 1 : second], device, before=True)
-    after = device_stats(lines[second + 1 :], device)
+def device_read_delta(before_lines, after_lines, device):
+    prior = device_stats(before_lines, device, before=True)
+    after = device_stats(after_lines, device)
     # A fresh cgroup may acquire its first device entry during the cold wave.
     if after is None:
         raise ValueError(f"missing post-wave I/O counters for {device}")
     prior = prior or (0, 0)
     if any(end < start for start, end in zip(prior, after)):
         raise ValueError(f"I/O counters decreased for {device}")
+    return after[0] - prior[0], after[1] - prior[1]
+
+
+def parse_wave(lines, device, ordinal, *, scheduled=False):
+    first, second = lines.index("BEFORE"), lines.index("AFTER")
+    reads, size = device_read_delta(
+        lines[first + 1 : second], lines[second + 1 :], device
+    )
     queries = [
         dict(p.split("=") for p in line.split()[1:])
         for line in lines
@@ -106,8 +112,8 @@ def parse_wave(lines, device, ordinal, *, scheduled=False):
         "slowest_s": max(response.values()) / 1e9,
         "slowest_service_s": max(elapsed.values()) / 1e9,
         "same_caller_s": response[ordinal] / 1e9,
-        "reads": after[0] - prior[0],
-        "read_bytes": after[1] - prior[1],
+        "reads": reads,
+        "read_bytes": size,
     }
 
 
@@ -197,13 +203,15 @@ def run(
                 with (output / r["receipt"]).open() as stream:
                     verify(
                         stream,
-                        expected
-                        if r["width"] == 8
-                        else {
-                            plan["queries"][0]["ordinal"]: expected[
-                                plan["queries"][0]["ordinal"]
-                            ]
-                        },
+                        (
+                            expected
+                            if r["width"] == 8
+                            else {
+                                plan["queries"][0]["ordinal"]: expected[
+                                    plan["queries"][0]["ordinal"]
+                                ]
+                            }
+                        ),
                     )
     return rows
 

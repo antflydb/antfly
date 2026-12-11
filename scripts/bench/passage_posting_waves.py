@@ -22,17 +22,11 @@ import re
 import sys
 from pathlib import Path
 
+from passage_rerank_replay import device_read_delta
+
 
 def fields(line):
     return dict(part.split("=", 1) for part in line.split()[1:])
-
-
-def counters(lines, device):
-    for line in lines:
-        if line.split()[:1] == [device]:
-            values = fields(line)
-            return int(values.get("rios", 0)), int(values.get("rbytes", 0))
-    raise ValueError(f"missing cgroup device {device}")
 
 
 def waves(path, device):
@@ -51,9 +45,11 @@ def waves(path, device):
         if not lines[1].startswith("projection_wave ") or lines[2] != "BEFORE":
             raise ValueError(f"{path}: invalid wave")
         split = lines.index("AFTER")
-        before = counters(lines[3:split], device)
-        after = counters(lines[split + 1 :], device)
-        yield wave, workers, tuple(a - b for a, b in zip(after, before))
+        yield (
+            wave,
+            workers,
+            device_read_delta(lines[3:split], lines[split + 1 :], device),
+        )
         workers = []
     if workers:
         raise ValueError(f"{path}: incomplete receipt")
