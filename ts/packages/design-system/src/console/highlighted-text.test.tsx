@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HighlightedText } from "./index";
 
 const text = "Ada wrote to Grace from London.";
@@ -86,5 +86,23 @@ describe("HighlightedText", () => {
       "chunk 2gh",
       "chunk 3j",
     ]);
+  });
+
+  it("keeps the text between spans apart from the spans when React tells children apart", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <HighlightedText
+        text={text}
+        noun="entity"
+        spans={[
+          { start: 0, end: 3, label: "person" },
+          { start: 13, end: 18, label: "person" },
+          { start: 24, end: 30, label: "place" },
+        ]}
+      />
+    );
+    expect(spans()).toHaveLength(3);
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 });

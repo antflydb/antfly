@@ -90,10 +90,10 @@ export function HighlightedText({
         {pieces.map((piece, index) =>
           piece.number === 0 ? (
             // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of one text keep their order
-            <span key={index}>{piece.text}</span>
+            <span key={`text-${index}`}>{piece.text}</span>
           ) : (
             <mark
-              key={piece.number}
+              key={`span-${piece.number}`}
               className={cn(
                 "rounded-sm box-decoration-clone py-0.5 text-foreground",
                 tintOf(piece).band
