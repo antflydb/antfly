@@ -778,8 +778,11 @@ repository. Each entry must use a distinct earlier generation. New
 admissions use the active policy. A resumed job selects a retained
 policy only by its exact stored repository, generation and key
 fingerprints. Packaged tests restored signed backups published through
-both the data and metadata coordinators. The packaged cold-recovery
-case rejected a corrupt SLH-DSA signature before creating a lease.
+both the data and metadata coordinators. The cold-recovery drill on
+the macOS arm64 package with SHA-256 prefix `a7c1b076ba6b` rejected
+independently corrupted ML-DSA-87 and SLH-DSA signatures. It also
+rejected a missing signature set. Each rejection left the restore
+lease directory empty.
 It kept an admitted destination unpublished after losing the mutable
 ref and the exact admitted verifier. It restored the expected row
 and version after that verifier was enrolled as a retained policy

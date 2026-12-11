@@ -1970,12 +1970,38 @@ def test_native_encrypted_document_lifecycle(
 
             signatures = repository / "attestations" / "v1" / "1" / source_digest
             original_set = signatures.read_bytes()
-            corrupted_set = bytearray(original_set)
-            corrupted_set[-1] ^= 1
-            signatures.write_bytes(corrupted_set)
+            # The v1 set ends with fixed-width, concatenated ML-DSA-87 and
+            # SLH-DSA-SHA2-256s signatures. Touch one signature at a time.
+            slhdsa_size = 29_792
+            assert len(original_set) > slhdsa_size + 4_627
             try:
+                for family, changed_byte, request_key in (
+                    ("ML-DSA-87", -slhdsa_size - 1, "corrupt-restore-mldsa"),
+                    ("SLH-DSA-SHA2-256s", -1, "corrupt-restore-slhdsa"),
+                ):
+                    corrupted_set = bytearray(original_set)
+                    corrupted_set[changed_byte] ^= 1
+                    signatures.write_bytes(corrupted_set)
+                    refused = wait_until(
+                        lambda: admit_public_restore(
+                            idempotency_key=request_key, expected_status=400
+                        ),
+                        timeout_s=40,
+                    )
+                    assert refused is not None, (
+                        family,
+                        last_admission,
+                        cluster.debug_logs(),
+                    )
+                    assert "verification" in json.dumps(refused), family
+                    assert not list((repository / "leases").glob("restore-*")), family
+
+                signatures.unlink()
                 refused = wait_until(
-                    lambda: admit_public_restore(expected_status=400), timeout_s=40
+                    lambda: admit_public_restore(
+                        idempotency_key="unsigned-restore", expected_status=400
+                    ),
+                    timeout_s=40,
                 )
                 assert refused is not None, (last_admission, cluster.debug_logs())
                 assert "verification" in json.dumps(refused)
