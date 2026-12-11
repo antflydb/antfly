@@ -1,0 +1,925 @@
+{
+  "stinkbug_long_fixed_history_pairs": {
+    "original": {
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "pairs": [
+        [
+          1,
+          3032,
+          2863.7,
+          5995,
+          5488.93,
+          9.4006,
+          9.3261
+        ],
+        [
+          2,
+          3033,
+          2857.73,
+          5995,
+          5485.28,
+          9.3056,
+          9.2188
+        ],
+        [
+          3,
+          3037,
+          2855.99,
+          6001,
+          5490.58,
+          9.3811,
+          9.237
+        ],
+        [
+          4,
+          3033,
+          2858.38,
+          5997,
+          5487.56,
+          9.4647,
+          9.2445
+        ],
+        [
+          5,
+          3034,
+          2859.55,
+          6003,
+          5487.29,
+          9.4259,
+          9.2246
+        ]
+      ]
+    },
+    "alternate": {
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "pairs": [
+        [
+          1,
+          3026,
+          2852.09,
+          6005,
+          5490.26,
+          9.3102,
+          9.2521
+        ],
+        [
+          2,
+          3031,
+          2853.18,
+          6009,
+          5496.95,
+          9.3727,
+          9.267
+        ],
+        [
+          3,
+          3027,
+          2853.37,
+          6009,
+          5502.65,
+          9.3014,
+          9.2582
+        ],
+        [
+          4,
+          3027,
+          2853.73,
+          6012,
+          5498.22,
+          9.3397,
+          9.2649
+        ],
+        [
+          5,
+          3026,
+          2854.01,
+          6014,
+          5504.36,
+          9.4672,
+          9.2809
+        ]
+      ]
+    },
+    "native_package_sha256": "5fb5ec721e323e74d022218ea25a25feba02294dd7a46a2aeae3a988c027d988",
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "columns": [
+      "pair",
+      "native_prefill_ms",
+      "pinned_prefill_ms",
+      "native_decode_ms",
+      "pinned_decode_ms",
+      "native_fresh_s",
+      "pinned_fresh_s"
+    ],
+    "notes": "Stinkbug, Q4_0, resident, F16 KV, 896-row prefill chunks. Native generated greedily with a qualification Metal encoder interposer. Pinned replayed all 512 verified native IDs. Native first in odd pairs, pinned first in even pairs. Timing includes interposition overhead on native."
+  },
+  "stinkbug_fusion_screen": {
+    "columns": [
+      "prompt",
+      "input_tokens",
+      "output_tokens",
+      "control_prefill_ms",
+      "fused_prefill_ms",
+      "all_native_ids_equal"
+    ],
+    "rows": [
+      [
+        "medium",
+        870,
+        32,
+        813,
+        808,
+        true
+      ],
+      [
+        "original",
+        3750,
+        32,
+        3084,
+        3032,
+        true
+      ],
+      [
+        "alternate",
+        3750,
+        32,
+        3077,
+        3024,
+        true
+      ]
+    ]
+  },
+  "stinkbug_real_projected_rows": {
+    "columns": [
+      "prompt",
+      "F32_query_words",
+      "F16_key_words",
+      "F16_value_words",
+      "Q_K_V_mismatches"
+    ],
+    "rows": [
+      [
+        "medium",
+        124723200,
+        48998400,
+        48998400,
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      [
+        "original",
+        537600000,
+        211200000,
+        211200000,
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      [
+        "alternate",
+        537600000,
+        211200000,
+        211200000,
+        [
+          0,
+          0,
+          0
+        ]
+      ]
+    ],
+    "method": "Snapshot raw V before the control can recycle its input. Compare the fused Q and physically addressed half-precision cache values with Q and normalized K/V from the original dispatches. Both long prompts exercise 150 layer/chunk combinations."
+  },
+  "local_m4_max_synthetic": {
+    "columns": [
+      "rows",
+      "width",
+      "GPU_Q_K_V_mismatches",
+      "sampled_CPU_relative_L2",
+      "control_ms",
+      "fused_ms"
+    ],
+    "rows": [
+      [
+        166,
+        256,
+        [
+          0,
+          0,
+          0
+        ],
+        3.625e-05,
+        1.0408,
+        0.2431
+      ],
+      [
+        166,
+        512,
+        [
+          0,
+          0,
+          0
+        ],
+        1.783e-05,
+        0.6572,
+        0.4045
+      ],
+      [
+        870,
+        256,
+        [
+          0,
+          0,
+          0
+        ],
+        1.696e-05,
+        2.3516,
+        0.549
+      ],
+      [
+        870,
+        512,
+        [
+          0,
+          0,
+          0
+        ],
+        1.185e-05,
+        1.8433,
+        0.3298
+      ],
+      [
+        896,
+        256,
+        [
+          0,
+          0,
+          0
+        ],
+        1.7e-05,
+        2.3777,
+        0.5519
+      ],
+      [
+        896,
+        512,
+        [
+          0,
+          0,
+          0
+        ],
+        1.185e-05,
+        2.5652,
+        0.692
+      ]
+    ],
+    "method": "Generated split-head routine and independent CPU sample at each row, including shared raw K/V for width 512, shuffled pages, padded K stride, unaligned page start and untouched sentinels. Isolated GPU command-buffer timings."
+  },
+  "global_attention": {
+    "columns": [
+      "maximum_splits",
+      "Wolfspider_untraced_decode_ms",
+      "Stinkbug_early_stage_plus_merge_us",
+      "Stinkbug_late_stage_plus_merge_us"
+    ],
+    "rows": [
+      [
+        32,
+        5711,
+        54.167,
+        80.709
+      ],
+      [
+        24,
+        5701,
+        77.459,
+        80.542
+      ],
+      [
+        16,
+        5749,
+        77.416,
+        103.25
+      ],
+      [
+        8,
+        5847,
+        123.459,
+        172.125
+      ]
+    ],
+    "method": "870/512. Each GPU median uses five global layers at five token positions. The Wolfspider measurements used tied raw K/V. Stinkbug used the frozen-window schedule with separate projections. All eight runs verified 512 native IDs. Retain the existing automatic split count."
+  },
+  "global_output_projection": {
+    "columns": [
+      "run",
+      "four_rows",
+      "Wolfspider_prefill_ms",
+      "decode_ms",
+      "frozen_ids"
+    ],
+    "rows": [
+      [
+        "A1",
+        false,
+        842,
+        5864,
+        512
+      ],
+      [
+        "B1",
+        true,
+        832,
+        5813,
+        512
+      ],
+      [
+        "B2",
+        true,
+        833,
+        5810,
+        512
+      ],
+      [
+        "A2",
+        false,
+        834,
+        5851,
+        512
+      ]
+    ],
+    "method": "Same Nix Zig package, 870/512, tied K/V, paired HD512 prefill and F32 KV projections. The narrower output tile saves 46 ms on the two-run midpoint or about 0.09 ms per decoded token.",
+    "package_sha256": "374dcef8ab577e3565a49337438921bd5b7c5ab7dc6ed6d77aa48332d4ae9b67",
+    "stinkbug_GPU_us": {
+      "columns": [
+        "schedule",
+        "early",
+        "late"
+      ],
+      "rows": [
+        [
+          "8 rows",
+          61.458,
+          61.416
+        ],
+        [
+          "4 rows",
+          40.75,
+          41.5
+        ]
+      ],
+      "method": "The observer asserted the pipeline name at the output-projection boundary in five global layers for five early and five late positions. Both runs reproduced all 512 IDs. Medians are over 25 samples per window."
+    }
+  },
+  "stinkbug_combined_screen": {
+    "method": "Same four-row-capable package, fused routed activation in both arms, observer forwards or replaces the four head/store dispatches. Candidate also enables the four-row projection. Both arms verified all 512 IDs.",
+    "columns": [
+      "prompt",
+      "control_prefill_ms",
+      "combined_prefill_ms",
+      "control_decode_ms",
+      "combined_decode_ms"
+    ],
+    "rows": [
+      [
+        "original",
+        3049,
+        2998,
+        5980,
+        5932
+      ],
+      [
+        "alternate",
+        3038,
+        2992,
+        5987,
+        5939
+      ]
+    ]
+  },
+  "direct_package_word_checks": {
+    "package_sha256": "86d9897f8b5be08fb540e7f29c12c5a83e10a7cadebcbed2b85c1d8cd3c37d6b",
+    "columns": [
+      "prompt",
+      "layer_chunk_snapshots",
+      "bytes_checked",
+      "sha256_of_concatenated_digest_bytes"
+    ],
+    "rows": [
+      [
+        "original",
+        150,
+        2995200000,
+        "b971ea64e5097ba318f73b9152d1744e3840c9ec54cf633934a71e10469c136a"
+      ],
+      [
+        "alternate",
+        150,
+        2995200000,
+        "725a870f887f7b3b09f1143af847a97110d334ea146b7a90173b40c02fa73e68"
+      ]
+    ],
+    "method": "Separate Stinkbug CLI processes with the same Nix Zig binary. The observer copied every F32 Q word and both physical F16 cache values in logical token order, immediately after each store. All 150 per-layer/chunk SHA-256 snapshots matched for each prompt. Tail discard was disabled in both processes to exercise all 150 fused stores."
+  },
+  "wolfspider_direct_package_512_screen": {
+    "columns": [
+      "prompt",
+      "rollback_prefill_ms",
+      "fused_prefill_ms",
+      "rollback_decode_ms",
+      "fused_decode_ms",
+      "frozen_output_ids_matched"
+    ],
+    "rows": [
+      [
+        "original",
+        3215,
+        3157,
+        6028,
+        6039,
+        512
+      ],
+      [
+        "alternate",
+        3200,
+        3153,
+        6026,
+        6038,
+        512
+      ]
+    ],
+    "method": "Same package as direct word checks. No instrumentation. Tail discard disabled in both arms."
+  },
+  "model": {
+    "filename": "gemma-4-26B_q4_0-it.gguf",
+    "sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "quantization": "Q4_0",
+    "kv_cache": "F16",
+    "sampler": "raw prompt, greedy, ignore EOS"
+  },
+  "stinkbug_remaining_global_decode_us": {
+    "columns": [
+      "engine_and_window",
+      "input_RMS_plus_QKV",
+      "head_norm_RoPE_and_cache",
+      "attention_plus_merge",
+      "output_projection"
+    ],
+    "rows": [
+      [
+        "native_four_row_early",
+        76.46,
+        16.92,
+        54.12,
+        40.75
+      ],
+      [
+        "pinned_early",
+        46.75,
+        16.29,
+        36.29,
+        40.33
+      ],
+      [
+        "native_four_row_late",
+        78.25,
+        16.96,
+        80.25,
+        41.5
+      ],
+      [
+        "pinned_late",
+        47.21,
+        16.17,
+        51.04,
+        39.71
+      ]
+    ],
+    "method": "Median across five global layers and five frozen decode positions per window. Native uses separate K and V projection in this dispatch-boundary diagnostic. Pinned timings are from the prior identical-history trace stored in medium.512.globals.pinned.log."
+  },
+  "final_package": {
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "method": "Five alternating fresh-process pairs per host and prompt with the GGUF read before each launch. Native greedy generation, pinned replay of the same history. Resident Q4_0, F16 KV, 896-token chunks. Native enabled routed fused activation, tied KV reuse, four-row global output and both fragment loads. Head fusion used automatic dispatch. Native decode_inner compared with pinned reported eval. Times in these pairs describe this profile.",
+    "five_pairs": [
+      {
+        "host": "wolfspider",
+        "columns": [
+          "pair",
+          "native_prefill_ms",
+          "pinned_prefill_ms",
+          "native_decode_ms",
+          "pinned_decode_ms",
+          "native_fresh_s",
+          "pinned_fresh_s"
+        ],
+        "prompts": {
+          "original": {
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "native_output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "pairs": [
+              [
+                1,
+                3064,
+                3032.92,
+                5738,
+                5593.23,
+                9.164220999926329,
+                9.68551075
+              ],
+              [
+                2,
+                3067,
+                3020.72,
+                5972,
+                5579.93,
+                9.339125416940078,
+                9.582053916
+              ],
+              [
+                3,
+                3057,
+                3033.18,
+                5922,
+                5597.6,
+                9.290938250022009,
+                9.632678375
+              ],
+              [
+                4,
+                3064,
+                3016.19,
+                5673,
+                5310.01,
+                9.10664883395657,
+                9.303605125
+              ],
+              [
+                5,
+                3069,
+                3025.64,
+                5764,
+                5591.93,
+                9.118949540890753,
+                9.618470291
+              ]
+            ],
+            "medians_in_column_order": [
+              3064,
+              3025.64,
+              5764,
+              5591.93,
+              9.164220999926329,
+              9.618470291
+            ],
+            "paired_native_wins_prefill_decode_fresh": [
+              0,
+              0,
+              5
+            ]
+          },
+          "alternate": {
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "native_output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "pairs": [
+              [
+                1,
+                3055,
+                3025.07,
+                5980,
+                5599.28,
+                9.467419292079285,
+                9.633365875
+              ],
+              [
+                2,
+                3059,
+                3018.45,
+                6000,
+                5603.18,
+                9.412125542061403,
+                9.640441291
+              ],
+              [
+                3,
+                3049,
+                3018.49,
+                5995,
+                5595.56,
+                9.412683167029172,
+                9.641334083
+              ],
+              [
+                4,
+                3063,
+                3022.52,
+                5997,
+                5601.9,
+                9.339067874941975,
+                9.609994541
+              ],
+              [
+                5,
+                3053,
+                3023.77,
+                6003,
+                5593.93,
+                9.500503791030496,
+                9.617220625
+              ]
+            ],
+            "medians_in_column_order": [
+              3055,
+              3022.52,
+              5997,
+              5599.28,
+              9.412683167029172,
+              9.633365875
+            ],
+            "paired_native_wins_prefill_decode_fresh": [
+              0,
+              0,
+              5
+            ]
+          }
+        },
+        "package_sha256": "c07c78149893bfc4d67d93eaf709e674f50704d619979d949f929f6f4a20031b",
+        "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+      },
+      {
+        "host": "stinkbug",
+        "columns": [
+          "pair",
+          "native_prefill_ms",
+          "pinned_prefill_ms",
+          "native_decode_ms",
+          "pinned_decode_ms",
+          "native_fresh_s",
+          "pinned_fresh_s"
+        ],
+        "prompts": {
+          "original": {
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "native_output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "pairs": [
+              [
+                1,
+                3014,
+                2857.13,
+                5934,
+                5476.05,
+                9.299866374931298,
+                9.215792375
+              ],
+              [
+                2,
+                3005,
+                2857.83,
+                5942,
+                5485.54,
+                9.386784457950853,
+                9.236974959
+              ],
+              [
+                3,
+                3000,
+                2857.78,
+                5938,
+                5484.7,
+                9.188501125085168,
+                9.2327225
+              ],
+              [
+                4,
+                3000,
+                2857.2,
+                5939,
+                5485.32,
+                9.21487162495032,
+                9.243143958
+              ],
+              [
+                5,
+                3004,
+                2858.47,
+                5929,
+                5487.25,
+                9.34214145806618,
+                9.261757792
+              ]
+            ],
+            "medians_in_column_order": [
+              3004,
+              2857.78,
+              5938,
+              5485.32,
+              9.299866374931298,
+              9.236974959
+            ],
+            "paired_native_wins_prefill_decode_fresh": [
+              0,
+              0,
+              2
+            ]
+          },
+          "alternate": {
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "native_output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "pairs": [
+              [
+                1,
+                2996,
+                2852.4,
+                5944,
+                5488.03,
+                9.200582082965411,
+                9.213262583
+              ],
+              [
+                2,
+                3003,
+                2853.46,
+                5921,
+                5486.88,
+                9.19523258402478,
+                9.241397666
+              ],
+              [
+                3,
+                3003,
+                2853.82,
+                5945,
+                5490.32,
+                9.348289833054878,
+                9.234822667
+              ],
+              [
+                4,
+                2995,
+                2853.14,
+                5950,
+                5495.57,
+                9.332342416979373,
+                9.275166041
+              ],
+              [
+                5,
+                2994,
+                2853.53,
+                5942,
+                5494.09,
+                9.236260375007987,
+                9.273800917
+              ]
+            ],
+            "medians_in_column_order": [
+              2996,
+              2853.46,
+              5944,
+              5490.32,
+              9.236260375007987,
+              9.241397666
+            ],
+            "paired_native_wins_prefill_decode_fresh": [
+              0,
+              0,
+              3
+            ]
+          }
+        },
+        "package_sha256": "c07c78149893bfc4d67d93eaf709e674f50704d619979d949f929f6f4a20031b",
+        "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+      }
+    ],
+    "prefill_screen_ms": {
+      "columns": [
+        "rollback",
+        "automatic"
+      ],
+      "wolfspider": {
+        "original": [
+          3111,
+          3051
+        ],
+        "alternate": [
+          3090,
+          3043
+        ]
+      },
+      "stinkbug": {
+        "original": [
+          3045,
+          2997
+        ],
+        "alternate": [
+          3039,
+          2999
+        ]
+      }
+    },
+    "snapshot": {
+      "host": "stinkbug",
+      "bytes_per_prompt": 2995200000,
+      "layer_chunk_snapshots_per_prompt": 150,
+      "fused_stores_automatic": 146,
+      "fused_stores_rollback": 0,
+      "all_snapshot_digests_equal": true,
+      "digest_of_concatenated_sha256_bytes": {
+        "original": "b971ea64e5097ba318f73b9152d1744e3840c9ec54cf633934a71e10469c136a",
+        "alternate": "725a870f887f7b3b09f1143af847a97110d334ea146b7a90173b40c02fa73e68"
+      }
+    },
+    "resident_cli_default_switches": {
+      "method": "One correctness run per prompt and arm, using long-prefill resident CLI flags. All extra kernel switches unset except head fusion disabled for rollback.",
+      "wolfspider": [
+        {
+          "prompt": "alternate",
+          "arm": "qualified-ordinary-rollback",
+          "exact": true,
+          "prefill_ms": 3206,
+          "decode_ms": 5786,
+          "fresh_s": 9.301241416949779,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "alternate",
+          "arm": "qualified-ordinary",
+          "exact": true,
+          "prefill_ms": 3169,
+          "decode_ms": 5741,
+          "fresh_s": 9.237559125060216,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "original",
+          "arm": "qualified-ordinary-rollback",
+          "exact": true,
+          "prefill_ms": 3221,
+          "decode_ms": 5941,
+          "fresh_s": 9.531345625175163,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "original",
+          "arm": "qualified-ordinary",
+          "exact": true,
+          "prefill_ms": 3183,
+          "decode_ms": 6067,
+          "fresh_s": 12.059359041042626,
+          "first_difference": null,
+          "output_count": 512
+        }
+      ],
+      "stinkbug": [
+        {
+          "prompt": "alternate",
+          "arm": "qualified-ordinary-rollback",
+          "exact": true,
+          "prefill_ms": 3329,
+          "decode_ms": 6021,
+          "fresh_s": 9.786543042049743,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "alternate",
+          "arm": "qualified-ordinary",
+          "exact": true,
+          "prefill_ms": 3286,
+          "decode_ms": 6021,
+          "fresh_s": 9.612223083968274,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "original",
+          "arm": "qualified-ordinary-rollback",
+          "exact": true,
+          "prefill_ms": 3332,
+          "decode_ms": 6016,
+          "fresh_s": 9.701039291918278,
+          "first_difference": null,
+          "output_count": 512
+        },
+        {
+          "prompt": "original",
+          "arm": "qualified-ordinary",
+          "exact": true,
+          "prefill_ms": 3294,
+          "decode_ms": 6022,
+          "fresh_s": 11.990770832984708,
+          "first_difference": null,
+          "output_count": 512
+        }
+      ]
+    }
+  }
+}

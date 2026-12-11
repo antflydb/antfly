@@ -1,0 +1,1290 @@
+{
+  "qualified_precise_library_package": {
+    "source": "9cbf2b772a",
+    "build": "Wolfspider Nix Zig ReleaseFast, metal enabled, PJRT disabled, -j1. 31/31 steps passed. tile-kernel-codegen -- --check passed. The same binary digest was verified on both M4 Max hosts.",
+    "scope": "Read the entire Q4_0 GGUF before each timed fresh process; warm read excluded. Resident profile, F16 KV, 870-row medium and 896-row long chunks, greedy 512-token natural Antfly generations. Validate the full prompt hash and 512 frozen Antfly IDs before comparing with the exact same history replayed by pinned llama.cpp. Each host/prompt has one untraced observation per primary arm. Medium and original run selector-off, pinned, default; alternate reverses the native arms. On Stinkbug the two pinned long replays followed the native arms. Switching library settings can increase load time. Repeat rows use consecutive native defaults. Each native arm shares all settings except the selector switch. Cross-engine natural agreement is untested here.",
+    "model": "gemma-4-26B_q4_0-it.gguf",
+    "pinned_commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+    "checks": {
+      "precise_selector": {
+        "cases": 192,
+        "expert_id_words": 1536,
+        "weight_fp32_words": 1536,
+        "matched": 3072,
+        "scope": "Both production selector branches compiled with mathMode.safe. Included ties, nonfinite logits and zero, negative, extreme and nonfinite scales."
+      },
+      "router_projection_matched_fp32_words": 4096
+    },
+    "trace_scope": "Stinkbug decode command timestamps span 511 steps, including auxiliary command buffers. Per-family means come from the last 24 complete 646-dispatch decode buffers, measured with separate encoders in a different 32-output process. Both instrumented native processes matched frozen IDs. Pinned isolated family times from matched_encoder_diagnostics use a separate annotated trace.",
+    "hosts": [
+      {
+        "host": "wolfspider.local",
+        "package_sha256": "99cb0291d34a38318a77e90a8344cf79fa1a9888a4df6aafac637572a70c4629",
+        "runs": [
+          {
+            "prompt": "original",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3187,
+            "decode_ms": 6176,
+            "fresh_s": 15.882884624879807,
+            "first_difference": null,
+            "load_model_ms": 4871
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3182,
+            "decode_ms": 5970,
+            "fresh_s": 11.781730333110318,
+            "first_difference": null,
+            "load_model_ms": 2481
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 3184,
+            "decode_ms": 5940,
+            "fresh_s": 9.418879915960133,
+            "first_difference": null,
+            "load_model_ms": 172
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3186,
+            "decode_ms": 6184,
+            "fresh_s": 12.006216750014573,
+            "first_difference": null,
+            "load_model_ms": 2478
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3175,
+            "decode_ms": 5956,
+            "fresh_s": 9.501105458009988,
+            "first_difference": null,
+            "load_model_ms": 170
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 3182,
+            "decode_ms": 5987,
+            "fresh_s": 9.47142512514256,
+            "first_difference": null,
+            "load_model_ms": 172
+          }
+        ],
+        "pinned": [
+          {
+            "key": "original",
+            "fresh_s": 9.508042042,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5497.99,
+            "prefill_ms": 2989.78
+          },
+          {
+            "key": "alternate",
+            "fresh_s": 9.423547833,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5487.15,
+            "prefill_ms": 2981.6
+          }
+        ]
+      },
+      {
+        "host": "stinkbug.local",
+        "package_sha256": "99cb0291d34a38318a77e90a8344cf79fa1a9888a4df6aafac637572a70c4629",
+        "runs": [
+          {
+            "prompt": "medium",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 901,
+            "decode_ms": 6051,
+            "fresh_s": 12.43030320899561,
+            "first_difference": null,
+            "load_model_ms": 4554
+          },
+          {
+            "prompt": "medium",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 901,
+            "decode_ms": 5840,
+            "fresh_s": 9.20382229203824,
+            "first_difference": null,
+            "load_model_ms": 2349
+          },
+          {
+            "prompt": "medium",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 904,
+            "decode_ms": 5842,
+            "fresh_s": 7.1581574579468,
+            "first_difference": null,
+            "load_model_ms": 169
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3332,
+            "decode_ms": 6228,
+            "fresh_s": 12.17129249998834,
+            "first_difference": null,
+            "load_model_ms": 2364
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3334,
+            "decode_ms": 6013,
+            "fresh_s": 11.83617437502835,
+            "first_difference": null,
+            "load_model_ms": 2346
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3334,
+            "decode_ms": 6230,
+            "fresh_s": 12.040103500010446,
+            "first_difference": null,
+            "load_model_ms": 2360
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3331,
+            "decode_ms": 6009,
+            "fresh_s": 9.76865474996157,
+            "first_difference": null,
+            "load_model_ms": 169
+          }
+        ],
+        "pinned": [
+          {
+            "key": "medium",
+            "fresh_s": 6.825115083,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+            "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5278.44,
+            "prefill_ms": 638.28
+          },
+          {
+            "key": "original",
+            "fresh_s": 9.260326958,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5489.42,
+            "prefill_ms": 2879.55
+          },
+          {
+            "key": "alternate",
+            "fresh_s": 9.356155083,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5546.11,
+            "prefill_ms": 2852.98
+          }
+        ],
+        "decode_command_timestamps": {
+          "native": {
+            "steps": 511,
+            "buffers": 571,
+            "span_ms": 5809.44,
+            "busy_ms": 5627.01,
+            "gaps_ms": 182.44
+          },
+          "pinned": {
+            "steps": 511,
+            "buffers": 1533,
+            "span_ms": 5343.46,
+            "busy_ms": 5102.15,
+            "gaps_ms": 241.31
+          }
+        },
+        "separate_encoder_trace_mean_ms_per_step": {
+          "antfly_q4_0_linear_id_a4b_gate_up + antfly_moe_merged_gate_up_activation + antfly_q4_0_linear_id_a4b_down + antfly_moe_slot_reduce": 2.6868,
+          "antfly_apply_rms_norm_1x_reduce + antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + antfly_argmax_logits_partials + antfly_argmax_logits_reduce_tg": 1.6109,
+          "antfly_q4_0_linear_1x_reduce_small": 1.2007,
+          "antfly_q4_0_qkv_mmv_2q1k1v": 0.9717,
+          "antfly_paged_gqa_f16_pair_hd256_sg2 + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.8656,
+          "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.848,
+          "antfly_q4_0_linear_1x_reduce": 0.5273,
+          "antfly_apply_head_rms_rope": 0.3736,
+          "antfly_apply_linear_1x_reduce": 0.3214,
+          "antfly_apply_parallel_ffn_post_residual_simd4": 0.2699,
+          "antfly_paged_attention_kv_decode_gqa_split_stage + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.2635,
+          "antfly_apply_rms_norm_1x_reduce": 0.2405,
+          "antfly_moe_route_select_tg_register": 0.2137,
+          "antfly_apply_rms_norm_add_scale_simd4": 0.2103,
+          "antfly_apply_rms_norm_rows_triple_simd4_reduce": 0.1499,
+          "antfly_paged_f16_kv_seed": 0.1038,
+          "antfly_apply_rms_norm_rows_simd4_reduce": 0.0902,
+          "antfly_apply_scale_1x": 0.0641
+        }
+      }
+    ]
+  },
+  "postmerge_precise_selector_and_q4_screen": {
+    "scope": "Stinkbug, post-merge package, Q4_0, resident profile and F16 KV. Fresh processes read the entire GGUF before timing. Each Q4 candidate replaces only the aligned-tail projection shader. All seven 32-output trials matched their frozen histories. Substituted shader results remain diagnostics.",
+    "dense_q4_prefill_ms": {
+      "medium_870": {
+        "control_before": 899,
+        "contiguous_vector_weight_stores": 897,
+        "control_after": 899,
+        "direct_input_fragment": 967
+      },
+      "alternate_3750": {
+        "control_before": 3325,
+        "contiguous_vector_weight_stores": 3362,
+        "control_after": 3326
+      }
+    },
+    "selector": {
+      "medium_870_512_injected_precise": {
+        "prefill_ms": 898,
+        "decode_ms": 5835,
+        "all_frozen_ids_matched": true
+      },
+      "encoder_ms_per_step": {
+        "control": 0.5917,
+        "injected_precise": 0.2133,
+        "full_steps": 24,
+        "dispatches_per_step": 646
+      },
+      "independent_hardware_oracle": "Wolfspider, source 9cbf2b772a, actual precise Metal compile mode, 1,024 IDs and 1,024 weight words matched across 128 cases."
+    },
+    "paired_scalar_q4_vector_load": {
+      "prompt": 870,
+      "output_cap": 32,
+      "prefill_ms": 898,
+      "first_differing_token_one_based": 17,
+      "scope": "Grouped input and Q4 reads in fours along K for the ordered four-row paired projection. No whole-prefill saving and the sampled continuation diverged."
+    },
+    "prefill_separated_encoders_ms": {
+      "total_sampled_before_first_head": 808.73,
+      "aligned_dense_q4": 220.84,
+      "dense_q4_pair": 115.63,
+      "routed_q4_gate_and_up": 177.01,
+      "grouped_q4_down": 87.94,
+      "local_attention": 54.49,
+      "global_attention": 22.97,
+      "scope": "Stinkbug 870-token package d8061d38. Each listed label is timed exclusively. Separate mixed encoders and smaller operations account for the remainder."
+    }
+  },
+  "postmerge_diffusion_raw_invoice_pilot": {
+    "native_sha256": "d8061d38362b9e918625aff06cef434a269f2ee21c0940cb286d524b76b608fb",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "scope": "Diagnostic Wolfspider raw invoice pair with a verified, positioned sequential read of the tied embedding before each fresh launch. An active VM shares the machine. Numbers exclude this warm read and are separate from earlier full-file-warm results.",
+    "runs": [
+      {
+        "case": "invoice",
+        "engine": "native",
+        "rotation": 1,
+        "code": 0,
+        "warm_s": 1.4899507500231266,
+        "fresh_s": 163.27248954190873,
+        "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "prompt_tokens": 287,
+        "compiler_seen": false,
+        "first_stdout_text_s": 162.53075320785865,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 8614952960,
+          "peak_memory_footprint": 13566567328
+        },
+        "block_input_operations": 0,
+        "native_timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 8614952960,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 23561587000,
+          "media_projection_ns": 2596692000,
+          "prompt_prefill_ns": 56660757000,
+          "refinement_ns": 82210742000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 138871639000,
+          "total_ns": 162433226000,
+          "first_commit_ns": 162433128000,
+          "first_commit_monotonic_ns": 1975564403821000,
+          "first_visible_ns": 162433208000
+        },
+        "first_commit_s": 162.433128,
+        "output_tokens": 15,
+        "passes": 2,
+        "exact_prompt": true,
+        "exact_output": true,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "projector_calls": 189,
+        "correct": true
+      },
+      {
+        "case": "invoice",
+        "engine": "fork",
+        "rotation": 0,
+        "code": -15,
+        "warm_s": 1.485180958872661,
+        "fresh_s": 900.3040698328987,
+        "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "prompt_tokens": 287,
+        "compiler_seen": true,
+        "ready_s": 482.5012382499408,
+        "process_memory_bytes": {},
+        "block_input_operations": null
+      }
+    ],
+    "fork_stdout_at_deadline": [
+      "READY 262144 1024",
+      "F 0 0 48 \"<|channel>thought\\n<channel|>The invoice number is 12345.\""
+    ],
+    "fork_loader_sample": "At about seven minutes, all 83 main-thread samples were in ggml_metal_buffer_rset_init during mapped tensor load. The fork reached READY and printed a tentative F line. No C line was published by the deadline.",
+    "configuration": {
+      "native": "Raw PNG, BF16 decoder, built-in file projector matrix enabled, phase tracing on, temperature 0, cap 32.",
+      "fork": "Same PNG and BF16 GGUF plus projector, same 287 expanded prompt IDs, NGL=14, seed=17, one block.",
+      "host": "36 GiB Wolfspider, external USB exFAT checkpoint, concurrent resident VM, serialized GPU work. Read only the 1,476,395,008-byte BF16 token embedding before each fresh process.",
+      "interpretation": "Fork reached READY at 482.50 s, emitted a tentative invoice answer, and timed out before a committed answer. No completed fork latency or peak-memory comparison."
+    }
+  },
+  "postmerge_package_before_precise_selector": {
+    "source": "ac59e0adf9",
+    "purpose": "Post-merge package qualification. The selector pipeline is built from precise_library, but this package enabled the selector macro only in its fast library. These runs qualify the router dot and shared weights. The later precise-library qualification measures selection.",
+    "build": "Wolfspider Nix Zig ReleaseFast; 31/31 steps succeeded.",
+    "method": "Resident 14,500 MiB A4B weights, 5,120 MiB KV, 20,480 MiB backend and 40,960 MiB combined. Q4_0 model, F16 KV, raw prompt, greedy native generation, --ignore-eos, 512 output IDs. Long native and pinned chunks 896, medium 870. Native sends fresh requests. Pinned replays sampled Antfly histories. First Wolfspider control followed the build and had a 10.629 s prefill. File warmth was uncontrolled in these native runs; each pinned arm read the GGUF ahead of launch.",
+    "hosts": [
+      {
+        "host": "wolfspider.local",
+        "package": "d8061d38362b9e918625aff06cef434a269f2ee21c0940cb286d524b76b608fb",
+        "runs": [
+          {
+            "prompt": "original",
+            "arm": "final-control",
+            "exact": true,
+            "prefill_ms": 10629,
+            "decode_ms": 6180,
+            "fresh_s": 22.507341291056946,
+            "first_difference": null
+          },
+          {
+            "prompt": "original",
+            "arm": "final-default",
+            "exact": true,
+            "prefill_ms": 3188,
+            "decode_ms": 5996,
+            "fresh_s": 14.089007792063057,
+            "first_difference": null
+          },
+          {
+            "prompt": "alternate",
+            "arm": "final-default",
+            "exact": true,
+            "prefill_ms": 3180,
+            "decode_ms": 6013,
+            "fresh_s": 9.52329337503761,
+            "first_difference": null
+          },
+          {
+            "prompt": "alternate",
+            "arm": "final-control",
+            "exact": true,
+            "prefill_ms": 3206,
+            "decode_ms": 6483,
+            "fresh_s": 14.658887207973748,
+            "first_difference": null
+          }
+        ],
+        "pinned": [
+          {
+            "key": "alternate",
+            "fresh_s": 9.437506292,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5496.69,
+            "prefill_ms": 2983.06
+          },
+          {
+            "key": "original",
+            "fresh_s": 9.56979725,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5496.53,
+            "prefill_ms": 2992.91
+          }
+        ]
+      },
+      {
+        "host": "stinkbug.local",
+        "package": "d8061d38362b9e918625aff06cef434a269f2ee21c0940cb286d524b76b608fb",
+        "runs": [
+          {
+            "prompt": "medium",
+            "arm": "final-control",
+            "exact": true,
+            "prefill_ms": 920,
+            "decode_ms": 6354,
+            "fresh_s": 12.585545333917253,
+            "first_difference": null
+          },
+          {
+            "prompt": "medium",
+            "arm": "final-default",
+            "exact": true,
+            "prefill_ms": 898,
+            "decode_ms": 6058,
+            "fresh_s": 11.610938167083077,
+            "first_difference": null
+          },
+          {
+            "prompt": "original",
+            "arm": "final-control",
+            "exact": true,
+            "prefill_ms": 3357,
+            "decode_ms": 6516,
+            "fresh_s": 14.62738899991382,
+            "first_difference": null
+          },
+          {
+            "prompt": "original",
+            "arm": "final-default",
+            "exact": true,
+            "prefill_ms": 3335,
+            "decode_ms": 6228,
+            "fresh_s": 14.349992707953788,
+            "first_difference": null
+          },
+          {
+            "prompt": "alternate",
+            "arm": "final-default",
+            "exact": true,
+            "prefill_ms": 3329,
+            "decode_ms": 6235,
+            "fresh_s": 9.957526082987897,
+            "first_difference": null
+          },
+          {
+            "prompt": "alternate",
+            "arm": "final-control",
+            "exact": true,
+            "prefill_ms": 3353,
+            "decode_ms": 6509,
+            "fresh_s": 14.519160208990797,
+            "first_difference": null
+          }
+        ],
+        "pinned": [
+          {
+            "key": "medium",
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+            "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5300.14,
+            "prefill_ms": 653.06
+          }
+        ],
+        "decode_command_timestamps": {
+          "native": {
+            "steps": 511,
+            "buffers": 571,
+            "span_ms": 6028.13,
+            "busy_ms": 5845.75,
+            "gaps_ms": 182.38
+          },
+          "pinned": {
+            "steps": 511,
+            "buffers": 1533,
+            "span_ms": 5342.98,
+            "busy_ms": 5101.71,
+            "gaps_ms": 241.27
+          }
+        },
+        "separate_encoder_trace_mean_ms_per_step": {
+          "antfly_q4_0_linear_id_a4b_gate_up + antfly_moe_merged_gate_up_activation + antfly_q4_0_linear_id_a4b_down + antfly_moe_slot_reduce": 2.7095,
+          "antfly_apply_rms_norm_1x_reduce + antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + antfly_argmax_logits_partials + antfly_argmax_logits_reduce_tg": 1.6111,
+          "antfly_q4_0_linear_1x_reduce_small": 1.2152,
+          "antfly_q4_0_qkv_mmv_2q1k1v": 0.9718,
+          "antfly_paged_gqa_f16_pair_hd256_sg2 + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.8681,
+          "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.8548,
+          "antfly_moe_route_select_tg_register": 0.5917,
+          "antfly_q4_0_linear_1x_reduce": 0.5297,
+          "antfly_apply_head_rms_rope": 0.3762,
+          "antfly_apply_linear_1x_reduce": 0.3212,
+          "antfly_apply_parallel_ffn_post_residual_simd4": 0.2702,
+          "antfly_paged_attention_kv_decode_gqa_split_stage + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.2621,
+          "antfly_apply_rms_norm_1x_reduce": 0.2414,
+          "antfly_apply_rms_norm_add_scale_simd4": 0.2119,
+          "antfly_apply_rms_norm_rows_triple_simd4_reduce": 0.15,
+          "antfly_paged_f16_kv_seed": 0.104,
+          "antfly_apply_rms_norm_rows_simd4_reduce": 0.09,
+          "antfly_apply_scale_1x": 0.0644
+        }
+      }
+    ],
+    "medium_prefill_cpu": {
+      "first_layer_encode_ms": 76.278,
+      "following_29_layers_encode_ms": 12.424,
+      "largest_interbuffer_gap_ms": 77.09,
+      "prior_model_residency_fixture": "a4b-metal-stinkbug-prefill-first-residency.json"
+    },
+    "repeated_stinkbug_ordinary_configuration": {
+      "scope": "First fresh default launch after switching away from rollback versus next fresh launch with identical settings. Full GGUF read before each. Both matched all 512 frozen IDs.",
+      "first": {
+        "load_model_ms": 4534,
+        "prefill_ms": 903,
+        "decode_ms": 6060,
+        "fresh_s": 11.586
+      },
+      "repeat": {
+        "load_model_ms": 167,
+        "prefill_ms": 900,
+        "decode_ms": 6065,
+        "fresh_s": 7.384
+      }
+    }
+  },
+  "shared_slots": {
+    "host": "stinkbug.local",
+    "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 917,
+        "decode_ms": 6244,
+        "fresh_s": 7.438169292057864,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 898,
+        "decode_ms": 6246,
+        "fresh_s": 7.45052787498571,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 915,
+        "decode_ms": 6251,
+        "fresh_s": 7.604885624954477,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6408,
+        "fresh_s": 10.205040417029522,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 3330,
+        "decode_ms": 6411,
+        "fresh_s": 10.15620383399073,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 3358,
+        "decode_ms": 6414,
+        "fresh_s": 10.211535208974965,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 3353,
+        "decode_ms": 6412,
+        "fresh_s": 10.187272540992126,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 3329,
+        "decode_ms": 6416,
+        "fresh_s": 10.21100245800335,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 3342,
+        "decode_ms": 6415,
+        "fresh_s": 10.154699916951358,
+        "first_difference": null
+      }
+    ]
+  },
+  "trace": {
+    "scope": "Stinkbug from embedding through first vocabulary projection. Both arms submitted 1141 dispatches in the main prefill buffer.",
+    "control": {
+      "buffers": 132,
+      "gpu_span_ms": 915.19,
+      "gpu_busy_sum_ms": 799.76,
+      "longest_gap_ms": 75.23
+    },
+    "shared": {
+      "buffers": 12,
+      "gpu_span_ms": 901.54,
+      "gpu_busy_sum_ms": 801.11,
+      "longest_gap_ms": 80.33
+    }
+  },
+  "pinned_medium_870_512": {
+    "prefill_ms": 637.94,
+    "decode_ms": 5218.61,
+    "binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "frozen_output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "method": "Stinkbug, replay 512 frozen native IDs. The harness checked both prompt and output IDs."
+  },
+  "diffusion_invoice": {
+    "accuracy_only": true,
+    "concurrent_compiler": true,
+    "projector_calls": 189,
+    "first_pass_f32_words": 67108864,
+    "actual_and_reference_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "answer": "The invoice number is 12345.",
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "peak_process_rss_bytes": 7704707072,
+      "model_dir": "../goal-metal-internal-projector-recovery",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 287,
+      "output_tokens": 15,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 37666776000,
+      "media_projection_ns": 3313747000,
+      "prompt_prefill_ns": 44472108000,
+      "refinement_ns": 66821172000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 111294258000,
+      "total_ns": 148961034000,
+      "first_commit_ns": 148960216000,
+      "first_commit_monotonic_ns": 1971042512915000,
+      "first_visible_ns": 148960894000
+    }
+  },
+  "additional_screens": {
+    "ordered-medium-profile": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "medium-bracket",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 431,
+          "fresh_s": 1.6062451669713482,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-long",
+          "exact": true,
+          "prefill_ms": 995,
+          "decode_ms": 429,
+          "fresh_s": 1.8440043339505792,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-matrix",
+          "exact": true,
+          "prefill_ms": 994,
+          "decode_ms": 430,
+          "fresh_s": 1.887532457942143,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "medium-bracket-2",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 430,
+          "fresh_s": 1.7841806660871953,
+          "first_difference": null
+        }
+      ]
+    },
+    "attention-contiguous": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "attn-control-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 418,
+          "fresh_s": 1.661478416994214,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "attention-contiguous",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 430,
+          "fresh_s": 6.0907690830063075,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "attn-control-b",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 431,
+          "fresh_s": 5.981768000056036,
+          "first_difference": null
+        }
+      ]
+    },
+    "dense-order": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "dense-order-control-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 431,
+          "fresh_s": 1.7979005000088364,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "dense-order",
+          "exact": true,
+          "prefill_ms": 974,
+          "decode_ms": 431,
+          "fresh_s": 6.354991582920775,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "dense-order-control-b",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 432,
+          "fresh_s": 6.026079250033945,
+          "first_difference": null
+        }
+      ]
+    },
+    "select-full": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "sel-base-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 6356,
+          "fresh_s": 7.5310272090137005,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "sel-fast",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 6261,
+          "fresh_s": 11.972971457988024,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "sel-base-b",
+          "exact": true,
+          "prefill_ms": 924,
+          "decode_ms": 6370,
+          "fresh_s": 12.019416707917117,
+          "first_difference": null
+        }
+      ]
+    },
+    "pair-unroll": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "pair-control-a",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 430,
+          "fresh_s": 1.6460237500723451,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-unroll4",
+          "exact": true,
+          "prefill_ms": 922,
+          "decode_ms": 430,
+          "fresh_s": 6.1068251670803875,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-unroll16",
+          "exact": true,
+          "prefill_ms": 949,
+          "decode_ms": 431,
+          "fresh_s": 6.135354125057347,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-control-b",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 431,
+          "fresh_s": 6.205043833004311,
+          "first_difference": null
+        }
+      ]
+    }
+  },
+  "additional_screens_method": "Stinkbug, 870 input IDs and resident weights. The Q4 unroll, dense MMA synchronization, contiguous attention and route selector trials substituted only the target shader body. The ordered long-profile trial used the packaged switches. The selector ran to 512 outputs and the remaining candidates to 32. Compile/interception cost affects fresh time.",
+  "packaged_router": {
+    "source_commit": "3fa9a220cd",
+    "package_build": "Wolfspider Nix Zig ReleaseFast, 31/31 build steps succeeded. Generated source validation 4/4.",
+    "method": "Single fresh CLI per arm and prompt on Stinkbug. Control sets ANTFLY_INFERENCE_METAL_ORDERED_F32_DOT_2816_128=0. Default uses the generated ordered router. Shared enables ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS in addition. All 512 output IDs and each prompt digest checked. GPU library compilation state may differ across processes.",
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 920,
+        "decode_ms": 6349,
+        "fresh_s": 12.794929167022929,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6033,
+        "fresh_s": 11.715697334031574,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 897,
+        "decode_ms": 6061,
+        "fresh_s": 7.331399332964793,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 3360,
+        "decode_ms": 6502,
+        "fresh_s": 14.568531958037056,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6231,
+        "fresh_s": 14.261574291973375,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 3333,
+        "decode_ms": 6192,
+        "fresh_s": 9.958539374987595,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 3334,
+        "decode_ms": 6237,
+        "fresh_s": 10.040912667056546,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 3348,
+        "decode_ms": 6235,
+        "fresh_s": 10.064903374994174,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 3347,
+        "decode_ms": 6522,
+        "fresh_s": 14.696601708070375,
+        "first_difference": null
+      }
+    ]
+  },
+  "selector_on_packaged_router": {
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "stack-base-a",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6073,
+        "fresh_s": 11.730570167070255,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "stack-select",
+        "exact": true,
+        "prefill_ms": 919,
+        "decode_ms": 5985,
+        "fresh_s": 11.605038792011328,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "stack-base-b",
+        "exact": true,
+        "prefill_ms": 920,
+        "decode_ms": 6081,
+        "fresh_s": 11.782718666014262,
+        "first_difference": null
+      }
+    ]
+  },
+  "packaged_decode_trace": {
+    "scope": "Stinkbug, last 24 complete 646-dispatch decode command buffers from 870/32. Excludes auxiliary buffers. Means over encoder ticks in ms per step. Separate encoders increase instrumentation overhead.",
+    "control": {
+      "command_buffer_median": 14.3408,
+      "router_linear": 0.8216
+    },
+    "packaged": {
+      "command_buffer_median": 13.7475,
+      "operation_ms": {
+        "antfly_q4_0_linear_id_a4b_gate_up + antfly_moe_merged_gate_up_activation + antfly_q4_0_linear_id_a4b_down + antfly_moe_slot_reduce": 2.7163,
+        "antfly_apply_rms_norm_1x_reduce + antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + antfly_argmax_logits_partials + antfly_argmax_logits_reduce_tg": 1.6145,
+        "antfly_q4_0_linear_1x_reduce_small": 1.2114,
+        "antfly_q4_0_qkv_mmv_2q1k1v": 0.9718,
+        "antfly_paged_gqa_f16_pair_hd256_sg2 + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.8697,
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.8546,
+        "antfly_moe_route_select_tg_register": 0.5909,
+        "antfly_q4_0_linear_1x_reduce": 0.5316,
+        "antfly_apply_head_rms_rope": 0.373,
+        "antfly_apply_linear_1x_reduce": 0.3231,
+        "antfly_apply_parallel_ffn_post_residual_simd4": 0.2701,
+        "antfly_paged_attention_kv_decode_gqa_split_stage + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.2634,
+        "antfly_apply_rms_norm_1x_reduce": 0.2399,
+        "antfly_apply_rms_norm_add_scale_simd4": 0.2075,
+        "antfly_apply_rms_norm_rows_triple_simd4_reduce": 0.1494,
+        "antfly_paged_f16_kv_seed": 0.1037,
+        "antfly_apply_rms_norm_rows_simd4_reduce": 0.0902,
+        "antfly_apply_scale_1x": 0.0643,
+        "antfly_q6_k_get_rows + antfly_apply_scale_1x": 0.0044
+      }
+    }
+  },
+  "matched_command_buffers": {
+    "method": "Same 870 prompt, 512 frozen IDs, compiled package and pinned llama.cpp, completion handler timestamps with no encoder sampling. The final 511 labeled native decode frames include interleaved auxiliary buffers. Each pinned step submitted three buffers. Span and busy time use the same process clock interval.",
+    "native_reported_decode_ms": 6066,
+    "pinned_reported_decode_ms": 5295.24,
+    "package": {
+      "full": {
+        "tokens": 511,
+        "buffers": 571,
+        "span_ms": 6027.94,
+        "gpu_busy_ms": 5847.14,
+        "between_buffers_ms": 180.8,
+        "mean_busy_ms_per_step": 11.4425
+      },
+      "early": {
+        "tokens": 32,
+        "buffers": 62,
+        "span_ms": 386.26,
+        "gpu_busy_ms": 363.29,
+        "between_buffers_ms": 22.97,
+        "mean_busy_ms_per_step": 11.3528
+      },
+      "late": {
+        "tokens": 32,
+        "buffers": 32,
+        "span_ms": 377.25,
+        "gpu_busy_ms": 368.24,
+        "between_buffers_ms": 9.01,
+        "mean_busy_ms_per_step": 11.5074
+      },
+      "steady": {
+        "tokens": 480,
+        "buffers": 510,
+        "span_ms": 5652.89,
+        "gpu_busy_ms": 5495.05,
+        "between_buffers_ms": 157.84,
+        "mean_busy_ms_per_step": 11.448
+      }
+    },
+    "pinned": {
+      "full": {
+        "tokens": 511,
+        "buffers": 1533,
+        "span_ms": 5352.6,
+        "gpu_busy_ms": 5103.16,
+        "between_buffers_ms": 249.44,
+        "mean_busy_ms_per_step": 9.9866
+      },
+      "early": {
+        "tokens": 32,
+        "buffers": 96,
+        "span_ms": 329.45,
+        "gpu_busy_ms": 314.59,
+        "between_buffers_ms": 14.86,
+        "mean_busy_ms_per_step": 9.8309
+      },
+      "late": {
+        "tokens": 32,
+        "buffers": 96,
+        "span_ms": 336.42,
+        "gpu_busy_ms": 321.78,
+        "between_buffers_ms": 14.65,
+        "mean_busy_ms_per_step": 10.0555
+      },
+      "steady": {
+        "tokens": 480,
+        "buffers": 1440,
+        "span_ms": 5026.87,
+        "gpu_busy_ms": 4797.85,
+        "between_buffers_ms": 229.01,
+        "mean_busy_ms_per_step": 9.9955
+      }
+    }
+  },
+  "matched_encoder_diagnostics": {
+    "method": "Instrumented 870/32 on Stinkbug. Pinned replay verified all IDs. Means for isolated complete encoder groups across 31 pinned decode steps. Native attribution used last 24 complete step buffers. Absolute times include different profiler overheads and fused groups are not individually comparable.",
+    "pinned_ms_per_decode_step": {
+      "local_attention_with_merge": 0.776,
+      "global_attention_with_merge": 0.174,
+      "router_linear": 0.217,
+      "dense_q4_matvecs": 3.344,
+      "tied_q6_head": 1.527,
+      "expert_gate_up": 1.56,
+      "expert_down": 0.87,
+      "expert_geglu": 0.112,
+      "norm_plus_top8_selection": 0.155
+    },
+    "pinned_trace_sha256": {
+      "attention": "0cb4449c6abc55426239c0882de5fbfe47e3529878d13e6eeef118a948ee178a",
+      "dense": "d91385739a03d4617cd43ff30df023f0bfd51b419435b890e400e7fd2380f346",
+      "expert": "1d1118af975fff2a1a8f5aaad19e2aeb7097694dc796d61ac3dc05be4f6a8d53"
+    },
+    "native_normal_encoder_count_per_step": 1,
+    "native_dispatches_per_step": 646,
+    "native_separated_encoder_count_per_step": 522
+  },
+  "specialized_selector": {
+    "method": "Same package with the ordered dot already enabled. On each candidate run only the route selection shader was substituted. Controls and candidate all matched 512 frozen output IDs. The first prototype matched these trajectories but changed FP32 route weight words in a synthetic case. The corrected kernel explicitly contracts the logit scale and subtraction before its exponential.",
+    "hardware_oracle": {
+      "host": "Wolfspider",
+      "cases": 128,
+      "compared_ids": 1024,
+      "compared_fp32": 1024,
+      "mismatches": 0
+    },
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6062,
+        "fresh_s": 7.40092583396472,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 5850,
+        "fresh_s": 11.640531416982412,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 919,
+        "decode_ms": 6070,
+        "fresh_s": 11.799291249946691,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6223,
+        "fresh_s": 10.025588000076823,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 3357,
+        "decode_ms": 6008,
+        "fresh_s": 14.17972491600085,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 3357,
+        "decode_ms": 6230,
+        "fresh_s": 14.403234541998245,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 3350,
+        "decode_ms": 6234,
+        "fresh_s": 9.948115917039104,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 3358,
+        "decode_ms": 6020,
+        "fresh_s": 14.160283917095512,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 3350,
+        "decode_ms": 6234,
+        "fresh_s": 14.390728332917206,
+        "first_difference": null
+      }
+    ]
+  },
+  "diffusion_invoice_loader_screen": {
+    "host": "Wolfspider",
+    "checkpoint_bytes_source": "BF16 on the external USB ExFAT T9",
+    "source_commit": "3fa9a220cd",
+    "native_binary_sha256": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "max_measured_fresh_s": 727.758,
+    "warm_read_s": 104.172,
+    "completed": false,
+    "profile": "Sample at 8 min placed the main thread in uploadBf16AsSharedF32 for the tied embedding. The host had 36 GiB RAM, another VM with about 15 GiB RSS and 23 GiB swap in use. This interrupted diagnostic yielded no correctness or comparator result.",
+    "isolated_widen": {
+      "offset": 15827328,
+      "shape": [
+        262144,
+        2816
+      ],
+      "output_sha256": "1a91c3b6cd2051a6a8fc7858a1faf98afd111a18ef2cf36cf42e1b50c132722b",
+      "method": "Full tensor to fresh shared Metal storage, four consecutive processes in the specified order. Both read modes widened to identical bits. Cache warmth varies across processes.",
+      "seconds": [
+        [
+          "pread",
+          2.565919
+        ],
+        [
+          "mmap",
+          0.245992
+        ],
+        [
+          "mmap",
+          0.247934
+        ],
+        [
+          "pread",
+          0.21259
+        ]
+      ]
+    }
+  }
+}
