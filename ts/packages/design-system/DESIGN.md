@@ -181,7 +181,8 @@ when adding one starts by choosing among outside products a person knows by name
 - A tile shows the product's logo, its name, one line saying what adding it gives you, and
   how many you already have ("2 connected"). The whole tile is one link, which starts
   adding that kind. A tile holds no buttons, menus or forms.
-- An entry that cannot be added right now stays in place and says why on the tile.
+- An entry that cannot be added right now stays in place and says why on the tile. It can
+  still be reached with the keyboard, so its reason is read with its name.
 - Every entry is a real thing that can be added. Categories are as long as they are: no
   entry is invented, merged or stretched to fill a row.
 - Search and category filters appear only when the catalog is long enough to need them.

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { Catalog, CatalogEntry, CatalogGroup, CatalogPage, LinkTable, ListPage } from "./index";
 
@@ -87,11 +88,29 @@ describe("Catalog", () => {
     expect(tile).toHaveAttribute("aria-disabled", "true");
     expect(tile).toHaveAccessibleDescription("Admins can add this.");
     expect(within(tile).getByText("Admins can add this.")).toBeVisible();
+    // It stays in the order of the keyboard, between the tiles beside it.
+    expect(tile).toHaveAttribute("tabindex", "0");
+    expect(tile).not.toHaveAttribute("disabled");
     // It keeps its place among the others.
     const names = within(screen.getByRole("list", { name: "Chat" }))
       .getAllByRole("listitem")
       .map((item) => item.querySelector('[data-slot="item-title"]')?.textContent);
     expect(names).toEqual(["Northwind", "Contoso", "Fabrikam"]);
+  });
+
+  it("reaches an entry that cannot be added with the keyboard, and does not follow it", async () => {
+    const user = userEvent.setup();
+    render(simpleCatalog());
+    await user.tab();
+    expect(screen.getByRole("link", { name: /^Northwind/ })).toHaveFocus();
+    await user.tab();
+    const tile = screen.getByRole("link", { name: /^Contoso/ });
+    expect(tile).toHaveFocus();
+    expect(tile).toHaveAccessibleDescription("Admins can add this.");
+    await user.keyboard("{Enter}");
+    expect(tile).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("link", { name: /^Fabrikam/ })).toHaveFocus();
   });
 
   it("gives every tile one width and leaves a short last row short", () => {

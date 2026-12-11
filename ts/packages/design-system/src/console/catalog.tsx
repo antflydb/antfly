@@ -34,8 +34,9 @@ export interface CatalogEntryProps {
   /** Where adding this kind starts. The whole tile is this one link. */
   href: string;
   /**
-   * Set when the entry cannot be added right now. The tile stays in place, is
-   * not a link, and shows this one line.
+   * Set when the entry cannot be added right now. The tile stays in place and
+   * in the order of the keyboard, cannot be followed, and shows this one line,
+   * which describes it.
    */
   unavailableReason?: string;
 }
@@ -81,9 +82,13 @@ export function CatalogEntry({
           variant="outline"
           className={cn(tile, "bg-muted/30 [&_[data-slot=item-title]]:text-muted-foreground")}
         >
-          {/* A link that cannot be followed: it keeps its place and says why. */}
+          {/*
+            A link that cannot be followed: it keeps its place and says why. It
+            stays in the order of the keyboard, so the reason is reached and read
+            with the name, as the reason of a disabled control is.
+          */}
           {/* biome-ignore lint/a11y/useValidAnchor: an unavailable entry is a disabled link, which has no href */}
-          <a role="link" aria-disabled="true" aria-describedby={reasonId}>
+          <a role="link" tabIndex={0} aria-disabled="true" aria-describedby={reasonId}>
             {content}
           </a>
         </Item>
