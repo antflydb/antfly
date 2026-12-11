@@ -135457,30 +135457,45 @@ test "passage replacement times final acknowledgement through autonomous dense c
     defer replacement.close();
     const dimensions = 768;
     const Fixture = struct {
-        fn writeRow(arena: Allocator, id: usize, marker: bool) !types.BatchWrite {
-            var values: [dimensions]u16 = @splat(0);
-            // Reserve the last axis for the tracked row, so its exact cosine
-            // rank is unique independently of insertion order.
-            if (marker) {
-                values[dimensions - 1] = 1;
-            } else {
-                values[id % (dimensions - 2)] = 1;
-                values[dimensions - 2] = @intCast(1 + id % 7);
+        // The retained trial supplies normalized uniform vectors, including a
+        // distinct marker queried with its own coordinates. Keep its vector
+        // identical across the two stores and independent of the seeded rows.
+        fn vectorFor(id: usize, marker: bool) [dimensions]f32 {
+            var prng = std.Random.DefaultPrng.init(if (marker) 0x85bfc13a69fc2d50 else @as(u64, id));
+            var values: [dimensions]f32 = undefined;
+            var squared_norm: f64 = 0;
+            for (&values) |*value| {
+                value.* = 2 * prng.random().float(f32) - 1;
+                squared_norm += @as(f64, value.*) * value.*;
             }
+            const inverse_norm: f32 = @floatCast(1 / @sqrt(squared_norm));
+            for (&values) |*value| value.* *= inverse_norm;
+            return values;
+        }
+        fn writeRow(arena: Allocator, id: usize, marker: bool, query: []const f32) !types.BatchWrite {
+            const values = vectorFor(id, marker);
+            // Check the exact top-one oracle on every seeded and supplied row
+            // before timing. A duplicate or a zero/non-finite vector must fail.
+            var dot: f64 = 0;
+            var squared_norm: f64 = 0;
+            for (values, query) |v, q| {
+                dot += @as(f64, v) * q;
+                squared_norm += @as(f64, v) * v;
+            }
+            try std.testing.expectApproxEqAbs(@as(f64, 1), squared_norm, 0.000001);
+            if (marker) try std.testing.expectApproxEqAbs(@as(f64, 1), dot, 0.000001) else try std.testing.expect(dot < 0.99);
             const key = try std.fmt.allocPrint(arena, "row-{d}", .{id});
-            const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, .tenant = @as([]const u8, if (id % 2 == 0) "archive" else "other"), ._embeddings = .{ .vec = &values } }, .{});
+            const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, .tenant = @as([]const u8, if (id <= 1024 or id % 2 == 0) "archive" else "other"), ._embeddings = .{ .vec = &values } }, .{});
             return .{ .key = key, .value = value };
         }
-        fn lookup(db: *DB, key: []const u8, targeted: bool) !bool {
-            var vector: [dimensions]f32 = @splat(0);
-            vector[dimensions - 1] = 1;
+        fn lookup(db: *DB, key: []const u8, targeted: bool, vector: []const f32) !bool {
             const width: u32 = if (targeted) 1 else 100;
             var result = try db.search(db.alloc, .{
                 .index_name = "vec",
                 .primary_text_index_name = "text",
                 .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
                 .limit = width,
-                .dense = .{ .vector = &vector, .k = width },
+                .dense = .{ .vector = vector, .k = width },
                 .filter_doc_ids = if (targeted) &.{key} else &.{},
                 .fields = &.{ "page", "tenant" },
                 .include_all_fields = false,
@@ -135497,6 +135512,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             return result.hits.len != 0 and std.mem.eql(u8, key, result.hits[0].id);
         }
     };
+    const marker_vector = Fixture.vectorFor(0, true);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     for ([_]*DB{ &active, &replacement }) |db| {
@@ -135505,11 +135521,12 @@ test "passage replacement times final acknowledgement through autonomous dense c
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}" });
-        const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active);
+        const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active, &marker_vector);
         try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
     }
     const Reader = struct {
         db: *DB,
+        vector: []const f32,
         stop: std.atomic.Value(bool) = .init(false),
         successes: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
@@ -135517,7 +135534,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         fn run(self: *@This()) void {
             defer self.ready.set(std.testing.io);
             while (!self.stop.load(.acquire)) {
-                const match = Fixture.lookup(self.db, "row-0", true) catch |err| {
+                const match = Fixture.lookup(self.db, "row-0", true, self.vector) catch |err| {
                     self.err = err;
                     return;
                 };
@@ -135537,15 +135554,15 @@ test "passage replacement times final acknowledgement through autonomous dense c
         _ = arena.reset(.retain_capacity);
         var seed_batch: [128]types.BatchWrite = undefined;
         const count = @min(seed_rows - seed_start, seed_batch.len);
-        for (seed_batch[0..count], 0..) |*row, i| row.* = try Fixture.writeRow(arena.allocator(), 1025 + seed_start + i, false);
+        for (seed_batch[0..count], 0..) |*row, i| row.* = try Fixture.writeRow(arena.allocator(), 1025 + seed_start + i, false, &marker_vector);
         try replacement.batch(.{ .writes = seed_batch[0..count], .sync_level = .full_index });
         seed_start += count;
     }
-    try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true));
+    try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true, &marker_vector));
     const writes = try arena.allocator().alloc(types.BatchWrite, 1024);
-    for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(arena.allocator(), id, id == writes.len);
+    for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(arena.allocator(), id, id == writes.len, &marker_vector);
     const before = replacement.executor.appliedSequence("vec") orelse 0;
-    var reader: Reader = .{ .db = &active };
+    var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     {
         defer {
@@ -135567,6 +135584,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const Probe = struct {
             db: *DB,
             ack_ns: u64,
+            vector: []const f32,
             target_sequence: u64,
             kind: enum { targeted_read, applied_sequence, broad_read },
             first_ns: ?u64 = null,
@@ -135574,9 +135592,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
 
             fn observe(self: *@This()) !bool {
                 return switch (self.kind) {
-                    .targeted_read => try Fixture.lookup(self.db, "row-1024", true),
+                    .targeted_read => try Fixture.lookup(self.db, "row-1024", true, self.vector),
                     .applied_sequence => (self.db.executor.appliedSequence("vec") orelse 0) >= self.target_sequence,
-                    .broad_read => try Fixture.lookup(self.db, "row-1024", false),
+                    .broad_read => try Fixture.lookup(self.db, "row-1024", false, self.vector),
                 };
             }
 
@@ -135595,9 +135613,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
         };
         var probes = [_]Probe{
-            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .targeted_read },
-            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .applied_sequence },
-            .{ .db = &replacement, .ack_ns = ack, .target_sequence = target, .kind = .broad_read },
+            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .targeted_read },
+            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .applied_sequence },
+            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .broad_read },
         };
         var threads: [probes.len]std.Thread = undefined;
         var spawned: usize = 0;
