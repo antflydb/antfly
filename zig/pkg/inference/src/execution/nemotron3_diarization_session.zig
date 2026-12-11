@@ -183,8 +183,10 @@ fn operation(self: *const Owner, input: Tensor) !struct { op: Operation, rows: u
     return error.InvalidInputShape;
 }
 
-fn runGeometry(ptr: *anyopaque, inputs: SessionShape.ShapeInputs, batch: usize) !?SessionShape.RunGeometry {
-    if (batch != 1 or inputs.len() != 1) return error.InvalidInputShape;
+/// Run admission sizes a call from its single input; the leading dimension
+/// (`batch` to the session layer) is the row count, not a batch.
+fn runGeometry(ptr: *anyopaque, inputs: SessionShape.ShapeInputs, _: usize) !?SessionShape.RunGeometry {
+    if (inputs.len() != 1) return error.InvalidInputShape;
     const self = owner(ptr);
     const input = inputs.get(0);
     const c = self.model.config;

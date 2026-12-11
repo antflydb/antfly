@@ -57027,10 +57027,18 @@ test "model aware media schedules video speaker recipes by priority and mask and
         var later = window;
         later.end = long_end;
         later.extent.samples = 8;
+        // The diarizer analyzes this short recording in one chunk, so the
+        // active recipe stands in for one whose coverage stops before the
+        // parked checkpoint's.
+        var behind = MediaOutputExecution.SpeakerState{ .complete = true, .identity = required_state.identity };
+        defer behind.timeline.deinit(a);
+        defer behind.releaseModel(a);
+        execution.speaker_states[0] = &behind;
+        defer execution.speaker_states[0] = &required_state;
         const previous_reads = main.reads;
         try MediaOutputExecution.ensureVideoSpeakers(&execution, later, optional.provider(), &result);
         try std.testing.expectEqual(previous_reads, main.reads);
-        try std.testing.expect(!required_state.required_video);
+        try std.testing.expect(!behind.required_video);
         try std.testing.expect(execution.protected_parked[0]);
     }
     {
@@ -57063,10 +57071,15 @@ test "model aware media schedules video speaker recipes by priority and mask and
     try execution.failSpeakerExtension(failed_work, 0, error.ChunkWorkingBudgetExceeded);
     try std.testing.expect(required_state.valid);
     try std.testing.expect(execution.resolved[0].failure == null);
-    try std.testing.expectEqual(window.end, result.failures[0].?.covered_through_ns);
+    // The failure reports how far the recipe got: the whole of this short
+    // recording, which is analyzed in one chunk.
+    try std.testing.expectEqual(MediaOutputExecution.speakerCoverage(&required_state), result.failures[0].?.covered_through_ns);
+    try std.testing.expect(result.failures[0].?.covered_through_ns >= window.end);
     try std.testing.expect(failed_recipes[0]);
+    // A recipe that failed in this window is not extended again.
+    const reads_before = main.reads;
     try execution.ensureSpeakerWork(window.start, window.end + std.time.ns_per_s, false, failed_work);
-    try std.testing.expectEqual(@as(usize, 2), main.reads);
+    try std.testing.expectEqual(reads_before, main.reads);
 }
 
 test "model aware media speaker pressure applies only to speaker outputs" {
@@ -57393,6 +57406,13 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     }
     var node = try Node.init(a, .{ .models_dir = private_models, .max_concurrent_requests = 4 });
     defer node.deinit();
+    {
+        // Acquire on its own first, so a load failure reports its origin.
+        const resolved = try node.resolveDiarizer(a, std.testing.io, diarizer, .{});
+        defer a.free(resolved.selected.path);
+        var handle = try node.acquireDiarizer(resolved.selected.path, resolved.revision, .{});
+        handle.release();
+    }
     const fixture_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, platform.env.getenv("ANTFLY_TEST_SPEAKER_AUDIO") orelse "../../e2e/inference/testdata/whisper_quality.wav", a, .limited(16 * 1024 * 1024));
     defer a.free(fixture_bytes);
     var fixture = try audio_mod.decodeBounded(a, fixture_bytes, .{}, 16 * 1024 * 1024);

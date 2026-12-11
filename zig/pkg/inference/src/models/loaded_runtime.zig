@@ -958,8 +958,10 @@ pub const Runtime = struct {
         return error.ModelArtifactsChanging;
     }
 
+    /// The model's tokenizer. Only text pipelines ask; audio-only models
+    /// (the diarizer) have none and are served through their session.
     pub fn getTokenizer(self: *LoadedModel) tokenizer_mod.Tokenizer {
-        var tokenizer = if (self.hf_tok) |ht| ht.tokenizer() else if (self.sp_tok) |sp| sp.tokenizer() else unreachable;
+        var tokenizer = if (self.hf_tok) |ht| ht.tokenizer() else if (self.sp_tok) |sp| sp.tokenizer() else @panic("model has no tokenizer");
         // Managed tokenizers are immutable for this loaded model generation.
         // A pinned handle keeps both tokenizer and backend provider alive.
         tokenizer.cache_identity = if (self.embedding_identity) |signature| std.hash.Wyhash.hash(0, &signature) else null;
@@ -2153,8 +2155,10 @@ pub fn preparePrimary(allocator: std.mem.Allocator, model_dir: []const u8, sourc
     var sp_tok: ?*sentencepiece.Processor = null;
     var gliner_span_tokenizer_digest: ?@import("gliner_decide_qualification.zig").Digest = null;
 
-    const tokenizer_type = try tokenizer_loader.tokenizerKindWithArtifacts(man, &tokenizer_artifacts, tokenizer_loader.tokenizerGemmaCompat(man, model_dir));
-    const tokenizer_admission_plan: ?@import("load_plan.zig").ModelLoadAdmissionPlan = if (preparation.host.session_loading.admission_enabled)
+    // Audio-only models read no text: the diarizer ships no tokenizer.
+    const tokenless = man.native_arch_hint == .nemotron3_diarization;
+    const tokenizer_type: manifest_mod.TokenizerType = if (tokenless) .huggingface else try tokenizer_loader.tokenizerKindWithArtifacts(man, &tokenizer_artifacts, tokenizer_loader.tokenizerGemmaCompat(man, model_dir));
+    const tokenizer_admission_plan: ?@import("load_plan.zig").ModelLoadAdmissionPlan = if (!tokenless and preparation.host.session_loading.admission_enabled)
         try @import("load_plan.zig").tokenizerLoadAdmissionPlanWithArtifacts(
             allocator,
             model_dir,
@@ -2178,14 +2182,16 @@ pub fn preparePrimary(allocator: std.mem.Allocator, model_dir: []const u8, sourc
     };
 
     if (control) |active| try active.check();
-    const parsed_tokenizer = try tokenizer_loader.loadSelected(allocator, model_dir, &man, tokenizer_type, .{
-        .artifacts = &tokenizer_artifacts,
-        .cache = preparation.tokenizer_options.cache,
-        .parallel = preparation.tokenizer_options.parallel,
-    });
-    hf_tok = parsed_tokenizer.hf;
-    sp_tok = parsed_tokenizer.sp;
-    gliner_span_tokenizer_digest = parsed_tokenizer.decision_digest;
+    if (!tokenless) {
+        const parsed_tokenizer = try tokenizer_loader.loadSelected(allocator, model_dir, &man, tokenizer_type, .{
+            .artifacts = &tokenizer_artifacts,
+            .cache = preparation.tokenizer_options.cache,
+            .parallel = preparation.tokenizer_options.parallel,
+        });
+        hf_tok = parsed_tokenizer.hf;
+        sp_tok = parsed_tokenizer.sp;
+        gliner_span_tokenizer_digest = parsed_tokenizer.decision_digest;
+    }
     if (control) |active| try active.update(.loading_model, 2, 4);
     if (tokenizer_resource_lease) |*lease| {
         try lease.retain(tokenizer_admission_plan.?.resident);
