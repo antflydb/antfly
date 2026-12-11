@@ -121756,6 +121756,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
     var paused = if (accumulate) try replacement.executor.pauseWorker("vec") else false;
     defer if (paused) replacement.executor.resumeWorker("vec");
     if (accumulate and !paused) return error.MissingReplacementWorker;
+    const min_replay_reads = readEnvUsize("ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS", 0);
+    if (min_replay_reads != 0 and !paused) return error.ReplayIoSignatureRequiresPausedWorker;
     const before = replacement.executor.appliedSequence("vec") orelse 0;
     var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
@@ -121768,12 +121770,16 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const initial_reads = reader.successes.load(.acquire);
         try std.testing.expect(initial_reads > 0);
         const device_before = try bench_io.Device.baseline();
+        if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
         const started = monotonicTimeNs();
         for (0..32) |batch| {
             try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
         }
         const ack = monotonicTimeNs();
         const applied_at_ack = replacement.executor.appliedSequence("vec") orelse 0;
+        // With the worker paused, this snapshot separates dispatch I/O from
+        // replay and the three concurrent probes, without moving the ack clock.
+        const replay_device_before = if (paused and device_before != null) try bench_io.Device.baseline() else null;
         if (paused) {
             replacement.executor.resumeWorker("vec");
             paused = false;
@@ -121830,14 +121836,19 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
         }
         for (probes) |probe| if (probe.err) |err| return err;
-        if (device_before) |first| {
-            const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
-            std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
-        }
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
         std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        if (device_before) |first| {
+            const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
+            std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
+            if (replay_device_before) |replay| {
+                const reads = last.reads - replay.reads;
+                std.debug.print("passage_replay_io reads={d} bytes={d} required_reads={d}\n", .{ reads, last.bytes - replay.bytes, min_replay_reads });
+                if (reads < min_replay_reads) return error.ReplayDeviceReadSignatureMissing;
+            } else if (min_replay_reads != 0) return error.MissingBenchmarkDevice;
+        }
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;

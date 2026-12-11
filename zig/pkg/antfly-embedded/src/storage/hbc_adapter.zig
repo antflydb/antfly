@@ -8149,7 +8149,10 @@ pub const HBCIndex = struct {
         // Leave headroom for hash-table and ArrayList capacity growth so the
         // resource-accounted allocation remains below the advertised bound.
         const bounded: usize = @intCast(@max(1, (self.bulkSplitVectorWorkspaceBudgetBytes() / 2) / bytes_per_entry));
-        return if (builtin.is_test) @min(bounded, 8) else bounded;
+        // Unit tests exercise eviction with a small ring. Retained-workload
+        // benchmarks can select the same resource-derived limit as the server.
+        if (builtin.is_test and !platform.env.getenvBool("ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET")) return @min(bounded, 8);
+        return bounded;
     }
 
     fn bulkSplitVectorWorkspaceRebuildInterval(workspace: *const SplitVectorWorkspace) usize {
