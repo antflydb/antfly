@@ -1121,3 +1121,14 @@ In a historical public wave, caller 1 spent 1.922 s waiting for DB access and 4.
 The isolated 300-IOPS run evicted vector and posting files on every start. Its launcher omitted `ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY`, so primary projection data could remain resident between starts. The closing control and both candidates read the same number of bytes. For fully cold standalone trials, set `ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY=1` on every invocation. The Zig receipt scorer reports the verified primary page count and rejects comparisons that mix the fixture's primary eviction modes. If a companion launcher evicts primary files before server start, keep its separate residency receipt and report the timing of that eviction.
 
 In the shared-device 300-IOPS opening wave, the first candidate's caller 0 spent 22.70 s in `hbc_scan_admission_wait_ns`. That interval includes looking up posting costs and obtaining scan bandwidth. The new `hbc_scan_bandwidth_queue_ns` records only enqueue-to-grant time for selected scan bandwidth, accumulated across reservations on this search. Immediate grants add zero. Compare the counters on the same caller before changing scan concurrency. The historical interval alone cannot identify how long the caller spent in the permit queue.
+
+### Isolated scan-bandwidth and rerank admission on the frozen opening wave
+
+On the matched 4-vCPU/8-GiB VM, one ReleaseFast standalone binary ran the eight frozen queries with their recorded arrival offsets, a 300-read-IOPS device cap, and verified eviction of 76,119 primary-store pages before every open. These runs had no concurrent recovery. Each query was profiled. The candidate enabled `ANTFLY_EXPERIMENT_PHASE_ADMISSION` on the same binary. Times below are seconds. Each pair lists independent cold starts in execution order within that arm.
+
+| Mode | Slowest request | Wave elapsed | Largest scan-bandwidth queue wait | Largest rerank admission wait | Device reads |
+|---|---:|---:|---:|---:|---:|
+| Default | 26.42 / 26.40 | 26.71 / 26.50 | 17.59 / 17.49 | 0 / 0 | 8,005 / 7,967 |
+| Separate scan and rerank admission | 26.29 / 27.10 | 26.90 / 27.60 | 3.28 / 3.21 | 7.99 / 9.00 | 8,069 / 8,272 |
+
+All cold and warm top-100 rankings matched the independent scoped oracle. Warm repeats issued zero device reads. The solo default request took 9.80 s and issued 2,947 reads with no scan-bandwidth queue wait. The phase counters identify two distinct costs. Separating admission shortened the scan queue, but both candidate waves took longer to finish than either control. Keep the default admission policy. At this cap, 8,000 operations consume about 27 seconds of device budget. Reaching a five-second wave requires substantially fewer operations under the same cap. Both controls missed the historical 40-second tail threshold. This fixture isolates the storage and admission costs of executing the queries after database open.
