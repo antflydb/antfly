@@ -16,6 +16,7 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
+import { draftKey } from "@/lib/drafts";
 import { downloadCommand, type Model, type ModelType } from "@/lib/models";
 import { formatSearchTime } from "@/lib/search";
 
@@ -187,8 +188,8 @@ export function toolErrorMessage(words: ToolFailureWords, error: unknown): strin
 /** The most characters of a request's texts the address holds. */
 export const TEXT_ADDRESS_LIMIT = 2000;
 
-function draftKey(tool: ModelTool, part: string): string {
-  return `antfarm.tools.${tool}.${part}`;
+function toolDraftKey(tool: ModelTool, part: string): string {
+  return draftKey(`tools.${tool}.${part}`);
 }
 
 /**
@@ -208,7 +209,7 @@ export function writeAddressTexts(
     return;
   }
   try {
-    localStorage.setItem(draftKey(tool, `address-${name}`), JSON.stringify(texts));
+    localStorage.setItem(toolDraftKey(tool, `address-${name}`), JSON.stringify(texts));
   } catch {
     // A browser that keeps nothing still has the start of each text in the address.
   }
@@ -233,7 +234,7 @@ export function readAddressTexts(
   if (lengthText === null) return { texts: starts, whole: true };
   const length = Number(lengthText);
   try {
-    const kept = JSON.parse(localStorage.getItem(draftKey(tool, `address-${name}`)) ?? "null");
+    const kept = JSON.parse(localStorage.getItem(toolDraftKey(tool, `address-${name}`)) ?? "null");
     if (
       Array.isArray(kept) &&
       kept.length === starts.length &&
@@ -253,7 +254,7 @@ export function readAddressTexts(
 /** The form a tool's person filled in and did not run, as this browser kept it. */
 export function readDraft<Form>(tool: ModelTool): Partial<Form> | null {
   try {
-    const kept = JSON.parse(localStorage.getItem(draftKey(tool, "draft")) ?? "null");
+    const kept = JSON.parse(localStorage.getItem(toolDraftKey(tool, "draft")) ?? "null");
     return kept && typeof kept === "object" && !Array.isArray(kept)
       ? (kept as Partial<Form>)
       : null;
@@ -264,7 +265,7 @@ export function readDraft<Form>(tool: ModelTool): Partial<Form> | null {
 
 export function keepDraft<Form>(tool: ModelTool, form: Form): void {
   try {
-    localStorage.setItem(draftKey(tool, "draft"), JSON.stringify(form));
+    localStorage.setItem(toolDraftKey(tool, "draft"), JSON.stringify(form));
   } catch {
     // A browser that keeps nothing has no draft.
   }
@@ -272,7 +273,7 @@ export function keepDraft<Form>(tool: ModelTool, form: Form): void {
 
 export function clearDraft(tool: ModelTool): void {
   try {
-    localStorage.removeItem(draftKey(tool, "draft"));
+    localStorage.removeItem(toolDraftKey(tool, "draft"));
   } catch {
     // Nothing was kept.
   }

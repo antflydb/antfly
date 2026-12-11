@@ -1,6 +1,7 @@
 import type { Connection } from "@antfly/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "./api-request";
+import { draftKey } from "./drafts";
 import {
   busyWait,
   clearDraft,
@@ -158,9 +159,9 @@ describe("drafts", () => {
   });
 
   it("ignores a draft that is not a form", () => {
-    localStorage.setItem("antfarm.tools.rerank.draft", "[1]");
+    localStorage.setItem(draftKey("tools.rerank.draft"), "[1]");
     expect(readDraft("rerank")).toBe(null);
-    localStorage.setItem("antfarm.tools.rerank.draft", "{");
+    localStorage.setItem(draftKey("tools.rerank.draft"), "{");
     expect(readDraft("rerank")).toBe(null);
   });
 });

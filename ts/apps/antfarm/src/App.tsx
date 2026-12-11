@@ -11,8 +11,10 @@ import { AppShell } from "@/components/layout/app-shell";
 import { Console } from "@/components/layout/console";
 import { PrivateRoute } from "@/components/private-route";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
+import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
+import { setDraftOwner } from "@/lib/drafts";
 import { CREATE_GRAPH_PATH } from "@/lib/graphs";
 import { createQueryClient } from "@/lib/query-client";
 import {
@@ -122,10 +124,17 @@ function Moved({ children }: { children: ReactNode }) {
   return moved ? <Navigate to={moved} replace /> : children;
 }
 
-/** What one account loaded is never shown to the next: signing in or out empties the query cache. */
+/**
+ * What one account loaded is never shown to the next: signing in or out
+ * empties the query cache, and the drafts of a person who signed out or was
+ * replaced by another account are removed.
+ */
 function QueriesOfOneAccount({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const username = useAuth().user?.username ?? null;
+  const { apiUrl } = useApiConfig();
+  // Before the pages under it read a draft.
+  setDraftOwner(apiUrl, username);
   const loadedFor = useRef(username);
   useEffect(() => {
     if (loadedFor.current === username) return;

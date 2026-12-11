@@ -16,6 +16,7 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
+import { draftKey } from "@/lib/drafts";
 import { tablePagePath } from "@/lib/routes";
 import {
   formatSearchTime,
@@ -707,7 +708,6 @@ const SEPARATOR_NAMES: Record<string, string> = {
 
 /** The most characters of typed text the address holds. */
 export const TEXT_ADDRESS_LIMIT = 2000;
-const TEXT_DRAFT_KEY = "antfarm.chunking.text";
 
 /**
  * Text longer than the address holds is kept whole in this browser, and the
@@ -716,7 +716,7 @@ const TEXT_DRAFT_KEY = "antfarm.chunking.text";
  */
 function keepTextDraft(text: string): void {
   try {
-    if (text.length > TEXT_ADDRESS_LIMIT) localStorage.setItem(TEXT_DRAFT_KEY, text);
+    if (text.length > TEXT_ADDRESS_LIMIT) localStorage.setItem(draftKey("chunking.text"), text);
   } catch {
     // A browser that keeps nothing still has the start of the text in the address.
   }
@@ -728,7 +728,7 @@ function addressText(params: URLSearchParams): { text: string; whole: boolean } 
   const length = Number(params.get("text-length"));
   if (!params.has("text-length") || !Number.isFinite(length)) return { text, whole: true };
   try {
-    const kept = localStorage.getItem(TEXT_DRAFT_KEY);
+    const kept = localStorage.getItem(draftKey("chunking.text"));
     if (kept && kept.length === length && kept.startsWith(text)) return { text: kept, whole: true };
   } catch {
     // Fall through to the start of the text.
