@@ -161409,7 +161409,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const frozen = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_SHARD");
     const manifest = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_QUERIES");
     if ((frozen == null) != (manifest == null)) return error.IncompleteFrozenServingFixture;
-    const a = if (frozen != null) platform.allocator.processAllocator(std.heap.page_allocator) else std.testing.allocator;
+    const owner_mode = platform.env.getenv("ANTFLY_BENCH_PASSAGE_OWNER_MODE");
+    const a = if (frozen != null or owner_mode != null) platform.allocator.processAllocator(std.heap.page_allocator) else std.testing.allocator;
     const FrozenQuery = struct {
         ordinal: usize,
         vector: [768]f32,
@@ -161444,7 +161445,6 @@ test "filtered passage page projects top 100 with bounded source reads" {
     } else null;
     var tmp = try TestDirectory.init("passage-page");
     defer tmp.cleanup();
-    const owner_mode = platform.env.getenv("ANTFLY_BENCH_PASSAGE_OWNER_MODE");
     const writer = if (owner_mode) |mode| blk: {
         if (std.mem.eql(u8, mode, "writer")) break :blk true;
         if (std.mem.eql(u8, mode, "readonly")) break :blk false;
