@@ -971,6 +971,12 @@ export interface WorkbenchRun {
    */
   needs?: string | null;
   /**
+   * One line beside the run button that says what running does with the
+   * request as it is filled in now: "This runs a semantic search." What is
+   * still needed, or why the person may not run, takes its place.
+   */
+  status?: string | null;
+  /**
    * A second named step that needs the result of the first: "Rerank
    * results" after "Search documents". It is held until there is a result.
    */
@@ -1219,6 +1225,9 @@ export function WorkbenchPage({
   });
 
   const reason = unavailableReason ?? (running ? null : needs);
+  // What running does now, when nothing holds the button.
+  const status = reason || running ? null : run.status || null;
+  const statusId = useId();
   // A second step waits for the result of the first.
   const thenReason = run.next
     ? hasResult
@@ -1252,7 +1261,7 @@ export function WorkbenchPage({
             type={running ? "button" : "submit"}
             onClick={running ? onCancel : undefined}
             disabled={!running && reason !== null}
-            aria-describedby={reason ? reasonId : undefined}
+            aria-describedby={reason ? reasonId : status ? statusId : undefined}
           >
             {running ? "Cancel request" : run.label}
           </Button>
@@ -1268,6 +1277,15 @@ export function WorkbenchPage({
         {reason ? (
           <p id={reasonId} className="max-w-md text-xs text-muted-foreground">
             {reason}
+          </p>
+        ) : null}
+        {status ? (
+          <p
+            id={statusId}
+            className="max-w-md text-xs text-muted-foreground"
+            data-slot="workbench-run-status"
+          >
+            {status}
           </p>
         ) : null}
         {thenReason && !running ? (

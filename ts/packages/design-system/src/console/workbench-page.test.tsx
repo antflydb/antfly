@@ -149,6 +149,19 @@ describe("WorkbenchPage", () => {
     expect(onRun).not.toHaveBeenCalled();
   });
 
+  it("says beside the run button what running does now, unless something is needed", () => {
+    const status = "This runs a full-text search.";
+    const { rerender } = render(page({ run: { label: "Run search", status } }));
+    const run = screen.getByRole("button", { name: "Run search" });
+    expect(run).toBeEnabled();
+    expect(run).toHaveAccessibleDescription(status);
+    rerender(page({ run: { label: "Run search", status, needs: "Enter a query." } }));
+    expect(screen.queryByText(status)).toBeNull();
+    expect(run).toHaveAccessibleDescription("Enter a query.");
+    rerender(page({ run: { label: "Run search", status, running: true } }));
+    expect(screen.queryByText(status)).toBeNull();
+  });
+
   it("shows the button disabled with its reason when the person may not run", () => {
     render(
       page({ run: { label: "Run search", unavailableReason: "Only administrators can search." } })

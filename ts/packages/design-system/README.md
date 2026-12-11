@@ -588,6 +588,9 @@ The frame's own parts:
   while nothing runs is shown the sentence for before the first run: at once after a
   reset or "Clear conversation", and after a moment otherwise, since a page often clears
   its result one render before it says the next request is running.
+- **`run.status`** is one line beside the run button saying what running does with the
+  request as it is filled in now ("This runs a semantic search."). What is needed, or why
+  the person may not run, takes its place.
 - **`missing.keepsRequest`** shows the sentence and its fixing action above a working
   request, for a workbench that can still be partly used. Without it they take the place
   of the request and the result.
