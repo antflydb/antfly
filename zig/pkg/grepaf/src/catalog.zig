@@ -184,13 +184,15 @@ fn catalogErrorCode(a: A, body: []const u8, depth: u8) ?[]const u8 {
         code: ?[]const u8 = null,
         @"error": ?[]const u8 = null,
         detail: ?[]const u8 = null,
+        title: ?[]const u8 = null,
     }, a, body, .{ .ignore_unknown_fields = true }) catch return null;
     if (envelope.code) |code| if (safeDiagnosticID(code)) |valid| return valid;
     if (envelope.@"error") |value| {
         if (safeDiagnosticID(value)) |code| return code;
         if (catalogErrorCode(a, value, depth + 1)) |code| return code;
     }
-    if (envelope.detail) |detail| return catalogErrorCode(a, detail, depth + 1);
+    if (envelope.detail) |detail| if (catalogErrorCode(a, detail, depth + 1)) |code| return code;
+    if (envelope.title) |title| return safeDiagnosticID(title);
     return null;
 }
 
@@ -200,8 +202,10 @@ test "catalog diagnostics preserve wrapped backend codes" {
     const a = arena.allocator();
     const backend = try std.json.Stringify.valueAlloc(a, .{ .code = "index_rebuilding" }, .{});
     const gateway = try std.json.Stringify.valueAlloc(a, .{ .@"error" = backend }, .{});
-    const problem = try std.json.Stringify.valueAlloc(a, .{ .detail = gateway }, .{});
+    const problem = try std.json.Stringify.valueAlloc(a, .{ .title = "GatewayError", .detail = gateway }, .{});
     try std.testing.expectEqualStrings("index_rebuilding", catalogErrorCode(a, problem, 0).?);
+    const policy = try std.json.Stringify.valueAlloc(a, .{ .title = "source_policy_unavailable", .detail = "Unable to resolve current source policy" }, .{});
+    try std.testing.expectEqualStrings("source_policy_unavailable", catalogErrorCode(a, policy, 0).?);
     try std.testing.expect(safeDiagnosticID("invalid\nidentifier") == null);
 }
 
