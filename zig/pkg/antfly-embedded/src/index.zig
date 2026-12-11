@@ -494,11 +494,12 @@ fn initializeTypedDocValuesFieldCoverage(
     chunks: for (0..typed_reader.num_chunks) |chunk_idx| {
         if (validation) |active| try active.checkActive();
         const doc_ids = typed_reader.readValidatedChunkDocIds(@intCast(chunk_idx)) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
+            error.InvalidData, error.InvalidSegment, error.CorruptInput, error.CrcMismatch => {
                 structural_status = .malformed_doc_values_section;
                 break :chunks;
             },
+            // A failed range read describes this request, not the immutable column.
+            else => return err,
         };
         defer alloc.free(doc_ids);
         for (doc_ids, 0..) |doc_id, doc_idx| {
@@ -5327,6 +5328,41 @@ test "typed doc values coverage admission honors cancellation deadline and conte
     defer cached.unlockInitialization();
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", .{}));
     try std.testing.expect(!cached.initialized.load(.acquire));
+}
+
+test "typed doc values coverage retries a failed immutable chunk read" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildSparseTypedDocValuesTestSegment(alloc, 64);
+    defer alloc.free(bytes);
+    const Backend = struct {
+        data: []const u8,
+        fail: bool = false,
+
+        fn read(raw: *anyopaque, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail) return error.StorageReadTemporarilyUnavailable;
+            @memcpy(out, self.data[@intCast(offset)..][0..out.len]);
+        }
+
+        fn close(_: *anyopaque) void {}
+    };
+    var backend: Backend = .{ .data = bytes };
+    var writer = try IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, .fromNative(.{ .ranges = .{
+        .ptr = &backend,
+        .length = bytes.len,
+        .read_into = Backend.read,
+        .close = Backend.close,
+    } }));
+    const segment = &writer.snapshot().segments[0];
+    const control: CoverageValidation = .{ .join_initialization = true };
+    backend.fail = true;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", control));
+    try std.testing.expect(!segment.shared.typed_doc_values_coverage[0].initialized.load(.acquire));
+    backend.fail = false;
+    const recovered = (try segment.typedDocValuesCoverageWithValidation("rank", control)).?;
+    try std.testing.expectEqual(TypedDocValuesCoverageStatus.sparse_live_doc_values, recovered.status);
 }
 
 test "concurrent typed doc values coverage initialization publishes one stable summary" {

@@ -4201,7 +4201,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const passage_page_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "eight cold proof readers", "contended immutable proof" },
+        .filters = &.{ "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
