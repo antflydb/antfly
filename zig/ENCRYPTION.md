@@ -587,13 +587,14 @@ each repository separately from its TLS policy.
 | Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
 
 Antfly implements the ML-KEM and ML-DSA profiles described here and
-supports offline SLH-DSA verification of recovery software. Repository
-archive signatures are under qualification. FrodoKEM and HQC recipient
-wraps remain candidates. For any new archive format, authenticate the
-suite and key generation along with the canonical manifest. Bound
-signature and encapsulation sizes before allocation, and reject an
-unsupported or missing required component. An archive that stores two
-independently usable recipient wraps exposes its data key if either
+supports offline SLH-DSA verification of recovery software. Native
+repository backup and cold restore have been tested with both manifest
+signatures required, including recovery across verifier rotation.
+FrodoKEM and HQC recipient wraps remain candidates. For any new archive
+format, authenticate the suite and key generation along with the canonical
+manifest. Bound signature and encapsulation sizes before allocation,
+and reject an unsupported or missing required component. An archive
+with two independently usable recipient wraps exposes its data key if either
 wrap is compromised. For a policy designed to retain confidentiality
 when one component fails, use a reviewed standardized combiner and
 require both encapsulated secrets. For a signature policy with that
@@ -613,6 +614,15 @@ cloning the signer does not require recovering a monotonic signing counter.
 Keep signer enrollment and the recovery minimum under independent
 authorization. A signer credential must never authorize replacing both
 trust roots or lowering the required signature policy.
+
+Qualify that independence with the actual deployed identities. Verify
+that each signer credential can invoke only its own endpoint and that
+neither signer can replace the recovery host's trusted policy. Disable
+each signer in turn and verify that a fresh backup cannot publish a ref
+without its signature. Restore a previously completed backup with the
+signers offline using its retained verifier policy and independently
+provisioned data keys. This keeps recovery possible when a signing
+service is unavailable.
 
 Qualify routine rotation and signer compromise separately. Before
 re-signing a retained archive after compromise, verify its exact
