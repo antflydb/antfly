@@ -1509,3 +1509,13 @@ worker makes the pending row searchable in the same process. Both branches
 passed. Ten backport repetitions took 1.40–1.68 s each including process
 startup. This reproduces the visibility distinction independently of storage
 latency and HTTP routing.
+
+The strict `--qualification-opening` scorer checks the cause-specific
+signature on ordinal zero in **each historical control**. The public trace
+recorded 61.97 s in the DB, including 19.91 s locating metadata and 8.52 s
+reading vector artifacts. The diagnostic thresholds are 40 s DB time,
+10 s metadata and 4 s artifact time on that same caller, with physical reads
+during the wave. These rounded lower bounds allow variation. Each receipt
+reports all three times. A different slow caller, a stalled client or a long
+admission wait alone cannot establish reproduction of this rerank symptom.
+The candidate retains the separate absolute latency and correctness gates.

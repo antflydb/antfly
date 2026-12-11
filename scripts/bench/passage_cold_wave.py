@@ -433,6 +433,29 @@ def compare(
     )
 
 
+def opening_control_signature(wave, tail_s):
+    """Check the profiled opening request that exposed the cold rerank tail."""
+    caller = wave["caller_timings"][0]
+    profile = caller["profile"] or {}
+    metadata = profile.get("metadata_ns", 0) / 1e9
+    artifacts = profile.get("artifact_ns", 0) / 1e9
+    service = caller["service_ns"] / 1e9
+    return dict(
+        ordinal=caller["ordinal"],
+        service_s=service,
+        metadata_s=metadata,
+        artifact_s=artifacts,
+        physical_reads=wave["physical_reads"],
+        matched=(
+            caller["ordinal"] == 0
+            and service >= tail_s
+            and metadata >= 10
+            and artifacts >= 4
+            and wave["physical_reads"] > 0
+        ),
+    )
+
+
 def check_opening_wave(plan, oracle, width):
     """Require the original public opening schedule for the eight-caller tail."""
     if width != 8 or oracle is None or plan is None:
@@ -515,6 +538,14 @@ if __name__ == "__main__":
         db_plan=plan,
     )
     if args.qualification_opening:
+        signatures = [
+            opening_control_signature(wave, args.require_control_tail_s)
+            for wave in result["control"]["waves"]
+        ]
+        result["opening_control_signatures"] = signatures
+        result["opening_control_signature_reproduced"] = all(
+            signature["matched"] for signature in signatures
+        )
         result["opening_workload_matched"] = all(
             wave["primary_pages_evicted_by_fixture"]
             and wave["profiled_ordinals"] == [0]
@@ -523,7 +554,10 @@ if __name__ == "__main__":
             for wave in result[group]["waves"]
         )
     print(json.dumps(result, indent=2))
-    if result.get("opening_workload_matched") is False:
+    if (
+        result.get("opening_workload_matched") is False
+        or result.get("opening_control_signature_reproduced") is False
+    ):
         raise SystemExit(1)
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
         raise SystemExit(1)
