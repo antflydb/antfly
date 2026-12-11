@@ -1233,6 +1233,110 @@ describe("AntflyClient", () => {
       }
     });
 
+    describe("a refused query keeps its HTTP status", () => {
+      const refused = (status: number) => ({
+        data: undefined,
+        error: { error: "unknown field" },
+        response: new Response(null, { status, headers: { "Retry-After": "3" } }),
+      });
+      const cases: Array<{ name: string; message: string; call: () => Promise<unknown> }> = [
+        {
+          name: "query",
+          message: "Query failed: unknown field",
+          call: () => client.query({ table: "docs", limit: 1 }),
+        },
+        {
+          name: "tables.query",
+          message: "Table query failed: unknown field",
+          call: () => client.tables.query("docs", { limit: 1 }),
+        },
+        {
+          name: "multiquery",
+          message: "Multi-query failed: unknown field",
+          call: () => client.multiquery([{ table: "docs", limit: 1 }]),
+        },
+        {
+          name: "tables.multiquery",
+          message: "Table multi-query failed: unknown field",
+          call: () => client.tables.multiquery("docs", [{ limit: 1 }]),
+        },
+        {
+          name: "queryBuilderAgent",
+          message: "Query builder agent failed: unknown field",
+          call: () => client.queryBuilderAgent({ intent: "rivers" }),
+        },
+      ];
+      for (const { name, message, call } of cases) {
+        it(`${name} throws AntflyHTTPError with the status, the body and the same message`, async () => {
+          mockPost.mockResolvedValueOnce(refused(400));
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            message,
+            status: 400,
+            body: { error: "unknown field" },
+            retryAfterSeconds: 3,
+          });
+        });
+      }
+
+      it("stays a plain error when no response came with the failure", async () => {
+        mockPost.mockResolvedValueOnce({ data: undefined, error: { error: "lost" } });
+        const failure = await client.query({ table: "docs" }).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).name).toBe("Error");
+      });
+    });
+
+    describe("abort signals", () => {
+      const answered = () => ({ data: {}, error: undefined, response: new Response(null) });
+
+      it("the artifact look-ups pass the signal they are given to the request", async () => {
+        const { signal } = new AbortController();
+        const calls: Array<() => Promise<unknown>> = [
+          () => client.tables.artifacts.listEnrichments("t", { signal }),
+          () => client.tables.artifacts.list("t", "k", "summary", { signal }),
+          () => client.tables.artifacts.get("t", "k", "a", "raw", { signal }),
+          () => client.tables.artifacts.getReprocessJob("t", "a", "7", { signal }),
+        ];
+        for (const call of calls) {
+          mockGet.mockResolvedValueOnce(answered());
+          await call();
+          expect(mockGet.mock.lastCall?.[1]).toMatchObject({ signal });
+        }
+      });
+
+      it("the artifact look-ups send no signal when none is given", async () => {
+        mockGet.mockResolvedValueOnce(answered());
+        await client.tables.artifacts.list("t", "k");
+        expect(mockGet.mock.lastCall?.[1]).not.toHaveProperty("signal");
+        expect(mockGet.mock.lastCall?.[1]).toMatchObject({
+          params: { path: { tableName: "t", key: "k" }, query: { detail: "summary" } },
+        });
+      });
+
+      it("queryBuilderAgent passes its signal to the request", async () => {
+        const { signal } = new AbortController();
+        mockPost.mockResolvedValueOnce({ ...answered(), data: { query: {} } });
+        await client.queryBuilderAgent({ intent: "rivers" }, { signal });
+        expect(mockPost.mock.lastCall?.[1]).toMatchObject({ signal });
+      });
+
+      it("an aborted look-up rejects with the abort", async () => {
+        const controller = new AbortController();
+        mockGet.mockImplementationOnce(
+          (_path: string, init: { signal: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener("abort", () => reject(init.signal.reason));
+            })
+        );
+        const pending = client.tables.artifacts.list("t", "k", "summary", {
+          signal: controller.signal,
+        });
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      });
+    });
+
     it("should throw error when query fails", async () => {
       const mockError = {
         error: "Table not found",

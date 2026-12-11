@@ -8,6 +8,19 @@
   `indexes.drop` and every `tables.artifacts` method throw `AntflyHTTPError`
   with the HTTP status and response body when the server refuses the request,
   as `tables.get` and `indexes.get` do. The error messages are unchanged.
+- `query`, `multiquery`, `tables.query`, `tables.multiquery`, `queryBuilderAgent`
+  and the retrieval and research agent requests throw `AntflyHTTPError` with the
+  HTTP status, the response body and `retryAfterSeconds` when the server refuses
+  the request and no more specific error applies. `InferenceCapacityError`,
+  `HierarchyCursorStaleError` and `QueryTemporarilyUnavailableError` are thrown as
+  before, and the error messages are unchanged.
+
+### Abort signals
+
+- `tables.artifacts.list`, `tables.artifacts.get`, `tables.artifacts.listEnrichments`
+  and `tables.artifacts.getReprocessJob` take an optional last argument,
+  `{ signal }`, and `queryBuilderAgent` takes one as its second argument. Aborting
+  the signal aborts the network request.
 
 ## 0.2.1
 

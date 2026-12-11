@@ -502,6 +502,8 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
       retryAfterSeconds
     );
   }
+  // A refusal keeps its HTTP status and body, so a caller can tell one from another.
+  if (response) return new AntflyHTTPError(message, response.status, error, response.headers);
   return new Error(message);
 }
 
@@ -2911,9 +2913,13 @@ export class AntflyClient {
    * @param request - Query builder request with intent and optional table/schema context
    * @returns Promise with QueryBuilderResult containing the generated query, explanation, and confidence
    */
-  async queryBuilderAgent(request: QueryBuilderRequest): Promise<QueryBuilderResult> {
+  async queryBuilderAgent(
+    request: QueryBuilderRequest,
+    options?: QueryExecutionOptions
+  ): Promise<QueryBuilderResult> {
     const { data, error, response } = await this.client.POST("/db/v1/agents/query-builder", {
       body: request,
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
     if (error) throw queryError("Query builder agent failed", error, response);
     // biome-ignore lint/style/noNonNullAssertion: data is guaranteed defined after error check
@@ -3482,7 +3488,8 @@ export class AntflyClient {
        * List table-level generated artifact enrichment definitions.
        */
       listEnrichments: async (
-        tableName: string
+        tableName: string,
+        options?: QueryExecutionOptions
       ): Promise<TableArtifactEnrichmentList | undefined> => {
         const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/artifacts",
@@ -3490,6 +3497,7 @@ export class AntflyClient {
             params: {
               path: { tableName },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
         const refused = refusal("Failed to list artifact enrichments", error, response);
@@ -3542,7 +3550,8 @@ export class AntflyClient {
       list: async (
         tableName: string,
         key: string,
-        detail: "summary" | "raw" = "summary"
+        detail: "summary" | "raw" = "summary",
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactManifestList | undefined> => {
         const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts",
@@ -3551,6 +3560,7 @@ export class AntflyClient {
               path: { tableName, key },
               query: { detail },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
         const refused = refusal("Failed to list document artifacts", error, response);
@@ -3565,7 +3575,8 @@ export class AntflyClient {
         tableName: string,
         key: string,
         artifactName: string,
-        detail: "summary" | "raw" = "raw"
+        detail: "summary" | "raw" = "raw",
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactManifest | undefined> => {
         const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}",
@@ -3574,6 +3585,7 @@ export class AntflyClient {
               path: { tableName, key, artifactName },
               query: { detail },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
         const refused = refusal("Failed to get document artifact", error, response);
@@ -3649,7 +3661,8 @@ export class AntflyClient {
       getReprocessJob: async (
         tableName: string,
         artifactName: string,
-        jobId: string
+        jobId: string,
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
         const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}",
@@ -3657,6 +3670,7 @@ export class AntflyClient {
             params: {
               path: { tableName, artifactName, jobId },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
         const refused = refusal("Failed to load artifact reprocess job", error, response);
