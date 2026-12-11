@@ -94,6 +94,60 @@ def _enrollment_cluster_with_restore_gate(resources):
     return RestoreGateCluster
 
 
+def _enrollment_cluster_with_rotation_gate(resources):
+    readiness_path = "/raft/v2/managed-cohort/rotation-readiness"
+
+    class RotationGateCluster(ManagedEnrollmentCluster):
+        def _write_config(self):
+            super()._write_config()
+            self.snapshot_keyrings = self.root / "snapshot-keyrings"
+            self.snapshot_keyrings.mkdir(mode=0o700)
+            config = json.loads(self.config_path.read_text())
+            config["storage"]["local"]["snapshot_keyring_dir"] = str(
+                self.snapshot_keyrings.resolve()
+            )
+            self.config_path.write_text(json.dumps(config), encoding="utf-8")
+            self.rotation_gate_urls = {}
+            self.rotation_gate_traffic = {}
+            self.rotation_gate_denied = threading.Event()
+            self.rotation_gate_blocked_voter = None
+
+        def _data_command(self, index):
+            if index not in self.rotation_gate_urls:
+
+                def deny(path, _body):
+                    if (
+                        path != readiness_path
+                        or index + 4 != self.rotation_gate_blocked_voter
+                    ):
+                        return False
+                    self.rotation_gate_denied.set()
+                    return True
+
+                url, traffic = record_traffic(
+                    resources, self.data_raft_ports[index], None, deny=deny
+                )
+                self.rotation_gate_urls[index] = url
+                self.rotation_gate_traffic[index + 4] = traffic
+            return [
+                *super()._data_command(index),
+                "--raft-advertise-url",
+                self.rotation_gate_urls[index],
+            ]
+
+        def rotation_ready_voters(self):
+            return {
+                voter
+                for voter, traffic in self.rotation_gate_traffic.items()
+                if any(
+                    (method, path, status) == ("POST", readiness_path, 200)
+                    for method, path, status, _ in traffic
+                )
+            }
+
+    return RotationGateCluster
+
+
 def _setting_admin_headers(body: bytes) -> dict[str, str]:
     expires = int(time.time()) + 60
     key = hmac.digest(
@@ -1247,6 +1301,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             if strict_pq
             else _enrollment_cluster_with_restore_gate(resources)
             if signed_manifest
+            else _enrollment_cluster_with_rotation_gate(resources)
+            if request.node.name == "test_live_replica_rotation_waits_for_quorum"
             else ManagedEnrollmentCluster
         )
         cluster = cluster_type(
@@ -3534,6 +3590,200 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert wait_until(observed_cohort_requests, timeout_s=15), (
             cluster.cohort_tls_log.read_text()
         )
+
+
+def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    cluster = managed_enrollment_cluster
+    cluster._enroll_store_roots(prepare_pq=True)
+    policy = secrets.token_hex(16)
+    enrollment = secrets.token_hex(16)
+    _write_keyring(
+        cluster.primary_keyrings / f"{policy}.json", staged_ids=("disk-next",)
+    )
+    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json")
+    _write_keyring(cluster.root / "managed-fields.json", staged_ids=("fields-next",))
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    name = "rotating_visits"
+    roles = ("rotation_reader", "rotation_writer", "rotation_decrypt")
+    grants = json.dumps(
+        dict(
+            field="notes",
+            read_role=roles[0],
+            write_role=roles[1],
+            decrypt_role=roles[2],
+        )
+    )
+    leader = cluster.current_metadata_leader()
+    with (
+        psycopg.connect(
+            host=cluster.host,
+            port=cluster.pgwire_ports[leader - 1],
+            dbname="default",
+            user=admin[0],
+            password=admin[1],
+            autocommit=True,
+            connect_timeout=10,
+        ) as conn,
+        pytest.raises(psycopg.Error) as pending,
+    ):
+        conn.execute(
+            f"CREATE TABLE {name} () WITH (antfly.storage_mode='protected_document', "
+            f"antfly.managed_encryption='{grants}', antfly.primary_key_policy='{policy}', "
+            f"antfly.enrollment_id='{enrollment}')"
+        )
+    assert pending.value.sqlstate == "55000", str(pending.value)
+    table_target = {"database": "default", "namespace": "public", "table": name}
+    enrollment_read = {
+        "managed_table_enrollment_status": {
+            "target": {"table": name},
+            "policy_id": list(bytes.fromhex(enrollment)),
+        }
+    }
+    assert wait_until(
+        lambda: cluster.catalog_read(enrollment_read),
+        ready_when=lambda state: state is not None and state["state"] == "published",
+        timeout_s=120,
+    ), cluster.debug_logs()
+    lookup = {
+        "target": {"table": name},
+        "key_hex": b"visit".hex(),
+        "require_serving": True,
+    }
+    route = wait_until(
+        lambda: cluster.catalog_read({"managed_table_point_route": lookup}),
+        timeout_s=30,
+    )
+    assert route is not None, cluster.debug_logs()
+    group = int(route["range"]["group_id"])
+    leader = cluster.checkpoint_data_leader(group)
+    target, other = sorted({4, 5, 6} - {leader})
+    target_api = cluster.data_api_urls[target - 4]
+    target_root = target_api.removesuffix("/db/v1")
+    table_url = target_api + f"/databases/default/namespaces/public/tables/{name}"
+    user = "rotation_client"
+    password = secrets.token_hex(20)
+    user_url = target_root + f"/auth/v1/users/{user}"
+    requests.post(
+        user_url,
+        auth=admin,
+        json={
+            "password": password,
+            "initial_policies": [
+                {"resource_type": "table", "table_target": table_target, "type": access}
+                for access in ("read", "write")
+            ],
+        },
+        timeout=10,
+    ).raise_for_status()
+    for role in roles:
+        requests.post(
+            user_url + "/roles", auth=admin, json={"role": role}, timeout=5
+        ).raise_for_status()
+    private_row = {"visits": 3, "notes": "protected-" + secrets.token_hex(24)}
+
+    def insert():
+        response = requests.post(
+            table_url + "/batch",
+            json={"inserts": {"visit": private_row}},
+            auth=(user, password),
+            timeout=12,
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 201, response.text
+        return response
+
+    assert wait_until(insert, timeout_s=30), cluster.debug_logs()
+
+    def read():
+        response = requests.get(
+            table_url + "/documents/visit",
+            params={"decrypt": "true"},
+            auth=(user, password),
+            timeout=8,
+        )
+        if response.status_code in (404, 503):
+            return None
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+    assert cluster.checkpoint_data_leader(group) == leader, cluster.debug_logs()
+    written_index = cluster.checkpoint_voter_applied(group, leader)
+    assert written_index is not None and written_index > 0
+    assert wait_until(
+        lambda: all(
+            (cluster.checkpoint_voter_applied(group, voter) or 0) >= written_index
+            for voter in (target, other)
+        ),
+        timeout_s=30,
+    ), cluster.debug_logs()
+    replica = (
+        cluster.data_volumes[target - 4]
+        / f"data-{target}-replicas"
+        / f"group-{group}"
+        / f"node-{target}"
+    )
+    selection = replica / "cohort-selection.afse"
+    before = selection.read_bytes() if selection.exists() else None
+    rotation_url = target_root + f"/admin/v1/raft/groups/{group}/replica-rotation"
+    request = {
+        "store_id": target,
+        "sequence": 1,
+        "file_key_id": "disk-next",
+        "field_key_id": "fields-next",
+    }
+    last = None
+
+    def phase():
+        nonlocal last
+        response = requests.post(rotation_url, json=request, auth=admin, timeout=20)
+        last = (response.status_code, response.text)
+        if response.status_code == 503:
+            return None
+        assert response.status_code in (200, 202), (last, cluster.debug_logs())
+        return response.json()["phase"]
+
+    cluster.rotation_gate_blocked_voter = other
+    assert wait_until(phase, timeout_s=45) == "rotation_authorized", (
+        last,
+        cluster.debug_logs(),
+    )
+    assert cluster.rotation_gate_denied.wait(30), cluster.debug_logs()
+    assert wait_until(
+        lambda: cluster.rotation_ready_voters() == {leader}, timeout_s=15
+    ), cluster.debug_logs()
+    assert phase() == "rotation_authorized", (last, cluster.debug_logs())
+    assert (selection.read_bytes() if selection.exists() else None) == before
+    assert read() == private_row
+
+    cluster.rotation_gate_blocked_voter = None
+    assert wait_until(
+        phase, ready_when=lambda value: value == "rotation_selected", timeout_s=90
+    ), (last, cluster.debug_logs())
+    assert cluster.rotation_ready_voters() == {leader, other}
+    assert selection.read_bytes() != before
+    (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
+    assert primary.stat().st_size > 0
+    assert_no_cleartext(replica, (private_row["notes"].encode(),))
+
+    target_process = cluster.data_procs[target - 4]
+    target_process.kill()
+    target_process.wait(timeout=10)
+    cluster.restart_crashed_node(metadata=False, index=target - 4)
+    assert wait_until(
+        phase, ready_when=lambda value: value == "rotation_selected", timeout_s=45
+    ), (last, cluster.debug_logs())
+    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
+
+    # The remaining leader now needs the cold-opened successor to commit.
+    other_process = cluster.data_procs[other - 4]
+    other_process.kill()
+    other_process.wait(timeout=10)
+    private_row["visits"] = 4
+    assert wait_until(insert, timeout_s=30), cluster.debug_logs()
+    assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
 
 
 @pytest.mark.parametrize(

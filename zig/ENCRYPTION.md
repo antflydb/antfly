@@ -3383,7 +3383,20 @@ a three-voter readiness exchange with independently enrolled keys. It
 required the leader and the other follower, rejected a replay and a damaged
 ML-DSA-87 response, and rejected a request stripped of its ML-DSA-87 proof.
 The same runner passed the existing metadata recovery and HTTP admin
-tests. Fleet-wide qualification of live replica rotations remains open.
+tests. In two packaged macOS arm64 runs with server SHA-256 prefix
+`3198cf5f9c7f`, the drill started three metadata voters and three data
+voters with enrolled ML-DSA-87 keys and rotated the wrapping keys of a
+protected document replica. While the current leader answered and the other
+follower's readiness request was blocked, the rotation stayed authorized
+and the target's durable selection did not change. After both peers
+answered, the target selected the successor and reopened it after a cold
+restart. The cluster committed and decrypted a new write with the other
+follower offline, so that commit required the rotated voter.
+The test retained both generations of wrapping credentials. Qualify key
+retirement separately, including the active wrapper used by the local
+selection record, predecessor directories, and retained checkpoints.
+Repeat the drill across platforms, larger fleets and rolling versions.
+[Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation
