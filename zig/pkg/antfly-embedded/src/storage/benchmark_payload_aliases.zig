@@ -29,6 +29,13 @@ const Context = struct {
     }
 };
 
+/// Full-generation construction visits each float32 payload in row order.
+pub fn prepareScan(mapping: []align(std.heap.page_size_min) u8) void {
+    if (comptime @import("builtin").os.tag == .linux) {
+        std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.NORMAL) catch {};
+    }
+}
+
 pub const Aliases = std.AutoHashMapUnmanaged(Row, Row);
 pub const Builder = struct {
     representatives: std.HashMapUnmanaged(Content, Row, Context, std.hash_map.default_max_load_percentage) = .empty,
@@ -62,4 +69,53 @@ test "payload sharing preserves generations and exact float bits across shards" 
     try builder.add(std.testing.allocator, d, &.{ 0, 0, 0, 128 });
     try std.testing.expectEqual(@as(usize, 1), builder.aliases.count());
     try std.testing.expectEqual(a, builder.aliases.get(b).?);
+}
+
+test "cold payload alias preparation scans identical rows with point and normal advice" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") == null) return error.SkipZigTest;
+    const bench = @import("benchmark_device_io.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "payloads", .{ .read = true });
+    defer file.close(io);
+    const unique = 8192;
+    const stride = 768 * @sizeOf(f32);
+    var raw: [stride]u8 = undefined;
+    for (0..2) |_| {
+        var rng = std.Random.DefaultPrng.init(1932);
+        for (0..unique) |i| {
+            rng.random().bytes(&raw);
+            std.mem.writeInt(u32, raw[0..4], @intCast(i), .little);
+            try file.writeStreamingAll(io, &raw);
+        }
+    }
+    try file.sync(io);
+    for ([_]bool{ false, true, true, false }) |normal| {
+        const map = try std.posix.mmap(null, 2 * unique * stride, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+        defer std.posix.munmap(map);
+        _ = try bench.evictMappedFile(alloc, file, map);
+        try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+        if (normal) prepareScan(map);
+        const before = (try bench.Device.baseline()).?;
+        const start = std.Io.Clock.awake.now(io);
+        var builder: Builder = .{};
+        defer builder.deinit(alloc);
+        for (0..2 * unique) |i| {
+            const row: Row = .{ .generation = 1, .shard = 0, .row = @intCast(i) };
+            try builder.add(alloc, row, map[i * stride ..][0..stride]);
+            const representative = builder.aliases.get(row) orelse row;
+            try std.testing.expectEqual(@as(u32, @intCast(i % unique)), representative.row);
+        }
+        const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        const after = (try bench.Device.sample()).?;
+        try std.testing.expectEqual(@as(usize, unique), builder.aliases.count());
+        try std.testing.expect(after.reads > before.reads and after.bytes > before.bytes);
+        std.debug.print("alias_scan normal={} ns={d} reads={d} bytes={d} duplicates={d}\n", .{
+            normal, ns, after.reads - before.reads, after.bytes - before.bytes, builder.aliases.count(),
+        });
+    }
 }

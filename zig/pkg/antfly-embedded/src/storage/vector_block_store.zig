@@ -2080,8 +2080,10 @@ pub const FrozenPayloadAliases = struct {
         defer builder.deinit(alloc);
         var identities: std.AutoHashMapUnmanaged(File, u32) = .empty;
         errdefer identities.deinit(alloc);
-        for (opened.readers) |reader| {
+        for (opened.readers, opened.blocks) |reader, block| {
             if (reader.encoding != .float32) continue;
+            // These private construction mappings close before query eviction.
+            if (block.exclusiveMappedPages()) |mapping| planes.prepareScan(mapping);
             try identities.putNoClobber(alloc, .{ .generation = reader.generation, .shard = reader.shard_id }, reader.admissionChecksum());
             for (0..reader.count) |row| {
                 const lookup = try reader.locationAt(row);

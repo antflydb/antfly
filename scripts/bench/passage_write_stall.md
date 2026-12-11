@@ -1678,3 +1678,20 @@ report the absolute preparation time, I/O, and process peak RSS separately.
 Earlier receipts without preparation counters report those values as null.
 The control must have zero redirects. A shared cold wave must redirect at
 least one exact read.
+
+For a standalone Linux preparation comparison, set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the mapped file's backing device in the
+benchmark cgroup and run the following from `zig/`.
+
+```sh
+zig test -lc -O ReleaseFast pkg/antfly-embedded/src/storage/benchmark_payload_aliases.zig --test-filter 'cold payload alias preparation'
+```
+
+The fixture checks zero resident pages before each scan and checks the
+representative row for every 768-dimensional payload. On local ARM64 Linux,
+the two point-advice controls took 306 and 304 ms with 12,288 physical reads
+each. Normal read-ahead took 14 and 12 ms with 25 and 19 reads. All four read
+48 MiB and identified the same 8,192 duplicates. This isolates the generation
+scan on one synthetic file. The frozen DB trial includes opening multiple
+files, validating vectors and executing queries. Its original binary used
+point advice during preparation in both arms.
