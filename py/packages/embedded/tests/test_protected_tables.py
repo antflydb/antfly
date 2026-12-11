@@ -897,9 +897,14 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         with pytest.raises(af.errors.AntflyError):
             db.import_encrypted_file(prior_archive, keyring=archive_key)
         assert "reports" not in db.list_tables()
-    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+    restored = tmp_path / "restored"
+    with af.open(restored, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         db.import_encrypted_file(archive, keyring=archive_key)
+    archive.unlink()
+    archive_key.unlink()
+    with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         assert table.rekey_field(**request) == result
         assert table.policy()["policy"] == policy

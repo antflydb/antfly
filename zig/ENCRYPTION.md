@@ -2888,6 +2888,13 @@ time totaled 2.71 s for documents and 1.91 s for relational rows. These
 measurements exclude fixture creation and the subsequent read verification.
 [Managed table tests](../py/packages/embedded/tests/test_protected_tables.py)
 
+Five Python SDK cases using the macOS arm64 library with SHA-256 prefix
+`ad62b54ed90b` restored a rekeyed document or relational table after removing
+the predecessor wrappers. They removed the successor archive and its
+archive key after import, then reopened the restored directory and checked
+exact values using the successor file and field wrappers. The cases cover
+one or multiple `bytea` columns and include AES-256-GCM file profiles.
+
 A cold integrity check and both wrapping-key checks precede the catalog switch.
 A completed retry returns the committed file ID and row count. Before publication,
 passing `cancel=True` with the original request releases the source for writes.
