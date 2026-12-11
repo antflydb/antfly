@@ -65,6 +65,7 @@ export function FormField({
     ...(error ? { "aria-invalid": true as const } : {}),
   };
   return (
+    // design-system: allow field-wrapper because this is FormField, the field every page uses in place of a Label beside a control
     <Field className={cn("min-w-0 gap-1.5", className)} data-invalid={error ? true : undefined}>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
       {typeof children === "function" ? children(control) : children}
@@ -281,9 +282,9 @@ export function JsonEditable({
       </div>
       {editing ? (
         <Field className="gap-2">
-          <FieldLabel htmlFor={editorId} className="sr-only">{`${label} as JSON`}</FieldLabel>
           <Textarea
             id={editorId}
+            aria-label={`${label} as JSON`}
             value={json}
             onChange={(event) => onJsonChange(event.target.value)}
             disabled={disabled}
