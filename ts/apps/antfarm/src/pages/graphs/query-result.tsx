@@ -1,8 +1,14 @@
-import { Button, Slider } from "@antfly/design-system";
-import { CodeValue, FormField, RecordsTable } from "@antfly/design-system/console";
+import { Button } from "@antfly/design-system";
+import { CodeValue, RecordsTable } from "@antfly/design-system/console";
 import type { GraphValue } from "@antfly/sdk";
-import { useId, useMemo, useRef, useState } from "react";
-import { graphEdgeLanes } from "@/components/graph-edge-lanes";
+import { useId, useMemo } from "react";
+import {
+  type DrawingChoice,
+  type DrawingEdge,
+  type DrawingNode,
+  type DrawingTone,
+  GraphDrawing,
+} from "@/components/graph-drawing";
 import {
   cellText,
   collectGraph,
@@ -20,7 +26,7 @@ import type { GraphDefinition } from "@/lib/graphs";
 /** The most rows the table shows. A result with more says so, and the Raw view holds every row. */
 const MOST_ROWS_SHOWN = 1000;
 
-const NODE_COLORS = {
+const NODE_COLORS: Record<string, DrawingTone> = {
   selected: { label: "Opened", fill: "fill-chart-3", swatch: "bg-chart-3" },
   returned: { label: "Returned by the query", fill: "fill-chart-1", swatch: "bg-chart-1" },
   added: { label: "Added by Expand neighbors", fill: "fill-chart-2", swatch: "bg-chart-2" },
@@ -91,54 +97,52 @@ export function QueryDrawing({
   opened: GraphValue | null;
   onOpen: (value: NodeValue | EdgeValue) => void;
 }) {
-  const arrow = useId();
-  const zoomId = useId();
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
   const returned = useMemo(() => result.rows.flat(), [result]);
   const visual = useMemo(
     () => collectGraph([...returned, ...added], definition),
     [returned, added, definition]
   );
-  const lanes = useMemo(() => graphEdgeLanes(visual.edges), [visual.edges]);
   const returnedNodes = useMemo(
     () => new Set(collectGraph(returned, definition).nodes.map(([id]) => id)),
     [returned, definition]
   );
-  const positions = useMemo(
-    () =>
-      new Map(
-        visual.nodes.map(([id], index) => {
-          const angle = (2 * Math.PI * index) / Math.max(1, visual.nodes.length);
-          const alone = visual.nodes.length === 1;
-          return [
-            id,
-            {
-              x: alone ? 400 : 400 + 310 * Math.cos(angle),
-              y: alone ? 210 : 210 + 155 * Math.sin(angle),
-            },
-          ];
-        })
-      ),
-    [visual]
-  );
   const openedId = opened?.type === "node" ? graphIdentity(opened.value.identity) : null;
+  const edgeIds = useMemo(
+    () => visual.edges.map((edge) => JSON.stringify([edge.value.identity, edge.value.index])),
+    [visual.edges]
+  );
+  const nodes = useMemo<DrawingNode[]>(
+    () =>
+      visual.nodes.map(([id, node]) => ({
+        id,
+        name: node.value.identity.key,
+        tone: openedId === id ? "selected" : returnedNodes.has(id) ? "returned" : "added",
+        title: node.value.labels.join(", "),
+        action: `Open node ${node.value.identity.key}`,
+      })),
+    [visual.nodes, openedId, returnedNodes]
+  );
+  const edges = useMemo<DrawingEdge[]>(
+    () =>
+      visual.edges.map((edge, at) => ({
+        id: edgeIds[at] ?? "",
+        source: graphIdentity(edge.value.source),
+        target: graphIdentity(edge.value.target),
+        title: edge.value.type,
+        action: `Open relationship ${edge.value.type} ${edge.value.identity.key}`,
+      })),
+    [visual.edges, edgeIds]
+  );
+  const chosen: DrawingChoice =
+    openedId !== null
+      ? { kind: "node", id: openedId }
+      : opened?.type === "relationship"
+        ? { kind: "edge", id: JSON.stringify([opened.value.identity, opened.value.index]) }
+        : null;
 
   if (visual.nodes.length === 0) {
     return <p className="text-sm text-muted-foreground">{NOTHING_TO_DRAW}</p>;
   }
-  const chosen = (action: () => void) => ({
-    role: "button",
-    tabIndex: 0,
-    onClick: action,
-    onKeyDown: (event: React.KeyboardEvent) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        action();
-      }
-    },
-  });
 
   return (
     <div className="flex flex-col gap-3">
@@ -149,154 +153,22 @@ export function QueryDrawing({
           ? ` A drawing holds ${DRAWING_LIMITS.nodes} nodes and ${DRAWING_LIMITS.edges} relationships at most. The rows of the query are unchanged.`
           : ""}
       </p>
-      <div className="flex flex-wrap items-end gap-3">
-        <FormField label="Zoom" htmlFor={zoomId} className="w-40">
-          <Slider
-            id={zoomId}
-            aria-label="Zoom"
-            min={0.5}
-            max={4}
-            step={0.1}
-            value={[zoom]}
-            onValueChange={(value) => setZoom(value[0] ?? 1)}
-          />
-        </FormField>
-        {(
-          [
-            ["Move left", -80, 0],
-            ["Move right", 80, 0],
-            ["Move up", 0, -50],
-            ["Move down", 0, 50],
-          ] as const
-        ).map(([label, dx, dy]) => (
-          <Button
-            key={label}
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setPan((held) => ({ x: held.x + dx / zoom, y: held.y + dy / zoom }))}
-          >
-            {label}
-          </Button>
-        ))}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            setPan({ x: 0, y: 0 });
-            setZoom(1);
-          }}
-        >
-          Reset drawing
-        </Button>
-      </div>
-      <svg
-        role="img"
-        aria-label="Graph of the result"
-        className="w-full rounded-md border border-border text-foreground"
-        viewBox={`${400 - 400 / zoom + pan.x} ${210 - 210 / zoom + pan.y} ${800 / zoom} ${420 / zoom}`}
-        style={{ touchAction: "none" }}
-        onPointerDown={(event) => {
-          if (event.button !== 0 || (event.target as Element).closest('[role="button"]')) return;
-          drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y };
-          event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerMove={(event) => {
-          const start = drag.current;
-          if (!start) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          const scale = Math.min(bounds.width / (800 / zoom), bounds.height / (420 / zoom));
-          if (scale > 0) {
-            setPan({
-              x: start.panX - (event.clientX - start.x) / scale,
-              y: start.panY - (event.clientY - start.y) / scale,
-            });
+      <GraphDrawing
+        label="Graph of the result"
+        nodes={nodes}
+        edges={edges}
+        tones={NODE_COLORS}
+        chosen={chosen}
+        onChoose={(choice) => {
+          if (choice.kind === "node") {
+            const node = visual.nodes.find(([id]) => id === choice.id)?.[1];
+            if (node) onOpen(node);
+          } else {
+            const edge = visual.edges[edgeIds.indexOf(choice.id)];
+            if (edge) onOpen(edge);
           }
         }}
-        onPointerUp={() => {
-          drag.current = null;
-        }}
-        onPointerCancel={() => {
-          drag.current = null;
-        }}
-      >
-        <defs>
-          <marker id={arrow} markerWidth="8" markerHeight="8" refX="18" refY="4" orient="auto">
-            <path d="M0,0 L8,4 L0,8" fill="currentColor" />
-          </marker>
-        </defs>
-        {visual.edges.map((edge, at) => {
-          const lane = lanes[at];
-          const a = lane ? positions.get(lane.source) : undefined;
-          const b = lane ? positions.get(lane.target) : undefined;
-          if (!lane || !a || !b) return null;
-          const offset = (lane.lane - (lane.count - 1) / 2) * 28 * lane.direction;
-          const loop = 48 + lane.lane * 18;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const length = Math.hypot(dx, dy) || 1;
-          const path =
-            lane.source === lane.target
-              ? `M ${a.x + 10} ${a.y - 14} C ${a.x + loop} ${a.y - loop - 20}, ${a.x - loop} ${a.y - loop - 20}, ${a.x - 10} ${a.y - 14}`
-              : `M ${a.x} ${a.y} Q ${(a.x + b.x) / 2 - (dy / length) * offset} ${(a.y + b.y) / 2 + (dx / length) * offset} ${b.x} ${b.y}`;
-          return (
-            <g
-              key={JSON.stringify([edge.value.identity, edge.value.index])}
-              aria-label={`Open relationship ${edge.value.type} ${edge.value.identity.key}`}
-              className="cursor-pointer outline-none focus-visible:[&>path:first-child]:stroke-ring"
-              {...chosen(() => onOpen(edge))}
-            >
-              <path
-                d={path}
-                fill="none"
-                stroke="currentColor"
-                strokeOpacity="0.4"
-                strokeWidth="3"
-                markerEnd={`url(#${arrow})`}
-              />
-              <path d={path} fill="none" stroke="transparent" strokeWidth="14" />
-              <title>{edge.value.type}</title>
-            </g>
-          );
-        })}
-        {visual.nodes.map(([id, node]) => {
-          const point = positions.get(id);
-          if (!point) return null;
-          const kind = openedId === id ? "selected" : returnedNodes.has(id) ? "returned" : "added";
-          return (
-            <g
-              key={id}
-              aria-label={`Open node ${node.value.identity.key}`}
-              className="cursor-pointer outline-none focus-visible:[&>circle]:stroke-ring focus-visible:[&>circle]:stroke-2"
-              {...chosen(() => onOpen(node))}
-            >
-              <circle cx={point.x} cy={point.y} r={16} className={NODE_COLORS[kind].fill} />
-              <text
-                x={point.x}
-                y={point.y + 31}
-                textAnchor="middle"
-                fill="currentColor"
-                fontSize="12"
-              >
-                {node.value.identity.key.slice(0, 24)}
-              </text>
-              <title>{node.value.labels.join(", ")}</title>
-            </g>
-          );
-        })}
-      </svg>
-      <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        {Object.values(NODE_COLORS).map((entry) => (
-          <li key={entry.label} className="flex items-center gap-1.5">
-            <span
-              aria-hidden="true"
-              className={`inline-block size-2.5 rounded-full ${entry.swatch}`}
-            />
-            {entry.label}
-          </li>
-        ))}
-      </ul>
+      />
     </div>
   );
 }
