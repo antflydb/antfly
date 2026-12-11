@@ -563,10 +563,10 @@ each repository separately from its TLS policy.
 | Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
 
 Antfly implements the ML-KEM and ML-DSA profiles described here and
-supports offline SLH-DSA verification of recovery software. SLH-DSA
-archive signatures and FrodoKEM or HQC recipient wraps remain candidates.
-For any new archive format, authenticate
-the suite and key generation along with the canonical manifest. Bound
+supports offline SLH-DSA verification of recovery software. Repository
+archive signatures are under qualification. FrodoKEM and HQC recipient
+wraps remain candidates. For any new archive format, authenticate the
+suite and key generation along with the canonical manifest. Bound
 signature and encapsulation sizes before allocation, and reject an
 unsupported or missing required component. An archive that stores two
 independently usable recipient wraps exposes its data key if either
@@ -597,6 +597,20 @@ compromised signer, such as a surviving required signature or a pinned
 pre-compromise inventory. Keep archives with no surviving evidence
 outside the automatic recovery path. Test that a forged historical
 manifest cannot become trusted by being signed under a successor key.
+
+The repository implementation can enforce a locally supplied manifest
+policy on ref publication, snapshot resolution and incremental-base
+reuse. The detached v1 signature set contains one ML-DSA-87 signature
+and one SLH-DSA-SHA2-256s signature. Both sign the same fixed statement
+with the context `antfly-backup-manifest-v1`. The statement binds the
+repository ID, the exact enrolled policy generation, SHA-256
+fingerprints of both raw public keys and the SHA-512 digest of the
+canonical manifest bytes. The manifest commits to the complete
+inventory, so signature verification runs once per manifest. The
+SLH-DSA verifier can use OpenSSL 3.5 or later from an absolute library
+path in the recovery host's trusted configuration. CLI and hosted
+policy enrollment, signer operation, attestation retention and packaged
+recovery qualification are pending.
 
 Run a recovery drill from a fresh destination using the packaged recovery
 reader and independently provisioned trust roots. Restore a valid backup,

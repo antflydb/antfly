@@ -1891,6 +1891,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "incremental plan uploads only blobs absent from complete parent",
             "repository incremental upload streams only blobs absent from exact parent",
             "repository publishes resolves and materializes one complete deduplicated snapshot",
+            "backup attestation binds both signers to the repository, policy and manifest",
             "repository epoch fences GC and active publication leases retain candidates",
             "repository reachability fails closed while an active lease manifest is missing",
         },

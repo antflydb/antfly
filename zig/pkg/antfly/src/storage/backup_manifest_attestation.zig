@@ -1,0 +1,233 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Detached dual signatures over a versioned repository manifest statement.
+
+const std = @import("std");
+
+const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha512 = std.crypto.hash.sha2.Sha512;
+
+const format = "AFMS\x01";
+pub const signature_context = "antfly-backup-manifest-v1";
+pub const mldsa_signature_bytes = MLDSA87.Signature.encoded_length;
+pub const slhdsa_signature_bytes = 29_792;
+pub const signature_set_bytes = format.len + mldsa_signature_bytes + slhdsa_signature_bytes;
+pub const statement_bytes = format.len + 32 + 8 + 32 + 32 + Sha512.digest_length;
+
+pub const Policy = struct {
+    /// Stable identity provisioned independently of the repository contents.
+    repository_id: [32]u8,
+    generation: u64,
+    mldsa_public_key: [MLDSA87.PublicKey.encoded_length]u8,
+    slhdsa_public_key: [64]u8,
+
+    /// Both signers receive these exact bytes and the fixed signature context.
+    /// The digest commits to the entire canonical manifest, including its
+    /// parent and physical object inventory, with no per-object signing.
+    pub fn statement(policy: *const Policy, canonical_manifest: []const u8) ![statement_bytes]u8 {
+        const zero_id: [32]u8 = @splat(0);
+        if (std.mem.eql(u8, &policy.repository_id, &zero_id) or policy.generation == 0 or canonical_manifest.len == 0)
+            return error.InvalidBackupAttestationPolicy;
+
+        var result: [statement_bytes]u8 = undefined;
+        result[0..format.len].* = format.*;
+        const body = result[format.len..];
+        body[0..32].* = policy.repository_id;
+        std.mem.writeInt(u64, body[32..40], policy.generation, .big);
+        Sha256.hash(&policy.mldsa_public_key, body[40..72], .{});
+        Sha256.hash(&policy.slhdsa_public_key, body[72..104], .{});
+        Sha512.hash(canonical_manifest, body[104..168], .{});
+        return result;
+    }
+};
+
+/// The caller supplies the recovery host's trusted FIPS 205 implementation.
+/// Returning an error from either verifier prevents attestation acceptance.
+pub const SlhDsaSha2_256sVerifier = struct {
+    context: *anyopaque,
+    verify: *const fn (
+        *anyopaque,
+        *const [64]u8,
+        *const [statement_bytes]u8,
+        *const [slhdsa_signature_bytes]u8,
+    ) anyerror!void,
+};
+
+/// Optional provider loaded from the recovery host's trusted configuration.
+pub const OpenSslVerifier = struct {
+    const Key = opaque {};
+    const DigestContext = opaque {};
+    const Param = extern struct {
+        key: ?[*:0]const u8,
+        data_type: c_uint,
+        data: ?*anyopaque,
+        data_size: usize,
+        return_size: usize,
+    };
+    const algorithm = "SLH-DSA-SHA2-256s";
+
+    lib: std.DynLib,
+    new_key: *const fn (?*anyopaque, [*:0]const u8, ?[*:0]const u8, [*]const u8, usize) callconv(.c) ?*Key,
+    free_key: *const fn (*Key) callconv(.c) void,
+    new_context: *const fn () callconv(.c) ?*DigestContext,
+    free_context: *const fn (*DigestContext) callconv(.c) void,
+    verify_init: *const fn (*DigestContext, ?*?*anyopaque, ?[*:0]const u8, ?*anyopaque, ?[*:0]const u8, *Key, [*]const Param) callconv(.c) c_int,
+    digest_verify: *const fn (*DigestContext, [*]const u8, usize, [*]const u8, usize) callconv(.c) c_int,
+    octet_param: *const fn ([*:0]const u8, *anyopaque, usize) callconv(.c) Param,
+
+    pub fn open(path: []const u8) !OpenSslVerifier {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidBackupAttestationProviderPath;
+        var lib = std.DynLib.open(path) catch return error.BackupAttestationProviderUnavailable;
+        errdefer lib.close();
+        return .{
+            .lib = lib,
+            .new_key = try lookup(&lib, "new_key", "EVP_PKEY_new_raw_public_key_ex"),
+            .free_key = try lookup(&lib, "free_key", "EVP_PKEY_free"),
+            .new_context = try lookup(&lib, "new_context", "EVP_MD_CTX_new"),
+            .free_context = try lookup(&lib, "free_context", "EVP_MD_CTX_free"),
+            .verify_init = try lookup(&lib, "verify_init", "EVP_DigestVerifyInit_ex"),
+            .digest_verify = try lookup(&lib, "digest_verify", "EVP_DigestVerify"),
+            .octet_param = try lookup(&lib, "octet_param", "OSSL_PARAM_construct_octet_string"),
+        };
+    }
+
+    fn lookup(lib: *std.DynLib, comptime field: []const u8, name: [:0]const u8) !@FieldType(OpenSslVerifier, field) {
+        return lib.lookup(@FieldType(OpenSslVerifier, field), name) orelse error.BackupAttestationProviderUnavailable;
+    }
+
+    pub fn close(self: *OpenSslVerifier) void {
+        self.lib.close();
+        self.* = undefined;
+    }
+
+    pub fn verifier(self: *OpenSslVerifier) SlhDsaSha2_256sVerifier {
+        return .{ .context = self, .verify = verifySlh };
+    }
+
+    fn verifySlh(
+        context: *anyopaque,
+        public_key: *const [64]u8,
+        statement: *const [statement_bytes]u8,
+        signature: *const [slhdsa_signature_bytes]u8,
+    ) !void {
+        const self: *OpenSslVerifier = @ptrCast(@alignCast(context));
+        const key = self.new_key(null, algorithm, null, public_key, public_key.len) orelse
+            return error.BackupAttestationProviderUnavailable;
+        defer self.free_key(key);
+        const digest_context = self.new_context() orelse return error.BackupAttestationProviderUnavailable;
+        defer self.free_context(digest_context);
+        var domain = signature_context.*;
+        const params = [_]Param{
+            self.octet_param("context-string", &domain, domain.len),
+            std.mem.zeroes(Param),
+        };
+        if (self.verify_init(digest_context, null, null, null, null, key, &params) != 1)
+            return error.BackupAttestationProviderUnavailable;
+        if (self.digest_verify(digest_context, signature, signature.len, statement, statement.len) != 1)
+            return error.InvalidBackupAttestation;
+    }
+};
+
+pub fn encodeSignatureSet(
+    mldsa: *const [mldsa_signature_bytes]u8,
+    slhdsa: *const [slhdsa_signature_bytes]u8,
+) [signature_set_bytes]u8 {
+    var result: [signature_set_bytes]u8 = undefined;
+    result[0..format.len].* = format.*;
+    result[format.len..][0..mldsa_signature_bytes].* = mldsa.*;
+    result[format.len + mldsa_signature_bytes ..].* = slhdsa.*;
+    return result;
+}
+
+pub fn verify(
+    policy: *const Policy,
+    canonical_manifest: []const u8,
+    encoded: []const u8,
+    slhdsa: SlhDsaSha2_256sVerifier,
+) !void {
+    if (encoded.len != signature_set_bytes or !std.mem.startsWith(u8, encoded, format))
+        return error.InvalidBackupAttestation;
+    const statement = try policy.statement(canonical_manifest);
+    const mldsa_public_key = MLDSA87.PublicKey.fromBytes(policy.mldsa_public_key) catch
+        return error.InvalidBackupAttestationPolicy;
+    const mldsa = MLDSA87.Signature.fromBytes(encoded[format.len..][0..mldsa_signature_bytes].*) catch
+        return error.InvalidBackupAttestation;
+    mldsa.verifyWithContext(&statement, mldsa_public_key, signature_context) catch
+        return error.InvalidBackupAttestation;
+    try slhdsa.verify(
+        slhdsa.context,
+        &policy.slhdsa_public_key,
+        &statement,
+        encoded[format.len + mldsa_signature_bytes ..][0..slhdsa_signature_bytes],
+    );
+}
+
+test "backup attestation binds both signers to the repository, policy and manifest" {
+    const Stub = struct {
+        calls: usize = 0,
+
+        fn verifySlh(
+            context: *anyopaque,
+            key: *const [64]u8,
+            statement: *const [statement_bytes]u8,
+            signature: *const [slhdsa_signature_bytes]u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (key[0] != 2 or statement[format.len] != 1 or signature[0] != 3)
+                return error.InvalidBackupAttestation;
+        }
+    };
+    const pair = try MLDSA87.KeyPair.generateDeterministic(@splat(7));
+    const policy: Policy = .{
+        .repository_id = @splat(1),
+        .generation = 42,
+        .mldsa_public_key = pair.public_key.toBytes(),
+        .slhdsa_public_key = @splat(2),
+    };
+    const manifest = "{\"schema_version\":2}";
+    const statement = try policy.statement(manifest);
+    const signature = try pair.signWithContext(&statement, null, signature_context);
+    const slhdsa: [slhdsa_signature_bytes]u8 = @splat(3);
+    var encoded = encodeSignatureSet(&signature.toBytes(), &slhdsa);
+    var stub: Stub = .{};
+    const verifier: SlhDsaSha2_256sVerifier = .{ .context = &stub, .verify = Stub.verifySlh };
+    try verify(&policy, manifest, &encoded, verifier);
+    try std.testing.expectEqual(1, stub.calls);
+
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, "other manifest", &encoded, verifier));
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, manifest, encoded[0 .. encoded.len - 1], verifier));
+
+    var changed = policy;
+    changed.repository_id[0] ^= 1;
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&changed, manifest, &encoded, verifier));
+    changed = policy;
+    changed.generation += 1;
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&changed, manifest, &encoded, verifier));
+    changed = policy;
+    changed.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&changed, manifest, &encoded, verifier));
+    const unrelated = try MLDSA87.KeyPair.generateDeterministic(@splat(8));
+    changed = policy;
+    changed.mldsa_public_key = unrelated.public_key.toBytes();
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&changed, manifest, &encoded, verifier));
+    try std.testing.expectEqual(1, stub.calls);
+
+    encoded[format.len + mldsa_signature_bytes] ^= 1;
+    try std.testing.expectError(error.InvalidBackupAttestation, verify(&policy, manifest, &encoded, verifier));
+    try std.testing.expectEqual(2, stub.calls);
+}
