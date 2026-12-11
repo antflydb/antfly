@@ -3,7 +3,6 @@ import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useApiConnection } from "@/hooks/use-api-connection";
 import { sessionFetch } from "@/lib/api-request";
-import { isExternalAuthMode } from "@/runtime-config";
 
 export type ServerStatus =
   | "connected"
@@ -55,11 +54,11 @@ export function useConnectionStatus(): ConnectionStatus {
       }
 
       try {
-        const response = await fetch(`${apiUrl}/status`, {
+        // sessionFetch sends none of the browser's own credentials where Antfarm
+        // handles sign-in, so a refusal is reported in the banner, not in a prompt.
+        const response = await sessionFetch(`${apiUrl}/status`, {
           method: "GET",
           headers: authorization ? { Authorization: authorization } : undefined,
-          // A refusal is reported in the banner, not in a prompt of the browser's own.
-          credentials: isExternalAuthMode() ? "same-origin" : "omit",
           signal: checkSignal(signal),
         });
         if (isMountedRef.current && !signal?.aborted) {
