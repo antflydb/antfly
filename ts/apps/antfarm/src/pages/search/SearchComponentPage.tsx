@@ -27,6 +27,7 @@ import { type MutableRefObject, useEffect, useId, useMemo, useRef, useState } fr
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useApiConnection } from "@/hooks/use-api-connection";
 import { useIndexes } from "@/hooks/use-indexes";
+import { credentialsMayGoTo } from "@/lib/api-request";
 import {
   addField,
   type SchemaFields,
@@ -786,7 +787,11 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
             <ComponentPreview
               key={held}
               spec={spec}
-              authorization={connection.authorization}
+              authorization={
+                credentialsMayGoTo(spec.url, connection.apiUrl)
+                  ? connection.authorization
+                  : undefined
+              }
               typed={typed}
             />
           )

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useApiConnection } from "@/hooks/use-api-connection";
-import { sessionFetch } from "@/lib/api-request";
+import { sessionFetch, sessionFetchFor } from "@/lib/api-request";
 
 export type ServerStatus =
   | "connected"
@@ -56,7 +56,7 @@ export function useConnectionStatus(): ConnectionStatus {
       try {
         // sessionFetch sends none of the browser's own credentials where Antfarm
         // handles sign-in, so a refusal is reported in the banner, not in a prompt.
-        const response = await sessionFetch(`${apiUrl}/status`, {
+        const response = await sessionFetchFor(apiUrl)(`${apiUrl}/status`, {
           method: "GET",
           headers: authorization ? { Authorization: authorization } : undefined,
           signal: checkSignal(signal),

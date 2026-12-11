@@ -12,7 +12,7 @@ import {
 } from "react";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
-import { sessionFetch } from "@/lib/api-request";
+import { sessionFetchFor } from "@/lib/api-request";
 
 export type ChatGPTModel = { slug: string; display_name: string; visibility: string };
 export function chatGPTErrorMessage(error: unknown): string {
@@ -70,7 +70,7 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
     return new AntflyClient({
       baseUrl: apiUrl,
       // The requests carry the session and none of the browser's own credentials.
-      fetch: sessionFetch,
+      fetch: sessionFetchFor(apiUrl),
       ...(credentials ? { auth: credentials } : {}),
     });
   }, [apiUrl, credentials]);

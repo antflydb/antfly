@@ -13,6 +13,11 @@ export interface ApiConnection {
   apiUrl: string;
   /** The `Authorization` header of the signed-in person, when sign-in is on. */
   authorization?: string;
+  /**
+   * The data API address the credentials were given for, when it is not
+   * `apiUrl`. The header goes only where `credentialsMayGoTo` allows.
+   */
+  credentialScope?: string;
 }
 
 export class ApiRequestError extends Error {
@@ -40,6 +45,41 @@ export function apiRoot(apiUrl: string): string {
     .replace(/\/(db|auth|ai)\/v1$/, "");
 }
 
+/** The address of the page, which a relative address is read against. */
+function pageAddress(): string {
+  return typeof window === "undefined" ? "http://localhost/" : window.location.href;
+}
+
+function resolveAddress(address: string, base: string): URL | null {
+  try {
+    return new URL(address, base);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the signed-in person's credentials may go with a request to
+ * `target`. They belong to the server the data API at `dataApiUrl` is on, and
+ * go only to an address that, read the way the browser reads it against the
+ * page, has that server's scheme, host and port, carries no user name or
+ * password of its own, and has a path under that server's root. Every place
+ * that attaches an `Authorization` header asks this first.
+ */
+export function credentialsMayGoTo(
+  target: string,
+  dataApiUrl: string,
+  base: string = pageAddress()
+): boolean {
+  const scope = resolveAddress(`${apiRoot(dataApiUrl)}/`, base);
+  const to = resolveAddress(target, base);
+  if (!scope || !to) return false;
+  if (to.protocol !== "http:" && to.protocol !== "https:") return false;
+  if (to.username !== "" || to.password !== "") return false;
+  if (to.origin !== scope.origin) return false;
+  return to.pathname.startsWith(scope.pathname);
+}
+
 /**
  * What the browser adds to a request by itself. Where Antfarm handles
  * sign-in, a request carries the signed-in person's `Authorization` header
@@ -60,6 +100,29 @@ function ambientCredentials(): RequestCredentials {
 export const sessionFetch: typeof globalThis.fetch = (input, init) =>
   fetch(input, { ...init, credentials: ambientCredentials() });
 
+function requestAddress(input: Parameters<typeof globalThis.fetch>[0]): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
+/**
+ * `sessionFetch` for a client of the data API at `dataApiUrl`: a request to
+ * an address `credentialsMayGoTo` refuses is sent without its
+ * `Authorization` header.
+ */
+export function sessionFetchFor(dataApiUrl: string): typeof globalThis.fetch {
+  return (input, init) => {
+    if (credentialsMayGoTo(requestAddress(input), dataApiUrl)) return sessionFetch(input, init);
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    new Headers(init?.headers).forEach((value, name) => {
+      headers.set(name, value);
+    });
+    headers.delete("Authorization");
+    return sessionFetch(input, { ...init, headers });
+  };
+}
+
 /**
  * Sends one request and returns the answer's JSON, or undefined for an answer
  * with no body. `path` follows the base address: `/secrets`.
@@ -73,13 +136,19 @@ export async function apiRequest<T>(
   /** Reads the answer's text in place of `JSON.parse`, for an answer that holds numbers too large for one. */
   parse: (text: string) => unknown = JSON.parse
 ): Promise<T> {
+  const address = `${connection.apiUrl}${path}`;
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (connection.authorization) headers.Authorization = connection.authorization;
+  if (
+    connection.authorization &&
+    credentialsMayGoTo(address, connection.credentialScope ?? connection.apiUrl)
+  ) {
+    headers.Authorization = connection.authorization;
+  }
 
   let response: Response;
   try {
-    response = await fetch(`${connection.apiUrl}${path}`, {
+    response = await fetch(address, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
