@@ -71,7 +71,11 @@ export function ModelsPage() {
   ].map(([value, label]) => ({ value, label }));
   const types = MODEL_TYPES.filter((info) =>
     loaded.models.some((model) => model.type === info.type)
-  ).map((info) => ({ value: info.type, label: info.name }));
+  ).map((info) => ({
+    value: info.type,
+    // Each type says how many models it holds.
+    label: `${info.name} (${loaded.models.filter((model) => model.type === info.type).length})`,
+  }));
   // A change of type or connection keeps the text and the order.
   const narrow = (name: "type" | "connection", value: string) => {
     const params = new URLSearchParams(filter.params);

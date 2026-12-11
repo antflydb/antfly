@@ -783,7 +783,8 @@ the server does not run models for the console, a run says so in its error.
   is shown under another), Status (Ready, Configured, Not downloaded), Type, Connection.
   All four sort.
 - **Filters:** Name (which also matches the connection's name for the model), Type,
-  Connection. They are kept in the address. With one type chosen, the description says
+  Connection. They are kept in the address, and each type says how many models it
+  holds. With one type chosen, the description says
   what a model of that type does.
 - **Empty:** "No models yet. Models come from this instance's connections and from
   `antfly inference pull`."
@@ -806,7 +807,8 @@ The address names a model by its type, its connection and its name.
   Row action: "Unload instance", with a confirmation, disabled with its reason when the
   instance is loading, in use or started with the server. The instances are read again
   every 5 seconds.
-- **Related, Variants:** Variant, Quantization, What it is, Recommended.
+- **Related, Variants:** Variant, Quantization, What it is, Recommended, and the command
+  that downloads that variant, with copy.
 - **Download command:** the command that downloads the model, in its recommended variant
   when it has variants, as a code block with copy. It is shown for a model `antfly
   inference pull` can download.

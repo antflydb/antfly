@@ -6,7 +6,6 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Textarea,
 } from "@antfly/design-system";
 import { useId } from "react";
 
@@ -90,46 +89,6 @@ export function ChoiceField({
           ))}
         </SelectContent>
       </Select>
-      {help ? (
-        <p id={helpId} className="text-xs text-muted-foreground">
-          {help}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-/** A labelled field for text of several lines. */
-export function TextAreaField({
-  label,
-  help,
-  value,
-  onChange,
-  rows = 6,
-  mono = false,
-}: {
-  label: string;
-  help?: string;
-  value: string;
-  onChange: (value: string) => void;
-  rows?: number;
-  /** True for text that is data, such as JSON. */
-  mono?: boolean;
-}) {
-  const id = useId();
-  const helpId = useId();
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Label htmlFor={id}>{label}</Label>
-      <Textarea
-        id={id}
-        rows={rows}
-        spellCheck={!mono}
-        className={mono ? "font-mono text-xs" : undefined}
-        aria-describedby={help ? helpId : undefined}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
       {help ? (
         <p id={helpId} className="text-xs text-muted-foreground">
           {help}

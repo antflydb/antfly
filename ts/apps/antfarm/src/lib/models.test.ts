@@ -160,6 +160,12 @@ describe("downloadCommand", () => {
     );
   });
 
+  it("names another variant when asked for one", () => {
+    expect(downloadCommand({ ...find("acme/embed"), variants: ["i8", "f16"] }, "i8")).toBe(
+      "antfly inference pull acme/embed:i8"
+    );
+  });
+
   it("names the type of a model the server does not have", () => {
     expect(downloadCommand({ ...find("acme/embed"), inRegistry: false, variants: ["i8"] })).toBe(
       "antfly inference pull acme/embed --type embedder --variant int8"

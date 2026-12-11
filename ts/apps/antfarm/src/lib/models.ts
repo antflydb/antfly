@@ -367,13 +367,15 @@ function shellSafe(text: string): string {
 }
 
 /**
- * The command that downloads a model, in its recommended variant when it has
- * variants. Null for a model the command line cannot download.
+ * The command that downloads a model in one variant: the recommended one
+ * unless another is named. Null for a model the command line cannot download.
  */
-export function downloadCommand(model: Model): string | null {
+export function downloadCommand(
+  model: Model,
+  variant: QuantizationType | undefined = recommendedVariant(model.variants)
+): string | null {
   if (model.allowDownloads !== true || model.sourceUrl === "") return null;
   const source = shellSafe(model.source);
-  const variant = recommendedVariant(model.variants);
   if (model.inRegistry) {
     return variant
       ? `antfly inference pull ${source}:${variant}`

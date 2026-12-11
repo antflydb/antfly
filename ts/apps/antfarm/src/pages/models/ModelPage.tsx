@@ -3,6 +3,7 @@ import {
   type Column,
   ConfirmDialog,
   ConsoleLink,
+  CopyValue,
   DetailAlert,
   DetailPage,
   DetailPageError,
@@ -68,11 +69,19 @@ function modelTypeNameOfTask(task: string): string {
   return `${task.charAt(0).toUpperCase()}${task.slice(1)}`;
 }
 
-const variantColumns: Column<ModelVariant>[] = [
+const variantColumns = (model: Model): Column<ModelVariant>[] => [
   { header: "Variant", cell: (variant) => variant.name },
   { header: "Quantization", cell: (variant) => <span className="font-mono">{variant.type}</span> },
   { header: "What it is", cell: (variant) => variant.description },
   { header: "Recommended", cell: (variant) => (variant.recommended ? "Yes" : "") },
+  {
+    // Each variant carries the command that downloads it.
+    header: "Download command",
+    cell: (variant) => {
+      const command = downloadCommand(model, variant.type);
+      return command ? <CopyValue value={command} label={`command for ${variant.name}`} /> : "";
+    },
+  },
 ];
 
 function ModelDetail({ model }: { model: Model }) {
@@ -200,7 +209,7 @@ function ModelDetail({ model }: { model: Model }) {
             label="Variants"
             rows={variants}
             rowKey={(variant) => variant.type}
-            columns={variantColumns}
+            columns={variantColumns(model)}
           />
         </Related>
         <Log
