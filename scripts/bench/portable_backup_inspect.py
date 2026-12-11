@@ -14,15 +14,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare staged and direct CLI inspection of the same retained portable archive."""
+"""Compare two CLI builds inspecting the same retained portable archive."""
 
 import argparse
+import hashlib
 import json
 import statistics
 import tempfile
 from pathlib import Path
 
 from lite_backup_encryption import measure
+
+
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def compare(args, directory):
@@ -32,9 +41,13 @@ def compare(args, directory):
     scratch = directory / "baseline"
     scratch.mkdir()
     commands = {
-        "baseline": (args.baseline.resolve(), scratch),
+        "baseline": (
+            args.baseline.resolve(),
+            sentinel if args.baseline_no_scratch else scratch,
+        ),
         "direct": (args.binary.resolve(), sentinel),
     }
+    ciphertext_digest = archive_sha256(args.archive)
     samples = {mode: [] for mode in commands}
     reference = None
     for trial in range(args.repeats + 1):
@@ -72,12 +85,19 @@ def compare(args, directory):
                 )
             if trial:
                 samples[mode].append(cost)
+    if archive_sha256(args.archive) != ciphertext_digest:
+        raise ValueError("inspection changed the retained archive")
     return {
         "archive_bytes": args.archive.stat().st_size,
+        "archive_sha256": ciphertext_digest,
         "inventory": reference["inventory"],
         "samples": samples,
         "median_seconds": {
             mode: statistics.median(cost["seconds"] for cost in costs)
+            for mode, costs in samples.items()
+        },
+        "median_cpu_seconds": {
+            mode: statistics.median(cost["cpu_seconds"] for cost in costs)
             for mode, costs in samples.items()
         },
         "highest_rss_bytes": {
@@ -94,6 +114,11 @@ def main():
     )
     parser.add_argument(
         "--binary", required=True, type=Path, help="CLI with direct inspection"
+    )
+    parser.add_argument(
+        "--baseline-no-scratch",
+        action="store_true",
+        help="Require both CLI builds to inspect with scratch unavailable",
     )
     parser.add_argument(
         "--archive", required=True, type=Path, help="Retained portable AFE archive"

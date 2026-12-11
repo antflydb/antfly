@@ -425,7 +425,9 @@ the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current
 CLI receives a regular file as its staging path. The benchmark requires
 identical complete reports, discards one warmup per build, alternates the
-remaining trials and records elapsed time and peak process RSS.
+remaining trials and records elapsed time, process CPU time, peak RSS and the
+unchanged ciphertext SHA-256. Add `--baseline-no-scratch` when both
+builds support inspection directly from encrypted frames.
 
 ```sh
 python3 scripts/bench/portable_backup_inspect.py --baseline /opt/previous/antfly \

@@ -41,6 +41,7 @@ def measure(command, *, stdout=subprocess.DEVNULL):
             raise subprocess.CalledProcessError(process.returncode, command)
     return {
         "seconds": time.monotonic() - start,
+        "cpu_seconds": usage.ru_utime + usage.ru_stime,
         "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
     }
 
