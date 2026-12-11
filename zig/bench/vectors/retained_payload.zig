@@ -280,6 +280,23 @@ test "candidate offsets preserve exact ranking across files, ties and read waves
         if (copy.failure) |err| return err;
         try std.testing.expectEqual(digest, copy.digest);
     }
+    // IDs three slots apart have identical payloads at different native
+    // addresses. They must remain separate results even when they share bytes.
+    try std.testing.expect(rows[0].file != rows[3].file);
+    rows[0].file = rows[3].file;
+    rows[0].offset = rows[3].offset;
+    worker.packed_layout = false;
+    try worker.read();
+    try std.testing.expectEqual(digest, worker.digest);
+    // Redirect just that member to another valid payload. Its identity,
+    // packed reference and every other member must remain unchanged.
+    rows[0].file = rows[1].file;
+    rows[0].offset = rows[1].offset;
+    try worker.read();
+    try std.testing.expect(!std.mem.eql(u8, &digest, &worker.digest));
+    worker.packed_layout = true;
+    try worker.read();
+    try std.testing.expectEqual(digest, worker.digest);
     // A single valid but incorrectly located vector must invalidate the receipt.
     rows[0].packed_offset = rows[1].packed_offset;
     try worker.read();
