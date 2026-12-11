@@ -161505,6 +161505,28 @@ test "filtered passage page projects top 100 with bounded source reads" {
         queued_ns: u64 = 0,
         target: usize,
         frozen_query: ?FrozenQuery,
+        phases: struct {
+            db_access_wait_ns: u64 = 0,
+            request_prepare_ns: u64 = 0,
+            hbc_search_ns: u64 = 0,
+            hbc_runtime_txn_ns: u64 = 0,
+            hbc_admission_wait_ns: u64 = 0,
+            hbc_scan_admission_wait_ns: u64 = 0,
+            hbc_rerank_admission_wait_ns: u64 = 0,
+            hbc_native_leaf_lookup_ns: u64 = 0,
+            hbc_leaf_score_ns: u64 = 0,
+            hbc_rerank_vector_load_ns: u64 = 0,
+            hbc_rerank_read_caller_ns: u64 = 0,
+            hbc_rerank_read_join_ns: u64 = 0,
+            hbc_rerank_read_worker_wall_ns: u64 = 0,
+            doc_key_resolve_ns: u64 = 0,
+            doc_ordinal_lookup_ns: u64 = 0,
+            result_finalize_ns: u64 = 0,
+            hbc_leaves_explored: u64 = 0,
+            hbc_native_leaf_scan_hits: u64 = 0,
+            hbc_rerank_read_mapped_requests: u64 = 0,
+            hbc_rerank_read_mapped_bytes: u64 = 0,
+        } = .{},
         metadata: u64 = 0,
         artifact: u64 = 0,
         candidates: u64 = 0,
@@ -161552,6 +161574,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             // range. Post-filtering an unscoped ANN window can also return
             // the expected nearest hits on this tiny corpus, so assert the
             // eligible candidate count supplied to dense search directly.
+            if (r.frozen_query != null) {
+                inline for (@typeInfo(@TypeOf(r.phases)).@"struct".field_names) |name|
+                    @field(r.phases, name) = @field(profile, name);
+            }
             r.eligible = profile.native_filter_candidate_count;
             r.metadata = profile.hbc_rerank_metadata_lookup_ns;
             r.artifact = profile.hbc_rerank_artifact_read_ns;
@@ -161647,6 +161673,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             repetition != 0,
         });
         for (readers[0..width]) |r| if (r.frozen_query) |q| {
+            std.debug.print("passage_frozen_phases ordinal={d} warm={} profile={f}\n", .{ q.ordinal, repetition != 0, std.json.fmt(r.phases, .{}) });
             std.debug.print("passage_frozen_query ordinal={d} db_ns={d} queue_ns={d} from_release_ns={d} metadata_ns={d} artifact_ns={d} projected_ns={d} candidates={d} eligible={d} warm={} outcome={s}\n", .{ q.ordinal, r.elapsed, r.queued_ns, r.finished_ns -| released_ns, r.metadata, r.artifact, r.projection, r.candidates, r.eligible, repetition != 0, if (r.err) |err| @errorName(err) else "ok" });
         };
         if (builtin.os.tag == .linux) {
