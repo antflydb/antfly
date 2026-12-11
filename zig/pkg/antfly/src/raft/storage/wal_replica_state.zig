@@ -214,7 +214,7 @@ pub const WalReplicaState = struct {
             .applied_watermark_path = applied_watermark_path,
             .wal = wal,
             .managed_wal = managed_wal,
-            .snapshot_keyring = if (cfg.wal.directory_keyring) |keys| try (snapshot_payload_store.Keyring{ .owner = keys.owner, .keyring_path = keys.keyring_path }).clone(alloc) else null,
+            .snapshot_keyring = if (cfg.wal.directory_keyring) |keys| try (snapshot_payload_store.Keyring{ .owner = keys.owner, .keyring_path = keys.keyring_path, .wrapping_key_id = keys.wrapping_key_id }).clone(alloc) else null,
             .store = raft_engine.core.MemoryStorage.init(alloc),
         };
         self.cfg.wal.directory_keyring = null;

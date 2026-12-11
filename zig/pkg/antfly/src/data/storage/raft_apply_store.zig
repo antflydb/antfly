@@ -105,6 +105,7 @@ pub const ManagedApplyKeys = struct {
 
 pub const RaftApplyStoreConfig = struct {
     create_if_missing: bool = true,
+    wrapping_key_id: ?[]const u8 = null,
     root_dir: []const u8,
     managed_keys: ?ManagedApplyKeys = null,
     /// Trusted host construction only: a native document delegate must apply
@@ -256,7 +257,7 @@ pub const RaftApplyStore = struct {
     pub fn initManagedKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
         if (group_id == 0 or std.mem.allEqual(u8, &node_scope, 0) or cfg.managed_keys != null) return error.InvalidManagedApplyIdentity;
         const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
-        const mount = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(node_scope, .lower), .keyring_path = keyring_path });
+        const mount = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(node_scope, .lower), .keyring_path = keyring_path, .wrapping_key_id = cfg.wrapping_key_id });
         var next = cfg;
         next.managed_keys = .{ .io = mount.keyring.io, .node_scope = node_scope, .provider = mount.keyring.provider() };
         var store = initScoped(alloc, next, group_id) catch |err| {

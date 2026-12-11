@@ -111,6 +111,34 @@ def _enrollment_cluster_with_rotation_gate(resources):
             self.rotation_gate_traffic = {}
             self.rotation_gate_denied = threading.Event()
             self.rotation_gate_blocked_voter = None
+            self.rotation_recovery_configs = {}
+
+        def withdraw_predecessor_wrappers(self, voter, policy, file_id, field_id):
+            recovery = self.root / f"data-{voter}-recovery"
+            recovery.mkdir(mode=0o700)
+            primary = recovery / "primary"
+            primary.mkdir(mode=0o700)
+            fields = recovery / "fields.json"
+            for source, destination, key_id in (
+                (
+                    self.primary_keyrings / f"{policy}.json",
+                    primary / f"{policy}.json",
+                    file_id,
+                ),
+                (self.root / "managed-fields.json", fields, field_id),
+            ):
+                keyring = json.loads(source.read_bytes())
+                (entry,) = (key for key in keyring["keys"] if key["id"] == key_id)
+                destination.touch(mode=0o600, exist_ok=False)
+                destination.write_text(json.dumps({"active": key_id, "keys": [entry]}))
+            config = json.loads(self.config_path.read_text())
+            config["storage"]["local"].update(
+                primary_keyring_dir=str(primary.resolve()),
+                managed_field_keyring=str(fields.resolve()),
+            )
+            config_path = recovery / "data-config.json"
+            config_path.write_text(json.dumps(config))
+            self.rotation_recovery_configs[voter - 4] = config_path
 
         def _data_command(self, index):
             if index not in self.rotation_gate_urls:
@@ -129,11 +157,12 @@ def _enrollment_cluster_with_rotation_gate(resources):
                 )
                 self.rotation_gate_urls[index] = url
                 self.rotation_gate_traffic[index + 4] = traffic
-            return [
-                *super()._data_command(index),
-                "--raft-advertise-url",
-                self.rotation_gate_urls[index],
-            ]
+            command = super()._data_command(index)
+            if index in self.rotation_recovery_configs:
+                command[command.index("--config") + 1] = str(
+                    self.rotation_recovery_configs[index]
+                )
+            return [*command, "--raft-advertise-url", self.rotation_gate_urls[index]]
 
         def rotation_ready_voters(self):
             return {
@@ -3771,10 +3800,20 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     target_process = cluster.data_procs[target - 4]
     target_process.kill()
     target_process.wait(timeout=10)
+    traffic = cluster.rotation_gate_traffic[target]
+    before_restart = len(traffic)
+    cluster.withdraw_predecessor_wrappers(target, policy, "disk-next", "fields-next")
     cluster.restart_crashed_node(metadata=False, index=target - 4)
     assert wait_until(
         phase, ready_when=lambda value: value == "rotation_selected", timeout_s=45
     ), (last, cluster.debug_logs())
+    assert wait_until(
+        lambda: any(
+            (method, path, status) == ("POST", "/raft/v2/managed-cohort/batch", 202)
+            for method, path, status, _ in traffic[before_restart:]
+        ),
+        timeout_s=30,
+    ), cluster.debug_logs()
     assert wait_until(read, timeout_s=30) == private_row, cluster.debug_logs()
 
     # The remaining leader now needs the cold-opened successor to commit.

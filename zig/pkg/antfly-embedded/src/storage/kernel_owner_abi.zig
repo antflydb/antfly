@@ -85,9 +85,10 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // The immutable state header and DB maintenance owners have new lifetime metadata.
 // Version 144 carries the destination namespace through Raft restore bootstrap.
 // Version 145 carries node-local keyring references on WAL open.
+// Version 149 adds the per-generation wrapping key for WAL and apply owners.
 // Version 148 includes restore bootstrap and WAL keyring layouts alongside
 // nullable recovery readers and resident owner schema publication.
-pub const abi_version: u32 = 148;
+pub const abi_version: u32 = 149;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -128,6 +129,7 @@ pub const WalOpenRequest = extern struct {
     _reserved0: [4]u8 = @splat(0),
     directory_owner: BorrowedBytes = .{},
     keyring_path: BorrowedBytes = .{},
+    wrapping_key_id: BorrowedBytes = .{},
 };
 
 pub const WalOpenResult = extern struct {
@@ -442,6 +444,7 @@ pub const ManagedDataApplyOpenRequest = extern struct {
     group_id: u64,
     node_scope: [16]u8,
     keyring_path: BorrowedBytes,
+    wrapping_key_id: BorrowedBytes = .{},
 };
 
 /// Node-local creation or cold verification of a bound native primary.

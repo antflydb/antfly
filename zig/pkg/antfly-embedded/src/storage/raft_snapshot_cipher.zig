@@ -30,15 +30,23 @@ pub const body_domain = "antfly/raft/snapshot/body/v1";
 pub const Config = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
 
     pub fn clone(self: Config, a: std.mem.Allocator) !Config {
         const owner = try a.dupe(u8, self.owner);
         errdefer a.free(owner);
-        return .{ .owner = owner, .keyring_path = try a.dupe(u8, self.keyring_path) };
+        const keyring_path = try a.dupe(u8, self.keyring_path);
+        errdefer a.free(keyring_path);
+        return .{
+            .owner = owner,
+            .keyring_path = keyring_path,
+            .wrapping_key_id = if (self.wrapping_key_id) |id| try a.dupe(u8, id) else null,
+        };
     }
     pub fn free(self: Config, a: std.mem.Allocator) void {
         a.free(self.owner);
         a.free(self.keyring_path);
+        if (self.wrapping_key_id) |id| a.free(id);
     }
 };
 
@@ -56,7 +64,7 @@ fn binding(config: Config, index: u64, term: u64) ![64]u8 {
 
 pub fn wrap(a: std.mem.Allocator, io: std.Io, config: Config, index: u64, term: u64, cipher: *const Cipher) ![]u8 {
     const id = try binding(config, index, term);
-    var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path };
+    var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = config.keyring_path, .wrapping_key_id = config.wrapping_key_id };
     var plain: [48]u8 = undefined;
     defer std.crypto.secureZero(u8, &plain);
     plain[0..16].* = cipher.file_id;

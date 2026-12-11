@@ -23,6 +23,7 @@ pub const projection_wire = @import("data_raft_projection_wire.zig");
 pub const RaftApplyStoreConfig = struct {
     root_dir: []const u8,
     create_if_missing: bool = true,
+    wrapping_key_id: ?[]const u8 = null,
     no_sync: bool = false,
     read_only: bool = false,
     native_source_delegate: bool = false,
@@ -63,7 +64,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn managedRequest(cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) abi.ManagedDataApplyOpenRequest {
-        return .{ .base = openRequest(cfg), .require_existing = @intFromBool(!cfg.create_if_missing), .group_id = group_id, .node_scope = node_scope, .keyring_path = .fromSlice(keyring_path) };
+        return .{ .base = openRequest(cfg), .require_existing = @intFromBool(!cfg.create_if_missing), .group_id = group_id, .node_scope = node_scope, .keyring_path = .fromSlice(keyring_path), .wrapping_key_id = .fromSlice(cfg.wrapping_key_id orelse "") };
     }
 
     pub fn initManagedKeyring(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {

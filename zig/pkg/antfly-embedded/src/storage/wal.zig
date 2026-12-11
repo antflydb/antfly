@@ -63,6 +63,7 @@ const directory_keys = @import("../common/directory_key_mount.zig");
 pub const DirectoryKeyringOptions = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
     /// A persisted placement must authenticate its original WAL under the writer lease.
     create_if_missing: bool = true,
 };
@@ -426,7 +427,7 @@ pub const WAL = struct {
         const mount = if (opts.directory_keyring) |keys| blk: {
             if (opts.resolvedBackend() != .lsm or opts.no_sync or opts.lsm_options.directory_key != null or
                 opts.lsm_options.wal_protection != null) return error.UnsupportedKernelWalOptions;
-            const owned = try directory_keys.Mount.init(std.heap.page_allocator, .{ .owner = keys.owner, .keyring_path = keys.keyring_path });
+            const owned = try directory_keys.Mount.init(std.heap.page_allocator, .{ .owner = keys.owner, .keyring_path = keys.keyring_path, .wrapping_key_id = keys.wrapping_key_id });
             physical.lsm_options.backend.create_if_missing = physical.lsm_options.backend.create_if_missing and keys.create_if_missing;
             physical.lsm_options.directory_key = owned.root();
             break :blk owned;

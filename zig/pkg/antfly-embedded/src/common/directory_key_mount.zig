@@ -21,6 +21,7 @@ const Keyring = @import("secret_keyring.zig").Keyring;
 pub const Options = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
     index_format: envelope.IndexFormat = .primary,
 };
 
@@ -39,8 +40,13 @@ pub const Mount = struct {
         self.owner = try alloc.dupe(u8, options.owner);
         errdefer alloc.free(self.owner);
         const path = try alloc.dupe(u8, options.keyring_path);
+        errdefer alloc.free(path);
+        const wrapping_key_id = if (options.wrapping_key_id) |id| key: {
+            try @import("secret_contract.zig").validateName(id);
+            break :key try alloc.dupe(u8, id);
+        } else null;
         self.executor = .init(alloc, .{});
-        self.keyring = .{ .alloc = alloc, .io = self.executor.io(), .path = path };
+        self.keyring = .{ .alloc = alloc, .io = self.executor.io(), .path = path, .wrapping_key_id = wrapping_key_id };
         return self;
     }
 
@@ -48,6 +54,7 @@ pub const Mount = struct {
         const alloc = self.keyring.alloc;
         self.executor.deinit();
         alloc.free(self.keyring.path);
+        if (self.keyring.wrapping_key_id) |id| alloc.free(id);
         alloc.free(self.owner);
         alloc.destroy(self);
     }

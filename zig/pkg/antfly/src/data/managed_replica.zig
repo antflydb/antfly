@@ -101,6 +101,14 @@ pub const Node = struct {
     storage_context: ?*anyopaque = null,
 
     const cohort_selection_name = "cohort-selection.afse";
+    const SelectionKeyId = struct {
+        bytes: [local.common_secret_contract.max_identity_bytes]u8 = undefined,
+        len: usize = 0,
+
+        fn slice(self: *const SelectionKeyId) ?[]const u8 {
+            return if (self.len == 0) null else self.bytes[0..self.len];
+        }
+    };
 
     pub fn cohortGenerationPath(self: Node, a: std.mem.Allocator, selection: CohortSelection) ![]u8 {
         const cut = selection.cut;
@@ -139,12 +147,12 @@ pub const Node = struct {
     }
 
     pub fn readCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelection {
-        const record = (try self.readCohortSelectionRecord(a, io, plan)) orelse return null;
+        const record = (try self.readCohortSelectionRecord(a, io, plan, null)) orelse return null;
         if (record.rotation_fence != null) return error.ReadUnavailable;
         return record.selection();
     }
 
-    fn readCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelectionRecord {
+    fn readCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, key_id: ?*SelectionKeyId) !?CohortSelectionRecord {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
         defer layout.deinit(a);
         const dir = std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -179,6 +187,11 @@ pub const Node = struct {
                 try validateSelection(plan, previous);
                 try requireSelectionAdvance(previous, selection);
             }
+        }
+        if (key_id) |out| {
+            const id = (try local.common_secret_record.decode(encoded)).key_id;
+            @memcpy(out.bytes[0..id.len], id);
+            out.len = id.len;
         }
         return parsed.value;
     }
@@ -221,11 +234,14 @@ pub const Node = struct {
         defer dir.close(io);
         const lock = try lockCohortSelection(a, io, layout.root_dir);
         defer lock.close(io);
-        if (try self.readCohortSelection(a, io, plan)) |previous| {
+        var key_id: SelectionKeyId = .{};
+        if (try self.readCohortSelectionRecord(a, io, plan, &key_id)) |record| {
+            if (record.rotation_fence != null) return error.ReadUnavailable;
+            const previous = record.selection();
             if (std.meta.eql(previous, selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
             try requireSelectionAdvance(previous, selection);
         }
-        try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, null));
+        try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, null), if (selection.rotation != null) key_id.slice() else null);
     }
 
     fn lockCohortSelection(a: std.mem.Allocator, io: std.Io, root: []const u8) !std.Io.File {
@@ -246,7 +262,8 @@ pub const Node = struct {
         const lock = try lockCohortSelection(a, io, layout.root_dir);
         defer lock.close(io);
         var previous: ?CohortSelection = null;
-        if (try self.readCohortSelectionRecord(a, io, plan)) |record| {
+        var key_id: SelectionKeyId = .{};
+        if (try self.readCohortSelectionRecord(a, io, plan, &key_id)) |record| {
             if (record.rotation_fence) |fence| {
                 if (!std.meta.eql(record.selection(), selection) or !std.meta.eql(fence.recipient_state, recipient_state))
                     return error.ReadUnavailable;
@@ -258,14 +275,14 @@ pub const Node = struct {
         try self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selection, .{
             .previous = previous,
             .recipient_state = recipient_state,
-        }));
+        }), key_id.slice());
     }
 
-    fn publishCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, dir: std.Io.Dir, root: []const u8, record: CohortSelectionRecord) !void {
+    fn publishCohortSelectionRecord(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, dir: std.Io.Dir, root: []const u8, record: CohortSelectionRecord, wrapping_key_id: ?[]const u8) !void {
         const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
         defer a.free(key_path);
         var key_bytes: [224]u8 = undefined;
-        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path, .wrapping_key_id = wrapping_key_id };
         const clear = try std.json.Stringify.valueAlloc(a, record, .{ .emit_null_optional_fields = false });
         defer a.free(clear);
         const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try self.cohortSelectionIdentity(plan, &key_bytes), clear);
@@ -286,14 +303,15 @@ pub const Node = struct {
         fs_paths.syncDirPortable(io, root) catch return error.GenerationDurabilityUncertain;
     }
 
-    fn finishCohortRotationFence(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, expected: CohortSelectionRecord, decision: enum { commit, cancel }) !void {
+    fn finishCohortRotationFence(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, expected: CohortSelectionRecord, decision: union(enum) { commit: ?[]const u8, cancel }) !void {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
         defer layout.deinit(a);
         const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
         defer dir.close(io);
         const lock = try lockCohortSelection(a, io, layout.root_dir);
         defer lock.close(io);
-        const current = try self.readCohortSelectionRecord(a, io, plan);
+        var key_id: SelectionKeyId = .{};
+        const current = try self.readCohortSelectionRecord(a, io, plan, &key_id);
         const selection: ?CohortSelection = switch (decision) {
             .commit => expected.selection(),
             .cancel => expected.rotation_fence.?.previous,
@@ -305,10 +323,28 @@ pub const Node = struct {
         }
         if (!std.meta.eql(current.?, expected)) return error.InvalidManagedApplyIdentity;
         if (selection) |selected| {
-            return self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selected, null));
+            const wrapper = switch (decision) {
+                .commit => |id| id,
+                .cancel => key_id.slice(),
+            };
+            return self.publishCohortSelectionRecord(a, io, plan, dir, layout.root_dir, .init(selected, null), wrapper);
         }
         try dir.deleteFile(io, cohort_selection_name);
         fs_paths.syncDirPortable(io, layout.root_dir) catch return error.GenerationDurabilityUncertain;
+    }
+
+    fn rotationFileKeyId(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, field_keyring: []const u8, rotation: managed_file.Rotation) !?[]u8 {
+        const refs = rotation.wrapping_key_refs orelse return null;
+        const keyring_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
+        defer a.free(keyring_path);
+        var file_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+        var field_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = field_keyring };
+        const file_id = try file_keys.idByFingerprintAlloc(a, refs.file);
+        errdefer a.free(file_id);
+        const field_id = try field_keys.idByFingerprintAlloc(a, refs.field);
+        defer a.free(field_id);
+        try rotation.requireWrappingKeys(file_id, field_id);
+        return file_id;
     }
 
     fn syncSelectedRotation(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, expected: CohortSelection) !void {
@@ -2479,19 +2515,19 @@ pub const Replica = struct {
         return replica;
     }
 
-    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, options: struct { create: bool = false, managed_row_log: bool }) !Replica {
+    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, options: struct { create: bool = false, managed_row_log: bool, wrapping_key_id: ?[]const u8 = null }) !Replica {
         const group = placement.record.group_id;
         const cfg: apply.RaftApplyStoreConfig = if (linked)
-            .{ .root_dir = apply_root, .create_if_missing = options.create, .context = node.storage_context }
+            .{ .root_dir = apply_root, .create_if_missing = options.create, .context = node.storage_context, .wrapping_key_id = options.wrapping_key_id }
         else
-            .{ .root_dir = apply_root, .create_if_missing = options.create, .io = io };
+            .{ .root_dir = apply_root, .create_if_missing = options.create, .io = io, .wrapping_key_id = options.wrapping_key_id };
         var projection = if (snapshot_keys) |transfer|
             try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, transfer)
         else
             try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
         errdefer projection.deinit();
         const wal = try storage.WalReplicaState.init(a, layout, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = options.create } },
+            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = options.create, .wrapping_key_id = options.wrapping_key_id } },
             .managed_row_log = options.managed_row_log,
         });
         return .{ .placement = placement, .wal = wal, .projection = projection };
@@ -2979,6 +3015,11 @@ pub const Replica = struct {
         var transfer_keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
         const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = transfer_keyring.provider() };
         const admitted = try authority.openCohortManifest(a, expected, input.sealed_manifest);
+        const wrapping_key_id = switch (wrapping) {
+            .ordinary => null,
+            .inherited => if (self.wal.snapshot_keyring) |keys| keys.wrapping_key_id else null,
+            .rotation => |rotation| rotation.file_key_id,
+        };
 
         const binding: policy.Binding = .{
             .metadata_incarnation = self.placement.authority.metadata_incarnation,
@@ -3021,7 +3062,10 @@ pub const Replica = struct {
             }),
         }
         {
-            const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = apply_root, .context = node.storage_context } else .{ .root_dir = apply_root, .io = io };
+            const cfg: apply.RaftApplyStoreConfig = if (linked)
+                .{ .root_dir = apply_root, .context = node.storage_context, .wrapping_key_id = wrapping_key_id }
+            else
+                .{ .root_dir = apply_root, .io = io, .wrapping_key_id = wrapping_key_id };
             var candidate = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, apply_scope, keys.keyring_path, transfer);
             defer candidate.deinit();
             const cut: OrderedApplyReceipt = .{ .term = expected.term, .index = expected.index };
@@ -3037,11 +3081,11 @@ pub const Replica = struct {
         }
         var inputs = try authority.openCohortFiles(a, io, expected, input.sealed_manifest, input.projection_path, input.primary_path);
         defer inputs.deinit(io);
-        try self.seedCohortWal(a, io, node, stage.path(), expected, input.hard_state, .{ .io = io, .files = inputs, .sealed_manifest = input.sealed_manifest });
+        try self.seedCohortWal(a, io, node, stage.path(), expected, input.hard_state, .{ .io = io, .files = inputs, .sealed_manifest = input.sealed_manifest }, wrapping_key_id);
         if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
     }
 
-    fn seedCohortWal(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.types.HardState, payload: checkpoint_wire.CohortPayload) !void {
+    fn seedCohortWal(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.types.HardState, payload: checkpoint_wire.CohortPayload, wrapping_key_id: ?[]const u8) !void {
         const binding: policy.Binding = .{
             .metadata_incarnation = self.placement.authority.metadata_incarnation,
             .replica_root_incarnation = self.placement.root_incarnation,
@@ -3055,7 +3099,7 @@ pub const Replica = struct {
         const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
         defer a.free(snapshots);
         var wal = try storage.WalReplicaState.init(a, .{ .root_dir = root, .log_dir = log, .snapshot_dir = snapshots }, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = true } },
+            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = true, .wrapping_key_id = wrapping_key_id } },
             .managed_row_log = true,
         });
         defer wal.deinit();
@@ -3198,7 +3242,7 @@ pub const Replica = struct {
     /// selects the recorded successor. Cancellation restores the predecessor.
     pub fn resumeFencedRotation(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, catalog: ManagedFileCatalog, context: RequestContext) !void {
         const plan = ticket.file.entry.plan;
-        const record = (try node.readCohortSelectionRecord(a, io, plan)) orelse
+        const record = (try node.readCohortSelectionRecord(a, io, plan, null)) orelse
             return requireCommittedRotation(ticket.file.entry, null);
         const fence = record.rotation_fence orelse {
             const selected = record.selection();
@@ -3245,7 +3289,9 @@ pub const Replica = struct {
                 if (outcome != .committed or !std.meta.eql(outcome.committed, rotation)) return error.MetadataMutationOutcomeUnknown;
             }
             try context.ensureActive();
-            try node.finishCohortRotationFence(a, io, plan, record, .commit);
+            const file_key_id = try node.rotationFileKeyId(a, io, plan, fields, rotation);
+            defer if (file_key_id) |id| a.free(id);
+            try node.finishCohortRotationFence(a, io, plan, record, .{ .commit = file_key_id });
         }
         try confirmSelectedRotation(a, io, node, ticket, request, secret, fields, grant_secret, selection, catalog, context);
         // Force the next mount attempt to fetch a bootstrap ticket for the
@@ -3332,11 +3378,21 @@ pub const Replica = struct {
         defer a.free(primary_path);
         const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path);
         errdefer primary.deinit();
-        if (selection.rotation) |rotation| try primary.requireWrappingDigest(secret, rotation.wrapping_sha256);
+        const file_key_id = id: {
+            const pin = selection.rotation orelse break :id null;
+            try primary.requireWrappingDigest(secret, pin.wrapping_sha256);
+            const entry = ticket.file.entry;
+            const rotation = if (entry.rotation) |head| head.request else break :id null;
+            const matched = if (rotation.sequence == pin.sequence) rotation else entry.committedRotation() orelse break :id null;
+            if (matched.sequence != pin.sequence or !std.crypto.timing_safe.eql([32]u8, matched.wrapping_sha256, pin.wrapping_sha256))
+                return error.InvalidManagedApplyIdentity;
+            break :id try node.rotationFileKeyId(a, io, entry.plan, fields, matched);
+        };
+        defer if (file_key_id) |id| a.free(id);
         var opened = try openCohortFor(a, io, node, admission.placement, admission.cohort, admission.scope, root, selection.cut, .{
             .scope = transfer.scope,
             .keyring_path = transfer.keyring_path,
-        }, .{ .recovered = primary });
+        }, .{ .recovered = primary }, file_key_id);
         errdefer {
             opened.replica.deinit();
             opened.lease.deinit();
@@ -3425,7 +3481,8 @@ pub const Replica = struct {
         const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const owner = self.row_owner orelse return error.InvalidManagedApplyIdentity;
-        return openCohortFor(a, io, node, self.placement, cohort, scope, root, expected, transfer, .{ .mounted = .{ .owner = owner, .secret = secret, .wrapping = wrapping } });
+        const active_key = if (self.wal.snapshot_keyring) |keys| keys.wrapping_key_id else null;
+        return openCohortFor(a, io, node, self.placement, cohort, scope, root, expected, transfer, .{ .mounted = .{ .owner = owner, .secret = secret, .wrapping = wrapping } }, active_key);
     }
 
     const CheckpointPrimary = union(enum) {
@@ -3460,7 +3517,7 @@ pub const Replica = struct {
         return base;
     }
 
-    fn openCohortFor(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, cohort: CohortRoster, scope: RowScope, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, primary: CheckpointPrimary) !CheckedCohortGeneration {
+    fn openCohortFor(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, cohort: CohortRoster, scope: RowScope, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, primary: CheckpointPrimary, wrapping_key_id: ?[]const u8) !CheckedCohortGeneration {
         const group = placement.record.group_id;
         if (expected.group != group or node.node_id != placement.record.local_node_id or node.store_id != placement.store_id or
             !std.mem.eql(u8, &scope.cohort_digest, &expected.cohort) or std.mem.indexOfScalar(u64, cohort.voters, expected.donor) == null)
@@ -3495,7 +3552,7 @@ pub const Replica = struct {
         defer a.free(snapshots);
         const apply_root = try std.fs.path.join(a, &.{ root, "managed-apply" });
         defer a.free(apply_root);
-        var candidate = try openOwners(a, io, node, placement, .{ .root_dir = root, .log_dir = log_dir, .snapshot_dir = snapshots }, apply_root, &wal_keys, projection_scope, transfer, .{ .managed_row_log = true });
+        var candidate = try openOwners(a, io, node, placement, .{ .root_dir = root, .log_dir = log_dir, .snapshot_dir = snapshots }, apply_root, &wal_keys, projection_scope, transfer, .{ .managed_row_log = true, .wrapping_key_id = wrapping_key_id });
         errdefer candidate.deinit();
         const snapshot = candidate.wal.store.snapshot_state.metadata;
         const conf = snapshot.conf_state;

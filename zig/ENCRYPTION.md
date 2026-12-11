@@ -3392,10 +3392,28 @@ and the target's durable selection did not change. After both peers
 answered, the target selected the successor and reopened it after a cold
 restart. The cluster committed and decrypted a new write with the other
 follower offline, so that commit required the rotated voter.
-The test retained both generations of wrapping credentials. Qualify key
-retirement separately, including the active wrapper used by the local
-selection record, predecessor directories, and retained checkpoints.
-Repeat the drill across platforms, larger fleets and rolling versions.
+Those first two runs retained both generations of wrapping credentials.
+For a newly staged rotation with explicit key IDs, the successor uses
+the requested file wrapper for its consensus WAL, apply projection, and
+local snapshot envelope. The completed selection record uses that same
+wrapper. When a previous selection exists, the pending fence preserves
+its wrapper so a cancellation can restore it. A later checkpoint
+inherits the mounted generation's file wrapper. The transfer manifest
+and captured backup objects still use the separate snapshot provider.
+
+The updated drill passed twice on macOS arm64 with server SHA-256 prefix
+`9d2478b47874`. It removed the predecessor file and field wrappers from the rotated
+voter's recovery configuration while retaining the separate snapshot
+provider. The cold-opened successor accepted authenticated Raft batches,
+then helped commit and decrypt a new value with the other follower
+offline. The previous server build could not commit that write under
+the successor-only recovery configuration.
+
+Reconcile predecessor directories, previously staged generations, and
+retained checkpoints and backups before retiring a provider key. Other
+replicas can still need the predecessor key even after one target
+successfully cold-opens with the successor credentials. Repeat the drill
+across platforms, larger fleets and rolling versions.
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and

@@ -40,6 +40,7 @@ pub const StorageBackend = enum { lsm, lsm_memory };
 pub const DirectoryKeyringOptions = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
     create_if_missing: bool = true,
 };
 
@@ -74,6 +75,7 @@ pub const WAL = struct {
             .{
                 .owner = opts.directory_keyring.?.owner,
                 .keyring_path = opts.directory_keyring.?.keyring_path,
+                .wrapping_key_id = if (@hasField(@TypeOf(opts.directory_keyring.?), "wrapping_key_id")) opts.directory_keyring.?.wrapping_key_id else null,
                 .create_if_missing = if (@hasField(@TypeOf(opts.directory_keyring.?), "create_if_missing")) opts.directory_keyring.?.create_if_missing else true,
             }
         else
@@ -84,6 +86,7 @@ pub const WAL = struct {
             .has_directory_keyring = if (directory_keyring) |keys| if (keys.create_if_missing) 1 else 2 else 0,
             .directory_owner = if (directory_keyring) |keys| .fromSlice(keys.owner) else .{},
             .keyring_path = if (directory_keyring) |keys| .fromSlice(keys.keyring_path) else .{},
+            .wrapping_key_id = if (directory_keyring) |keys| .fromSlice(keys.wrapping_key_id orelse "") else .{},
             .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @intCast(opts.group_commit_max_requests),

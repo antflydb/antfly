@@ -4561,7 +4561,10 @@ fn openDataApplyStore(
 ) kernel_owner_abi.Status {
     out_store.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (managed) |keys| if (keys.require_existing > 1) return .invalid_argument;
+    if (managed) |keys| {
+        if (keys.require_existing > 1 or (keys.wrapping_key_id.len != 0 and
+            (keys.wrapping_key_id.ptr == null or keys.wrapping_key_id.len > @import("antfly_local_sources").common_secret_contract.max_identity_bytes))) return .invalid_argument;
+    }
     if (request.native_source_delegate > 1) return .invalid_argument;
     const root_dir = request.root_dir.slice();
     if (root_dir.len == 0) return .invalid_argument;
@@ -4572,6 +4575,7 @@ fn openDataApplyStore(
     defer if (context_borrowed) context.?.release();
     const cfg: data_raft_apply.RaftApplyStoreConfig = .{
         .create_if_missing = if (managed) |keys| keys.require_existing == 0 else true,
+        .wrapping_key_id = if (managed) |keys| if (keys.wrapping_key_id.len != 0) keys.wrapping_key_id.slice() else null else null,
         .root_dir = root_dir,
         .no_sync = request.no_sync != 0,
         .read_only = request.read_only != 0,
