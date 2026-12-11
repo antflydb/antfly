@@ -22,6 +22,28 @@ from passage_cold_wave import compare
 
 
 class ColdWaveTest(unittest.TestCase):
+    def test_single_reader_oracle_and_width(self):
+        from passage_cold_wave import wave
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "single.jsonl"
+            digest = "9" * 64
+            row = dict(
+                ordinal=0,
+                warm=False,
+                status=200,
+                rank_and_scope_match=True,
+                ordered_digest=digest,
+                seconds=0.25,
+                completed_from_wave_start_s=0.26,
+            )
+            path.write_text(json.dumps(row))
+            self.assertEqual(wave(path, {"0": digest}, width=1)[2]["correct"], 1)
+            with self.assertRaises(ValueError):
+                wave(path, {"0": digest}, width=8)
+            with self.assertRaises(ValueError):
+                wave(path, {"1": digest}, width=1)
+
     def test_checks_corresponding_correct_complete_waves(self):
         with TemporaryDirectory() as tmp:
 
