@@ -43,6 +43,11 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   for a noun under another's route, and for a form with repeating groups and "Edit as
   JSON": `src/lib/tables.ts`, `src/lib/indexes.ts`, `src/lib/table-schema.ts`,
   `src/pages/tables/`, `src/pages/indexes/`.
+  Artifacts is the noun to copy from for a workbench whose request is kept in the
+  address and for an operation that is resumed from its address:
+  `src/lib/artifacts.ts`, `src/pages/artifacts/`. Privacy is the noun to copy from for
+  a thing that exists once under a table, for a list the server pages by cursor, and
+  for a settings section with a preview: `src/lib/privacy.ts`, `src/pages/privacy/`.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method or its method throws a refusal
   without its HTTP status. A refusal carries its HTTP status. `useApiConnection` supplies the API address and the signed-in person's
@@ -58,9 +63,15 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   way. Sidebar items are never hidden by role.
 - A control a person may not use is shown disabled, with one line saying who can use
   it. `createTableUnavailable` and `changeTableUnavailable` in `src/lib/tables.ts` give
-  that line for tables and indexes.
+  that line for tables and indexes. `addDocumentsUnavailable` in
+  `src/lib/documents.ts` and `reprocessUnavailable` in `src/lib/artifacts.ts` give it
+  for what needs the Write permission. A settings section a person may not save keeps
+  its form and takes the line as `saveDeniedReason`.
 - `src/components/table-provider.tsx` holds the table and the index chosen for the
-  screens that are not rebuilt yet. A page built from a template reads the table from
+  screens that are not rebuilt yet: Ask, Answer pipeline, Eval sets and the three
+  explorers read them from it, and it keeps `?index=` in the address of Search, Search
+  component, Time series and Graph index, which `src/pages/TableDetailsPage.tsx` still
+  draws. A page built from a template reads the table from
   its address with `useTablePage` and never from the provider.
 - Preferences are kept in this browser by the providers that apply them: `use-theme`,
   `use-density`, `use-generator-preference` and `use-api-config`.
@@ -75,7 +86,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 - Unit tests are Vitest with Testing Library, beside the code. `src/test-support/console.tsx`
   renders pages under the router, the console provider and a query client
   (`renderConsole`), and stands in for the API (`stubApi`). `src/test-support/fake-tables.ts`
-  is a server of tables and indexes kept in memory.
+  is a server of tables and indexes kept in memory, and its `override` answers the
+  requests of another noun in a test.
 - End-to-end tests are Playwright, in `tests/`, with the API mocked by `page.route`. CI
   runs them in Chromium against `pnpm preview` of the built bundle:
   `BASE_URL=http://localhost:4173 pnpm exec playwright test --project=chromium`.

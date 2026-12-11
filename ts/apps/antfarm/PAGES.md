@@ -256,8 +256,10 @@ These routes have no redirect. Like any unknown address, they land on Tables.
 ## 4. Table pages
 
 The server asks for the Admin permission on a table to change it: to save its schema, to
-drop it, and to create or drop its indexes. Creating a table needs Admin on all tables. A
-control a person may not use is shown disabled, with that reason. A person who may not
+drop it, and to create or drop its indexes. Creating a table needs Admin on all tables.
+Adding documents and reprocessing artifacts need the Write permission on the table. A
+table's privacy is read and changed with the Admin permission on the table. A control a
+person may not use is shown disabled, with that reason. A person who may not
 read a table sees one notice in place of each of its pages. Under a table the instance
 does not have, every page says "Table not found", with the way back to Tables.
 
@@ -308,8 +310,9 @@ Button: "Create table". The table, its schema and its indexes are created by one
   which reads up to 50 of the table's documents and adds the fields they hold. Save
   replaces the schema. The section carries "Edit as JSON". What a schema holds that the
   form has no field for is kept when the form is saved, and a schema the form cannot show
-  opens as JSON. For a person who may not change the table, the section shows the
-  document types, the default document type and the schema in place of its controls.
+  opens as JSON. For a person who may not change the table, the section keeps its form,
+  with the values shown and the controls disabled, and says who can change it beside
+  "Save schema".
 - **Danger.** "Drop table". The dialog names the table, states that its documents and
   indexes are deleted, and requires typing the table's name.
 
@@ -317,39 +320,53 @@ Button: "Create table". The table, its schema and its indexes are created by one
 
 Cancel returns to Overview.
 
-1. **File.** A newline-delimited JSON file, with its size limit stated. A preview of the
-   first documents.
+1. **File.** A newline-delimited JSON file of 32 MB at most, with that limit stated. A
+   preview of the first three documents. A line that is not a JSON object is named by
+   its number.
 2. **Document key.** The field or template each key is made from
-   (`{{category}}-{{slug}}`), with the fields found in the file offered.
+   (`{{category}}-{{slug}}`), starting from the key field of the table's default
+   document type. The fields found in the file are offered as buttons that add them to
+   the key, and the first document's key is shown.
 
-Button: "Upload documents". Progress and the result are the last section. Success stays
-on the page with the count inserted and a link to Search.
+Button: "Upload documents". The file is sent as a run of requests of 500 documents, so
+the last section shows how far the upload has come. Success stays on the page with the
+count inserted, a link to Search and "Upload another file". A failure says how many
+documents were sent before it.
 
 ### Add document (`T/documents/new`, Create)
 
 Cancel returns to Overview. Success stays on the page, cleared, with a toast.
 
-1. **Document type.** One of the table's document types.
-2. **Document.** Key, then one field per schema property.
+1. **Document type.** One of the table's document types. The step is absent for a table
+   with no document types.
+2. **Document.** Key, then one field per schema property: text, a number, a checkbox, or
+   JSON for an array or an object. A field left empty is left out of the document.
 
-Button: "Add document". The form carries "Edit as JSON". A table with no schema shows the
-JSON editor alone.
+Button: "Add document". The form carries "Edit as JSON", and switching back with a field
+the form does not have is refused. A table with no schema, and a document type that lists
+no fields, show the JSON editor alone. A document of a type other than the table's
+default names its type in `_type`.
 
 ### Artifacts (`T/artifacts`, Workbench)
 
 - **Header:** "Artifacts". Other action: "Reprocess table".
 - **Request:** Document key. The key is kept in the address.
 - **Run:** "Look up artifacts".
-- **Result:** one row per artifact of that document: Name, Status. Each row opens the
-  artifact.
+- **Result:** one row per artifact of that document: Name, Status (Ready, Merging,
+  Failed, Unsupported). Each row opens the artifact.
 - **Before the first run:** "Enter a document key to see the artifacts built from that
   document."
+- **Nothing returned:** the API answers a key it does not hold and a document with no
+  artifacts alike, so the sentence names both.
 
 ### Artifact (`T/documents/{key}/artifacts/{artifact}`, Detail)
 
 - **Header:** artifact name; status; identity line: the document key, copyable. Action:
   "Reprocess artifact", with a confirmation that states the artifact is rebuilt.
-- **Facts:** Content type, Route, Ranges, Merge; the manifest as a code block.
+- **Facts:** Content type, Route, Ranges, Merge.
+- **Logs:** "Error log", what the server reported when the artifact could not be built,
+  and "Manifest", the artifact as the API holds it. A person with the Admin permission on
+  the table is given the manifest as the server keeps it, and anyone else its summary.
 - The breadcrumb is Tables, the table, Artifacts, the document key, the artifact name.
 
 ### Reprocess table (`T/reprocess/new`, Create)
@@ -361,10 +378,13 @@ Cancel returns to Artifacts.
 3. **Run as.** "A job", which runs until it is done, or "One bounded pass", which stops
    at the pass limit.
 
-Button: "Start reprocessing". A job's ID joins the address, so leaving and returning
-resumes it. Progress and the result are the last section: Scanned, Reprocessed, Skipped,
-Failed, Pending shards. While a job is open the section offers "Advance job" and "Cancel
-job"; cancelling confirms.
+Button: "Start reprocessing". A job's artifact and ID join the address (`?artifact=` and
+`?job=`), so leaving and returning resumes it. Progress and the result are the last
+section: the status (Queued, Running, Complete, Failed, Canceled, or Partial for a pass
+that stopped at its limit), Scanned, Reprocessed, Skipped, Failed, Pending shards, and the
+documents that failed. While a job is open the section offers "Advance job" and "Cancel
+job"; cancelling confirms. A pass that stopped at its limit says which key to continue
+from. The way back reads "Back to artifacts", since the page also cancels a job.
 
 ### Indexes (`T/indexes`, List)
 
@@ -407,21 +427,39 @@ them.
 
 ### Privacy (`T/privacy`, Detail)
 
-- **Header:** "Privacy"; status (Off, On, Scanning). Primary action: "Scan table". Other
-  action: "Settings".
-- **Facts:** Mode, Sensitivity, Replacement, Fields covered, Last scan, Findings.
+- **Header:** "Privacy"; status (Off, On, Scanning). Primary action: "Scan table",
+  disabled with its reason on a table with no policy. Other action: "Settings".
+- **Alert:** "Privacy is off" on a table with no policy, and a notice when the policy's
+  producer sends text to a provider outside the server.
+- **Facts:** Mode, Sensitivity, Replacement, Fields covered, Documents (inspected,
+  pending, failed), Protected search and AI (for a policy that redacts), Last scan,
+  Findings (documents with findings, and the count of each category), Policy version.
 - **Related, Findings:** Document, Field, Category, Confidence. "All findings".
+- **Logs:** "Scan failures", what the last scan could not inspect.
+- The page reads its status again every few seconds while a scan runs.
 
 ### Privacy findings (`T/privacy/findings`, List of records)
 
 - **Columns:** Document, Field, Category, Span, Confidence.
-- **Filters:** Document, Field, Category.
+- **Filters:** Document, Field, Category. The server matches each one whole, and the
+  filters are kept in the address.
+- Fifty findings to a page. The server pages by cursor and gives no count, so the page
+  control offers the next and the previous page.
 
 ### Privacy settings (`T/privacy/settings`, Settings)
 
-- **Policy.** Fields, Mode, Sensitivity, Replacement, Custom categories (JSON), Producer
-  (JSON). The section carries one preview, "Scan sample", after its fields and before
-  Save. It takes a few document keys and shows what the policy would find in them.
+- **Policy.** Fields, Category groups, Mode, Sensitivity, Replacement, Custom categories
+  (JSON), Producer (JSON). "Redact before storage" is shown and cannot be chosen, since
+  the server does not offer it. The section carries one preview, "Scan sample", after its
+  fields and before Save. It takes a few document keys, is run by its own button, and
+  shows each sampled field as stored, with what was found marked, and with the findings
+  replaced. "Raise {category} threshold" in the preview adds that category to the custom
+  categories with a higher threshold.
+- A policy that redacts is saved only after a sample of it was scanned and a checkbox
+  that states what redaction can do to search and AI is checked.
+- A policy that was changed elsewhere while it was being edited is not overwritten:
+  Save is held with the reason, and "Reload policy" takes up the saved policy.
+- Saving starts a scan of the table, which the section states before the button.
 
 ### Search (`T/search`, Workbench)
 
@@ -744,8 +782,9 @@ All of it is kept in this browser. It is reached from the account menu.
   `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
   file, `src/hooks/use-{noun}.ts`. Where the SDK has no method for an endpoint (secrets),
   or its method does not keep the HTTP status of a refusal (listing and dropping tables
-  and indexes, replacing a schema), the data module sends the request itself with
-  `apiRequest`, since a page chooses its sentence by that status.
+  and indexes, replacing a schema, every request about artifacts and reprocess jobs),
+  the data module sends the request itself with `apiRequest`, since a page chooses its
+  sentence by that status.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   the pages built so far name the table and themselves, and the navigation names "Tables"
   before them. For a screen that is not rebuilt yet, the navigation names the table and
@@ -816,3 +855,6 @@ Until each exists, the page works as described in the right-hand column.
 | Remove one permission (`DELETE /auth/v1/users/{user}/permissions` removes by resource and resource type) | Removing a permission removes every permission the user has on that resource, and the confirmation says so |
 | Usernames decoded from the address (the server keeps the username as the address spells it) | Create user accepts letters, numbers, dots, dashes and underscores |
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
+| Tell a key the table does not hold from a document with no artifacts (`GET .../documents/{key}/artifacts` answers both with an empty list) | Artifacts names both in one sentence |
+| A count of a table's privacy findings (`POST .../privacy/findings` pages by cursor) | Privacy findings offers the next and the previous page, and no page numbers |
+| The HTTP status of a refusal in the SDK's methods for artifacts, and for listing and dropping tables and indexes and replacing a schema | Antfarm sends those requests with `apiRequest` |
