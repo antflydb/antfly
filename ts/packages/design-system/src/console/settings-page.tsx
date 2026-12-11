@@ -178,6 +178,11 @@ export function SettingsSection({
   const headingId = useId();
   const previewId = useId();
   const reasonId = useId();
+  // A section can show several buttons named "Retry". Each is described by
+  // the message it retries.
+  const loadErrorId = useId();
+  const previewErrorId = useId();
+  const checkErrorId = useId();
 
   // A link from another page names a section by its anchor. The sections
   // appear after the browser has looked for the anchor, so the section that
@@ -203,13 +208,14 @@ export function SettingsSection({
         <SectionHeading id={headingId} title={title} description={description} />
         <div className="flex flex-col items-start gap-3">
           <Alert variant="destructive">
-            <AlertDescription>{loadError.message}</AlertDescription>
+            <AlertDescription id={loadErrorId}>{loadError.message}</AlertDescription>
           </Alert>
           <Button
             type="button"
             variant="outline"
             onClick={loadError.onRetry}
             disabled={loadError.retrying}
+            aria-describedby={loadErrorId}
           >
             Retry
           </Button>
@@ -295,13 +301,14 @@ export function SettingsSection({
             {preview.error ? (
               <div className="flex flex-col items-start gap-3">
                 <Alert variant="destructive">
-                  <AlertDescription>{preview.error.message}</AlertDescription>
+                  <AlertDescription id={previewErrorId}>{preview.error.message}</AlertDescription>
                 </Alert>
                 <Button
                   type="button"
                   variant="outline"
                   onClick={preview.error.onRetry}
                   disabled={preview.error.retrying}
+                  aria-describedby={previewErrorId}
                 >
                   Retry
                 </Button>
@@ -321,13 +328,14 @@ export function SettingsSection({
         {failedCheck ? (
           <div className="flex flex-col items-start gap-3">
             <Alert variant="destructive">
-              <AlertDescription>{failedCheck.message}</AlertDescription>
+              <AlertDescription id={checkErrorId}>{failedCheck.message}</AlertDescription>
             </Alert>
             <Button
               type="button"
               variant="outline"
               onClick={failedCheck.onRetry}
               disabled={failedCheck.retrying}
+              aria-describedby={checkErrorId}
             >
               Retry
             </Button>

@@ -598,6 +598,41 @@ describe("SettingsSection", () => {
     expect(alert.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("ties each Retry to the message it retries", () => {
+    render(
+      page(
+        <>
+          <SettingsSection
+            title="Backup schedule"
+            dirty={false}
+            onSave={vi.fn()}
+            loadError={{ message: "The backup schedule could not be loaded.", onRetry: vi.fn() }}
+          >
+            <input aria-label="Time" />
+          </SettingsSection>
+          <SettingsSection
+            title="Capacity"
+            dirty
+            onSave={vi.fn()}
+            checkError={{ message: "The change could not be checked.", onRetry: vi.fn() }}
+            preview={{
+              title: "Preview on three documents",
+              error: { message: "The preview could not be worked out.", onRetry: vi.fn() },
+            }}
+          >
+            <input aria-label="CPUs" />
+          </SettingsSection>
+        </>
+      )
+    );
+    // Three buttons carry the same word. Each is described by its own message.
+    const retries = screen.getAllByRole("button", { name: "Retry" });
+    expect(retries).toHaveLength(3);
+    expect(retries[0]).toHaveAccessibleDescription("The backup schedule could not be loaded.");
+    expect(retries[1]).toHaveAccessibleDescription("The preview could not be worked out.");
+    expect(retries[2]).toHaveAccessibleDescription("The change could not be checked.");
+  });
+
   it("blocks the fields and the button while it saves", () => {
     const onSave = vi.fn();
     render(
