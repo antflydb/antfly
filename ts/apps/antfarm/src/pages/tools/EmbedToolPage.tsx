@@ -7,7 +7,8 @@ import {
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import { TextField } from "@/components/fields";
 import { useToolConnection, useToolForm, useToolModels, useToolRun } from "@/hooks/use-model-tools";
 import { formatExplorerScore, readView } from "@/lib/explorers";
@@ -38,9 +39,11 @@ import {
   preferredEmbedder,
   readEmbedForm,
   readPartialEmbedForm,
+  readShowVectors,
   runEmbedTool,
   SPARKLINE_DIMENSIONS,
   sparklineValues,
+  VECTORS_PARAM,
 } from "@/lib/tools/embed";
 import { ScoreCell } from "../explorers/explorer-parts";
 import { ConnectionField, ModelField, noModelNotice } from "./tool-parts";
@@ -114,10 +117,18 @@ export function EmbedToolPage() {
     readPartial: readPartialEmbedForm,
     write: embedParams,
     initial: defaultEmbedForm,
+    shown: [VECTORS_PARAM],
   });
+  const navigate = useNavigate();
   const { form, ran, setForm } = address;
   const set = (patch: Partial<EmbedForm>) => setForm((held) => ({ ...held, ...patch }));
-  const [showVectors, setShowVectors] = useState(true);
+  // Showing the vectors changes the result without a run, and is kept in the address.
+  const showVectors = readShowVectors(address.params);
+  const setShowVectors = (show: boolean) =>
+    navigate(address.shownHref(VECTORS_PARAM, show ? null : "hidden"), {
+      replace: true,
+      preventScrollReset: true,
+    });
   const vectorsId = useId();
 
   // A form that names no model takes a small BGE model, or the first one listed.

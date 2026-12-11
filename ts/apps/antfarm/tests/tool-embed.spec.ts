@@ -59,6 +59,7 @@ test("Embed ranks the sample by similarity and keeps it in the address", async (
   await content(page).getByRole("switch", { name: "Show vectors" }).click();
   await expect(content(page).getByRole("img", { name: /Vector of document/ })).toHaveCount(0);
   await expect(table(page).getByRole("columnheader", { name: "Vector" })).toHaveCount(0);
+  await expect(page).toHaveURL(/vectors=hidden/);
 
   // Raw shows the request and every value of the response.
   await content(page).getByRole("radio", { name: "Raw" }).click();

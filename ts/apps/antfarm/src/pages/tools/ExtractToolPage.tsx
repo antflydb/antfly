@@ -19,6 +19,7 @@ import {
 } from "@antfly/design-system/console";
 import { X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { ChoiceField, TextField } from "@/components/fields";
 import { useToolConnection, useToolForm, useToolModels, useToolRun } from "@/hooks/use-model-tools";
 import { readView } from "@/lib/explorers";
@@ -29,6 +30,7 @@ import {
   toolFailureData,
 } from "@/lib/model-tools";
 import {
+  DEFAULT_LOWEST,
   dataJson,
   dataRows,
   dataSummary,
@@ -58,11 +60,13 @@ import {
   foundEntities,
   foundStructures,
   instanceCount,
+  LOWEST_PARAM,
   labelCounts,
   normalLabel,
   RUN_LABEL,
   ranEntities,
   readExtractForm,
+  readLowest,
   readPartialExtractForm,
   runExtractTool,
   shownEntities,
@@ -86,7 +90,9 @@ export function ExtractToolPage() {
     readPartial: readPartialExtractForm,
     write: extractParams,
     initial: defaultExtractForm,
+    shown: [LOWEST_PARAM],
   });
+  const navigate = useNavigate();
   const { form, ran, setForm } = address;
   const set = (patch: Partial<ExtractForm>) => setForm((held) => ({ ...held, ...patch }));
 
@@ -110,7 +116,14 @@ export function ExtractToolPage() {
     () => (result && ranEntities(result) ? foundEntities(result) : []),
     [result]
   );
-  const shown = useMemo(() => shownEntities(found, form.lowest), [found, form.lowest]);
+  // The lowest confidence shown filters the result without a run, and is kept in the address.
+  const lowest = readLowest(address.params);
+  const setLowest = (next: string) =>
+    navigate(address.shownHref(LOWEST_PARAM, next === DEFAULT_LOWEST ? null : next), {
+      replace: true,
+      preventScrollReset: true,
+    });
+  const shown = useMemo(() => shownEntities(found, lowest), [found, lowest]);
   const rows = useMemo(() => (result && !ranEntities(result) ? dataRows(result) : []), [result]);
   const instances = result && !entities ? instanceCount(result) : 0;
   const nothing = !failed && !!result && (entities ? found.length === 0 : instances === 0);
@@ -240,7 +253,7 @@ export function ExtractToolPage() {
         }}
         refine={
           entities && found.length > 0 ? (
-            <LowestField lowest={form.lowest} onChange={(lowest) => set({ lowest })} />
+            <LowestField lowest={lowest} onChange={setLowest} />
           ) : undefined
         }
         copy={

@@ -50,8 +50,6 @@ export interface ExtractForm {
   confidence: boolean;
   /** For structured data: the model gives each value its place in the text. */
   spans: boolean;
-  /** The lowest confidence of the entities shown, in percent. It filters without a run. */
-  lowest: string;
 }
 
 let partCount = 0;
@@ -80,6 +78,16 @@ export function extractStructure(
 export const DEFAULT_LABELS = ["person", "organization", "location"];
 export const DEFAULT_THRESHOLD = "30";
 export const DEFAULT_LOWEST = "50";
+/**
+ * The address parameter of the lowest confidence shown. It filters the result
+ * without a run, so it is kept beside the view and is not part of the request.
+ */
+export const LOWEST_PARAM = "lowest";
+
+/** The lowest confidence shown that an address holds, or the default. */
+export function readLowest(params: URLSearchParams): string {
+  return params.get(LOWEST_PARAM) ?? DEFAULT_LOWEST;
+}
 
 export function defaultExtractForm(): ExtractForm {
   return {
@@ -97,7 +105,6 @@ export function defaultExtractForm(): ExtractForm {
     threshold: DEFAULT_THRESHOLD,
     confidence: false,
     spans: false,
-    lowest: DEFAULT_LOWEST,
   };
 }
 
@@ -265,7 +272,6 @@ export function extractParams(form: ExtractForm): URLSearchParams {
   writeAddressTexts(params, "extract", "text", [form.text]);
   if (form.mode === "entities") {
     for (const label of form.labels) params.append("label", label);
-    params.set("lowest", form.lowest);
   } else {
     params.set(
       "schema",
@@ -321,7 +327,6 @@ function formOf(params: URLSearchParams, text: string): ExtractForm | null {
     return {
       ...form,
       labels: [...new Set(labels)],
-      lowest: params.get("lowest") ?? DEFAULT_LOWEST,
     };
   }
   const structures = readSchema(params.get("schema"));

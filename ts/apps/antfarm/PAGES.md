@@ -1004,13 +1004,15 @@ address (`connection`), and the first connection that lists models is shown with
 ### Model tools (`/tools/{tool}`, Workbench)
 
 Seven pages, each its own sidebar item. The model and connection are kept in the address.
+Extract keeps the lowest confidence shown (`lowest`) and Embed whether the vectors are shown
+(`vectors=hidden`) in the address beside the view, without a run.
 
 | Tool | Request | Run | Result |
 |---|---|---|---|
 | Chunk text | Model, target and overlap tokens, separator, threshold, most chunks, text | "Chunk text" | Chunks, with Chunks, Model, Time, Text and a cache hit in the result bar. Views: Text, Table |
-| Extract | Mode (entities or structured data), model, text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
+| Extract | Mode (entities or structured data), model (one the connection lists, or any name typed in), text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
 | Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Change, Score, Document |
-| Knowledge graph | Model, text (blank lines split documents), entity and relation labels, similarity threshold, three merge switches | "Build graph" | Nodes, Edges and Documents. Views: Graph, Table (nodes and edges), Raw |
+| Knowledge graph | Model (one the connection lists as finding relations, or any name typed in), text (blank lines split documents), entity and relation labels, similarity threshold, three merge switches | "Build graph" | Nodes, Edges and Documents. Views: Graph, Table (nodes and edges), Raw |
 | Embed | Model, query, documents (a repeating group) | "Embed documents" | Rank, Original position, Similarity (cosine, with a bar), Document, Vector (the first 60 dimensions as a sparkline, shown or hidden with "Show vectors"); Dimensions in the result bar |
 | Read image | Reader (a model, or Apple Vision OCR with recognition and languages), prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |

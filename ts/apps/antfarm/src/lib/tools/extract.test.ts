@@ -85,12 +85,12 @@ describe("extract address", () => {
   beforeEach(() => localStorage.clear());
 
   it("round-trips an entity request through the address", () => {
-    const form = { ...entitySample(), lowest: "80" };
+    const form = entitySample();
     const params = extractParams(form);
     params.set("model", "mock-extractor");
     const read = readExtractForm(params);
     expect(read?.mode).toBe("entities");
-    expect(read?.lowest).toBe("80");
+    expect(params.has("lowest")).toBe(false);
     expect(read && extractRequest(read).request).toEqual(extractRequest(form).request);
   });
 

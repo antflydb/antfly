@@ -98,12 +98,13 @@ test("Extract marks the entities of a sample, filters them without a run, and ke
   await expect(content(page).getByRole("list", { name: "Legend" })).toContainText("date");
   await lowest.fill("70");
   await expect(table.getByRole("row")).toHaveCount(3);
+  await expect(page).toHaveURL(/lowest=70/);
   expect(api.sent).toHaveLength(1);
 
   // Table and JSON views, and Raw, are kept in the address.
   await content(page).getByRole("radio", { name: "JSON" }).click();
   await expect(page).toHaveURL(/view=json/);
-  await expect(content(page).getByRole("button", { name: "Copy entities" })).toBeVisible();
+  await expect(content(page).getByRole("button", { name: "Copy entities" }).first()).toBeVisible();
   await content(page).getByRole("radio", { name: "Raw" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
 

@@ -37,6 +37,17 @@ export const EMBED_MOST_DOCUMENTS = 50;
 /** How many dimensions of each vector the sparkline draws. */
 export const SPARKLINE_DIMENSIONS = 60;
 
+/**
+ * The address parameter that hides the vectors. It changes what is shown of a
+ * result without a run, so it is kept beside the view and is not part of the request.
+ */
+export const VECTORS_PARAM = "vectors";
+
+/** Whether the address shows the vectors: they are shown unless it says `vectors=hidden`. */
+export function readShowVectors(params: URLSearchParams): boolean {
+  return params.get(VECTORS_PARAM) !== "hidden";
+}
+
 export function defaultEmbedForm(): EmbedForm {
   return { model: "", query: "", documents: [embedDocument()] };
 }
