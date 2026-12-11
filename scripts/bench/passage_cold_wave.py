@@ -160,10 +160,10 @@ def db_wave(path, plan, width, *, warm=False):
     if len(evictions) != 1 or int(evictions[0]) <= 0:
         raise ValueError(f"{path}: missing verified eviction")
 
-    def records(tag):
+    def records(*tags):
         result = []
         for line in lines:
-            if line.startswith(tag + " "):
+            if line.startswith(tuple(tag + " " for tag in tags)):
                 fields = dict(part.split("=", 1) for part in line.split()[1:])
                 if fields["warm"] == phase:
                     result.append(fields)
@@ -175,24 +175,30 @@ def db_wave(path, plan, width, *, warm=False):
             raise ValueError(f"{path}: expected one {phase=} {tag}")
         return rows[0]
 
-    summary = only("PASSAGE_PAGE")
-    rows = records("passage_frozen_query")
+    summaries = records("PASSAGE_PAGE", "PASSAGE_PAGE_UNPROFILED")
+    if len(summaries) != 1:
+        raise ValueError(f"{path}: expected one wave summary")
+    summary = summaries[0]
+    rows = records("passage_frozen_query", "passage_unprofiled_query")
+    profiled = records("passage_frozen_query")
     expected = plan[:width]
-    signature = [
-        (int(row["ordinal"]), int(row["eligible"]), int(row["candidates"]))
-        for row in rows
-    ]
+    ordinals = [row["ordinal"] for row in expected]
+    profiled_ids = [int(row["ordinal"]) for row in profiled]
     if (
         width not in (1, 8)
         or len(expected) != width
         or int(summary["callers"]) != width
         or int(summary["hits"]) != 100
-        or len({row["ordinal"] for row in expected}) != width
-        or signature
-        != [(row["ordinal"], row["eligible"], row["candidates"]) for row in expected]
+        or len(set(ordinals)) != width
+        or [int(row["ordinal"]) for row in rows] != ordinals
+        or profiled_ids not in (ordinals, [i for i in ordinals if i == 0])
         or any(row["outcome"] != "ok" for row in rows)
     ):
         raise ValueError(f"{path}: frozen workload or result mismatch")
+    by_id = {row["ordinal"]: row for row in expected}
+    for row, ordinal in zip(profiled, profiled_ids):
+        if any(int(row[k]) != by_id[ordinal][k] for k in ("eligible", "candidates")):
+            raise ValueError(f"{path}: profiled workload mismatch")
     wave_ns = int(summary["wave_ns"])
     elapsed = [int(row["from_release_ns"]) for row in rows]
     if any(
@@ -233,6 +239,7 @@ def db_wave(path, plan, width, *, warm=False):
             failures=[],
             slowest_s=max(times),
             wave_s=wave_ns / 1e9,
+            profiled_ordinals=profiled_ids,
             physical_reads=reads,
             physical_bytes=size,
             peak_rss_kib=peak,
@@ -274,6 +281,7 @@ def compare(
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
+    profile_mix = None
     schedule = None
     groups = []
     for paths in (control, candidate):
@@ -284,13 +292,18 @@ def compare(
             ids, elapsed, metrics = sample(path)
             if canonical is None:
                 canonical = ids
+                profile_mix = metrics.get("profiled_ordinals")
                 schedule = metrics.get("arrival_offsets_s")
             elif ids != canonical:
                 raise ValueError("cold waves used different frozen queries")
+            if metrics.get("profiled_ordinals") != profile_mix:
+                raise ValueError("cold waves used different profile mixes")
             if metrics.get("arrival_offsets_s") != schedule:
                 raise ValueError("cold waves used different arrival schedules")
             if check_warm:
                 warm_ids, _, repeat = sample(path, warm=True)
+                if repeat.get("profiled_ordinals") != profile_mix:
+                    raise ValueError("cold and warm waves used different profile mixes")
                 if warm_ids != ids:
                     raise ValueError(
                         "cold and warm waves used different frozen queries"
