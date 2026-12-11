@@ -1851,7 +1851,7 @@ test "io threaded replay keeps the target sampled before source capture" {
     defer manager.deinit(alloc);
     manager.dense_deferred_source_capture = false;
     var capture: TestThreadedRuntimeCapture = .{};
-    var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, change_target, testThreadedRuntimeFinishCatchUp, null, null, &manager, null);
+    var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, change_target, testThreadedRuntimeFinishCatchUp, null, null, &manager);
     defer runtime.deinit();
     var name = "dense".*;
     var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
