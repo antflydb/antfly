@@ -16,7 +16,9 @@ import { ThemeProvider } from "@/hooks/use-theme";
 import { CREATE_GRAPH_PATH } from "@/lib/graphs";
 import { createQueryClient } from "@/lib/query-client";
 import {
+  CLUSTER_NODES_PATH,
   CLUSTER_PATH,
+  CLUSTER_RANGES_PATH,
   CONNECTIONS_PATH,
   CREATE_TABLE_PATH,
   GATEWAY_PATH,
@@ -44,7 +46,9 @@ import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
 import { AnswerPipelinePage } from "./pages/ask/AnswerPipelinePage";
 import { AskPage } from "./pages/ask/AskPage";
 import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
-import ClusterPage from "./pages/ClusterPage";
+import { ClusterNodesPage } from "./pages/cluster/ClusterNodesPage";
+import { ClusterPage } from "./pages/cluster/ClusterPage";
+import { ClusterRangesPage } from "./pages/cluster/ClusterRangesPage";
 import { ConnectionPage } from "./pages/connections/ConnectionPage";
 import { ConnectionsPage } from "./pages/connections/ConnectionsPage";
 import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
@@ -280,6 +284,8 @@ function AppContent() {
                         element={<ConnectionPage />}
                       />
                       <Route path={CLUSTER_PATH} element={<ClusterPage />} />
+                      <Route path={CLUSTER_NODES_PATH} element={<ClusterNodesPage />} />
+                      <Route path={CLUSTER_RANGES_PATH} element={<ClusterRangesPage />} />
                       {showLocalAdminRoutes && (
                         <>
                           <Route path={USERS_PATH} element={<UsersPage />} />

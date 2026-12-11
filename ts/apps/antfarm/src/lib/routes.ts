@@ -60,6 +60,8 @@ export function connectionPath(connection: string): string {
   return `${CONNECTIONS_PATH}/${encodeURIComponent(connection)}`;
 }
 export const CLUSTER_PATH = "/cluster";
+export const CLUSTER_NODES_PATH = "/cluster/nodes";
+export const CLUSTER_RANGES_PATH = "/cluster/ranges";
 export const USERS_PATH = "/users";
 export const SECRETS_PATH = "/secrets";
 export const LOGIN_PATH = "/login";

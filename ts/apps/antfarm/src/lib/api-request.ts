@@ -69,7 +69,9 @@ export async function apiRequest<T>(
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** Reads the answer's text in place of `JSON.parse`, for an answer that holds numbers too large for one. */
+  parse: (text: string) => unknown = JSON.parse
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -92,7 +94,7 @@ export async function apiRequest<T>(
   const text = response.status === 204 ? "" : await response.text();
   let parsed: unknown;
   try {
-    parsed = text ? JSON.parse(text) : undefined;
+    parsed = text ? parse(text) : undefined;
   } catch {
     parsed = undefined;
   }

@@ -887,12 +887,18 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 - **Header:** "Cluster"; status (Healthy, Degraded, Unhealthy, Unknown). Action: "Refresh
   cluster". The page also refreshes itself every 10 seconds.
 - **Facts:** Data nodes, Tables, Ranges, Disk, Metadata leader, Metadata voters, and the
-  server's message.
-- **Related, Nodes:** ID, Status, Address, Last seen, Shards. "All nodes".
-- **Related, Ranges:** Table, Shard, Node, Role, State, Size. "All ranges".
+  server's message. Disk is left out when the server reports no size, the metadata facts
+  on a standalone server, and the message when the server sends none.
+- **Related, Nodes:** ID, Status (Healthy, Unhealthy), Address, Last seen, Shards. "All
+  nodes".
+- **Related, Ranges:** Table, Shard, Node, Role, State, Size. "All ranges". A range has
+  one row for each node that holds a copy of it. A range no node holds has one row, whose
+  node reads "Unassigned". A table the server reports by name opens that table.
 - **Nodes** (`/cluster/nodes`): the same columns, whole.
 - **Ranges** (`/cluster/ranges`): Table, Shard, Node, Role (Leader, Follower, Learner),
-  State, Range, Size. Filters: Table, Node.
+  State, Range, Voters, Size. Filters: Table, Node, kept in the address. Fifty rows to a
+  page.
+- A person who may not read the cluster's status sees one notice in place of each page.
 
 ### Users (`/users`, List; Create, Detail, Settings)
 
