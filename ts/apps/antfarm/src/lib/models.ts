@@ -167,12 +167,27 @@ export function modelPath(id: string): string {
   return `${MODELS_PATH}/${encodeURIComponent(id)}`;
 }
 
+/**
+ * Who publishes a model: the owner of its Hugging Face repository ("google"
+ * for google/embeddinggemma), or else the provider of its connection.
+ */
+export function modelPublisher(model: Pick<Model, "source" | "provider">): string {
+  const owner = huggingFaceRepoId(model.source)?.split("/")[0];
+  return (owner || model.provider).toLowerCase();
+}
+
 /** Models narrowed by its filters, which the address holds. */
-export function modelsPath(filters: { q?: string; type?: string; connection?: string }): string {
+export function modelsPath(filters: {
+  q?: string;
+  type?: string;
+  connection?: string;
+  provider?: string;
+}): string {
   const params = new URLSearchParams();
   if (filters.q?.trim()) params.set("q", filters.q);
   if (filters.type) params.set("type", filters.type);
   if (filters.connection) params.set("connection", filters.connection);
+  if (filters.provider) params.set("provider", filters.provider);
   const search = params.toString();
   return search ? `${MODELS_PATH}?${search}` : MODELS_PATH;
 }

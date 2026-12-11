@@ -20,6 +20,7 @@ import {
   type Model,
   modelErrorMessage,
   modelPath,
+  modelPublisher,
   modelStatus,
   modelStatusOrder,
   modelTypeDescription,
@@ -50,25 +51,31 @@ export function ModelsPage() {
   const loaded = useModels();
   const type = searchParams.get("type") ?? "";
   const connection = searchParams.get("connection") ?? "";
+  const provider = searchParams.get("provider") ?? "";
 
   const others = new URLSearchParams();
   if (type) others.set("type", type);
   if (connection) others.set("connection", connection);
+  if (provider) others.set("provider", provider);
   const filter = readTextFilter(searchParams, "q", others);
   const matching = loaded.models.filter(
     (model) =>
       (type === "" || model.type === type) &&
       (connection === "" || model.connectionId === connection) &&
+      (provider === "" || modelPublisher(model) === provider) &&
       (filter.matches(model.name) || filter.matches(model.source))
   );
   const sorted = sortList(matching, sorters, searchParams, MODELS_PATH, filter.params);
   const { page, pageCount, outOfRange } = wholeListPage(searchParams, matching.length, PAGE_SIZE);
   const rows = sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  const narrowed = filter.active || type !== "" || connection !== "";
+  const narrowed = filter.active || type !== "" || connection !== "" || provider !== "";
 
   const connections = [
     ...new Map(loaded.models.map((model) => [model.connectionId, model.connectionName])),
   ].map(([value, label]) => ({ value, label }));
+  const providers = [...new Set(loaded.models.map(modelPublisher))]
+    .sort((a, b) => a.localeCompare(b))
+    .map((value) => ({ value, label: value }));
   const types = MODEL_TYPES.filter((info) =>
     loaded.models.some((model) => model.type === info.type)
   ).map((info) => ({
@@ -76,8 +83,8 @@ export function ModelsPage() {
     // Each type says how many models it holds.
     label: `${info.name} (${loaded.models.filter((model) => model.type === info.type).length})`,
   }));
-  // A change of type or connection keeps the text and the order.
-  const narrow = (name: "type" | "connection", value: string) => {
+  // A change of type, connection or provider keeps the text and the order.
+  const narrow = (name: "type" | "connection" | "provider", value: string) => {
     const params = new URLSearchParams(filter.params);
     if (value) params.set(name, value);
     else params.delete(name);
@@ -119,6 +126,13 @@ export function ModelsPage() {
                 value={connection}
                 options={connections}
                 hrefFor={(next) => narrow("connection", next)}
+              />
+              <SelectFilter
+                label="Provider"
+                every="Every provider"
+                value={provider}
+                options={providers}
+                hrefFor={(next) => narrow("provider", next)}
               />
             </div>
           ) : undefined

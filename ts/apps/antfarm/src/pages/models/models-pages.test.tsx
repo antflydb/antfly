@@ -163,6 +163,22 @@ describe("Models", () => {
     expect(screen.getAllByRole("row")).toHaveLength(2);
   });
 
+  it("narrows by provider, which is the owner of a Hugging Face model or else its connection's provider", async () => {
+    fakeServer();
+    renderConsole(routes, "/models?provider=acme");
+    expect(screen.getByRole("link", { name: "acme/embed" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "acme/rerank" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "GPT" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "fixed" })).toBeNull();
+    cleanup();
+    renderConsole(routes, "/models?provider=openai");
+    expect(screen.getByRole("link", { name: "GPT" })).toBeTruthy();
+    expect(screen.getAllByRole("row")).toHaveLength(2);
+    cleanup();
+    renderConsole(routes, "/models");
+    expect(screen.getByLabelText("Provider")).toBeTruthy();
+  });
+
   it("keeps the other filters when the name changes", async () => {
     fakeServer();
     renderConsole(routes, "/models?type=embedder");
@@ -188,6 +204,20 @@ describe("Models", () => {
 });
 
 describe("Model", () => {
+  it("opens the model in its tool with the model and its connection chosen", async () => {
+    fakeServer();
+    renderConsole(routes, `/models/${EMBED}`);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    const open = await screen.findByRole("menuitem", { name: "Open in Embed" });
+    const link = open.closest("a") ?? open.querySelector("a") ?? open;
+    expect(link.getAttribute("href")).toBe(
+      "/tools/embed?model=acme%2Fembed&connection=local-inference"
+    );
+  });
+
   it("shows the facts of a model, what Hugging Face says and the download command", async () => {
     fakeServer();
     renderConsole(routes, `/models/${EMBED}`);
