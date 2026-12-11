@@ -1712,6 +1712,8 @@ describe("WorkbenchPage layouts", () => {
       rerender(chat({}, ["What is an alate?"]));
       const viewport = screen.getByRole("region", { name: "Turns" });
       expect(viewport).toHaveAttribute("data-slot", "message-scroller-viewport");
+      // The turns scroll in a labelled region the keyboard reaches, so it can be scrolled by keys.
+      expect(viewport).toHaveAttribute("tabindex", "0");
       expect(viewport).toHaveTextContent("What is an alate?");
       expect(viewport.querySelector('[role="log"]')).toBeNull();
       rerender(chat({}, ["What is an alate?", "A winged ant."]));
