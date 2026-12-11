@@ -18,10 +18,28 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from passage_cold_wave import compare, db_wave, load_db_plan
+from passage_cold_wave import compare, db_wave, load_db_plan, opening_control_signature
 
 
 class ColdWaveTest(unittest.TestCase):
+    def test_opening_control_requires_same_slow_caller_and_rerank_stages(self):
+        profile = dict(metadata_ns=19_910_000_000, artifact_ns=8_520_000_000)
+        caller = dict(ordinal=0, service_ns=61_970_000_000, profile=profile)
+        wave = dict(caller_timings=[caller], physical_reads=14507)
+        self.assertTrue(opening_control_signature(wave, 40)["matched"])
+        for mismatch in (
+            dict(service_ns=1_000_000_000),
+            dict(ordinal=1),
+            dict(profile=None),
+            dict(profile=dict(profile, metadata_ns=0)),
+            dict(profile=dict(profile, artifact_ns=0)),
+        ):
+            with self.subTest(mismatch=mismatch):
+                altered = dict(wave, caller_timings=[dict(caller, **mismatch), caller])
+                self.assertFalse(opening_control_signature(altered, 40)["matched"])
+        warm = dict(wave, physical_reads=0)
+        self.assertFalse(opening_control_signature(warm, 40)["matched"])
+
     def test_standalone_db_wave_checks_io_workload_and_elapsed_time(self):
         plan = [dict(ordinal=288, eligible=1000, candidates=200)]
         receipt = """passage_page_eviction pages=100
