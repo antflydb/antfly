@@ -112,6 +112,10 @@ fn inspectRetained(init: std.process.Init, plan_path: []const u8, packed_path: [
 pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const posting = @import("retained_projection.zig");
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--synthetic-posting-directory")) {
+        if (argv.len != 4) return error.InvalidArgument;
+        return posting.buildSynthetic(init, argv[2], argv[3]);
+    }
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--build-posting-plane")) {
         if (argv.len != 6) return error.InvalidArgument;
         return posting.build(init, argv[2], argv[3], argv[4], argv[5]);

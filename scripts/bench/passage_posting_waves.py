@@ -59,8 +59,59 @@ def waves(path, device):
         raise ValueError(f"{path}: incomplete receipt")
 
 
+def check_cold_controls(paths, device):
+    """Detect the broad exact rerank signature on independently evicted trials."""
+    if len({p.resolve() for p in paths}) != len(paths) or len(paths) < 2:
+        raise ValueError("need two or more distinct cold-control receipts")
+    expected_counts = [376, 521, 612, 737, 854, 871, 896, 899]
+    reference = None
+    for path in paths:
+        samples = list(waves(path, device))
+        if [wave["warm"] for wave, _, _ in samples] != ["false", "true"]:
+            raise ValueError(f"{path}: expected cold and warm waves")
+        for wave, rows, (reads, size) in samples:
+            digests = {int(row["ordinal"]): row["sha"] for row in rows}
+            if reference is None:
+                reference = digests
+            if (
+                len(digests) != 8
+                or digests != reference
+                or any(
+                    re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                    for digest in digests.values()
+                )
+                or sorted(int(row["n"]) for row in rows) != expected_counts
+                or any(
+                    row["n"] != row["exact"] or row["warm"] != wave["warm"]
+                    for row in rows
+                )
+            ):
+                raise ValueError(f"{path}: inconsistent broad exact workload")
+            slowest = max(int(row["ns"]) for row in rows)
+            duration = int(wave["ns"])
+            if wave["warm"] == "false":
+                if (
+                    slowest <= 5_000_000_000
+                    or duration < slowest
+                    or reads < 5000
+                    or size <= 0
+                ):
+                    raise ValueError(f"{path}: missing cold I/O tail")
+            elif reads or size or not 0 < slowest <= duration <= 300_000_000:
+                raise ValueError(f"{path}: warm control failed")
+            print(
+                f"{path.name} warm={wave['warm']} wave_ms={duration / 1e6:.1f}"
+                f" slowest_ms={slowest / 1e6:.1f} reads={reads} bytes={size}"
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--cold-control",
+        action="store_true",
+        help="validate repeated broad eight-caller exact receipts for the slow control",
+    )
     parser.add_argument("--device", required=True, help="data device major:minor")
     parser.add_argument(
         "directories",
@@ -69,6 +120,9 @@ def main():
         help="each contains shape-width-trial-arm.log receipts",
     )
     args = parser.parse_args()
+    if args.cold_control:
+        check_cold_controls(args.directories, args.device)
+        return
     digests = {}
     writer = csv.writer(sys.stdout)
     writer.writerow(
