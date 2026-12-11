@@ -2327,6 +2327,7 @@ pub const Opened = struct {
     source_directory: ?*@import("source_location_directory.zig").Directory = null,
 
     const SegmentCatalog = struct {
+        membership: ?@import("vector_segment_membership.zig").Membership = null,
         refs: std.atomic.Value(usize) = .init(1),
         alloc: Allocator,
         blocks: []RetainedBlock,
@@ -2342,6 +2343,7 @@ pub const Opened = struct {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             const alloc = self.alloc;
             for (self.blocks) |*block| block.deinit(alloc);
+            if (self.membership) |*membership| membership.deinit(alloc);
             alloc.free(self.blocks);
             alloc.free(self.readers);
             alloc.free(self.reader_order);
@@ -2373,6 +2375,18 @@ pub const Opened = struct {
         self.wal_order.deinit(alloc);
         self.wal_order = .empty;
         self.wal_tree_initialized = true;
+    }
+
+    /// Populate before publishing this catalog to other readers. WAL-only
+    /// successors share the catalog. A new segment inventory starts unfiltered.
+    fn buildSegmentMembership(self: *Opened, budget: usize) !bool {
+        try self.shareSegmentCatalog();
+        const catalog = self.shared_catalog.?;
+        std.debug.assert(catalog.refs.load(.acquire) == 1);
+        if (catalog.membership == null) {
+            catalog.membership = try @import("vector_segment_membership.zig").Membership.build(catalog.alloc, catalog.readers, budget);
+        }
+        return catalog.membership != null;
     }
 
     pub fn catalogMetadataBytes(self: *const Opened) u64 {
@@ -3417,9 +3431,11 @@ pub const Opened = struct {
         const target_shard: u32 = @intCast(hash & (@as(u64, manifest.shard_count) - 1));
         const shard_start = self.shard_offsets[target_shard];
         var order_pos = self.shard_offsets[target_shard + 1];
+        const membership = if (self.shared_catalog) |c| c.membership else null;
         while (order_pos > shard_start) {
             order_pos -= 1;
             const reader_index = self.reader_order[order_pos];
+            if (membership) |filter| if (!filter.mayContain(reader_index, hash)) continue;
             const reader = self.readers[reader_index];
             const found = try reader.getHashed(key, hash, max_source_sequence, null);
             switch (found) {
@@ -3573,9 +3589,11 @@ pub const Opened = struct {
         const target_shard: u32 = @intCast(hash & (@as(u64, manifest.shard_count) - 1));
         const shard_start = self.shard_offsets[target_shard];
         var order_pos = self.shard_offsets[target_shard + 1];
+        const membership = if (self.shared_catalog) |c| c.membership else null;
         while (order_pos > shard_start) {
             order_pos -= 1;
             const reader_index = self.reader_order[order_pos];
+            if (membership) |filter| if (!filter.mayContain(reader_index, hash)) continue;
             const reader = self.readers[reader_index];
             const found = try reader.locateHashed(key, hash, max_source_sequence, null);
             switch (found) {
@@ -8388,6 +8406,11 @@ test "retained split matrix native lookup benchmark" {
         try d.update(&source, true);
         source.source_directory = d;
         std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
+    }
+    if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP") != null) {
+        const started = readWindowClock({});
+        try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
+        std.debug.print("split_membership build_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, source.shared_catalog.?.membership.?.bytes() });
     }
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
