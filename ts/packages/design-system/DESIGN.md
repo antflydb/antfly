@@ -141,7 +141,9 @@ Changing how an existing object behaves.
   the rest of the form, by the section's one Save button.
 - A section may carry the "Edit as JSON" switch, as a create page may.
 - A section may carry one preview, after its fields and before Save, that shows what
-  saving would do to a few existing objects. The preview changes nothing.
+  saving would do to a few existing objects. The preview changes nothing. A preview that
+  is costly to work out is run by a plain button, and may take what it is run on in
+  fields of its own.
 - A section that cannot be changed right now says why, in place, and shows its current
   values. When the step that would make it changeable is taken on another site (finishing
   a step at a provider), the section offers that step as a plain button under the values,
