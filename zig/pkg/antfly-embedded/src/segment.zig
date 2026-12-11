@@ -79,8 +79,9 @@ const stored_fields_v4_doc_entry_size: usize = 24;
 ///   [magic: 4 bytes]            4
 const footer_size: usize = 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4; // 56 bytes
 const integrity_unverified: u8 = 0;
-const integrity_valid: u8 = 1;
-const integrity_invalid: u8 = 2;
+const SectionChecksum = @import("common/section_checksum.zig").SectionChecksum;
+const integrity_valid = SectionChecksum.valid;
+const integrity_invalid = SectionChecksum.invalid;
 
 pub const SectionType = enum(u16) {
     inverted_text = 0,
@@ -1088,6 +1089,7 @@ pub const SegmentReader = struct {
         typed_navigation: ?*typed_dv.RangeTypedDocValuesReader = null,
         checksum: u32 = 0,
         validation: std.atomic.Value(u8) = .init(integrity_valid),
+        checksum_gate: SectionChecksum = .{},
     };
 
     /// Structural metadata authenticated by an enclosing immutable manifest.
@@ -1628,17 +1630,9 @@ pub const SegmentReader = struct {
                     // before admission. A whole-section CRC would read all
                     // postings and defeat selective access.
                     if (section_type == .inverted_text and self.postings_loader != null) return bytes;
-                    const validation = @constCast(&section.validation);
-                    switch (validation.load(.acquire)) {
-                        integrity_valid => return bytes,
-                        integrity_invalid => return error.CrcMismatch,
-                        else => {},
-                    }
-                    if (Crc32.hash(bytes) != section.checksum) {
-                        validation.store(integrity_invalid, .release);
-                        return error.CrcMismatch;
-                    }
-                    validation.store(integrity_valid, .release);
+                    // This synchronous mmap reader owns no executor. Its
+                    // per-section mutex only needs the blocking futex backend.
+                    try section.checksum_gate.verify(std.Io.Threaded.global_single_threaded.io(), &section.validation, Crc32, bytes, section.checksum);
                     return bytes;
                 }
             }
