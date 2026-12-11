@@ -383,6 +383,7 @@ def qualify(
             before_write_target=before_write_target,
         )
     skipped = overlapping = sequence_samples = 0
+    replacement_errors = dict(targeted=0, broad=0, status=0)
     scheduled_events = []
     ack_s = ack - probes.start
     with probes.path.open() as events:
@@ -390,6 +391,17 @@ def qualify(
             kind = event["probe"]
             if kind == "replacement_sequence" and "applied" in event:
                 sequence_samples += 1
+            if kind in ("replacement_broad", "replacement_targeted"):
+                if (
+                    "error_type" in event
+                    or event["http_status"] != 200
+                    or event["query_status"] != 200
+                ):
+                    replacement_errors[kind.removeprefix("replacement_")] += 1
+                if "status_error" in event:
+                    replacement_errors["status"] += 1
+            elif kind == "replacement_sequence" and "error_type" in event:
+                replacement_errors["status"] += 1
             if kind not in ("active", "active_skipped"):
                 continue
             if kind == "active_skipped":
@@ -417,13 +429,13 @@ def qualify(
                 [e for e in scheduled_events if e["scheduled_s"] > ack_s]
             ),
             scheduled_replacement_window=serving_window(scheduled_events),
-            freshness_passed=all(
-                t is not None and t <= limit for t, limit in milestones
-            ),
+            freshness_passed=not any(replacement_errors.values())
+            and all(t is not None and t <= limit for t, limit in milestones),
             first_caught_up_s=freshness["first_caught_up_s"],
             active_skipped=skipped,
         )
     return dict(
+        replacement_errors=replacement_errors,
         active_reads_overlapping_write=overlapping,
         active_verified=probes.active_ok > 0
         and probes.active_failed == 0
@@ -577,6 +589,7 @@ if __name__ == "__main__":
                 and result["freshness_passed"]
             )
         )
+        or any(result["replacement_errors"].values())
         or not result["active_verified"]
         or not result["active_reads_overlapping_write"]
         or not result["sequence_samples"]
