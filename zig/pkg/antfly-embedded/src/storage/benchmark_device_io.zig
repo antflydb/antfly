@@ -26,8 +26,12 @@ pub const Device = struct {
     /// Linux creates a cgroup device row on its first accounted I/O. The
     /// closing sample must still observe the selected device.
     pub fn baseline() !?@This() {
-        return sample() catch |err| switch (err) {
-            error.MissingBenchmarkDevice => .{ .reads = 0, .bytes = 0 },
+        return sample() catch |err| try initialCounterError(err);
+    }
+
+    fn initialCounterError(err: anyerror) !@This() {
+        return switch (err) {
+            error.MissingBenchmarkDevice, error.UnaccountedBenchmarkDevice => .{ .reads = 0, .bytes = 0 },
             else => err,
         };
     }
@@ -40,10 +44,16 @@ pub const Device = struct {
         var reader = counters.readerStreaming(io, &buffer);
         const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
         defer std.heap.page_allocator.free(raw);
+        return try parseCounters(raw, std.mem.span(dev));
+    }
+
+    fn parseCounters(raw: []const u8, dev: []const u8) !@This() {
         var lines = std.mem.tokenizeScalar(u8, raw, '\n');
         while (lines.next()) |line| {
             var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            if (!std.mem.eql(u8, fields.next() orelse continue, std.mem.span(dev))) continue;
+            if (!std.mem.eql(u8, fields.next() orelse continue, dev)) continue;
+            // Setting io.max may create a device-only row before the first I/O.
+            if (std.mem.trim(u8, fields.rest(), " \t").len == 0) return error.UnaccountedBenchmarkDevice;
             var reads: ?u64 = null;
             var bytes: ?u64 = null;
             while (fields.next()) |field| {
@@ -55,6 +65,15 @@ pub const Device = struct {
         return error.MissingBenchmarkDevice;
     }
 };
+
+test "capped device has an accounting baseline before the first I/O" {
+    const empty = Device.parseCounters("253:16 \n", "253:16");
+    try std.testing.expectError(error.UnaccountedBenchmarkDevice, empty);
+    try std.testing.expectEqual(Device{ .reads = 0, .bytes = 0 }, try Device.initialCounterError(error.UnaccountedBenchmarkDevice));
+    try std.testing.expectError(error.MissingDeviceCounter, Device.parseCounters("253:16 rbytes=4096\n", "253:16"));
+    try std.testing.expectError(error.MissingDeviceCounter, Device.initialCounterError(error.MissingDeviceCounter));
+    try std.testing.expectEqual(Device{ .reads = 1, .bytes = 4096 }, try Device.parseCounters("253:1 \n253:16 rbytes=4096 rios=1\n", "253:16"));
+}
 
 /// Matched-VM negative control for the 834-vector replacement split.
 /// Qualification is about amplification and its latency consequence together.
