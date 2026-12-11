@@ -2060,6 +2060,68 @@ pub const LocatedValue = union(enum) {
     }
 };
 
+/// Temporary locator plane for the read-only frozen DB benchmark.
+pub const FrozenPayloadAliases = struct {
+    const planes = @import("benchmark_payload_aliases.zig");
+    const File = struct { generation: u64, shard: u32 };
+
+    root: []const u8,
+    aliases: planes.Aliases,
+    identities: std.AutoHashMapUnmanaged(File, u32),
+    enabled: bool,
+    redirects: std.atomic.Value(u64) = .init(0),
+
+    pub fn build(alloc: Allocator, root: []const u8, enabled: bool) !FrozenPayloadAliases {
+        var disk = try lsm_backend.NativeStorage.init(alloc, .threaded);
+        defer disk.deinit();
+        var opened = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), root);
+        defer opened.deinit();
+        var builder: planes.Builder = .{};
+        defer builder.deinit(alloc);
+        var identities: std.AutoHashMapUnmanaged(File, u32) = .empty;
+        errdefer identities.deinit(alloc);
+        for (opened.readers) |reader| {
+            if (reader.encoding != .float32) continue;
+            try identities.putNoClobber(alloc, .{ .generation = reader.generation, .shard = reader.shard_id }, reader.admissionChecksum());
+            for (0..reader.count) |row| {
+                const lookup = try reader.locationAt(row);
+                if (lookup != .vector) continue;
+                const loc = lookup.vector;
+                const bytes = reader.data[loc.vector_offset..][0..loc.vector_len];
+                _ = try loc.projectionValueFromPayload(bytes);
+                try builder.add(alloc, .{ .generation = reader.generation, .shard = reader.shard_id, .row = @intCast(row) }, bytes);
+            }
+        }
+        const aliases = builder.aliases;
+        builder.aliases = .empty;
+        return .{ .root = root, .aliases = aliases, .identities = identities, .enabled = enabled };
+    }
+
+    pub fn deinit(self: *FrozenPayloadAliases, alloc: Allocator) void {
+        self.aliases.deinit(alloc);
+        self.identities.deinit(alloc);
+    }
+
+    fn bind(self: *FrozenPayloadAliases, source: *const Opened, original: LocatedValue) !LocatedValue {
+        if (!self.enabled or original != .block or !std.mem.eql(u8, source.store.root_dir, self.root)) return original;
+        const b = original.block;
+        const target = self.aliases.get(.{ .generation = b.reader_generation, .shard = b.reader_shard_id, .row = std.math.cast(u32, b.location.index_row) orelse return original }) orelse return original;
+        const i = source.readerIndexForGenerationShard(target.generation, target.shard) orelse return original;
+        const reader = source.readers[i];
+        if (source.readers[b.reader_index].admissionChecksum() != self.identities.get(.{ .generation = b.reader_generation, .shard = b.reader_shard_id }).? or
+            reader.admissionChecksum() != self.identities.get(.{ .generation = target.generation, .shard = target.shard }).?) return error.FrozenSourceChanged;
+        const lookup = try reader.locationAt(target.row);
+        if (lookup != .vector or lookup.vector.encoding != .float32 or lookup.vector.dims != b.location.dims or
+            lookup.vector.vector_checksum != b.location.vector_checksum) return error.FrozenPayloadAliasMismatch;
+        var loc = lookup.vector;
+        loc.source_sequence = b.location.source_sequence;
+        loc.revision = b.location.revision;
+        _ = self.redirects.fetchAdd(1, .monotonic);
+        return .{ .block = .{ .owner = source, .reader_index = i, .reader_generation = target.generation, .reader_shard_id = target.shard, .location = loc } };
+    }
+};
+pub var frozen_payload_aliases: ?*FrozenPayloadAliases = null;
+
 pub const LocatedLookup = union(enum) {
     missing,
     tombstone: vector_block.Tombstone,
@@ -3551,6 +3613,9 @@ pub const Opened = struct {
                 block.location.revision = ref.revision;
             },
         }
+        if (builtin.is_test) if (frozen_payload_aliases) |aliases| {
+            target.vector = try aliases.bind(source, target.vector);
+        };
         return target;
     }
 
@@ -3577,13 +3642,15 @@ pub const Opened = struct {
         var location = found.vector;
         location.source_sequence = row.source_sequence;
         location.revision = row.revision;
-        return .{ .block = .{
+        const value: LocatedValue = .{ .block = .{
             .owner = source,
             .reader_index = row.reader,
             .reader_generation = reader.generation,
             .reader_shard_id = reader.shard_id,
             .location = location,
         } };
+        if (builtin.is_test) if (frozen_payload_aliases) |aliases| return aliases.bind(source, value);
+        return value;
     }
 
     fn locateRawHashed(

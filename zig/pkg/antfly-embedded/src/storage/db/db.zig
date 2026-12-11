@@ -147474,6 +147474,27 @@ test "filtered passage page projects top 100 with bounded source reads" {
         try seed.batch(.{ .writes = &writes, .sync_level = .write });
         try seed.runUntilIdle();
     }
+    const block_store = @import("../vector_block_store.zig");
+    var aliases_fixture: ?block_store.FrozenPayloadAliases = null;
+    defer if (aliases_fixture) |*fixture| {
+        block_store.frozen_payload_aliases = null;
+        fixture.deinit(a);
+    };
+    if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_PAYLOAD_ALIAS")) |mode| {
+        if (frozen == null or writer or builtin.os.tag != .linux) return error.RequiresReadOnlyFrozenLinuxFixture;
+        const enabled = std.mem.eql(u8, mode, "shared");
+        if (!enabled and !std.mem.eql(u8, mode, "control")) return error.InvalidFrozenAliasMode;
+        const root = try std.fs.path.join(plan_arena.allocator(), &.{ path, "source-vectors" });
+        const before_alias_build = try @import("../benchmark_device_io.zig").Device.baseline();
+        const start = platform_time.monotonicNs();
+        aliases_fixture = try block_store.FrozenPayloadAliases.build(a, root, enabled);
+        if (before_alias_build) |before| {
+            const after = try @import("../benchmark_device_io.zig").Device.sample() orelse return error.MissingBenchmarkDevice;
+            std.debug.print("passage_alias_build_io reads={d} bytes={d} peak_rss_kib={d}\n", .{ after.reads - before.reads, after.bytes - before.bytes, std.posix.getrusage(std.posix.rusage.SELF).maxrss });
+        }
+        block_store.frozen_payload_aliases = &aliases_fixture.?;
+        std.debug.print("passage_alias_build enabled={} duplicate_rows={d} files={d} ns={d}\n", .{ enabled, aliases_fixture.?.aliases.count(), aliases_fixture.?.identities.count(), platform_time.monotonicNs() - start });
+    }
     // Evict only clean files belonging to this fixture. Database open may
     // subsequently warm metadata; other processes keep their page caches.
     const evict_primary = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY");
@@ -147754,6 +147775,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 counter_start_ns, released_ns, last_ns, counter_end_ns, repetition != 0,
             });
             std.debug.print("passage_page_io reads={d} bytes={d} warm={}\n", .{ last.reads - first.reads, last.bytes - first.bytes, repetition != 0 });
+        }
+        if (aliases_fixture) |*fixture| {
+            const redirects = fixture.redirects.swap(0, .monotonic);
+            std.debug.print("passage_alias_reads redirects={d} warm={}\n", .{ redirects, repetition != 0 });
+            if (fixture.enabled and repetition == 0 and redirects == 0) return error.FrozenAliasPathNotExercised;
         }
         const tasks_after = resources.denseReadTaskStats();
         std.debug.print("passage_physical_order enabled={} batches={d} requests={d} warm={}\n", .{
