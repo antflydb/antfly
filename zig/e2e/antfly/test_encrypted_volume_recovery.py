@@ -328,6 +328,38 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
     )
     assert not rejected.exists()
 
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+    assert cli(
+        "backup", "verify", "--input", migrated, "--keyring", old_key, check=False
+    ).returncode
+    for retired in (db, file_key, historical, old_key, current, restored):
+        retired.unlink()
+
+    # An archive migrated to the new suite must recover independently of
+    # the source database and all of its credentials.
+    recovery_file_key = keyring(tmp_path / "recovered-file.json", "recovered-file")
+    recovery_lite = ("lite", "--file-keyring", recovery_file_key)
+    recovered = tmp_path / "recovered.aflite"
+    data = migrated.read_bytes()
+    damaged = tmp_path / "damaged.afe"
+    damaged.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    assert cli(
+        *recovery_lite,
+        "restore",
+        damaged,
+        "--out",
+        recovered,
+        "--keyring",
+        new_key,
+        check=False,
+    ).returncode
+    assert not recovered.exists()
+    cli(*recovery_lite, "restore", migrated, "--out", recovered, "--keyring", new_key)
+    migrated.unlink()
+    new_key.unlink()
+    row = json.loads(cli(*recovery_lite, "lookup", recovered, "--key", "record").stdout)
+    assert row["_source"]["value"] == 9
+
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_lite_write_cipher_policy_preserves_historical_reads(tmp_path, monkeypatch):

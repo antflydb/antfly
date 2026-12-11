@@ -1515,6 +1515,15 @@ CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
 that would use the withdrawn suite and verified the new and migrated
 AES-256-GCM archives. An invalid policy also prevented publication.
 
+The macOS arm64 package with SHA-256 prefix `20d6d198278e` passed the
+archive and Lite cipher cutover tests and a server restore with scratch
+unavailable. A cold restore of the migrated AES-256-GCM archive used an
+independent Lite file key after removal of the source database, earlier
+archive and original keys. The old archive key failed verification, and
+a modified terminal tag left the destination unpublished. The restored
+row remained readable after the migrated archive and its key were removed.
+[Cold recovery tests](e2e/antfly/test_encrypted_volume_recovery.py)
+
 To migrate retained ciphertext without writing a plaintext archive, use
 `antfly backup rekey` with the target cipher. An ordinary rekey preserves
 the input cipher. Rewrap preserves both the cipher and the encrypted
