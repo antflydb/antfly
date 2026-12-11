@@ -66,8 +66,10 @@ changes table, and ends with "Create table".
   Eval sets
 - Explore: Embeddings, Reranking, Chunking
 
-**Account menu** (sidebar footer): Preferences, Sign out. "Sign out" is absent when
-sign-in is off or handled outside Antfarm.
+**Account menu** (sidebar footer): Preferences, Sign out. The menu is named for the
+signed-in person and says what they may do ("Administrator", "3 permissions"). "Sign out"
+is absent when sign-in is off or handled outside Antfarm: one item is not worth a menu, so
+the footer then holds "Preferences" alone, as a link.
 
 **Header.** The breadcrumb, the command palette button and the theme control.
 
@@ -86,7 +88,7 @@ Rules for the sidebar:
 - A sidebar item is never disabled or hidden by role. "Graph index" on a table with no
   graph index opens the page, which says what is missing and offers "Create index". Users
   and Secrets, for a person who is not an administrator, show one notice in place of
-  their content.
+  their content. Users, on a server with sign-in off, shows one notice saying so.
 - Build flags decide which groups exist. `VITE_PRODUCTS=antfly` builds Data, Connections,
   Instance and the table sidebar. `VITE_PRODUCTS=inference` builds Models, Runtime
   profile, Inference gateway and Model tools. The default build has both.
@@ -182,6 +184,7 @@ which links to that address. Without them the header shows "Antfarm" alone.
 | `/users` | List | Users |
 | `/users/new` | Create | Create user |
 | `/users/{user}` | Detail | User |
+| `/users/{user}/permissions` | List (records) | Permissions |
 | `/users/{user}/permissions/new` | Create | Add permission |
 | `/users/{user}/settings` | Settings | User settings |
 | `/secrets` | List | Secrets |
@@ -193,7 +196,7 @@ which links to that address. Without them the header shows "Antfarm" alone.
 
 | Type | Pages |
 |---|---|
-| List | 11 |
+| List | 12 |
 | Detail | 12 |
 | Create | 12 |
 | Settings | 7 |
@@ -617,15 +620,31 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 
 Present when Antfarm handles sign-in.
 
-- **List columns:** Username ("You" beneath your own), Permissions. Create: "Create
-  user".
-- **Create user:** Username; Password.
-- **User (Detail):** header: username. Action: "Settings". Related, Permissions:
-  Resource, Resource type, Permission. Row action: "Remove permission", with a
-  confirmation because it cuts off access. "Add permission" opens Add permission.
+A person who is not an administrator sees one notice in place of each of these pages. On
+a server with sign-in off the server keeps no users, and each page shows one notice saying
+so and asks the server nothing.
+
+- **List columns:** Username ("You" beneath your own), Permissions ("Administrator", the
+  number of permissions, or "None"). Username sorts. Create: "Create user".
+- **Filter:** by username, shown when the list is long enough to need it.
+- **Create user:** Username, of letters, numbers, dots, dashes and underscores; Password,
+  hidden until "Show password" is checked. Cancel returns to Users. Success lands on the
+  user's page.
+- **User (Detail):** header: username, with the copy control beside it, and "You" on your
+  own page. Action: "Settings". Related, Permissions: Resource, Resource type, Permission.
+  A permission for every resource says so in words ("All tables", "Everything"). Row
+  action: "Remove permission", with a confirmation because it cuts off access. The
+  confirmation names every permission that goes, since the API removes the permissions on
+  one resource together. "Add permission" opens Add permission. When a user has more than
+  ten permissions, "All permissions" opens Permissions.
+- **Permissions** (`/users/{user}/permissions`): the same columns and row action, whole.
+  Create: "Add permission".
 - **Add permission:** Resource; Resource type (Table, Graph, User, All); Permission
-  (Read, Write, Curator, Admin, Replicate).
-- **User settings:** Password. Danger: "Delete user", absent on your own page.
+  (Read, Write, Curator, Admin, Replicate). Cancel and success both return to the user's
+  page: a permission has no page of its own.
+- **User settings:** Password (replace), hidden until "Show password" is checked. A person
+  who changes their own password stays signed in. Danger: "Delete user", absent on your
+  own page.
 
 ### Secrets (`/secrets`, List; Create, Detail, Settings)
 
@@ -647,7 +666,7 @@ The API never returns a value, so no page shows one.
   when the page is served over HTTP from another machine. A key this server already
   stores is not replaced here: the page says to use the secret's settings. Cancel returns
   to Secrets. Success lands on the secret's page.
-- **Secret (Detail):** header: key; identity line: the key, copyable. Facts: Configured
+- **Secret (Detail):** header: key, with the copy control beside it. Facts: Configured
   in, Source, Environment variable, Updated. Action: "Settings", for a secret this server
   stores.
 - **Secret settings:** for a secret this server stores. Value (replace). Danger: "Delete
@@ -659,23 +678,32 @@ The API never returns a value, so no page shows one.
 ### Sign in (`/login`, Entry)
 
 Shown when the server has sign-in on and Antfarm handles it. It stands outside the
-sidebar.
+sidebar, in a plain shell with the product name. A person who has not signed in is sent
+here from any page, and returns to the page they asked for. With sign-in off, or for a
+person who has signed in, the address passes on to the first page.
 
 - **Title:** "Sign in to Antfly".
-- **Form:** Username, Password.
+- **Sentence:** "Enter the username and the password of your account on this instance."
+- **Form:** Username; Password, hidden until "Show password" is checked.
 - **Button:** "Sign in".
 - **Hint,** under the button, exactly: "Default credentials: admin / admin".
-- A failed sign-in is an alert above the form.
+- A failed sign-in is an alert above the form, and the form stays as it was filled in.
 
 ### Preferences (`/preferences`, Settings)
 
-All of it is kept in this browser.
+All of it is kept in this browser. It is reached from the account menu.
 
-- **Appearance.** Theme, Density.
+- **Appearance.** Theme (System, Light, Dark), Density (Default, Compact, Comfortable).
+  Save: "Save appearance". The header's theme control changes the same theme.
 - **Default generator.** The model that Search, Ask, Answer pipeline and Evaluate use
-  unless the page chooses its own.
-- **API.** Data API URL and Inference API URL. When the runtime configuration fixes
-  them, the section shows the values and says why they cannot change.
+  unless the page chooses its own: the server's default, or a provider and a model chosen
+  here. Save: "Save generator".
+- **API.** Data API URL, and Inference API URL, which is the address of the server that
+  runs models, without `/ai/v1`, and is empty for this server. Save: "Save API addresses".
+  "Reset API addresses" takes back what the section set. When the runtime configuration
+  fixes an address, the section shows it as a fact, and when it fixes both, the section
+  shows the values and says why they cannot change. "Configure" on a page that cannot
+  reach its model server opens this section.
 
 ## 7. Build notes
 
@@ -692,8 +720,15 @@ All of it is kept in this browser.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
-- **Browser state.** Eval sets, the runtime profile and Preferences stay in
-  `localStorage`, behind the same query hooks.
+- **Browser state.** Eval sets and the runtime profile stay in `localStorage`, behind the
+  same query hooks. Preferences are kept by the providers that apply them: the theme, the
+  density, the default generator and the API addresses.
+- **Sign-in.** Where Antfarm handles sign-in, a request made with `apiRequest` carries the
+  signed-in person's `Authorization` header and none of the browser's own credentials. A
+  server with sign-in on answers a refusal with a Basic challenge, and without this the
+  browser would ask for a password in a prompt of its own. The client the screens share
+  carries the session too. A screen that sends a request of its own without the session
+  can still raise that prompt until its slice rebuilds it.
 - **Runtime configuration.** `window.__ANTFARM_CONFIG__` gains two optional fields, the
   instance name and the address of the instance in Antfly Cloud (section 2).
 - **Committed build.** `make generate` rebuilds the bundle in `zig/pkg/antfly/antfarm/`.
@@ -714,8 +749,8 @@ like any unknown address.
 |---|---|---|
 | 1 | Shell | `ConsoleProvider` wired to `react-router-dom`; TanStack Query client; the instance sidebar and the table sidebar; breadcrumbs; the header; the palette pointed at real routes; every route in section 3 that has a present screen mounted; the redirects; the removed routes and palette entries gone. |
 | 2 | Secrets | The first noun end to end: Secrets, Add secret, Secret, Secret settings. It has a list, a create page, a detail page, a settings page and a confirmation, and nothing else depends on it. |
-| 3 | Users | Users, Create user, User, Add permission, User settings. |
-| 4 | Sign in and Preferences | The Entry page with its form, and the Settings page that replaces the API settings dialog and the header's density and generator controls. Sign in needs the grammar and `EntryPage` to accept a form on a self-run instance's sign-in page; that change lands in the design system first. |
+| 3 | Users | Users, Create user, User, Permissions, Add permission, User settings. |
+| 4 | Sign in and Preferences | The Entry page with its form, and the Settings page that holds the theme, the density, the default generator and the API addresses. The account menu gains "Preferences". |
 | 5 | Tables | Tables, Create table, Overview, Table settings. The table sidebar becomes real here. |
 | 6 | Indexes | Indexes, Create index, Index, with the typed confirmation for "Drop index". |
 | 7 | Documents and artifacts | Upload documents, Add document, Artifacts, Artifact, Reprocess table. |
@@ -744,4 +779,7 @@ Until each exists, the page works as described in the right-hand column.
 | Read one connection by ID (`GET /db/v1/connections` is the only read) | Connection loads the list and picks one |
 | Read one model by name (`GET /ai/v1/models` is the only read) | Model loads the list and picks one |
 | Read one secret by key (`GET /db/v1/secrets` is the only read) | Secret loads the list and picks one |
+| Permissions in the user list (`GET /auth/v1/users` returns usernames alone) | Users asks for the permissions of each user on the page shown |
+| Remove one permission (`DELETE /auth/v1/users/{user}/permissions` removes by resource and resource type) | Removing a permission removes every permission the user has on that resource, and the confirmation says so |
+| Usernames decoded from the address (the server keeps the username as the address spells it) | Create user accepts letters, numbers, dots, dashes and underscores |
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
