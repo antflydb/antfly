@@ -54,11 +54,16 @@ PROFILE_FIELDS = (
     "hbc_rerank_distance_ns",
     "doc_key_resolve_ns",
     "doc_ordinal_lookup_ns",
+    "db_request_ns",
+    "db_access_wait_ns",
+    "request_prepare_ns",
+    "result_finalize_ns",
     "load_projected_document_ns",
     "postprocess_ns",
 )
 
 COUNT_PROFILE_FIELDS = (
+    "projected_document_batches",
     "hbc_admission_estimated_scan_bytes",
     "hbc_admission_selected_scan_bytes",
     "hbc_admission_peak_reserved_bytes",

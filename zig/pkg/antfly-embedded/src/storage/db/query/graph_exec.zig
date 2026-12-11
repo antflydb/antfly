@@ -8418,7 +8418,10 @@ test "prepared pattern filters borrow spans preserving parser failures and alloc
         try std.testing.expectEqual(try filter.matchesJson(a, "a", parsed.value), try filter.matchesStored(a, "a", raw));
     }
     try std.testing.checkAllAllocationFailures(a, struct {
-        fn run(alloc: Allocator) !void {
+        fn run(backing: Allocator) !void {
+            // Force moving growth so each run reaches the same allocation indices.
+            var moving = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            const alloc = moving.allocator();
             var prepared = try PreparedPatternFilter.init(alloc, "{\"term\":{\"nested.tenant\":\"acme\"}}");
             defer prepared.deinit();
             try std.testing.expect(try prepared.matchesStored(alloc, "a", "{\"nested\":{\"tenant\":\"acme\",\"ignored\":[1,2,3]}}"));

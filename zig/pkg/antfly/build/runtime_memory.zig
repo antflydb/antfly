@@ -52,6 +52,16 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    if (unit == .api_kernel and profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        target.cpu.model == baseline_cpu.model and target.cpu.features.eql(baseline_cpu.features) and
+        profile.optimize == .fast and profile.strip and !profile.sanitize_thread and
+        std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0"))
+    {
+        // Wolfspider peaked at 17,295,294,464 bytes compiling this unit at
+        // ccbac02b20. Allow 10% headroom, rounded up to the next GiB.
+        return 18 * 1024 * 1024 * 1024;
+    }
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and profile.host.abi == .gnu and

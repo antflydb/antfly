@@ -7444,7 +7444,7 @@ test "OCR sampling configuration is strict and defaults to automatic" {
         try std.testing.expectEqualStrings(name, @tagName(config.ocr_render_sampling));
         const policy = renderPolicy(config);
         try std.testing.expectEqual(config.ocr_render_sampling.profile(), policy.resolved_profile);
-        try std.testing.expectEqual(@as(u16, 1), policy.version);
+        try std.testing.expectEqual(@as(u16, 3), policy.version);
     }
     for ([_][]const u8{ "123", "null", "\"nearest\"", "\"bicubic\"" }) |invalid| {
         const json = try std.mem.concat(a, u8, &.{ "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"fixture\"},\"render\":{\"sampling\":", invalid, "}}}" });

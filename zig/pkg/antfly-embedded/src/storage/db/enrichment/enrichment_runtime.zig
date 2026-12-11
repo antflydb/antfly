@@ -2128,6 +2128,14 @@ threadlocal var active_recovery_source: ?RecoverySourceRead = null;
 /// That allocator must outlive the session; invocation-only bytes use each
 /// call's allocator. Search sessions use their query working-set allocator.
 pub fn reembedDenseDocumentsSession(runtime: *EnrichmentRuntime, input_alloc: Allocator, requests: []const enrichment_types.GeneratedEnrichmentRequest, dims: u32, out: []f32, found: []bool, session: *@import("../../leann_recovery.zig").Session) !void {
+    return reembedDenseDocumentsSessionInner(runtime, input_alloc, requests, dims, out, found, session) catch |err| {
+        // Recovery reports the caller's cancellation or deadline at the query boundary.
+        if (isOperationInterruption(err)) try session.check();
+        return err;
+    };
+}
+
+fn reembedDenseDocumentsSessionInner(runtime: *EnrichmentRuntime, input_alloc: Allocator, requests: []const enrichment_types.GeneratedEnrichmentRequest, dims: u32, out: []f32, found: []bool, session: *@import("../../leann_recovery.zig").Session) !void {
     try session.check();
     const previous_source = active_recovery_source;
     if (session.source_read) |view| active_recovery_source = .{ .runtime = runtime, .view = view };
@@ -4100,7 +4108,13 @@ const ScopedReplay = struct {
     }
 
     fn activateDiscoveryPrefix(self: *@This(), runtime: *EnrichmentRuntime, groups: []const enrichment_worker.PendingDocumentGroup) !usize {
-        if (self.state.sleeping.entries.items.len == 0) return @min(self.state.discoverySlots(), groups.len);
+        if (self.state.sleeping.entries.items.len == 0) {
+            const slots = self.state.discoverySlots();
+            if (groups.len <= slots) return groups.len;
+            // Keep provider batches whole when a large record spans several discovery passes.
+            const window = generatedPreparationWindowItems();
+            return if (slots > window) slots - slots % window else slots;
+        }
         var admitted: usize = 0;
         for (groups) |group| {
             const key = try documentKey(runtime.alloc, group.doc_key);
@@ -33677,6 +33691,25 @@ const PublicationFlights = struct {
         return self.reconcileLocked(runtime, if (owner) |value| .{ .owner = value } else .all);
     }
 
+    /// How many more commands may be dispatched. Callers check before paying
+    /// for provider output that could not be published this pass.
+    fn available(self: *PublicationFlights, runtime: *EnrichmentRuntime) !usize {
+        const io = concurrencyIo(runtime);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.items.items.len >= max_flights) _ = try self.reconcileLocked(runtime, .all);
+        return max_flights -| self.items.items.len;
+    }
+
+    /// Whether `owner` has a dispatch whose outcome only resubmission settles.
+    fn ownsUnobserved(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: u64) bool {
+        const io = concurrencyIo(runtime);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items) |flight| if (flight.owner == owner and flight.dispatch.observe_fn == null) return true;
+        return false;
+    }
+
     fn reconcileAdmissionDenial(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: ?u64) !bool {
         const io = concurrencyIo(runtime);
         self.mutex.lockUncancelable(io);
@@ -34201,6 +34234,8 @@ const OrderedDenseTextBatch = struct {
     items: std.ArrayList(Item) = .empty,
     bytes: usize = 0,
     publication_pending: bool = false,
+    /// This pass already dispatched, so its own flights are not lost ones.
+    dispatched: bool = false,
     failed_requests: std.AutoHashMapUnmanaged(u64, void) = .empty,
     generation: embedder_mod.DenseEmbedder.TextGeneration,
 
@@ -34257,7 +34292,19 @@ const OrderedDenseTextBatch = struct {
     fn flush(self: *@This(), runtime: *EnrichmentRuntime, provider: embedder_mod.DenseEmbedder, consumers: []const []const u8) !void {
         if (self.items.items.len == 0) return;
         defer self.clear();
-        const request = self.items.items[0].request;
+        // Every item's request already waits on publication. Items past the
+        // dispatch bound are collected again once earlier ones are accepted,
+        // instead of running the provider for output that cannot be sent.
+        const room = runtime.publication_flights.available(runtime) catch |err| return self.scope.publicationFailure(err);
+        var admitted = @min(room, self.items.items.len);
+        if (room == 0 and !self.dispatched) {
+            while (admitted < self.items.items.len and runtime.publication_flights.ownsUnobserved(runtime, logicalRequestFingerprint(self.items.items[admitted].request))) admitted += 1;
+        }
+        if (admitted < self.items.items.len) self.publication_pending = true;
+        if (admitted == 0) return;
+        self.dispatched = true;
+        const work = self.items.items[0..admitted];
+        const request = work[0].request;
         const name = requestEmbeddingName(request);
         const limits: DenseBatchLimits = .{ .items = effectiveRequestEmbedBatchItems(runtime, request), .bytes = requestEmbedBatchBytes(runtime.alloc, request), .wave_owned_recovery = true };
         var planned = provider.withTextGeneration(self.generation);
@@ -34289,9 +34336,9 @@ const OrderedDenseTextBatch = struct {
                 return values;
             }
         };
-        const texts = runtime.alloc.alloc([]const u8, self.items.items.len) catch |err| return self.failPlanning(runtime, err);
+        const texts = runtime.alloc.alloc([]const u8, work.len) catch |err| return self.failPlanning(runtime, err);
         defer runtime.alloc.free(texts);
-        for (self.items.items, texts) |item, *text| text.* = item.text;
+        for (work, texts) |item, *text| text.* = item.text;
         const io = concurrencyIo(runtime);
         defer finishActivePostprocess(runtime);
         var transport_waiting: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -48105,7 +48152,9 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
                 try std.testing.expectEqual(before, harness.queued.items.len);
                 return;
             }
-            try std.testing.expectError(error.ProviderInvocationCanceled, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
+            // The successful sibling's publications are not accepted yet. They
+            // hold the replay cut, so the canceled call waits behind them.
+            try std.testing.expectError(error.ArtifactPublicationPending, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
             try std.testing.expectEqual(@as(usize, 32), harness.provider_calls);
             try std.testing.expectEqual(before + 32, harness.queued.items.len);
             for (harness.queued.items[before..], 0..) |bytes, offset| {
@@ -48255,11 +48304,12 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
         }
         try std.testing.expectError(error.ArtifactPublicationPending, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
         if (batching == .terminal) {
-            // Every document has three chunks. The failed 32-item batch
-            // includes only two chunks of document 11: its third must also
-            // be skipped, while all 54 independent documents still progress.
-            try std.testing.expectEqualSlices(usize, &.{ 32, 32, 32, 32, 32, 32, 2 }, harness.batches.items);
-            try std.testing.expectEqual(@as(usize, 162), harness.provider_calls);
+            // The failed 32-item batch does not stop independent documents.
+            // They progress up to the dispatch bound: the provider does not
+            // run for output this pass could not send.
+            try std.testing.expectEqualSlices(usize, &.{ 32, 32, 32, 32, 32 }, harness.batches.items);
+            try std.testing.expectEqual(@as(usize, 128), harness.provider_calls);
+            try std.testing.expectEqual(before + 128, harness.queued.items.len);
             return;
         }
         if (batching == .parallel_oversize) {
@@ -48580,7 +48630,9 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
     var activation: ordered_publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 3 });
-    try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
+    // The harness drives the lane by hand, with no heartbeat; a debug build of
+    // the long-key pressure cases can outlive the default lease.
+    try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true, .lease_ttl_ms = 600_000 });
     const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
     try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();

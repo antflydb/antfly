@@ -3018,6 +3018,29 @@ const ExperimentalPostingReadState = struct {
         return null;
     }
 
+    const PendingDeltaScan = struct {
+        id: u64,
+        bytes: []const u8,
+
+        fn inFileOrder(_: void, a: @This(), b: @This()) bool {
+            return @intFromPtr(a.bytes.ptr) < @intFromPtr(b.bytes.ptr);
+        }
+    };
+
+    fn admitDeltaScans(self: *ExperimentalPostingReadState, pending: []PendingDeltaScan, index: usize, dims: usize, metric: u8) !void {
+        // All slices belong to a single immutable segment. Sort their offsets
+        // before the first payload access, after selecting the winning versions.
+        std.mem.sortUnstable(PendingDeltaScan, pending, {}, PendingDeltaScan.inFileOrder);
+        for (pending) |item| {
+            var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
+            errdefer directory.deinit();
+            if (directory.reader.dims != dims or directory.reader.metric != metric or
+                directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
+                return error.InvalidQuantizedDirectory;
+            try self.delta_scan_blocks.putNoClobber(self.alloc, item.id, .{ .segment_index = index, .directory = directory });
+        }
+    }
+
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         self.leaf_scan_shadows_ready = false;
         self.latest_leaf_delta.clearRetainingCapacity();
@@ -3028,6 +3051,10 @@ const ExperimentalPostingReadState = struct {
         // Only the newest row that survives immutable and WAL mutations can
         // serve reads. Account for superseded bytes from the authenticated
         // outer index without faulting their payloads or allocating readers.
+        // Stage at most 8192 descriptors per window. Payloads stay pinned
+        // in the segment throughout selection and admission.
+        var pending: std.ArrayListUnmanaged(PendingDeltaScan) = .empty;
+        defer pending.deinit(self.alloc);
         var index = self.segments.len;
         while (index > 1) {
             index -= 1;
@@ -3072,13 +3099,14 @@ const ExperimentalPostingReadState = struct {
                     continue;
                 }
                 const bytes = try segment.nestedContainerAt(key.index);
-                var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, bytes);
-                errdefer directory.deinit();
-                if (directory.reader.dims != dims or directory.reader.metric != metric or
-                    directory.reader.posting_count != 1 or directory.scanBytes(key.id, false) == null)
-                    return error.InvalidQuantizedDirectory;
-                try self.delta_scan_blocks.putNoClobber(self.alloc, key.id, .{ .segment_index = index, .directory = directory });
+                try pending.append(self.alloc, .{ .id = key.id, .bytes = bytes });
+                if (pending.items.len == 8192) {
+                    try self.admitDeltaScans(pending.items, index, dims, metric);
+                    pending.clearRetainingCapacity();
+                }
             }
+            try self.admitDeltaScans(pending.items, index, dims, metric);
+            pending.clearRetainingCapacity();
         }
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
@@ -10354,9 +10382,13 @@ pub const HBCIndex = struct {
             )))
         {
             if (!try self.startExperimentalPostingCheckpointBuild(posting_store, null)) {
-                // A live immutable generation is normally available. Retain
-                // the synchronous LSM fallback for fail-closed recovery paths.
-                _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
+                // A deferred live build still owns its retry policy. Only
+                // recovery without an immutable generation needs the LSM scan.
+                if (self.retainCurrentExperimentalPostingReadGeneration()) |live| {
+                    live.release();
+                } else {
+                    _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
+                }
             }
         }
         if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
@@ -13074,6 +13106,10 @@ pub const HBCIndex = struct {
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
+        if (opened.segments[0].isMapped()) {
+            if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (quantized_directory) |*directory| directory.mapped_checksum_reads = true;
+        }
         var quantized_directory_owned = quantized_directory != null;
         errdefer if (quantized_directory_owned) if (quantized_directory) |*directory| directory.deinit();
         const state = try alloc.create(ExperimentalPostingReadState);
@@ -13338,7 +13374,10 @@ pub const HBCIndex = struct {
         if (self.experimentalPostingCheckpointBuildPresent()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
-        _ = self.forceExperimentalPostingCheckpointBuild(false);
+        // The current base is already searchable. Let acceleration catch up
+        // in bounded slices during foreground traffic; WAL capacity recovery
+        // can independently promote this same builder if it becomes mandatory.
+        if (requested) _ = self.paceActiveServingCheckpoint();
         return requested;
     }
 
@@ -13652,7 +13691,20 @@ pub const HBCIndex = struct {
         if (keys.len != values.len) return error.InvalidArgument;
         const Child = comptime txnLikeChild(@TypeOf(txn));
         if (comptime Child == vectorindex_store.NamespaceReadTxn) {
-            if (txn.read_lease != null) {
+            if (txn.read_lease) |lease| {
+                if (namespace == .vecs and keys.len >= 2 and keys.len <= 256) {
+                    // Native rerank supplies sorted m: keys. Batch against this
+                    // transaction's posting generation, including delta deletes.
+                    var ids: [256]u64 = undefined;
+                    for (keys, 0..) |key, i| {
+                        const decoded = decodeVectorDerivedKey(key) orelse break;
+                        if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
+                        ids[i] = decoded.vector_id;
+                    } else {
+                        const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
+                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, &txn.value_lease);
+                    }
+                }
                 for (keys, values) |key, *value| {
                     value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
                         error.NotFound => null,
@@ -16998,7 +17050,9 @@ pub const HBCIndex = struct {
                         p.rerank_artifact_distance_ns += elapsed;
                         p.rerank_distance_ns += elapsed;
                     }
-                    continue;
+                    // Non-finite distances are unresolved slots throughout
+                    // the batch. Include them in the external loader inputs.
+                    if (std.math.isFinite(distances[slot])) continue;
                 }
             }
             vector_id_storage[miss_count] = vector_id;
@@ -17064,14 +17118,17 @@ pub const HBCIndex = struct {
                     source_sequence,
                     profile,
                 );
-                for (location_ids, location_distances) |vector_id, distance| {
-                    if (!std.math.isFinite(distance)) continue;
-                    for (rerank_positions, 0..) |index, slot| {
-                        if (ranked_items[index].vector_id != vector_id) continue;
-                        distances[slot] = distance;
-                        break;
-                    }
+                // The located batch is in the same order as the unscored
+                // slots. Preserve duplicate candidates and avoid an ID scan
+                // for every hit when most of a large rerank wave is resident.
+                var next: usize = 0;
+                for (distances[0..rerank_positions.len]) |*slot| {
+                    if (std.math.isFinite(slot.*)) continue;
+                    const measured = location_distances[next];
+                    next += 1;
+                    if (std.math.isFinite(measured)) slot.* = measured;
                 }
+                std.debug.assert(next == location_distances.len);
                 miss_count = 0;
                 for (rerank_positions, 0..) |index, slot| {
                     if (std.math.isFinite(distances[slot])) continue;
@@ -18725,12 +18782,16 @@ pub const HBCIndex = struct {
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
+            return readGenerationManySorted(self.generation, ids, values, null);
+        }
+
+        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
             if (ids.len == 0) return;
             var resolved: [256]bool = @splat(false);
-            var generation: ?*ExperimentalPostingReadGeneration = self.generation;
+            var generation: ?*ExperimentalPostingReadGeneration = first;
             while (generation) |current| : (generation = current.parent) {
                 for (ids, 0..) |id, i| {
                     if (resolved[i]) continue;
@@ -18748,20 +18809,7 @@ pub const HBCIndex = struct {
                         }
                     }
                     if (state.vector_directory) |directory| {
-                        // Newest immutable delta wins, including tombstones.
-                        var segment_index = state.segments.len;
-                        while (segment_index > 1) {
-                            segment_index -= 1;
-                            for (ids, 0..) |id, i| {
-                                if (resolved[i]) continue;
-                                if (try state.segments[segment_index].getValue(id, .vector_metadata)) |bytes| {
-                                    values[i] = bytes;
-                                    resolved[i] = true;
-                                } else if (try state.segments[segment_index].getValue(id, .vector_metadata_tombstone)) |_| {
-                                    resolved[i] = true;
-                                }
-                            }
-                        }
+                        try vectorindex_posting_segment.resolveMetadataDeltas(state.segments[@min(1, state.segments.len)..], ids, values, resolved[0..ids.len]);
                         var missing_ids: [256]u64 = undefined;
                         var positions: [256]usize = undefined;
                         var output: [256]?[]const u8 = undefined;
@@ -18777,7 +18825,7 @@ pub const HBCIndex = struct {
                     } else {
                         for (ids, 0..) |id, i| {
                             if (resolved[i]) continue;
-                            values[i] = state.value(id, .vector_metadata) catch |err| switch (err) {
+                            values[i] = state.valueWithValues(id, .vector_metadata, value_lease) catch |err| switch (err) {
                                 error.NotFound => null,
                                 else => return err,
                             };
@@ -18839,6 +18887,20 @@ pub const HBCIndex = struct {
         source_sequence: u64,
         previous: ?*@This() = null,
         active: bool = false,
+
+        pub fn retainedFileBytes(self: *const @This()) u64 {
+            var total = self.generation.wal_committed_bytes.load(.acquire);
+            if (experimentalPostingRootState(self.generation)) |root| {
+                for (root.retained_segments) |segment| total +|= segment.bytes().len;
+            }
+            return total;
+        }
+
+        pub fn memberMatches(self: *const @This(), alloc: Allocator, id: u64, document: []const u8) !bool {
+            var metadata = (try self.generation.resolveValueAlloc(alloc, id, .vector_metadata)) orelse return false;
+            defer metadata.deinit(alloc);
+            return std.mem.eql(u8, metadata.bytes, document);
+        }
 
         pub fn sourceSequence(self: *const @This()) u64 {
             return self.source_sequence;
@@ -23161,11 +23223,15 @@ test "hbc external rerank completes saved locations before metadata fallback" {
     var idx = try HBCIndex.open(alloc, path, .{
         .dims = 2,
         .metric = .l2_squared,
-        .max_cached_vectors = 0,
+        .max_cached_vectors = 8,
     });
     defer idx.close();
     try idx.insertWithMetadata(1, &.{ 1, 0 }, "doc:located");
     try idx.insertWithMetadata(2, &.{ 0, 1 }, "doc:fallback");
+
+    idx.setRetainedVectorCacheEnabled(true);
+    _ = try idx.cacheVector(1, &.{ 1, 0 });
+    idx.invalidateVectorCache(2);
 
     const Loader = struct {
         located_calls: usize = 0,
@@ -23237,7 +23303,8 @@ test "hbc external rerank completes saved locations before metadata fallback" {
         &txn,
         &ranked,
         &.{ 0, 1 },
-        &.{ 1, 0 },
+        // Squaring the finite query coordinate overflows f32 on the cache hit.
+        &.{ 2e19, 0 },
         1,
         &distances,
         &vector_ids,
@@ -23251,6 +23318,7 @@ test "hbc external rerank completes saved locations before metadata fallback" {
         &miss_distances,
         &profile,
     ));
+    try std.testing.expectEqual(@as(u64, 1), profile.vector_cache_hits);
     try std.testing.expectEqual(@as(usize, 1), loader.located_calls);
     try std.testing.expectEqual(@as(usize, 1), loader.fallback_calls);
     try std.testing.expectEqual(@as(f32, 3), distances[0]);
@@ -25711,6 +25779,58 @@ test "posting WAL recovery reconstructs patch bases without pinning the serving 
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
+test "posting WAL restart replays repeated base and quantized patches across committed batches" {
+    const alloc = std.testing.allocator;
+    const original: [8192]u8 = @splat(19);
+    var changed = original;
+    changed[4095] = 97;
+    const kinds = [_]vectorindex_posting_wal.RecordKind{ .base, .quantized_checkpoint };
+    var checkpoint = vectorindex_posting_segment.Writer.init(alloc);
+    defer checkpoint.deinit();
+    for (0..8) |id| for (kinds) |kind| {
+        try checkpoint.appendValueAt(id, experimentalPostingSegmentKind(kind).?, 1, &original);
+    };
+    const bytes = try checkpoint.build();
+    defer alloc.free(bytes);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    // The retained restart had up to 21 mutations per value. Encode each
+    // transition once, then run the native framed parser and recovery path.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var forward: [kinds.len][]const u8 = undefined;
+    var backward: [kinds.len][]const u8 = undefined;
+    for (kinds, 0..) |kind, k| {
+        forward[k] = try vectorindex_posting_wal.encodeReplacementPatchAlloc(arena.allocator(), kind, &original, &changed);
+        backward[k] = try vectorindex_posting_wal.encodeReplacementPatchAlloc(arena.allocator(), kind, &changed, &original);
+    }
+    var writer = vectorindex_posting_wal.Writer.init(alloc);
+    defer writer.deinit();
+    for (0..21) |round| {
+        const seq = round + 2;
+        for (0..8) |id| for (0..kinds.len) |k| {
+            try writer.append(.mutation, round + 1, id, seq, if (round % 2 == 0) forward[k] else backward[k]);
+        };
+        try writer.commit(round + 1, seq);
+    }
+    const durable = try alloc.dupe(u8, writer.bytes());
+    defer alloc.free(durable);
+    var wal: posting_segment_store_mod.RecoveredWal = .{
+        .alloc = alloc,
+        .bytes = durable,
+        .replay = try vectorindex_posting_wal.Replay.parse(alloc, durable),
+    };
+    defer wal.replay.deinit();
+    try state.materializeWal(&wal);
+    for (0..8) |id| for (kinds) |kind| {
+        try std.testing.expectEqualSlices(u8, &changed, (try state.value(id, kind)).?);
+    };
+    try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+}
+
 test "partitioned posting WAL recovery preserves patch order and fails atomically" {
     const a = std.testing.allocator;
     const original: [1024]u8 = @splat(4);
@@ -27976,6 +28096,8 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     }
     try std.testing.expect(try idx.requestNativePostingAcceleration());
+    try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
+    try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
     try std.testing.expect(!idx.nativePostingAccelerationPending());
@@ -28018,6 +28140,17 @@ test "native posting initial acceleration is distinct from later consolidation" 
     // Pin the deadline so a slow sanitizer/CI host cannot turn this admission
     // assertion into a wall-clock race. A changed revision must bypass it.
     idx.native_acceleration_retry.not_before_ns = std.math.maxInt(u64);
+    {
+        const live = idx.retainCurrentExperimentalPostingReadGeneration().?;
+        defer live.release();
+        const previous_deadline = live.row_debt_deadline_ns;
+        defer live.row_debt_deadline_ns = previous_deadline;
+        live.row_debt_deadline_ns = 0;
+        try idx.maintainExperimentalPostingCheckpoint(&idx.experimental_posting_write_store.?);
+        const after_maintenance = try idx.experimental_posting_write_store.?.storage.readFileAlloc(alloc, current_path, 4096);
+        defer alloc.free(after_maintenance);
+        try std.testing.expectEqualSlices(u8, current_before, after_maintenance);
+    }
     try std.testing.expect(!try idx.requestNativePostingAcceleration());
     try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     // Unavailable is retryable; corruption is not. A new dependency revision
@@ -36772,9 +36905,26 @@ test "detached posting metadata batch survives mutations tombstones and index de
     try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false, .make_authoritative = true });
     var old = idx.capturePostingMetadataSnapshot().?;
     defer old.deinit();
-    try idx.beginExperimentalPostingMutationCapture();
-    try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
-    try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+    {
+        var pinned = try idx.beginReadTxn();
+        defer pinned.abort();
+        try std.testing.expect(pinned.read_lease != null);
+        try idx.beginExperimentalPostingMutationCapture();
+        try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
+        try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+        const ids = [_]u64{ 3, 2, 1, 2 };
+        var values: [ids.len]?[]const u8 = undefined;
+        try idx.getMetadataManySortedInTxnUncached(&pinned, &ids, &values);
+        try std.testing.expect(values[0] == null);
+        try std.testing.expectEqualStrings("original-b", values[1].?);
+        try std.testing.expectEqualStrings("original-a", values[2].?);
+        try std.testing.expectEqualStrings("original-b", values[3].?);
+        var current = try idx.beginReadTxn();
+        defer current.abort();
+        try idx.getMetadataManySortedInTxnUncached(&current, &ids, &values);
+        try std.testing.expectEqualStrings("replacement-a", values[2].?);
+        try std.testing.expect(values[0] == null and values[1] == null and values[3] == null);
+    }
     var next = idx.capturePostingMetadataSnapshot().?;
     defer next.deinit();
     idx.close();

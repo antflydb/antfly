@@ -677,7 +677,10 @@ test "ordered artifact inventory receiver maps enrichment epochs and resolver de
     const drifted_binding: inventory.Binding = .{ .epoch = 4, .digest = drifted.digest(), .semantic_digest = try drifted.semanticDigest(alloc), .effect_protocol = 15 };
     try std.testing.expectError(error.SourceSnapshotCorrupt, ReceiverProducerPlan.init(alloc, donor, donor_binding, drifted, drifted_binding));
     const AllocationCheck = struct {
-        fn run(a: std.mem.Allocator, source: inventory.Catalogs, source_binding: inventory.Binding, target: inventory.Catalogs, target_binding: inventory.Binding) !void {
+        fn run(backing: std.mem.Allocator, source: inventory.Catalogs, source_binding: inventory.Binding, target: inventory.Catalogs, target_binding: inventory.Binding) !void {
+            // Force moving growth so each run reaches the same allocation indices.
+            var moving = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            const a = moving.allocator();
             var mapped = try ReceiverProducerPlan.init(a, source, source_binding, target, target_binding);
             defer mapped.deinit();
             try std.testing.expectEqual(@as(usize, 1), mapped.enrichments.count());

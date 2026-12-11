@@ -1078,6 +1078,8 @@ pub const BatchVisibilityCompletion = struct {
 pub const PreparedCommitDisposition = struct {
     pub const State = enum(u8) { preparing, primary_committed };
     state: State = .preparing,
+    deferred_source: ?*@import("../artifact_payload.zig").Session = null,
+    source_mutation: ?snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
 
     pub fn markPrimaryCommitted(self: *@This()) void {
         self.state = .primary_committed;

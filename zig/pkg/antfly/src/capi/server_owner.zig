@@ -3746,6 +3746,41 @@ pub fn storageOwnerTargetAdvanced(
     notify(observer.ctx, .fromSlice(table_name), group_id, event.target_sequence orelse 0, @intFromBool(event.target_sequence != null), .fromSlice(identities_json orelse ""));
 }
 
+const OpeningLookupBridge = struct {
+    const Observer = @typeInfo(@FieldType(db_mod.OpenOptions, "primary_open_observer")).optional.child;
+
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    observer: kernel_owner_abi.OpeningLookupObserver,
+    reader: ?Observer.Reader = null,
+
+    fn change(ptr: *anyopaque, reader: ?*const Observer.Reader) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (reader) |available| {
+            self.reader = available.*;
+            self.observer.change.?(self.observer.ctx, self, lookup);
+        } else {
+            self.observer.change.?(self.observer.ctx, null, null);
+            self.reader = null;
+        }
+    }
+
+    fn lookup(ptr: ?*anyopaque, request: *const kernel_owner_abi.JsonOperationRequest, out: *kernel_owner_abi.VersionedOwnedBytes) callconv(.c) kernel_owner_abi.Status {
+        out.* = .{};
+        const self: *@This() = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+        if (!std.mem.eql(u8, self.table, request.table_name.slice())) return .invalid_argument;
+        const reader = self.reader orelse return storageOwnerStatusFromError(error.StorageReadTemporarilyUnavailable);
+        var parsed = std.json.parseFromSlice(table_reads_api.StorageKernelLookupWireRequest, self.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+        defer parsed.deinit();
+        var result = (reader.lookup(self.alloc, parsed.value.key, parsed.value.options()) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
+        defer result.deinit(self.alloc);
+        const bytes = dupBytes(result.json) catch return .out_of_memory;
+        out.* = .{ .buffer = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) }, .version = result.version orelse 0 };
+        return .ok;
+    }
+};
+
 pub fn storageOwnerOpen(
     request: *const kernel_owner_abi.OpenRequest,
     out_owner: *?*anyopaque,
@@ -3923,6 +3958,8 @@ pub fn storageOwnerOpen(
         .remote_content = if (owner_context) |context| context.remoteContent() else null,
         .start_optional_runtimes = restore_bootstrap == null and initial_child_bootstrap == null,
         .start_index_workers = restore_bootstrap == null and initial_child_bootstrap == null,
+        .background_derived_replay_on_open = owner_context != null and owner_context.?.lite_backend == null and
+            restore_bootstrap == null and initial_child_bootstrap == null and request.historical_raft_apply == 0,
     };
     if (request.initial_range_control.version != kernel_owner_abi.query_abi_version) return .invalid_abi;
     if (request.has_initial_range > 1 or request.initial_range_control.has_execution_deadline > 1) return .invalid_argument;
@@ -3965,6 +4002,20 @@ pub fn storageOwnerOpen(
     defer if (!success) if (owned_policy_issuer) |issuer| alloc.free(issuer);
     const handle = alloc.create(Handle) catch return .out_of_memory;
     defer if (!success) alloc.destroy(handle);
+    var opening_bridge: OpeningLookupBridge = .{ .alloc = alloc, .table = table_name, .observer = request.opening_lookup };
+    if (request.opening_lookup.change != null and open_options.background_derived_replay_on_open and request.restore.required == 0) {
+        if (identity_namespace) |ns| open_options.primary_open_observer = .{
+            .ptr = &opening_bridge,
+            .change = OpeningLookupBridge.change,
+            .table = table_name,
+            .policy_secret = owned_policy_secret,
+            .policy_issuer = owned_policy_issuer,
+            .namespace = ns,
+            .root_generation = request.lsm_root_generation,
+            .schema_json = request.schema_json.slice(),
+            .indexes_json = request.indexes_json.slice(),
+        };
+    }
     handle.* = .{
         .alloc = alloc,
         .db = db_mod.DB.open(alloc, path, open_options) catch |err| {
@@ -4114,7 +4165,9 @@ pub fn storageOwnerReconcile(
     request: *const kernel_owner_abi.ReconcileRequest,
     out_result: *kernel_owner_abi.ReconcileResult,
 ) callconv(.c) kernel_owner_abi.Status {
-    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const staged = request.version == kernel_owner_abi.staged_reconcile_version;
+    if (staged and (request.repair_controls.activation_allowed == null or request.repair_only != 0)) return .invalid_argument;
+    if (!staged and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out_result.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -4122,7 +4175,7 @@ pub fn storageOwnerReconcile(
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
     else
-        local_write.reconcileStorageKernelOwnerDb(
+        local_write.reconcileStorageKernelOwnerDbStaged(
             handle.alloc,
             &handle.db,
             request.table_name.slice(),
@@ -4134,8 +4187,9 @@ pub fn storageOwnerReconcile(
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.antflyProvider() else null,
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
+            if (staged) controls.options().activation_check else null,
         ) catch |err| return storageOwnerStatusFromError(err);
-    handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
+    if (reconciled.state != .busy) handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},
         else => return storageOwnerStatusFromError(err),
     };
