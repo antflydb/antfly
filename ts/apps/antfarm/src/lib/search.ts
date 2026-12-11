@@ -60,6 +60,11 @@ export interface SchemaFields {
   searchable: SearchableField[];
   /** The fields a result can show, by name. */
   returnable: string[];
+  /**
+   * The type of each field, by the name a query or a result uses for it, as a
+   * person reads it: "string, indexed as text and keyword".
+   */
+  types: Record<string, string>;
 }
 
 type FieldProperty = {
@@ -86,10 +91,21 @@ function fieldVariations(field: string, types: string[]): SearchableField[] {
   return fields;
 }
 
+/** A field's type as a person reads it: "string, indexed as text and keyword". */
+function typeText(property: FieldProperty, types: string[]): string {
+  const indexed = types.map((type) => type.replace(/_/g, " "));
+  const as =
+    indexed.length > 0
+      ? `indexed as ${indexed.length > 1 ? `${indexed.slice(0, -1).join(", ")} and ${indexed[indexed.length - 1]}` : indexed[0]}`
+      : "";
+  return [property.type ?? "", as].filter(Boolean).join(", ") || "No type named";
+}
+
 /** The fields a table's schema names. A field that is not indexed, an embedding and a blob are left out. */
 export function schemaFields(table: Pick<TableStatus, "schema"> | null | undefined): SchemaFields {
   const searchable = new Map<string, SearchableField>();
   const returnable = new Set<string>();
+  const typeOf: Record<string, string> = {};
   const documentSchemas = (table?.schema?.document_schemas ?? {}) as Record<
     string,
     { schema?: { properties?: Record<string, FieldProperty> } }
@@ -100,14 +116,18 @@ export function schemaFields(table: Pick<TableStatus, "schema"> | null | undefin
       if (property["x-antfly-index"] === false) continue;
       if (types.some((type) => type === "embedding" || type === "blob")) continue;
       returnable.add(field);
+      const text = typeText(property, types);
+      typeOf[field] ??= text;
       for (const variation of fieldVariations(field, types)) {
         if (!searchable.has(variation.name)) searchable.set(variation.name, variation);
+        typeOf[variation.name] ??= text;
       }
     }
   }
   return {
     searchable: [...searchable.values()].sort((a, b) => a.name.localeCompare(b.name)),
     returnable: [...returnable].sort((a, b) => a.localeCompare(b)),
+    types: typeOf,
   };
 }
 
@@ -602,19 +622,19 @@ const REQUEST_PARAMS = [
   "request",
 ];
 
-/** The result views, as the address names them. The first is the default. */
+/** The result's own views, as the address names them. The first is the default, and "Raw" follows them. */
 export const SEARCH_VIEWS = [
   { value: "list", label: "List" },
   { value: "table", label: "Table" },
-  { value: "json", label: "JSON" },
-  { value: "trace", label: "Trace" },
 ];
 
-export type SearchView = "list" | "table" | "json" | "trace";
+export type SearchView = "list" | "table" | "raw";
 
+/** The view an address names. An address from before "Raw" named it "json". */
 export function readSearchView(params: URLSearchParams): SearchView {
   const view = params.get("view");
-  return SEARCH_VIEWS.some((entry) => entry.value === view) ? (view as SearchView) : "list";
+  if (view === "raw" || view === "json") return "raw";
+  return view === "table" ? "table" : "list";
 }
 
 /** The parameters that hold a request. A request that was run always names `q` or `request`. */
@@ -817,6 +837,15 @@ export const RESULT_ORDERS = [
 
 export type ResultOrder = (typeof RESULT_ORDERS)[number]["value"];
 
+/**
+ * The order the result is shown in until the person chooses one: best match
+ * first, or as returned for a request that names its own order.
+ */
+export function defaultResultOrder(request: SearchRequest | null | undefined): ResultOrder {
+  const order = (request as { order_by?: unknown } | null | undefined)?.order_by;
+  return Array.isArray(order) && order.length > 0 ? "returned" : "relevance";
+}
+
 /** The hits in the order the result section shows them. The request's own order is "As returned". */
 export function orderHits(hits: SearchHit[], order: ResultOrder): SearchHit[] {
   if (order === "relevance") return [...hits].sort((a, b) => (b._score ?? 0) - (a._score ?? 0));
@@ -834,6 +863,28 @@ export function formatSearchTime(milliseconds: number): string {
   if (milliseconds < 1) return "under 1 ms";
   if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
   return `${(milliseconds / 1000).toFixed(1)} s`;
+}
+
+/** How many documents came back, as the result bar shows it: "10 of 41". */
+export function searchCount(result: SearchResult): string {
+  const shown = searchHits(result).length.toLocaleString("en-US");
+  const total = queryResultHitsTotal(result);
+  if (!total) return shown;
+  return `${shown} of ${total.relation === "gte" ? "at least " : ""}${total.value.toLocaleString("en-US")}`;
+}
+
+/** The models that embedded the query of a semantic search, or null for any other search. */
+export function searchModels(
+  request: SearchRequest | null | undefined,
+  indexes: IndexStatus[]
+): string | null {
+  const named = strings((request as Json | null | undefined)?.indexes);
+  if (named.length === 0 || !(request as Json).semantic_search) return null;
+  const models = named.flatMap((name) => {
+    const config = indexes.map(configOf).find((entry) => entry.name === name);
+    return config?.embedder?.model ? [config.embedder.model] : [];
+  });
+  return models.length > 0 ? [...new Set(models)].join(", ") : null;
 }
 
 /** One line about a result: "10 of 41 matching documents, in 3 ms." */
@@ -944,8 +995,9 @@ export const SEARCH_BEFORE = "Run the search to see the documents it matches.";
 
 export const SEARCH_EMPTY = "No documents match this search.";
 
-export const NO_TRACE =
-  'This search was run without a trace. Check "Include a trace" under Options, then run the search again.';
+export const NO_TRACE = "The server returned no trace for this search.";
+
+export const SEARCH_QUERY_PLACEHOLDER = "Words to search for";
 
 export type SearchAction = "search" | "describe" | "load";
 
@@ -956,13 +1008,13 @@ const FALLBACK: Record<SearchAction, string> = {
 };
 
 /**
- * What the server answered a refused search with, as text to show as data,
- * or null when it answered with nothing or the request was not refused. It
- * is shown only for a request the person wrote as JSON.
+ * What the server answered a refused or failed request with, as text to show
+ * as data under the page's own sentence, or null when it answered with
+ * nothing. A refusal of the session is the shared sentence alone.
  */
 export function searchRefusalData(error: unknown): string | null {
   const status = statusOfError(error);
-  if (status === null || status < 400 || status >= 500 || status === 401 || status === 403) {
+  if (status === null || status < 400 || status === 401 || status === 403) {
     return null;
   }
   const body = (error as { body?: unknown }).body;

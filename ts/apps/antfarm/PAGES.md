@@ -466,10 +466,13 @@ them.
 
 ### Search (`T/search`, Workbench)
 
-- **Request:** "Describe a search", Vector indexes, Full-text index, Query, Fields to
-  return, Filters, Limit, Offset, Order, Aggregations. Options: "Include a trace of how
-  the search was run", and the model that writes filters. The request carries "Edit as
-  JSON".
+- **Request:** "Describe a search" with the model that writes filters, Vector indexes,
+  Full-text index, Query, Fields to return, Filters, Limit, Offset, Order, Aggregations,
+  and "Include a trace of how the search was run". The request carries "Edit as JSON",
+  and the header "Reset request", which empties the form and the address.
+- **Fields of the schema** are offered as buttons under Fields to return, and under the
+  field of a condition, a sort field and an aggregation while it is empty. Each shows the
+  field's type on hover.
 - **Indexes:** a query with a vector index is a semantic search, and a query with none is
   a full-text search, which reads the index of the table's schema or a named full-text
   index. A table with no vector index says so, and its query is a full-text search. A
@@ -485,25 +488,36 @@ them.
 - **"Describe a search"** has a model write the filters from a description, with "Write
   filters". What the model wrote is shown beside the filters the search has now (side by
   side, and one above the other at phone width), with its explanation, its confidence and
-  its warnings, and "Use filters" puts it in the form.
+  its warnings. "Use filters and run" puts it in the form and runs the search, and "Use
+  filters" puts it in the form alone. A model that could not write filters shows the
+  page's sentence, what the server said as data, and a retry.
 - **"Edit as JSON"** shows the request as the API takes it. Switching back is refused
   when the form would not send the same request.
 - **Run:** "Run search". With no query and no filters it returns the table's documents.
+  The line beside the button says what running does with the request as it is: "This
+  runs a semantic search on the documents the filters match."
 - **Address:** the request that was run: `q`, `index`, `text-index`, `fields`, `filter`,
   `limit`, `offset`, `order`, `aggregations` and `trace`, or `request` for one written as
   JSON; and the view (`view`). An address that holds a request runs it.
-- **Result:** Aggregations, then the documents. Views: List, Table, JSON, Trace. A bucket
-  aggregation is a chart with its values as a table, and measures are a table. The List
-  and Table views hold "Visible fields", "Sort results by", "Export results as CSV" and
-  "Export results as JSON", and the List view "Open all results". The Trace view says so
-  when the search was run without a trace.
+- **Result:** the facts of the run (Documents, as "10 of 41", the model that embedded the
+  query of a semantic search, and the time), then the aggregations, the documents and
+  the trace, one under another. Views: List, Table, Raw (the request as it is sent and
+  the response). A bucket aggregation is a chart with its values as a table, and
+  measures are a table. Under the bar, "Visible fields" and "Sort results by" (Relevance
+  until chosen, or As returned for a request with an order) are kept from one run to the
+  next. The actions are "Copy results", "Export results as CSV" and "Export results as
+  JSON", and the List view holds "Open all results". The trace section says so when a
+  trace was asked for and the server returned none.
+- **Values:** a short list is shown as badges and a long one opens as a list, a small
+  object is shown inline and a large one opens as highlighted JSON, and a link to an
+  image is a thumbnail, also in a table cell.
 - A table that keeps large source fields for its artifacts returns named fields alone:
   the form says which, and a request written as JSON must name its fields.
-- A refused search shows one sentence chosen by its status. When the request was written
-  as JSON, the server's own message is shown as data under the alert.
+- A refused search shows one sentence chosen by its status, and the server's own message
+  as data under the alert. The result of the run before stays under it.
 - **Choices:** runs: on the button / steps: one run, and "Use filters and run" accepts the
   model's filters and runs / layout: beside / first view: List (text) / views: List,
-  Table, JSON, Trace, Raw / comparing: none / samples: none.
+  Table, Raw / comparing: none / samples: none.
 
 ### Search component (`T/search/component`, Workbench)
 

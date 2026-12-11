@@ -262,7 +262,9 @@ describe("Search", () => {
       ROUTES,
       `/tables/docs/search?request=${encodeURIComponent('{"limit":1}')}&view=json`
     );
-    await screen.findByRole("group", { name: "Result" });
+    // An address from before the Raw view opens it.
+    const response = await screen.findByRole("group", { name: "Response" });
+    expect(JSON.parse(response.textContent ?? "").hits.hits).toHaveLength(1);
     expect(searches(server)).toEqual([{ limit: 1 }]);
     expect(
       JSON.parse((screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement).value)
@@ -273,7 +275,7 @@ describe("Search", () => {
     fakeTablesServer({ docs: { ...DOCS, documents: [] } });
     renderConsole(ROUTES, "/tables/docs/search?q=nothing");
     expect(await screen.findByText("No documents match this search.")).toBeTruthy();
-    expect(screen.queryByRole("radio", { name: "Table" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy results" })).toBeNull();
   });
 
   it("says the server refused a search, keeps the form, and runs it again on retry", async () => {
@@ -291,9 +293,11 @@ describe("Search", () => {
         "The server did not accept this search. Check the query, the filters, the order and the aggregations."
       )
     ).toBeTruthy();
-    // A request filled in with the form shows the page's sentence alone.
-    expect(screen.queryByText(/secret detail/)).toBeNull();
-    expect(screen.queryByRole("group", { name: "Server message" })).toBeNull();
+    // The sentence is the page's own, and what the server said is data under it.
+    expect(screen.getByRole("alert").textContent).not.toContain("secret detail");
+    expect(screen.getByRole("group", { name: "Server message" }).textContent).toContain(
+      "secret detail"
+    );
     expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("river");
     refuse = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -335,11 +339,17 @@ describe("Search", () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river");
     await screen.findByRole("list", { name: "Results" });
-    fireEvent.click(screen.getByRole("radio", { name: "JSON" }));
-    await screen.findByRole("group", { name: "Result" });
-    expect(address()).toBe("/tables/docs/search?q=river&view=json");
-    fireEvent.click(screen.getByRole("radio", { name: "Trace" }));
-    expect(await screen.findByText(/This search was run without a trace/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    const request = await screen.findByRole("group", { name: "Request" });
+    expect(JSON.parse(request.textContent ?? "")).toEqual({
+      full_text_search: { query: "river" },
+      limit: 10,
+    });
+    expect(screen.getByRole("group", { name: "Response" })).toBeTruthy();
+    expect(address()).toBe("/tables/docs/search?q=river&view=raw");
+    fireEvent.click(screen.getByRole("radio", { name: "Table" }));
+    await screen.findByRole("table", { name: "Results" });
+    expect(address()).toBe("/tables/docs/search?q=river&view=table");
     fireEvent.click(screen.getByRole("radio", { name: "List" }));
     await screen.findByRole("list", { name: "Results" });
     expect(address()).toBe("/tables/docs/search?q=river");
@@ -412,9 +422,136 @@ describe("Search", () => {
     await ready();
     fireEvent.change(screen.getByLabelText("Describe a search"), { target: { value: "rivers" } });
     fireEvent.click(screen.getByRole("button", { name: "Write filters" }));
-    expect((await screen.findByRole("alert")).textContent).toBe(
+    expect(await screen.findByText("Unable to write filters")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
       "The server is busy. Try again in a moment."
     );
+    // What the server said is shown as data, and the filters can be asked for again.
+    expect(screen.getByRole("group", { name: "Server message" }).textContent).toContain("no model");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(
+        server.requests.filter((request) => request.path.endsWith("/agents/query-builder"))
+      ).toHaveLength(2)
+    );
+  });
+
+  it("uses the filters the model wrote and runs the search with them", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/agents/query-builder")
+        ? { status: 200, body: { query: { term: "river", field: "title" } } }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    fireEvent.change(screen.getByLabelText("Describe a search"), { target: { value: "rivers" } });
+    fireEvent.click(screen.getByRole("button", { name: "Write filters" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use filters and run" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(1));
+    expect(searches(server)[0]).toEqual({
+      filter_query: { term: "river", field: "title" },
+      limit: 10,
+    });
+    expect((screen.getByLabelText("Term") as HTMLInputElement).value).toBe("river");
+    expect(address()).toContain("filter=");
+  });
+
+  it("states the facts of a run, and copies and exports the result", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const blobs: Blob[] = [];
+    const { createObjectURL, revokeObjectURL } = URL;
+    URL.createObjectURL = (blob: Blob) => {
+      blobs.push(blob);
+      return "blob:results";
+    };
+    URL.revokeObjectURL = () => {};
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning");
+    await screen.findByRole("list", { name: "Results" });
+    expect(screen.getByText("Documents")).toBeTruthy();
+    expect(screen.getByText("2 of 2")).toBeTruthy();
+    // The model that embedded the query of a semantic search is named.
+    expect(screen.getByText("all-minilm")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy results" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Export results as CSV" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export results as JSON" }));
+    expect(click).toHaveBeenCalledTimes(2);
+    expect(await (blobs[0] as Blob).text()).toContain("_id,_score");
+    expect(JSON.parse(await (blobs[1] as Blob).text()).hits.hits).toHaveLength(2);
+    click.mockRestore();
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = revokeObjectURL;
+  });
+
+  it("keeps the fields chosen and the order across runs", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await screen.findByRole("list", { name: "Results" });
+    expect(screen.getByRole("combobox", { name: "Sort results by" }).textContent).toContain(
+      "Relevance"
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "Visible fields" }));
+    fireEvent.click(await screen.findByRole("option", { name: "words" }));
+    expect(screen.getByRole("combobox", { name: "Visible fields" }).textContent).toContain(
+      "2 of 3 fields"
+    );
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "hill" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(address()).toBe("/tables/docs/search?q=hill"));
+    await screen.findByRole("list", { name: "Results" });
+    expect(screen.getByRole("combobox", { name: "Visible fields" }).textContent).toContain(
+      "2 of 3 fields"
+    );
+  });
+
+  it("says beside the run button what running does, and the query says what it takes", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    expect(
+      screen.getByText("With no query and no filters, this returns the table's documents.")
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "river" } });
+    expect(screen.getByText("This runs a full-text search.")).toBeTruthy();
+    expect((screen.getByLabelText("Query") as HTMLInputElement).placeholder).toBe(
+      "Words to search for"
+    );
+  });
+
+  it("offers the fields of the schema, with each type on hover", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    const add = screen.getByRole("button", { name: "Add field words" });
+    expect(add.getAttribute("title")).toBe("integer");
+    fireEvent.click(add);
+    expect((screen.getByLabelText("Fields to return") as HTMLInputElement).value).toBe("words");
+    fireEvent.click(screen.getByRole("button", { name: "Add sort field" }));
+    const order = screen.getByRole("list", { name: "Order" });
+    fireEvent.click(within(order).getByRole("button", { name: "Sort by field title" }));
+    expect((within(order).getByLabelText("Field") as HTMLInputElement).value).toBe("title");
+    expect(within(order).queryByRole("button", { name: "Sort by field title" })).toBeNull();
+  });
+
+  it("shows the trace under the documents", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=river&trace=1");
+    await screen.findByRole("list", { name: "Results" });
+    expect(
+      screen.getByRole("checkbox", { name: "Include a trace of how the search was run" })
+    ).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Trace" })).toBeTruthy();
+  });
+
+  it("resets the request to an empty form", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await screen.findByRole("list", { name: "Results" });
+    fireEvent.click(screen.getByRole("button", { name: "Reset request" }));
+    await waitFor(() => expect(address()).toBe("/tables/docs/search"));
+    expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("");
+    expect(screen.getByText("Run the search to see the documents it matches.")).toBeTruthy();
   });
 
   it("offers a retry when the table's indexes cannot be loaded", async () => {

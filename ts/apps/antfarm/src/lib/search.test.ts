@@ -6,6 +6,7 @@ import {
   aggregationOutcomes,
   aggregationRows,
   aggregationsRequest,
+  defaultResultOrder,
   emptySearchForm,
   formatSearchTime,
   formOfRequest,
@@ -24,10 +25,13 @@ import {
   type SearchContext,
   type SearchForm,
   schemaFields,
+  searchCount,
   searchErrorMessage,
   searchKind,
+  searchModels,
   searchParamsOfDraft,
   searchPath,
+  searchRefusalData,
   searchRequestKey,
   searchSummary,
   splitFields,
@@ -80,7 +84,11 @@ describe("the fields and indexes of a table", () => {
       { name: "title", label: "title (text)" },
       { name: "title__keyword", label: "title (keyword)" },
     ]);
-    expect(schemaFields(null)).toEqual({ searchable: [], returnable: [] });
+    expect(fields.types.title).toBe("string, indexed as text and keyword");
+    expect(fields.types.title__keyword).toBe("string, indexed as text and keyword");
+    expect(fields.types.body).toBe("string");
+    expect(fields.types.name__2gram).toBe("string, indexed as search as you type");
+    expect(schemaFields(null)).toEqual({ searchable: [], returnable: [], types: {} });
   });
 
   it("names a vector index with its model", () => {
@@ -285,7 +293,12 @@ describe("the request in the address", () => {
   });
 
   it("reads the view, and takes the list for one it does not have", () => {
-    expect(readSearchView(new URLSearchParams("view=trace"))).toBe("trace");
+    expect(readSearchView(new URLSearchParams("view=table"))).toBe("table");
+    expect(readSearchView(new URLSearchParams("view=raw"))).toBe("raw");
+    // The JSON view of an older address is the raw view.
+    expect(readSearchView(new URLSearchParams("view=json"))).toBe("raw");
+    // The trace is shown under the documents.
+    expect(readSearchView(new URLSearchParams("view=trace"))).toBe("list");
     expect(readSearchView(new URLSearchParams("view=cards"))).toBe("list");
   });
 });
@@ -387,5 +400,40 @@ describe("words", () => {
     expect(searchErrorMessage("describe", refusal(503))).toBe(
       "The server is busy. Try again in a moment."
     );
+  });
+});
+
+describe("the facts of a run", () => {
+  it("counts the documents shown and the documents matched", () => {
+    const hits = [{ _id: "a" }, { _id: "b" }];
+    expect(searchCount({ hits: { hits, total: { value: 41, relation: "eq" } } } as never)).toBe(
+      "2 of 41"
+    );
+    expect(searchCount({ hits: { hits, total: { value: 1000, relation: "gte" } } } as never)).toBe(
+      "2 of at least 1,000"
+    );
+  });
+
+  it("names the model that embedded the query of a semantic search", () => {
+    const semantic = requestOfForm(form({ query: "ada", vectorIndexes: ["by_meaning"] }), CONTEXT);
+    expect(searchModels(semantic.request, INDEXES)).toBe("all-minilm");
+    const fullText = requestOfForm(form({ query: "ada" }), CONTEXT);
+    expect(searchModels(fullText.request, INDEXES)).toBeNull();
+  });
+
+  it("orders by relevance unless the request names an order", () => {
+    expect(defaultResultOrder(requestOfForm(form(), CONTEXT).request)).toBe("relevance");
+    expect(defaultResultOrder({ order_by: [{ field: "year" }] } as never)).toBe("returned");
+  });
+});
+
+describe("what the server said", () => {
+  it("is kept for a refused request and for a server error, but not for a sign-in", () => {
+    const refused = Object.assign(new Error("bad"), { status: 400, body: "field nope unknown" });
+    expect(searchRefusalData(refused)).toContain("field nope unknown");
+    const failed = Object.assign(new Error("boom"), { status: 500, body: "index closed" });
+    expect(searchRefusalData(failed)).toBe("index closed");
+    const signIn = Object.assign(new Error("who"), { status: 401, body: "token expired" });
+    expect(searchRefusalData(signIn)).toBeNull();
   });
 });

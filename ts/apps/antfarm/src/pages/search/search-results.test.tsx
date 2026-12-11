@@ -1,7 +1,10 @@
 import type { QueryHit, QueryResult } from "@antfly/sdk";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SearchResultViews } from "./search-results";
+import { type ResultOrder, resultFields } from "@/lib/search";
+import { FieldValue } from "./field-value";
+import { ResultRefine, SearchResultBody } from "./search-results";
 import nativeResponse from "./testdata/microsoft-page-fifteen.json";
 
 // The warnings about a source are asked for only where the server offers them.
@@ -20,8 +23,23 @@ function resultOf(hits: QueryHit[], more: Partial<QueryResult> = {}): QueryResul
   } as QueryResult;
 }
 
-function draw(result: QueryResult, view: "list" | "table" | "json" | "trace" = "list", text = "") {
-  return render(<SearchResultViews table="docs" result={result} view={view} searchText={text} />);
+function draw(
+  result: QueryResult,
+  view: "list" | "table" = "list",
+  text = "",
+  more: { order?: ResultOrder; traceAsked?: boolean } = {}
+) {
+  return render(
+    <SearchResultBody
+      table="docs"
+      result={result}
+      view={view}
+      searchText={text}
+      fields={resultFields(result)}
+      order={more.order ?? "returned"}
+      traceAsked={more.traceAsked ?? false}
+    />
+  );
 }
 
 const ARTICLES: QueryHit[] = [
@@ -119,22 +137,83 @@ describe("the table view", () => {
   });
 });
 
-describe("the JSON and trace views", () => {
-  it("shows the answer as JSON", () => {
-    draw(resultOf(ARTICLES), "json");
-    expect(screen.getByRole("group", { name: "Result" }).textContent).toContain('"_id": "b-2"');
-    expect(screen.getByRole("button", { name: "Copy JSON" })).toBeTruthy();
-  });
-
-  it("shows the trace, or says the search was run without one", () => {
-    draw(
-      resultOf(ARTICLES, { profile: { shards: { total: 1 } } } as Partial<QueryResult>),
-      "trace"
-    );
+describe("the trace", () => {
+  it("is shown under the documents, or said to be missing when it was asked for", () => {
+    draw(resultOf(ARTICLES, { profile: { shards: { total: 1 } } } as Partial<QueryResult>));
+    expect(screen.getByRole("list", { name: "Results" })).toBeTruthy();
     expect(screen.getByRole("group", { name: "Trace" }).textContent).toContain('"total": 1');
     cleanup();
-    draw(resultOf(ARTICLES), "trace");
-    expect(screen.getByText(/This search was run without a trace/)).toBeTruthy();
+    draw(resultOf(ARTICLES), "list", "", { traceAsked: true });
+    expect(screen.getByText("The server returned no trace for this search.")).toBeTruthy();
+    cleanup();
+    draw(resultOf(ARTICLES));
+    expect(screen.queryByRole("heading", { name: "Trace" })).toBeNull();
+  });
+});
+
+describe("the order", () => {
+  it("shows the best match first by relevance", () => {
+    draw(resultOf([...ARTICLES].reverse()), "list", "", { order: "relevance" });
+    const rows = within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem");
+    expect(within(rows[0] as HTMLElement).getByText("b-2")).toBeTruthy();
+  });
+});
+
+describe("visible fields", () => {
+  function Refine({ fields }: { fields: string[] }) {
+    const [hidden, setHidden] = useState<Set<string>>(new Set());
+    const [order, setOrder] = useState<ResultOrder>("relevance");
+    return (
+      <>
+        <ResultRefine
+          fields={fields}
+          hidden={hidden}
+          onHiddenChange={setHidden}
+          order={order}
+          onOrderChange={setOrder}
+        />
+        <p>{`Hidden: ${[...hidden].join(", ")}`}</p>
+      </>
+    );
+  }
+
+  it("counts the fields shown, and a field a later result adds is shown", () => {
+    const { rerender } = render(<Refine fields={["tags", "title"]} />);
+    expect(screen.getByRole("combobox", { name: "Visible fields" }).textContent).toContain(
+      "2 of 2 fields"
+    );
+    rerender(<Refine fields={["tags", "title", "words"]} />);
+    expect(screen.getByRole("combobox", { name: "Visible fields" }).textContent).toContain(
+      "3 of 3 fields"
+    );
+  });
+});
+
+describe("a field's value", () => {
+  it("shows a short list as badges", () => {
+    render(<FieldValue field="tags" value={["a", "b"]} />);
+    const list = screen.getByRole("list", { name: "tags" });
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent)
+    ).toEqual(["a", "b"]);
+  });
+
+  it("opens a large object as highlighted JSON", () => {
+    const value = Object.fromEntries(
+      Array.from({ length: 6 }, (_value, index) => [`key${index}`, `value ${index}`])
+    );
+    render(<FieldValue field="meta" value={value} />);
+    expect(screen.queryByText(/"key0"/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Object with 6 fields in meta" }));
+    expect(screen.getByText(/"key0"/)).toBeTruthy();
+  });
+
+  it("shows a small object inline", () => {
+    render(<FieldValue field="author" value={{ name: "Ada", year: 1843 }} />);
+    expect(screen.getByText("name")).toBeTruthy();
+    expect(screen.getByText("Ada")).toBeTruthy();
   });
 });
 
@@ -153,29 +232,5 @@ describe("aggregations", () => {
     const measures = screen.getByRole("table", { name: "Measures" });
     expect(within(measures).getByText("Average")).toBeTruthy();
     expect(within(measures).getByText("9.5")).toBeTruthy();
-  });
-});
-
-describe("export", () => {
-  it("hands the browser the results as CSV and as JSON", async () => {
-    const blobs: Blob[] = [];
-    vi.stubGlobal("URL", {
-      ...URL,
-      createObjectURL: (blob: Blob) => {
-        blobs.push(blob);
-        return "blob:results";
-      },
-      revokeObjectURL: () => {},
-    });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-    draw(resultOf(ARTICLES));
-    fireEvent.click(screen.getByRole("button", { name: "Export results as CSV" }));
-    fireEvent.click(screen.getByRole("button", { name: "Export results as JSON" }));
-    expect(click).toHaveBeenCalledTimes(2);
-    expect(await (blobs[0] as Blob).text()).toBe(
-      '_id,_score,tags,title,words\n"b-2",0.5,"[""a"",""b""]","Second","12"\n"a-1",0.0164,,"First","7"'
-    );
-    expect(JSON.parse(await (blobs[1] as Blob).text()).hits.hits).toHaveLength(2);
-    vi.unstubAllGlobals();
   });
 });

@@ -132,12 +132,15 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
   await must.getByRole("button", { name: "Add condition" }).click();
   await expect(content(page).getByText("Enter a value for every filter condition.")).toBeVisible();
   await must.getByLabel("Text").fill("river");
-  await must.getByLabel("Field").fill("category");
+  // The fields of the schema are offered, each with its type on hover.
+  const chip = must.getByRole("button", { name: "Test field category" });
+  await expect(chip).toHaveAttribute("title", "string");
+  await chip.click();
+  await expect(must.getByLabel("Field", { exact: true })).toHaveValue("category");
   await content(page).getByRole("button", { name: "Add aggregation" }).click();
   const aggregations = content(page).getByRole("list", { name: "Aggregations" });
   await aggregations.getByLabel("Name").fill("by_category");
-  await aggregations.getByLabel("Field").fill("category");
-  await content(page).getByText("Options", { exact: true }).click();
+  await aggregations.getByLabel("Field", { exact: true }).fill("category");
   await content(page).getByLabel("Include a trace of how the search was run").check();
 
   // Cmd or Ctrl with Enter, anywhere in the request, runs it.
@@ -156,6 +159,8 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
     content(page).getByText("3 of 3 matching documents, in 3 ms.").first()
   ).toBeVisible();
   await expect(content(page).getByRole("heading", { name: "by_category" })).toBeVisible();
+  // The aggregations, the documents and the trace are shown together.
+  await expect(content(page).getByRole("group", { name: "Trace" })).toContainText('"successful"');
   // The condition that was typed into keeps the focus through the run.
   await expect(must.getByLabel("Text")).toBeFocused();
 
@@ -174,16 +179,18 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
   await content(page).getByRole("button", { name: "Export results as CSV" }).click();
   expect((await download).suggestedFilename()).toMatch(/^search-results-\d+\.csv$/);
 
-  await view.getByRole("radio", { name: "JSON" }).click();
-  await expect(content(page).getByRole("group", { name: "Result" })).toContainText('"river-1"');
-  await view.getByRole("radio", { name: "Trace" }).click();
-  await expect(content(page).getByRole("group", { name: "Trace" })).toContainText('"successful"');
+  await view.getByRole("radio", { name: "Raw" }).click();
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"river-1"');
+  await expect(content(page).getByRole("group", { name: "Request" })).toContainText('"profile"');
+  await expect(page).toHaveURL(/view=raw/);
   // Changing the view asks the server nothing.
   expect(api.searches).toHaveLength(1);
 
   // The page loaded again shows the request and its result from the address.
   await page.reload();
-  await expect(content(page).getByRole("group", { name: "Trace" })).toContainText('"successful"');
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
+    '"successful"'
+  );
   await expect(content(page).getByLabel("Query", { exact: true })).toHaveValue("river");
   await expect(
     content(page).getByRole("group", { name: "Must match" }).getByLabel("Text")
@@ -234,7 +241,13 @@ test("a search with no results, a refused search and a canceled search", async (
       "The server did not accept this search. Check the query, the filters, the order and the aggregations."
     )
   ).toBeVisible();
-  await expect(content(page).getByText("unsupported filter")).toHaveCount(0);
+  // The sentence is the page's own, and what the server said is data under it.
+  await expect(content(page).getByRole("alert")).not.toContainText("unsupported filter");
+  await expect(content(page).getByRole("group", { name: "Server message" })).toContainText(
+    "unsupported filter"
+  );
+  // The result of the run before stays under the alert.
+  await expect(content(page).getByText("No documents match this search.")).toBeVisible();
   await expect(content(page).getByLabel("Query", { exact: true })).toHaveValue("river");
   api.state.refuse = false;
   await content(page).getByRole("button", { name: "Retry" }).click();
@@ -281,13 +294,13 @@ test("a semantic search and filters a model wrote, with mocked answers", async (
       schema_fields: ["category", "title", "words"],
     },
   ]);
-  await content(page).getByRole("button", { name: "Use filters" }).click();
+  await content(page).getByRole("button", { name: "Use filters and run" }).click();
   await expect(
     content(page).getByRole("group", { name: "Must match" }).getByLabel("Term")
   ).toHaveValue("river");
-
-  await content(page).getByRole("button", { name: "Run search" }).click();
   await expect(results(page).getByRole("listitem")).toHaveCount(3);
+  // The model that embedded the query is a fact of the run.
+  await expect(content(page).getByText("all-minilm", { exact: true })).toBeVisible();
   expect(api.searches).toEqual([
     {
       semantic_search: "moving water",

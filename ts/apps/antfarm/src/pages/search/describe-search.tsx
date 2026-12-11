@@ -1,15 +1,16 @@
 import { Button, Spinner, Textarea } from "@antfly/design-system";
-import { FormField } from "@antfly/design-system/console";
+import { FormField, PageError } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
-import { useId, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { useDescribeSearch } from "@/hooks/use-search";
-import { type SearchProposal, searchErrorMessage } from "@/lib/search";
+import { type SearchProposal, searchErrorMessage, searchRefusalData } from "@/lib/search";
 import { FiltersComparison } from "./filters-comparison";
 
 /**
  * "Describe a search": a model writes the filters of the request from a
  * description in words. What it wrote is shown beside the filters the search
- * has now before it is used, and using it replaces the filters of the form.
+ * has now before it is used, and using it replaces the filters of the form,
+ * or replaces them and runs the search.
  */
 export function DescribeSearch({
   table,
@@ -17,6 +18,8 @@ export function DescribeSearch({
   generator,
   current,
   onUse,
+  onUseAndRun,
+  modelPicker,
 }: {
   table: string;
   /** The fields of the table's schema, which the model may filter on. */
@@ -26,6 +29,10 @@ export function DescribeSearch({
   /** The filters the form holds now, as the API takes them, or null for none. */
   current: Record<string, unknown> | null;
   onUse: (filter: Record<string, unknown>) => void;
+  /** Puts the filters in the form and runs the search with them. */
+  onUseAndRun: (filter: Record<string, unknown>) => void;
+  /** The choice of the model that writes, shown under the description. */
+  modelPicker: ReactNode;
 }) {
   const [description, setDescription] = useState("");
   const [proposal, setProposal] = useState<SearchProposal | null>(null);
@@ -55,6 +62,7 @@ export function DescribeSearch({
           A model writes the filters from what you describe. You read them before they are used.
         </p>
       </FormField>
+      {modelPicker}
       <Button
         type="button"
         variant="outline"
@@ -67,9 +75,16 @@ export function DescribeSearch({
         Write filters
       </Button>
       {describe.isError && !describe.isPending ? (
-        <p role="alert" className="max-w-2xl text-sm text-destructive">
-          {searchErrorMessage("describe", describe.error)}
-        </p>
+        <PageError
+          title="Unable to write filters"
+          message={searchErrorMessage("describe", describe.error)}
+          data={(() => {
+            const answer = searchRefusalData(describe.error);
+            return answer ? { label: "Server message", value: answer } : undefined;
+          })()}
+          onRetry={write}
+          retrying={describe.isPending}
+        />
       ) : null}
       {proposal ? (
         <section aria-labelledby={proposalId} className="flex flex-col gap-3">
@@ -94,6 +109,16 @@ export function DescribeSearch({
           ) : null}
           <FiltersComparison current={current} proposed={proposal.filter} />
           <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                onUseAndRun(proposal.filter);
+                setProposal(null);
+              }}
+            >
+              Use filters and run
+            </Button>
             <Button
               type="button"
               variant="outline"

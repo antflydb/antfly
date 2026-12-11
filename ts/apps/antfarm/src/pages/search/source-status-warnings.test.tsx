@@ -1,7 +1,7 @@
 import { AntflyClient, type QueryResult, type SourceDiagnostic } from "@antfly/sdk";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SearchResultViews } from "./search-results";
+import { SearchResultBody } from "./search-results";
 import SourceStatusWarnings from "./source-status-warnings";
 import nativeResponse from "./testdata/microsoft-page-fifteen.json";
 
@@ -242,7 +242,17 @@ describe("live source warnings", () => {
       ...nativeResponse.responses[0],
       hits: { ...nativeResponse.responses[0].hits, hits: [] },
     } as unknown as QueryResult;
-    render(<SearchResultViews table="docs" result={result} view="list" searchText="" />);
+    render(
+      <SearchResultBody
+        table="docs"
+        result={result}
+        view="list"
+        searchText=""
+        fields={[]}
+        order="returned"
+        traceAsked={false}
+      />
+    );
     expect(screen.getByText("No documents match this search.")).toBeTruthy();
     expect((await screen.findByRole("status")).textContent).toContain(
       "Marketing Docs is unavailable for search"

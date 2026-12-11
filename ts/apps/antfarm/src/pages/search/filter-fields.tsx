@@ -1,4 +1,5 @@
 import {
+  Button,
   Checkbox,
   Input,
   Label,
@@ -39,6 +40,54 @@ export function RowField({
   );
 }
 
+/** The fields of the schema a field of the form offers, with the id of their list. */
+export interface FieldOffer {
+  /** The id of the datalist that holds them. */
+  listId: string;
+  fields: ReadonlyArray<{ name: string; label: string }>;
+  /** The type of each field, as a person reads it, by its name. */
+  types: Record<string, string>;
+}
+
+/**
+ * The fields of the schema as buttons that fill in a field of the form. The
+ * type of each is its tooltip.
+ */
+export function FieldChips({
+  offer,
+  label,
+  actionLabel,
+  onPick,
+}: {
+  offer: FieldOffer;
+  /** The name of the list: "Fields of the schema". */
+  label: string;
+  /** What each button does, before the field's name: "Add field". */
+  actionLabel: string;
+  onPick: (field: string) => void;
+}) {
+  if (offer.fields.length === 0) return null;
+  return (
+    <ul aria-label={label} className="flex basis-full flex-wrap gap-2">
+      {offer.fields.map((field) => (
+        <li key={field.name}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="font-mono"
+            aria-label={`${actionLabel} ${field.name}`}
+            title={offer.types[field.name] ?? "No type named"}
+            onClick={() => onPick(field.name)}
+          >
+            {field.label}
+          </Button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 const VALUE_LABELS: Partial<Record<FilterType, string>> = {
   match: "Text",
   match_phrase: "Phrase",
@@ -55,14 +104,14 @@ function ConditionList({
   empty,
   items,
   onChange,
-  fieldsListId,
+  offer,
   depth,
 }: {
   label: string;
   empty?: string;
   items: FilterCondition[];
   onChange: (items: FilterCondition[]) => void;
-  fieldsListId: string;
+  offer: FieldOffer;
   depth: number;
 }) {
   return (
@@ -80,7 +129,7 @@ function ConditionList({
         <ConditionFields
           condition={item}
           onChange={(next) => onChange(items.map((held, at) => (at === index ? next : held)))}
-          fieldsListId={fieldsListId}
+          offer={offer}
           depth={depth}
         />
       )}
@@ -91,12 +140,12 @@ function ConditionList({
 function ConditionFields({
   condition,
   onChange,
-  fieldsListId,
+  offer,
   depth,
 }: {
   condition: FilterCondition;
   onChange: (condition: FilterCondition) => void;
-  fieldsListId: string;
+  offer: FieldOffer;
   depth: number;
 }) {
   const set = (change: Partial<FilterCondition>) => onChange({ ...condition, ...change });
@@ -175,7 +224,7 @@ function ConditionFields({
           {(id) => (
             <Input
               id={id}
-              list={fieldsListId}
+              list={offer.listId}
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
@@ -185,6 +234,14 @@ function ConditionFields({
             />
           )}
         </RowField>
+      ) : null}
+      {filterTypeHasField(type) && condition.field === "" ? (
+        <FieldChips
+          offer={offer}
+          label="Fields the condition can test"
+          actionLabel="Test field"
+          onPick={(field) => set({ field })}
+        />
       ) : null}
       {type === "numeric_range" ? (
         <div className="flex basis-full flex-wrap gap-x-4 gap-y-2">
@@ -231,7 +288,7 @@ function ConditionFields({
             <FilterGroupFields
               group={condition.group}
               onChange={(group) => set({ group })}
-              fieldsListId={fieldsListId}
+              offer={offer}
               depth={depth + 1}
             />
           ) : (
@@ -239,7 +296,7 @@ function ConditionFields({
               label={type === "all_of" ? "All of" : "Any of"}
               items={condition.items}
               onChange={(items) => set({ items })}
-              fieldsListId={fieldsListId}
+              offer={offer}
               depth={depth + 1}
             />
           )}
@@ -267,13 +324,12 @@ const PARTS: ReadonlyArray<{
 export function FilterGroupFields({
   group,
   onChange,
-  fieldsListId,
+  offer,
   depth = 0,
 }: {
   group: FilterGroup;
   onChange: (group: FilterGroup) => void;
-  /** The id of the list of fields a condition's field offers. */
-  fieldsListId: string;
+  offer: FieldOffer;
   depth?: number;
 }) {
   return (
@@ -287,7 +343,7 @@ export function FilterGroupFields({
             items={group[part.key]}
             // Adding or removing a condition makes the filter a group.
             onChange={(items) => onChange({ ...group, [part.key]: items })}
-            fieldsListId={fieldsListId}
+            offer={offer}
             depth={depth}
           />
         </fieldset>

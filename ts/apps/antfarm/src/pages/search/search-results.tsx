@@ -22,7 +22,7 @@ import {
   RecordsTable,
 } from "@antfly/design-system/console";
 import { ChevronRight } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { microsoftSourceResult } from "@/lib/microsoft-source-result";
 import {
   type AggregationOutcome,
@@ -34,13 +34,9 @@ import {
   orderHits,
   RESULT_ORDERS,
   type ResultOrder,
-  resultFields,
-  resultJson,
-  resultsCsv,
   SEARCH_EMPTY,
   type SearchHit,
   type SearchResult,
-  type SearchView,
   searchHits,
   traceJson,
 } from "@/lib/search";
@@ -48,7 +44,7 @@ import { FieldValue } from "./field-value";
 import SourceStatusWarnings from "./source-status-warnings";
 
 /** Hands a file to the browser to save. */
-function saveFile(name: string, text: string, type: string) {
+export function saveFile(name: string, text: string, type: string) {
   const url = URL.createObjectURL(new Blob([text], { type }));
   const link = document.createElement("a");
   link.href = url;
@@ -204,49 +200,124 @@ function HitRow({
 }
 
 /**
- * The result of a search, drawn as the chosen view: the aggregations and the
- * documents as a list or a table, the answer as JSON, or the trace of how the
- * search was run.
+ * "Visible fields" and "Sort results by": they change what the result shows
+ * without a run, and they are kept from one run to the next.
  */
-export function SearchResultViews({
+export function ResultRefine({
+  fields,
+  hidden,
+  onHiddenChange,
+  order,
+  onOrderChange,
+}: {
+  /** The fields the documents of the result hold. */
+  fields: string[];
+  /** The fields the person chose not to see. A field a later result adds is shown. */
+  hidden: ReadonlySet<string>;
+  onHiddenChange: (hidden: Set<string>) => void;
+  order: ResultOrder;
+  onOrderChange: (order: ResultOrder) => void;
+}) {
+  const fieldsId = useId();
+  const orderId = useId();
+  const visible = fields.filter((field) => !hidden.has(field));
+  return (
+    <div className="flex flex-wrap items-end gap-3" data-slot="search-result-controls">
+      <FormField label="Visible fields" htmlFor={fieldsId} className="w-64 max-w-full">
+        <MultiSelect
+          value={visible}
+          onValueChange={(chosen) => {
+            const next = new Set(hidden);
+            for (const field of fields) {
+              if (chosen.includes(field)) next.delete(field);
+              else next.add(field);
+            }
+            onHiddenChange(next);
+          }}
+        >
+          <MultiSelectTrigger id={fieldsId} placeholder="No fields">
+            {`${visible.length} of ${fields.length} fields`}
+          </MultiSelectTrigger>
+          <MultiSelectContent searchPlaceholder="Find a field">
+            {fields.map((field) => (
+              <MultiSelectItem key={field} value={field}>
+                {field}
+              </MultiSelectItem>
+            ))}
+          </MultiSelectContent>
+        </MultiSelect>
+      </FormField>
+      <FormField label="Sort results by" htmlFor={orderId} className="w-44">
+        <Select value={order} onValueChange={(value) => onOrderChange(value as ResultOrder)}>
+          <SelectTrigger id={orderId} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {RESULT_ORDERS.map((entry) => (
+              <SelectItem key={entry.value} value={entry.value}>
+                {entry.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </FormField>
+    </div>
+  );
+}
+
+function Trace({ result, asked }: { result: SearchResult; asked: boolean }) {
+  const trace = traceJson(result);
+  const headingId = useId();
+  if (!trace && !asked) return null;
+  return (
+    <section aria-labelledby={headingId} className="flex min-w-0 flex-col gap-3">
+      <h3 id={headingId} className="text-sm font-medium text-foreground">
+        Trace
+      </h3>
+      {trace ? (
+        <CodeValue value={trace} label="Trace" copyName="trace" />
+      ) : (
+        <p className="max-w-2xl text-sm text-muted-foreground">{NO_TRACE}</p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The result of a search, one part under another: the aggregations, the
+ * documents as a list or a table, and the trace of how the search was run.
+ */
+export function SearchResultBody({
   table,
   result,
   view,
   searchText,
+  fields,
+  order,
+  traceAsked,
 }: {
   table: string;
   result: SearchResult;
-  view: SearchView;
+  view: "list" | "table";
   /** The query the result answers, for the passage a result is cut to. */
   searchText: string;
+  /** The fields shown, in order. */
+  fields: string[];
+  order: ResultOrder;
+  /** Whether the request asked for a trace, so that a missing one is said. */
+  traceAsked: boolean;
 }) {
   const hits = searchHits(result);
-  const fields = useMemo(() => resultFields(result), [result]);
-  const [visible, setVisible] = useState(fields);
-  const [order, setOrder] = useState<ResultOrder>("returned");
   const [open, setOpen] = useState<Set<string>>(new Set());
-  // Another result shows all of its own fields, with every document closed.
-  useEffect(() => {
-    setVisible(fields);
+  // Another result shows every document closed.
+  const [openFor, setOpenFor] = useState(result);
+  if (openFor !== result) {
+    setOpenFor(result);
     setOpen(new Set());
-  }, [fields]);
-  const fieldsId = useId();
-  const orderId = useId();
+  }
   const ordered = useMemo(() => orderHits(hits, order), [hits, order]);
-  const shownFields = fields.filter((field) => visible.includes(field));
   const keys = ordered.map(hitKey);
   const allOpen = keys.length > 0 && keys.every((key) => open.has(key));
-
-  if (view === "json")
-    return <CodeValue value={resultJson(result)} label="Result" copyName="JSON" />;
-  if (view === "trace") {
-    const trace = traceJson(result);
-    return trace ? (
-      <CodeValue value={trace} label="Trace" copyName="trace" />
-    ) : (
-      <p className="max-w-2xl text-sm text-muted-foreground">{NO_TRACE}</p>
-    );
-  }
 
   const columns: Column<{ hit: SearchHit; index: number }>[] = [
     {
@@ -254,7 +325,7 @@ export function SearchResultViews({
       cell: ({ hit, index }) => <span className="font-mono text-xs">{hitKey(hit, index)}</span>,
     },
     { header: "Score", align: "end", cell: ({ hit }) => formatScore(hit._score) ?? "" },
-    ...shownFields.map((field) => ({
+    ...fields.map((field) => ({
       header: field,
       cell: ({ hit }: { hit: SearchHit }) =>
         hit._source && field in hit._source ? (
@@ -273,109 +344,54 @@ export function SearchResultViews({
       <Aggregations outcomes={aggregationOutcomes(result)} />
       {hits.length === 0 ? (
         <p className="text-sm text-muted-foreground">{SEARCH_EMPTY}</p>
+      ) : view === "table" ? (
+        <RecordsTable
+          label="Results"
+          rows={ordered.map((hit, index) => ({ hit, index }))}
+          rowKey={({ hit, index }) => hitKey(hit, index)}
+          columns={columns}
+        />
       ) : (
-        <>
-          <div className="flex flex-wrap items-end gap-3" data-slot="search-result-controls">
-            <FormField label="Visible fields" htmlFor={fieldsId} className="w-64 max-w-full">
-              <MultiSelect value={visible} onValueChange={setVisible}>
-                <MultiSelectTrigger id={fieldsId} placeholder="No fields">
-                  {`${shownFields.length} of ${fields.length} fields`}
-                </MultiSelectTrigger>
-                <MultiSelectContent searchPlaceholder="Find a field">
-                  {fields.map((field) => (
-                    <MultiSelectItem key={field} value={field}>
-                      {field}
-                    </MultiSelectItem>
-                  ))}
-                </MultiSelectContent>
-              </MultiSelect>
-            </FormField>
-            <FormField label="Sort results by" htmlFor={orderId} className="w-44">
-              <Select value={order} onValueChange={(value) => setOrder(value as ResultOrder)}>
-                <SelectTrigger id={orderId} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {RESULT_ORDERS.map((entry) => (
-                    <SelectItem key={entry.value} value={entry.value}>
-                      {entry.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </FormField>
-            {view === "list" ? (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setOpen(allOpen ? new Set() : new Set(keys))}
-              >
-                {allOpen ? "Close all results" : "Open all results"}
-              </Button>
-            ) : null}
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button
               type="button"
               variant="outline"
-              onClick={() =>
-                saveFile(`search-results-${Date.now()}.csv`, resultsCsv(result), "text/csv")
-              }
+              onClick={() => setOpen(allOpen ? new Set() : new Set(keys))}
             >
-              Export results as CSV
+              {allOpen ? "Close all results" : "Open all results"}
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() =>
-                saveFile(
-                  `search-results-${Date.now()}.json`,
-                  resultJson(result),
-                  "application/json"
-                )
-              }
-            >
-              Export results as JSON
-            </Button>
+            <p className="text-xs text-muted-foreground">
+              A score ranks a document within this search. A higher score is a better match.
+            </p>
           </div>
-          {view === "table" ? (
-            <RecordsTable
-              label="Results"
-              rows={ordered.map((hit, index) => ({ hit, index }))}
-              rowKey={({ hit, index }) => hitKey(hit, index)}
-              columns={columns}
-            />
-          ) : (
-            <>
-              <p className="text-xs text-muted-foreground">
-                A score ranks a document within this search. A higher score is a better match.
-              </p>
-              <ul aria-label="Results" className="flex flex-col divide-y divide-border border-y">
-                {ordered.map((hit, index) => {
-                  const key = hitKey(hit, index);
-                  return (
-                    <HitRow
-                      key={key}
-                      hit={hit}
-                      index={index}
-                      fields={shownFields}
-                      searchText={searchText}
-                      open={open.has(key)}
-                      onToggle={(isOpen) =>
-                        setOpen((held) => {
-                          if (held.has(key) === isOpen) return held;
-                          const next = new Set(held);
-                          if (isOpen) next.add(key);
-                          else next.delete(key);
-                          return next;
-                        })
-                      }
-                    />
-                  );
-                })}
-              </ul>
-            </>
-          )}
-        </>
+          <ul aria-label="Results" className="flex flex-col divide-y divide-border border-y">
+            {ordered.map((hit, index) => {
+              const key = hitKey(hit, index);
+              return (
+                <HitRow
+                  key={key}
+                  hit={hit}
+                  index={index}
+                  fields={fields}
+                  searchText={searchText}
+                  open={open.has(key)}
+                  onToggle={(isOpen) =>
+                    setOpen((held) => {
+                      if (held.has(key) === isOpen) return held;
+                      const next = new Set(held);
+                      if (isOpen) next.add(key);
+                      else next.delete(key);
+                      return next;
+                    })
+                  }
+                />
+              );
+            })}
+          </ul>
+        </div>
       )}
+      <Trace result={result} asked={traceAsked} />
     </div>
   );
 }

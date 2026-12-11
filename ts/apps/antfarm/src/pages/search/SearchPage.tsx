@@ -1,4 +1,3 @@
-import { Checkbox, Label } from "@antfly/design-system";
 import {
   JsonEditable,
   WorkbenchPage,
@@ -7,7 +6,7 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   GENERATOR_DEFAULT_CONFIG,
@@ -20,15 +19,21 @@ import { useIndexes } from "@/hooks/use-indexes";
 import { useSearch } from "@/hooks/use-search";
 import {
   aggregationOutcomes,
+  defaultResultOrder,
   emptySearchForm,
+  formatSearchTime,
   formOfRequest,
   fullTextIndexes,
   projectionHint,
+  type ResultOrder,
   readSearchDraft,
   readSearchView,
   requestJson,
   requestOfForm,
   requestOfJson,
+  resultFields,
+  resultJson,
+  resultsCsv,
   SEARCH_BEFORE,
   SEARCH_DESCRIPTION,
   SEARCH_EMPTY,
@@ -37,9 +42,13 @@ import {
   type SearchDraft,
   type SearchForm,
   type SearchRequest,
+  type SearchResult,
   schemaFields,
+  searchCount,
   searchErrorMessage,
   searchHits,
+  searchKindSentence,
+  searchModels,
   searchParamsOfDraft,
   searchPath,
   searchRefusalData,
@@ -54,7 +63,7 @@ import { getAntfarmRuntimeConfig } from "@/runtime-config";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
 import { DescribeSearch } from "./describe-search";
 import { SearchFormFields } from "./search-form";
-import { SearchResultViews } from "./search-results";
+import { ResultRefine, SearchResultBody, saveFile } from "./search-results";
 
 const RUN = "Run search";
 
@@ -105,6 +114,13 @@ function Search({ context }: { context: SearchContext }) {
   }, [addressKey]);
 
   const search = useSearch(table, ranRequest);
+  // The last result stays on the page while the next request runs, and when it fails.
+  const [held, setHeld] = useState<{ result: SearchResult; request: SearchRequest | null } | null>(
+    null
+  );
+  useEffect(() => {
+    if (search.result) setHeld({ result: search.result, request: ranRequest });
+  }, [search.result, ranRequest]);
   const current = requestOfDraft(draft, context);
   const fields = useMemo(() => schemaFields(context.table), [context.table]);
 
@@ -114,18 +130,22 @@ function Search({ context }: { context: SearchContext }) {
   const inherited = preferred?.provider === "chatgpt" ? null : preferred;
   const [generator, setGenerator] = useState<GeneratorConfig | null>(null);
   const inheritedLabels = getInheritedGeneratorLabels(inherited);
-  const traceId = useId();
 
-  const run = () => {
-    if (current.needs || !current.request) return;
-    const next = searchParamsOfDraft(draft);
-    const key = searchRequestKey(next);
+  // What the result shows without a run, kept from one run to the next.
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [order, setOrder] = useState<ResultOrder | null>(null);
+
+  /** Runs the request the draft holds: the one on the page, or one just put in the form. */
+  const run = (next: SearchDraft = draft) => {
+    const { request, needs } = requestOfDraft(next, context);
+    if (needs || !request) return;
+    const key = searchRequestKey(searchParamsOfDraft(next));
     if (ran && key === addressKey) {
       search.refetch();
       return;
     }
     written.current = key;
-    navigate(searchPath(table, draft, view), { preventScrollReset: true });
+    navigate(searchPath(table, next, view), { preventScrollReset: true });
   };
 
   const setForm = (form: SearchForm) => setDraft({ mode: "form", form });
@@ -149,19 +169,32 @@ function Search({ context }: { context: SearchContext }) {
     else setRefused(taken.refused);
   };
 
-  const result = search.result;
+  const reset = () => {
+    setDraft({ mode: "form", form: emptySearchForm() });
+    setRefused(null);
+    setHeld(null);
+    setHidden(new Set());
+    setOrder(null);
+    navigate(searchPath(table), { preventScrollReset: true });
+  };
+
+  const result = search.result ?? held?.result;
+  const resultRequest = search.result ? ranRequest : held?.request;
   const hits = searchHits(result);
   const failed = search.isError && !search.isFetching;
-  const refusalData = failed && ran?.mode === "json" ? searchRefusalData(search.error) : null;
+  const refusalData = failed ? searchRefusalData(search.error) : null;
   // A source that is checked while results are shown says so above them, also when there are none.
   const checksSources = getAntfarmRuntimeConfig().sourceDiagnostics === true;
   const nothing =
     !failed &&
     result !== undefined &&
+    result !== null &&
     hits.length === 0 &&
     aggregationOutcomes(result).length === 0 &&
-    (view === "list" || view === "table") &&
     !checksSources;
+  const returned = useMemo(() => resultFields(result), [result]);
+  const shownFields = returned.filter((field) => !hidden.has(field));
+  const shownOrder = order ?? defaultResultOrder(resultRequest);
 
   const viewHref = (value: string) => {
     const next = new URLSearchParams(params);
@@ -176,44 +209,17 @@ function Search({ context }: { context: SearchContext }) {
       title="Search"
       description={SEARCH_DESCRIPTION}
       parents={[tableCrumb(table)]}
-      run={{ label: RUN, running: search.isFetching, needs: current.needs }}
-      onRun={run}
+      reset={{ label: "Reset request", onSelect: reset }}
+      run={{
+        label: RUN,
+        running: search.isFetching,
+        needs: current.needs,
+        status: draft.mode === "form" ? searchKindSentence(draft.form) : null,
+      }}
+      onRun={() => run()}
       onCancel={search.cancel}
     >
-      <WorkbenchRequest
-        options={
-          draft.mode === "form" ? (
-            <>
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id={traceId}
-                  checked={draft.form.trace}
-                  onCheckedChange={(checked) => setForm({ ...draft.form, trace: checked === true })}
-                />
-                <Label htmlFor={traceId} className="font-normal">
-                  Include a trace of how the search was run
-                </Label>
-              </div>
-              <fieldset className="flex min-w-0 flex-col gap-3">
-                <legend className="text-sm font-medium text-foreground">
-                  Model that writes filters
-                </legend>
-                <GeneratorSelector
-                  value={generator}
-                  onChange={setGenerator}
-                  defaultConfig={GENERATOR_DEFAULT_CONFIG}
-                  defaultLabel={inheritedLabels.label}
-                  defaultDescription={inheritedLabels.description}
-                  customLabel="A model chosen here"
-                  customDescription="Pick the provider and the model that write filters on this page."
-                  providers={QUERY_BUILDER_PROVIDERS}
-                  showTemperature={false}
-                />
-              </fieldset>
-            </>
-          ) : undefined
-        }
-      >
+      <WorkbenchRequest>
         <JsonEditable
           label="Search request"
           editing={draft.mode === "json"}
@@ -233,6 +239,32 @@ function Search({ context }: { context: SearchContext }) {
                 generator={generator ?? inherited}
                 current={queryFromGroup(draft.form.filter)}
                 onUse={(filter) => setForm({ ...draft.form, filter: groupFromQuery(filter) })}
+                onUseAndRun={(filter) => {
+                  const next: SearchDraft = {
+                    mode: "form",
+                    form: { ...draft.form, filter: groupFromQuery(filter) },
+                  };
+                  setDraft(next);
+                  run(next);
+                }}
+                modelPicker={
+                  <fieldset className="flex min-w-0 flex-col gap-3">
+                    <legend className="text-sm font-medium text-foreground">
+                      Model that writes filters
+                    </legend>
+                    <GeneratorSelector
+                      value={generator}
+                      onChange={setGenerator}
+                      defaultConfig={GENERATOR_DEFAULT_CONFIG}
+                      defaultLabel={inheritedLabels.label}
+                      defaultDescription={inheritedLabels.description}
+                      customLabel="A model chosen here"
+                      customDescription="Pick the provider and the model that write filters on this page."
+                      providers={QUERY_BUILDER_PROVIDERS}
+                      showTemperature={false}
+                    />
+                  </fieldset>
+                }
               />
               <SearchFormFields
                 form={draft.form}
@@ -250,25 +282,74 @@ function Search({ context }: { context: SearchContext }) {
         title="Results"
         before={SEARCH_BEFORE}
         summary={result ? searchSummary(result) : undefined}
+        ran={
+          result
+            ? {
+                count: { label: "Documents", value: searchCount(result) },
+                model: searchModels(resultRequest, context.indexes) ?? undefined,
+                time: typeof result.took === "number" ? formatSearchTime(result.took) : undefined,
+              }
+            : undefined
+        }
         empty={nothing ? SEARCH_EMPTY : null}
         error={
           failed
             ? {
                 title: "Unable to run this search",
                 message: searchErrorMessage("search", search.error),
-                // A person who wrote the request as JSON reads what the server said about it.
                 data: refusalData ? { label: "Server message", value: refusalData } : undefined,
               }
             : null
         }
         views={{ value: view, options: SEARCH_VIEWS, hrefFor: viewHref }}
+        raw={{
+          request: current.request ? requestJson(current.request) : null,
+          response: result ? resultJson(result) : null,
+        }}
+        copy={result ? { label: "Copy results", value: resultJson(result) } : undefined}
+        actions={
+          result
+            ? [
+                {
+                  label: "Export results as CSV",
+                  onSelect: () =>
+                    saveFile(`search-results-${Date.now()}.csv`, resultsCsv(result), "text/csv"),
+                },
+                {
+                  label: "Export results as JSON",
+                  onSelect: () =>
+                    saveFile(
+                      `search-results-${Date.now()}.json`,
+                      resultJson(result),
+                      "application/json"
+                    ),
+                },
+              ]
+            : undefined
+        }
+        refine={
+          result && hits.length > 0 ? (
+            <ResultRefine
+              fields={returned}
+              hidden={hidden}
+              onHiddenChange={setHidden}
+              order={shownOrder}
+              onOrderChange={setOrder}
+            />
+          ) : undefined
+        }
       >
-        {result && !nothing ? (
-          <SearchResultViews
+        {result && !nothing && view !== "raw" ? (
+          <SearchResultBody
             table={table}
             result={result}
             view={view}
             searchText={ran?.mode === "form" ? ran.form.query : ""}
+            fields={shownFields}
+            order={shownOrder}
+            traceAsked={
+              (resultRequest as { profile?: unknown } | null | undefined)?.profile === true
+            }
           />
         ) : undefined}
       </WorkbenchResult>

@@ -1,5 +1,5 @@
 import {
-  Button,
+  Checkbox,
   Input,
   Label,
   MultiSelect,
@@ -28,12 +28,12 @@ import {
   newRangeRow,
   type OrderRow,
   type SchemaFields,
+  SEARCH_QUERY_PLACEHOLDER,
   type SearchForm,
   type SearchIndex,
-  searchKindSentence,
   splitFields,
 } from "@/lib/search";
-import { FilterGroupFields, RowField } from "./filter-fields";
+import { FieldChips, type FieldOffer, FilterGroupFields, RowField } from "./filter-fields";
 
 /** The value of the choice that names no full-text index. */
 const SCHEMA_INDEX = "__schema__";
@@ -49,11 +49,11 @@ function capitalized(word: string): string {
 function AggregationFields({
   row,
   onChange,
-  fieldsListId,
+  offer,
 }: {
   row: AggregationRow;
   onChange: (row: AggregationRow) => void;
-  fieldsListId: string;
+  offer: FieldOffer;
 }) {
   const set = (change: Partial<AggregationRow>) => onChange({ ...row, ...change });
   const ranged = row.type === "range" || row.type === "date_range";
@@ -105,7 +105,7 @@ function AggregationFields({
         {(id) => (
           <Input
             id={id}
-            list={fieldsListId}
+            list={offer.listId}
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -114,6 +114,14 @@ function AggregationFields({
           />
         )}
       </RowField>
+      {row.field === "" ? (
+        <FieldChips
+          offer={offer}
+          label="Fields the aggregation can read"
+          actionLabel="Aggregate field"
+          onPick={(field) => set({ field })}
+        />
+      ) : null}
       {row.type === "terms" ? (
         <RowField label="Most buckets" className="w-28">
           {(id) => (
@@ -222,11 +230,11 @@ function AggregationFields({
 function OrderFields({
   row,
   onChange,
-  fieldsListId,
+  offer,
 }: {
   row: OrderRow;
   onChange: (row: OrderRow) => void;
-  fieldsListId: string;
+  offer: FieldOffer;
 }) {
   return (
     <>
@@ -234,7 +242,7 @@ function OrderFields({
         {(id) => (
           <Input
             id={id}
-            list={fieldsListId}
+            list={offer.listId}
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -259,6 +267,14 @@ function OrderFields({
           </Select>
         )}
       </RowField>
+      {row.field === "" ? (
+        <FieldChips
+          offer={offer}
+          label="Fields to sort by"
+          actionLabel="Sort by field"
+          onPick={(field) => onChange({ ...row, field })}
+        />
+      ) : null}
     </>
   );
 }
@@ -304,17 +320,30 @@ export function SearchFormFields({
   const fullTextId = useId();
   const fullTextHelpId = useId();
   const queryId = useId();
-  const queryHelpId = useId();
   const fieldsId = useId();
   const fieldsHelpId = useId();
   const limitId = useId();
   const offsetId = useId();
   const offsetHelpId = useId();
+  const traceId = useId();
   const searchableListId = useId();
   const returnableListId = useId();
   const semantic = form.vectorIndexes.length > 0;
   const named = splitFields(form.fields);
-  const offered = fields.returnable.filter((field) => !named.includes(field));
+  const searchable: FieldOffer = {
+    listId: searchableListId,
+    fields: fields.searchable,
+    types: fields.types,
+  };
+  const returnable: FieldOffer = {
+    listId: returnableListId,
+    fields: fields.returnable.map((field) => ({ name: field, label: field })),
+    types: fields.types,
+  };
+  const offered: FieldOffer = {
+    ...returnable,
+    fields: returnable.fields.filter((field) => !named.includes(field.name)),
+  };
 
   return (
     <div className="flex w-full flex-col gap-6">
@@ -401,13 +430,10 @@ export function SearchFormFields({
         <Input
           id={queryId}
           autoComplete="off"
-          aria-describedby={queryHelpId}
+          placeholder={SEARCH_QUERY_PLACEHOLDER}
           value={form.query}
           onChange={(event) => set({ query: event.target.value })}
         />
-        <p id={queryHelpId} className="text-xs text-muted-foreground">
-          {searchKindSentence(form)}
-        </p>
       </FormField>
 
       <FormField label="Fields to return" htmlFor={fieldsId}>
@@ -425,30 +451,19 @@ export function SearchFormFields({
           {projectionHint ??
             "Separate field names with commas. With no fields named, a result holds every field."}
         </p>
-        {offered.length > 0 ? (
-          <ul aria-label="Fields of the schema" className="flex flex-wrap gap-2">
-            {offered.map((field) => (
-              <li key={field}>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-label={`Add field ${field}`}
-                  onClick={() => set({ fields: addField(form.fields, field) })}
-                >
-                  {field}
-                </Button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
+        <FieldChips
+          offer={offered}
+          label="Fields of the schema"
+          actionLabel="Add field"
+          onPick={(field) => set({ fields: addField(form.fields, field) })}
+        />
       </FormField>
 
       <Group title="Filters" help="Filters narrow the documents a search reads.">
         <FilterGroupFields
           group={form.filter}
           onChange={(filter) => set({ filter })}
-          fieldsListId={searchableListId}
+          offer={searchable}
         />
       </Group>
 
@@ -494,7 +509,7 @@ export function SearchFormFields({
             <OrderFields
               row={row}
               onChange={(next) => set({ order: replaceAt(form.order, index, next) })}
-              fieldsListId={returnableListId}
+              offer={returnable}
             />
           )}
         </RepeatingGroup>
@@ -519,11 +534,22 @@ export function SearchFormFields({
             <AggregationFields
               row={row}
               onChange={(next) => set({ aggregations: replaceAt(form.aggregations, index, next) })}
-              fieldsListId={searchableListId}
+              offer={searchable}
             />
           )}
         </RepeatingGroup>
       </Group>
+
+      <div className="flex items-center gap-2">
+        <Checkbox
+          id={traceId}
+          checked={form.trace}
+          onCheckedChange={(checked) => set({ trace: checked === true })}
+        />
+        <Label htmlFor={traceId} className="font-normal">
+          Include a trace of how the search was run
+        </Label>
+      </div>
     </div>
   );
 }

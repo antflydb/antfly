@@ -1,9 +1,20 @@
-import { Button, CodeBlock, CodeBlockContent } from "@antfly/design-system";
-import { Check, Copy } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  HighlightedCodeBlock,
+} from "@antfly/design-system";
+import { Check, ChevronRight, Copy } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 /** The most characters of a long text shown before "Show more". */
 const LONG_TEXT = 200;
+/** The most plain values of a list shown as badges. A longer list opens to show its items. */
+const SHORT_LIST = 5;
+/** An object with more fields than this, or a longer JSON text, opens to show its JSON. */
+const SMALL_OBJECT = { fields: 3, characters: 200 };
 
 function isVectorField(field: string): boolean {
   const name = field.toLowerCase();
@@ -16,6 +27,10 @@ function isNumbers(value: unknown): value is number[] {
   );
 }
 
+function isPlain(value: unknown): value is string | number | boolean {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
 function webAddress(value: string): string | null {
   if (!value.startsWith("http://") && !value.startsWith("https://")) return null;
   try {
@@ -23,6 +38,10 @@ function webAddress(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+function count(amount: number, noun: string): string {
+  return `${amount.toLocaleString("en-US")} ${amount === 1 ? noun : `${noun}s`}`;
 }
 
 /** What a value copies as: text as it is, anything else as JSON. */
@@ -63,10 +82,63 @@ function CopyField({ field, text }: { field: string; text: string }) {
   );
 }
 
+/** A list or an object that opens to show what it holds, under a line that says its size. */
+function Opening({
+  field,
+  summary,
+  copyText,
+  children,
+}: {
+  field: string;
+  summary: string;
+  copyText: string;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="flex min-w-0 flex-col gap-2">
+      <span className="flex min-w-0 items-center gap-2">
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="group h-auto px-1 py-0.5 text-xs font-normal"
+            aria-label={`${summary} in ${field}`}
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className="transition-transform group-data-[state=open]:rotate-90"
+            />
+            {summary}
+          </Button>
+        </CollapsibleTrigger>
+        <CopyField field={field} text={copyText} />
+      </span>
+      <CollapsibleContent className="min-w-0">{open ? children : null}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/** An image address drawn as its picture. A picture that does not load is left out. */
+function Thumbnail({ address, small }: { address: string; small: boolean }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <img
+      src={address}
+      alt=""
+      className={`${small ? "size-8" : "size-12"} shrink-0 rounded-md border object-cover`}
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 /**
  * One value of a document, drawn by what it is: a vector by its length, an
- * address as a link, a long text cut with "Show more", a list or an object as
- * JSON. `compact` is the one line a table cell holds.
+ * address as a link with its picture when it is an image, a long text cut
+ * with "Show more", a short list as badges, and a longer list or a larger
+ * object behind a line that opens it. `compact` is what a table cell holds.
  */
 export function FieldValue({
   field,
@@ -100,7 +172,7 @@ export function FieldValue({
   if (vector) {
     return (
       <span className="text-sm text-muted-foreground">
-        {`Vector of ${vector.length.toLocaleString("en-US")} numbers`}
+        {`Vector of ${count(vector.length, "number")}`}
       </span>
     );
   }
@@ -111,16 +183,7 @@ export function FieldValue({
       const image = /\.(jpg|jpeg|png|gif|webp|svg)$/i.test(new URL(address).pathname);
       return (
         <span className="flex min-w-0 items-center gap-2">
-          {image && !compact ? (
-            <img
-              src={address}
-              alt=""
-              className="size-12 shrink-0 rounded-md border object-cover"
-              onError={(event) => {
-                event.currentTarget.style.display = "none";
-              }}
-            />
-          ) : null}
+          {image ? <Thumbnail address={address} small={compact} /> : null}
           <a
             href={address}
             target="_blank"
@@ -159,25 +222,83 @@ export function FieldValue({
     );
   }
 
+  if (Array.isArray(value)) {
+    if (value.length === 0)
+      return <span className="text-sm text-muted-foreground">Empty list</span>;
+    if (value.every(isPlain) && value.length <= SHORT_LIST) {
+      return (
+        <ul aria-label={field} className="flex min-w-0 flex-wrap gap-1">
+          {value.map((item, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a list may hold the same value twice
+            <li key={index} className="min-w-0">
+              <Badge className="max-w-full truncate font-normal">{String(item)}</Badge>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+    if (compact) {
+      return <span className="text-sm text-muted-foreground">{count(value.length, "item")}</span>;
+    }
+    return (
+      <Opening
+        field={field}
+        summary={`List of ${count(value.length, "item")}`}
+        copyText={fieldValueText(value)}
+      >
+        <ol className="flex min-w-0 flex-col gap-2 border-l border-border pl-3">
+          {value.map((item, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: an item is known by its position
+            <li key={index} className="flex min-w-0 items-start gap-2">
+              <span className="shrink-0 font-mono text-xs text-muted-foreground">{index + 1}</span>
+              <span className="min-w-0 flex-1">
+                <FieldValue field={`${field} ${index + 1}`} value={item} compact />
+              </span>
+            </li>
+          ))}
+        </ol>
+      </Opening>
+    );
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) {
+    return <span className="text-sm text-muted-foreground">Empty object</span>;
+  }
   const json = fieldValueText(value);
   if (compact) {
     return (
       <span className="line-clamp-2 font-mono text-xs break-all">{JSON.stringify(value)}</span>
     );
   }
+  if (entries.length <= SMALL_OBJECT.fields && json.length <= SMALL_OBJECT.characters) {
+    return (
+      <dl className="flex min-w-0 flex-col gap-1 border-l border-border pl-3">
+        {entries.map(([key, entry]) => (
+          <div key={key} className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <dt className="font-mono text-xs text-muted-foreground">{key}</dt>
+            <dd className="min-w-0">
+              <FieldValue field={`${field}.${key}`} value={entry} compact />
+            </dd>
+          </div>
+        ))}
+      </dl>
+    );
+  }
   return (
-    <span className="flex min-w-0 items-start gap-2">
-      <CodeBlock size="sm" className="min-w-0 flex-1">
-        <CodeBlockContent
-          wrap
-          role="group"
-          aria-label={field}
-          className="max-h-48 px-3 py-2 text-xs break-all"
-        >
-          {json}
-        </CodeBlockContent>
-      </CodeBlock>
-      <CopyField field={field} text={json} />
-    </span>
+    <Opening
+      field={field}
+      summary={`Object with ${count(entries.length, "field")}`}
+      copyText={json}
+    >
+      <HighlightedCodeBlock
+        code={json}
+        language="json"
+        size="sm"
+        copyable={false}
+        wrap
+        contentClassName="max-h-64"
+      />
+    </Opening>
   );
 }
