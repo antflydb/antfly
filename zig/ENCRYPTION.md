@@ -699,6 +699,11 @@ Fresh native restore jobs require manifest verification after that commit,
 including after the verifier configuration is removed. Raft snapshots carry
 the requirement, and voters that have recorded it reject snapshots that omit
 it. Previously admitted restores continue under their original policy.
+After upgrading a group that already used signed restores, admit a signed
+restore on the new decoder before relying on the durable requirement. A
+new recovery cluster seeded from metadata that predates that admission
+cannot infer the later policy. Provision its trusted active verifier policy
+independently before allowing restore traffic.
 When rotating the active recovery policy, set
 `ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES` to an absolute path
 for the trusted JSON file containing `version: 1` and `policy_files`, an
