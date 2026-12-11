@@ -39,6 +39,8 @@ class ColdWaveTest(unittest.TestCase):
             )
             path.write_text(json.dumps(row))
             self.assertEqual(wave(path, {"0": digest}, width=1)[2]["correct"], 1)
+            full_oracle = {str(i): digest for i in range(8)}
+            self.assertEqual(wave(path, full_oracle, width=1)[2]["correct"], 1)
             with self.assertRaises(ValueError):
                 wave(path, {"0": digest}, width=8)
             with self.assertRaises(ValueError):
