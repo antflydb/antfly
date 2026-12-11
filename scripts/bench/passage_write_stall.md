@@ -703,3 +703,27 @@ The eight-reader candidate cold waves completed in 0.347 and 0.467 s (pooled req
 All 1,024 supplied vectors acknowledged in 32 batches (p95/max 0.419/0.530 s). All 110 scheduled active reads succeeded with zero skips and p95/p99/max 0.150/0.153/0.153 s. After the final acknowledgement the unique row was first found by targeted search at 42.29 s, the first witnessed applied/target equality was at 47.69 s, and broad search returned the row at rank one at 47.86 s. There were zero targeted, broad or status probe errors. The 2 s targeted and 10 s catch-up goals were missed. In the instrumented mutation summary, finding leaves took 21.69 s and splitting leaves took 13.80 s. The split counters included 4.02 s of matrix metadata lookup and 9.75 s of external loading. These clocks are nested. This is a bounded trial; the final retained-corpus replay remains gated on cold and freshness results.
 
 An initial attempt exited during candidate startup because the staged executable had mode 0700 and the inference worker ran as UID 10001. The reported pair started fresh after changing the staged binary to 0755 and verifying its original checksum. The initial attempt is excluded.
+
+### Closing serving owner and replacement routing
+
+The bounded qualification on `cb19777916` recorded a 2.173 s solo request, with 2.058 s before kernel execution and waits attributed to an unrelated replacement shard. The trace identifies the blocking shard but omits the serving owner's state. Run the linked owner regression from `zig/`:
+
+```sh
+zig build antfly-storage-owner-source-test '-Dstorage-owner-source-test-filter=query joins cold owner recovery'
+```
+
+It pauses a replacement open, then pauses the serving owner's close. Releasing only the close must allow the serving shard to reopen and answer before the replacement resumes. The test distinguishes waiting on the closing owner from joining the unrelated opener by checking the actual admission result. Its timeout is a deadlock guard.
+
+The same qualification recorded 21.685 s finding leaves for 1,024 supplied 768-dimensional vectors, with 2,048 quantized decisions and zero exact child scores. Run the small routing regression by default or opt into its seeded 8,192-row tree and 1,024-vector transaction:
+
+```sh
+zig build antfly-hbc-insert-route-test
+zig build install-hbc-insert-route-bench --release=fast
+ANTFLY_BENCH_HBC_INSERT_ROUTE=1 ANTFLY_BENCH_HBC_INSERT_REOPEN=1 ./zig-out/bin/hbc-insert-route-bench --suite-filter "coalesced batch insert routes writes with quantized child scores"
+```
+
+Compare child centroid handle acquisitions, exact scores, routing time and the digest of final leaf assignments and eight top-20 rankings across binaries. The quantized-only fixture requires zero child centroid handles. The exact fallback fixture forces cache eviction and checks that exact routing still loads stable handles. The scaled index is smaller than the 1.12-million-row replacement and uses synthetic vectors. A matched retained trial is needed to measure its effect on time to first visibility and convergence.
+
+With the original index still open, the scaled control on `cb19777916` (counter instrumentation only) made 2,048 quantized decisions, computed zero exact scores and acquired 272 child centroid handles. The lazy-loading variant acquired zero. Both returned SHA-256 `b0de1c8eebb13d12efba3537114cb053504ba23cf05b2ab28fd997dbe453001b` for ordered leaf assignments and rankings. Its paired routing times were 44.4/35.3 ms on control and 52.4/52.5 ms with lazy loading during concurrent compilation. This establishes the excess acquisitions and does not establish a latency improvement. Setting `ANTFLY_BENCH_HBC_INSERT_REOPEN=1` closes and reopens the index before routing, clearing process-owned index caches. The operating-system page cache may remain warm.
+
+Retaining the parent's quantized routing data for the batch reduced handle acquisitions from one per decision to one per visited internal node (17). The same 2,048 decisions and all digests matched on both branches. In two control/fixed/fixed/control series, routing after reopening took 37.1/36.8/30.8/237.7 ms and routing immediately after building took 39.1/14.9/9.1/64.3 ms. These clocks cover leaf selection only. Concurrent compilation affected timings, particularly the final reopened control. The zero redundant centroid loads and one parent handle per visited internal node are deterministic regression checks.
