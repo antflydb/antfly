@@ -129,6 +129,7 @@ def wave(path, oracle=None, width=8, *, warm=False):
             failures=failures,
             arrival_offsets_s=schedule,
             slowest_service_s=max(service_times),
+            completion_spread_s=max(ends) - min(ends),
             slowest_s=max(timings),
             wave_s=max(ends),
         ),
@@ -239,6 +240,8 @@ def db_wave(path, plan, width, *, warm=False):
             failures=[],
             slowest_s=max(times),
             wave_s=wave_ns / 1e9,
+            slowest_service_s=max(int(row["db_ns"]) for row in rows) / 1e9,
+            completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
             profiled_ordinals=profiled_ids,
             physical_reads=reads,
             physical_bytes=size,
@@ -345,7 +348,7 @@ def compare(
         control_tail_s=control_tail_s,
         control_tail_reproduced=(
             all(
-                w["correct"] == width and w["slowest_s"] >= control_tail_s
+                w["correct"] == width and w["slowest_service_s"] >= control_tail_s
                 for w in old["waves"]
             )
             if control_tail_s is not None
@@ -390,7 +393,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--require-control-tail-s",
         type=float,
-        help="minimum slowest successful request in every cold control wave",
+        help="minimum duration inside a dispatched HTTP request or Zig DB search in each successful cold control",
     )
     args = parser.parse_args()
     if bool(args.zig_plan) != bool(args.zig_input_receipt):

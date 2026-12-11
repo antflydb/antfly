@@ -57,6 +57,8 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             self.assertEqual(times, [90e-9])
             self.assertEqual(stats["max_dispatch_lateness_s"], 5e-9)
             self.assertEqual(stats["wave_s"], 102e-9)
+            self.assertEqual(stats["slowest_service_s"], 80e-9)
+            self.assertEqual(stats["completion_spread_s"], 0)
             for bad in (
                 "",
                 event.replace("actual_ns=15", "actual_ns=25"),
@@ -280,6 +282,16 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             _, times, metrics = wave(path)
             self.assertAlmostEqual(max(times), 3)
             self.assertEqual(metrics["slowest_service_s"], 0.1)
+            # A late client dispatch counts toward latency, but it cannot
+            # reproduce a slow database request on the predecessor.
+            paths = [Path(tmp) / f"run-{i}.jsonl" for i in range(4)]
+            for receipt in paths:
+                receipt.write_bytes(path.read_bytes())
+            self.assertFalse(
+                compare(paths[:2], paths[2:], control_tail_s=2)[
+                    "control_tail_reproduced"
+                ]
+            )
             rows[1]["scheduled_offset_s"] = 3.05
             write()
             with self.assertRaisesRegex(ValueError, "before scheduled arrival"):
