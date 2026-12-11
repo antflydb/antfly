@@ -411,17 +411,7 @@ pub const TypedDocValuesFieldCoverage = struct {
     }
 };
 
-pub const CoverageValidation = struct {
-    execution_deadline_ns: ?u64 = null,
-    cancellation: ?CancellationToken = null,
-
-    pub fn checkActive(self: @This()) !void {
-        if (self.cancellation) |token| try token.check();
-        if (self.execution_deadline_ns) |deadline_ns| {
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-        }
-    }
-};
+pub const CoverageValidation = @import("coverage_validation.zig").CoverageValidation;
 
 fn freeTypedDocValuesCoverage(alloc: Allocator, coverage: []TypedDocValuesFieldCoverage) void {
     for (coverage) |*field| field.deinit();
@@ -483,11 +473,10 @@ fn initializeTypedDocValuesFieldCoverage(
 ) !void {
     if (coverage.initialized.load(.acquire)) return;
     if (validation) |active| {
-        try active.checkActive();
-        // Admission retries this transient condition. A request with a short
-        // deadline must never park behind another request's cold O(docs)
-        // validation scan.
-        if (!coverage.initialization_mutex.tryLock()) return error.StorageReadTemporarilyUnavailable;
+        if (active.join_initialization and active.cancellation == null and active.execution_deadline_ns == null and active.worker_stop == null)
+            coverage.lockInitialization()
+        else
+            try active.acquireProof(&coverage.initialization_mutex);
     } else {
         coverage.lockInitialization();
     }

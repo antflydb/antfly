@@ -13626,28 +13626,16 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    const coverage = snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         snapshot,
         field,
         mapping,
-        if (control.deadline_ns != null or control.cancellation != null)
-            .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }
-        else
-            null,
+        .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation, .worker_stop = control.worker_stop, .join_initialization = true },
         if (numeric_range_mode == .numeric_range and !runtime_schema_mod.hasNumericRangeCoverageMapping(schema, field))
             .sort_or_legacy_filter
         else
             numeric_range_mode,
-    ) catch |err| switch (err) {
-        // Another reader can be loading the immutable range witness or the
-        // typed column coverage. Leave predicate evaluation to the existing
-        // fallback until that proof is published.
-        error.StorageReadTemporarilyUnavailable => {
-            try control.check();
-            return false;
-        },
-        else => return err,
-    };
+    );
     return coverage.status == .covered;
 }
 
@@ -22414,7 +22402,8 @@ fn snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         defer segment_lease.deinit();
         const segment = segment_lease.entry;
         const numeric_coverage = if (mode != .sort_or_legacy_filter)
-            segment.reader.numericRangeCoverage(field) catch |err| switch (err) {
+            segment.reader.numericRangeCoverageWithValidation(field, validation) catch |err| switch (err) {
+                error.Canceled => return error.Cancelled,
                 error.InvalidSegment, error.CrcMismatch => return .{ .status = .malformed_doc_values_section },
                 else => return err,
             }
@@ -43537,7 +43526,7 @@ test "time series exact keyword filters admit empty shards without accepting mis
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
 }
 
-test "cold numeric range proof contention declines the indexed plan" {
+test "cold numeric range proof contention preserves filtered ANN eligibility" {
     const a = std.testing.allocator;
     const schema: runtime_schema_mod.TableSchema = .{
         .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
@@ -43558,7 +43547,9 @@ test "cold numeric range proof contention declines the indexed plan" {
         try std.testing.expect(directory.lock.tryLock());
         defer directory.lock.unlock();
         try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
-        try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+        try std.testing.expectError(error.Timeout, searchQueryCanUseSnapshotWithControl(snapshot, query, .{}, schema, false, .{
+            .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_ms,
+        }));
     }
     try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
     const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
