@@ -121707,6 +121707,35 @@ test "passage replacement times final acknowledgement through autonomous dense c
             vector: []const f32,
         };
 
+        fn verifyActiveTenantScopes(db: *DB, vector: []const f32) !void {
+            // Equal coordinates force isolation to come from the scope.
+            const Scope = struct { tenant: []const u8, filter: []const u8, key: []const u8 };
+            const scopes = [_]Scope{
+                .{ .tenant = "archive", .filter = "{\"term\":{\"tenant\":\"archive\"}}", .key = "row-0" },
+                .{ .tenant = "other", .filter = "{\"term\":{\"tenant\":\"other\"}}", .key = "row-1025" },
+            };
+            for (scopes) |scope| {
+                for (scopes) |doc| {
+                    const found = try lookup(db, .{ .tenant = scope.tenant, .filter = scope.filter, .key = doc.key, .page = doc.key, .vector = vector, .text_index = "text" }, true, null);
+                    try std.testing.expectEqual(std.mem.eql(u8, scope.key, doc.key), found);
+                }
+            }
+        }
+
+        fn matchesMarker(hits: []const types.SearchHit, key: []const u8, targeted: bool) !bool {
+            if (hits.len == 0) return false;
+            const first = std.mem.eql(u8, hits[0].id, key);
+            if (targeted and (!first or hits.len != 1)) return error.UnexpectedTargetedHit;
+            var seen = first;
+            for (hits[1..]) |hit| {
+                if (std.mem.eql(u8, hit.id, key)) {
+                    if (seen) return error.DuplicateMarker;
+                    seen = true;
+                }
+            }
+            return first;
+        }
+
         fn lookup(db: *DB, query: Query, targeted: bool, receipt: ?*ProjectionReceipt) !bool {
             const width: u32 = if (targeted) 1 else 100;
             var result = try db.search(db.alloc, .{
@@ -121720,7 +121749,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 .include_all_fields = false,
             });
             defer result.deinit();
-            const matched = result.hits.len != 0 and std.mem.eql(u8, query.key, result.hits[0].id);
+            const matched = try matchesMarker(result.hits, query.key, targeted);
             if (matched) if (receipt) |r| {
                 r.hits = try r.alloc.alloc(ProjectionReceipt.Hit, result.hits.len);
             };
@@ -121760,20 +121789,30 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active, &marker_vector);
         try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
     }
+    const other_tenant = try Fixture.writeRow(arena.allocator(), 1025, true, &marker_vector);
+    try active.batch(.{ .writes = &.{other_tenant}, .sync_level = .full_index });
     // A valid hit ID with an incorrect projected page must fail this oracle.
     var wrong_hit = [_]Fixture.ProjectionReceipt.Hit{.{ .id = "row-0", .page = "wrong-page" }};
     const wrong_projection = Fixture.ProjectionReceipt{ .alloc = a, .hits = &wrong_hit };
     try std.testing.expectError(error.PrimaryProjectionMismatch, wrong_projection.verify(&active));
+    const invalid_hit = types.SearchHit{ .id = @constCast("other"), .score = 0 };
+    const marker_hit = types.SearchHit{ .id = @constCast("marker"), .score = 1 };
+    try std.testing.expectError(error.UnexpectedTargetedHit, Fixture.matchesMarker(&.{invalid_hit}, "marker", true));
+    try std.testing.expectError(error.DuplicateMarker, Fixture.matchesMarker(&.{ marker_hit, marker_hit }, "marker", false));
+    try std.testing.expect(!try Fixture.matchesMarker(&.{ invalid_hit, marker_hit }, "marker", false));
     const Reader = struct {
         db: *DB,
         vector: []const f32,
         stop: std.atomic.Value(bool) = .init(false),
+        dispatch_started: std.atomic.Value(bool) = .init(false),
+        dispatch_completions: std.atomic.Value(usize) = .init(0),
         successes: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         err: ?anyerror = null,
         fn run(self: *@This()) void {
             defer self.ready.set(std.testing.io);
             while (!self.stop.load(.acquire)) {
+                const during_dispatch = self.dispatch_started.load(.acquire);
                 const match = Fixture.lookup(self.db, .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = self.vector }, true, null) catch |err| {
                     self.err = err;
                     return;
@@ -121782,6 +121821,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
                     self.err = error.MissingActivePassage;
                     return;
                 }
+                if (during_dispatch) _ = self.dispatch_completions.fetchAdd(1, .release);
                 _ = self.successes.fetchAdd(1, .release);
                 self.ready.set(std.testing.io);
                 sleepNs(10 * std.time.ns_per_ms);
@@ -121865,6 +121905,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
     if (accumulate and !paused) return error.MissingReplacementWorker;
     const min_replay_reads = readEnvUsize("ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS", 0);
     if (min_replay_reads != 0 and !paused) return error.ReplayIoSignatureRequiresPausedWorker;
+    try Fixture.verifyActiveTenantScopes(&active, &marker_vector);
     const before = replacement.executor.appliedSequence("vec") orelse 0;
     var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
@@ -121874,16 +121915,20 @@ test "passage replacement times final acknowledgement through autonomous dense c
             thread.join();
         }
         reader.ready.waitUncancelable(std.testing.io);
-        const initial_reads = reader.successes.load(.acquire);
-        try std.testing.expect(initial_reads > 0);
+        try std.testing.expect(reader.successes.load(.acquire) > 0);
         const device_before = try bench_io.Device.baseline();
         if (min_replay_reads != 0 and device_before == null) return error.MissingBenchmarkDevice;
         var batch_ack_ns: [32]u64 = undefined;
         const started = monotonicTimeNs();
+        // Both samples are inside dispatch. The lower bound excludes
+        // preflight, device sampling, worker release and post-ack reads.
+        reader.dispatch_started.store(true, .release);
+        var overlapping: usize = 0;
         var ack = started;
         for (&batch_ack_ns, 0..) |*duration, batch| {
             const dispatched = monotonicTimeNs();
             try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
+            if (batch + 1 == batch_ack_ns.len) overlapping = reader.dispatch_completions.load(.acquire);
             ack = monotonicTimeNs();
             duration.* = ack - dispatched;
         }
@@ -121896,7 +121941,6 @@ test "passage replacement times final acknowledgement through autonomous dense c
             paused = false;
             try std.testing.expectEqual(before, applied_at_ack);
         }
-        const overlapping = reader.successes.load(.acquire) - initial_reads;
         try std.testing.expect(overlapping != 0);
         const target = replacement.core.nextDerivedSequence();
         try std.testing.expect(target > before);
@@ -121974,6 +122018,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         // The exact IDs and projected pages from the timed result are checked
         // against primary documents after closing the device measurement.
         try projection.verify(&replacement);
+        try Fixture.verifyActiveTenantScopes(&active, &marker_vector);
         if (require_write_latency) {
             if (sorted_ack_ns[30] > 500 * std.time.ns_per_ms) return error.BatchWriteP95ExceededHalfSecond;
             if (sorted_ack_ns[31] > 2 * std.time.ns_per_s) return error.BatchWriteMaximumExceededTwoSeconds;
