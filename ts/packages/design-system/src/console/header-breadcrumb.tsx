@@ -57,7 +57,8 @@ export function HeaderBreadcrumb({
                     {crumb.label}
                   </BreadcrumbPage>
                 ) : (
-                  <BreadcrumbLink asChild>
+                  // A crumb is at least 24 pixels tall, the least target size.
+                  <BreadcrumbLink asChild className="inline-flex min-h-6 items-center">
                     <Link href={crumb.href}>{crumb.label}</Link>
                   </BreadcrumbLink>
                 )}

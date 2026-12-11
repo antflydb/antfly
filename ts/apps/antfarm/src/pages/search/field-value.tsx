@@ -103,7 +103,7 @@ function Opening({
             type="button"
             variant="ghost"
             size="sm"
-            className="group h-auto px-1 py-0.5 text-xs font-normal"
+            className="group h-auto min-h-6 px-1 py-0.5 text-xs font-normal"
             aria-label={`${summary} in ${field}`}
           >
             <ChevronRight
@@ -188,7 +188,7 @@ export function FieldValue({
             href={address}
             target="_blank"
             rel="noopener noreferrer"
-            className="min-w-0 truncate text-sm text-primary underline-offset-4 hover:underline"
+            className="min-w-0 truncate text-sm leading-6 text-primary underline-offset-4 hover:underline"
           >
             {value}
           </a>
@@ -209,7 +209,7 @@ export function FieldValue({
               type="button"
               variant="link"
               size="sm"
-              className="h-auto p-0 text-xs"
+              className="h-auto min-h-6 p-0 text-xs"
               aria-label={`${open ? "Show less" : "Show more"} of ${field}`}
               onClick={() => setOpen(!open)}
             >

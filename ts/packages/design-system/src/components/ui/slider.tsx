@@ -3,6 +3,7 @@
 import { Slider as SliderPrimitive } from "radix-ui";
 import * as React from "react";
 
+import { TARGET_AREA } from "@/lib/target-area";
 import { cn } from "@/lib/utils";
 
 function Slider({
@@ -63,6 +64,7 @@ function Slider({
             // square ink-bordered handle — sits on top of the amber range,
             // bg-background gives high contrast in both light and dark modes
             "block size-[14px] shrink-0 rounded-full",
+            TARGET_AREA,
             "bg-background border-(length:--border-width) border-amber-500",
             "transition-[box-shadow,border-color] outline-none",
             "hover:border-ring focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30",

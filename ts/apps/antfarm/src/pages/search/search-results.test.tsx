@@ -210,6 +210,24 @@ describe("a field's value", () => {
     expect(screen.getByText(/"key0"/)).toBeTruthy();
   });
 
+  it("makes every control of a value at least 24 pixels tall", () => {
+    const meta = Object.fromEntries(
+      Array.from({ length: 6 }, (_value, index) => [`key${index}`, `value ${index}`])
+    );
+    render(
+      <>
+        <FieldValue field="meta" value={meta} />
+        <FieldValue field="body" value={"word ".repeat(60)} />
+        <FieldValue field="url" value="https://example.com/page" />
+      </>
+    );
+    const tall = (element: HTMLElement) =>
+      element.className.split(/\s+/).some((name) => name === "min-h-6" || name === "leading-6");
+    expect(tall(screen.getByRole("button", { name: "Object with 6 fields in meta" }))).toBe(true);
+    expect(tall(screen.getByRole("button", { name: "Show more of body" }))).toBe(true);
+    expect(tall(screen.getByRole("link", { name: "https://example.com/page" }))).toBe(true);
+  });
+
   it("shows a small object inline", () => {
     render(<FieldValue field="author" value={{ name: "Ada", year: 1843 }} />);
     expect(screen.getByText("name")).toBeTruthy();

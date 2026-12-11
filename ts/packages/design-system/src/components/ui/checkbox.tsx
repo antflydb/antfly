@@ -4,6 +4,7 @@ import { Check } from "lucide-react";
 import { Checkbox as CheckboxPrimitive } from "radix-ui";
 import type * as React from "react";
 
+import { TARGET_AREA } from "@/lib/target-area";
 import { cn } from "@/lib/utils";
 
 function Checkbox({ className, ...props }: React.ComponentProps<typeof CheckboxPrimitive.Root>) {
@@ -12,6 +13,7 @@ function Checkbox({ className, ...props }: React.ComponentProps<typeof CheckboxP
       data-slot="checkbox"
       className={cn(
         "peer shrink-0 self-start mt-0.5",
+        TARGET_AREA,
         // 16px square, deliberate token-width (--border-width) border, no radius, no shadow
         "size-4 rounded-sm border-(length:--border-width) border-input bg-transparent",
         // checked state: ink fill — amber is reserved for the primary action

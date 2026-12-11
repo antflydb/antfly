@@ -151,7 +151,7 @@ function HitRow({
       {preview ? <p className="line-clamp-2 text-sm text-muted-foreground">{preview}</p> : null}
       {microsoft?.openUrl ? (
         <a
-          className="w-fit text-sm text-primary underline-offset-4 hover:underline"
+          className="w-fit text-sm leading-6 text-primary underline-offset-4 hover:underline"
           href={microsoft.openUrl}
           target="_blank"
           rel="noopener noreferrer"

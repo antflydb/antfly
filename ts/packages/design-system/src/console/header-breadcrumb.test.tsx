@@ -24,6 +24,8 @@ describe("HeaderBreadcrumb", () => {
     const nav = screen.getByRole("navigation", { name: "breadcrumb" });
     await waitFor(() => expect(within(nav).getByText("openai.api_key")).toBeInTheDocument());
     expect(within(nav).getByRole("link", { name: "Secrets" })).toHaveAttribute("href", "/secrets");
+    // A crumb is at least 24 pixels tall, the least target size.
+    expect(within(nav).getByRole("link", { name: "Secrets" })).toHaveClass("min-h-6");
     const current = within(nav).getByText("openai.api_key");
     expect(current).toHaveAttribute("aria-current", "page");
     expect(current.closest("a")).toBeNull();

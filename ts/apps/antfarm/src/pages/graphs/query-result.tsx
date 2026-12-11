@@ -57,7 +57,7 @@ export function QueryRows({
                 type="button"
                 variant="link"
                 size="sm"
-                className="h-auto p-0 font-mono text-xs whitespace-pre-wrap"
+                className="h-auto min-h-6 p-0 font-mono text-xs whitespace-pre-wrap"
                 onClick={() => onOpen(value)}
               >
                 {cellText(value)}

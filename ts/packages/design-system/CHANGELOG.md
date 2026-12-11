@@ -46,6 +46,7 @@
 - `dashboard.css` honours `prefers-reduced-motion: reduce` on a page that holds
   `.af-dashboard`: transitions and animations end at once and scrolling jumps, in the page
   and in the menus, dialogs and popovers it opens.
+- The links of `HeaderBreadcrumb` are at least 24 pixels tall.
 - `SkipToContent` and `ConsoleContent` are new: a "Skip to content" link, shown when it
   has the focus, and the region it leads to.
 - `ConfirmDialog` hands the focus back to the control that opened it. When that control
@@ -106,6 +107,9 @@
 - `Slider` with one thumb gives the thumb the `aria-label` or `aria-labelledby` it was
   given, so a screen reader names the control it lands on. A slider with several thumbs
   keeps the name on its root.
+- `Checkbox`, `RadioGroupItem`, `Switch` and the thumb of `Slider` take presses on an
+  area of at least 24 by 24 pixels centered on them, the least target size. They look as
+  they did.
 
 ### Design-system check
 
