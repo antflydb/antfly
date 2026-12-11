@@ -146,6 +146,15 @@ audit can reuse its verification under the same unchanged keyring. This
 checks archive wrappers. Use an actual restore to qualify the table data
 and any field keys inside the archive.
 
+To audit copies across repository rotations, set `recovery_profile` on each
+copy that needs its own credentials. Keep `signature_set` in the inventory and
+put `policy`, `catalog_keyring` and `shard_keyring` in the named profile in
+the independently trusted `--native-recovery-profiles` JSON file. Use absolute
+paths or paths relative to that file. The policy must come from the selected
+profile. An unknown profile makes the copy unverified. The shared
+`--manifest-openssl-library` option still applies. Copies without a profile
+continue to use their inventory policy and the command-line keyrings.
+
 Use `managed_afe` for an embedded `.afe` export containing only named
 managed tables. Set `tables` to the complete list of exported names from
 the retention catalog. Run with a compatible `antfly_embedded` SDK and

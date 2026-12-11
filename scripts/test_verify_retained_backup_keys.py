@@ -225,6 +225,80 @@ def test_native_reuses_only_unchanged_archive_and_keyring_verification(
     ]
 
 
+def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
+    native_inventory, monkeypatch, capsys
+):
+    manifest, reports, _, _ = native_inventory
+    root = manifest.parent
+    profile_path = root / "profiles.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "previous": dict(
+                    policy="previous-policy",
+                    catalog_keyring="previous-catalog",
+                    shard_keyring="shards",
+                ),
+                "current": dict(
+                    policy="active-policy",
+                    catalog_keyring="catalog",
+                    shard_keyring="shards",
+                ),
+            }
+        )
+    )
+    for name in ("previous-policy", "previous-catalog"):
+        (root / name).touch()
+    inventory = json.loads(manifest.read_text())
+    copy = inventory["copies"][0]
+    copy.pop("policy")
+    inventory["copies"] = [
+        {**copy, "ref": name, "recovery_profile": name}
+        for name in ("previous", "current", "unknown")
+    ]
+    manifest.write_text(json.dumps(inventory))
+    commands = []
+
+    def scan(command, **kwargs):
+        if command[3] == "verify-manifest":
+            used = command[command.index("--policy") + 1]
+            assert used.parent == root
+            previous = used.name == "previous-policy"
+            report = dict(
+                manifest_sha256=copy["sha256"],
+                backup_id="daily",
+                policy_generation=1 if previous else 2,
+            )
+        else:
+            used = command[command.index("--keyring") + 1]
+            assert used.parent == root
+            report = reports[command[command.index("--input") + 1]]
+        commands.append(used.name)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                *native_audit_args(manifest, "archive-recovery"),
+                "--native-recovery-profiles",
+                str(profile_path),
+            ]
+        )
+        == 2
+    )
+    assert commands == [
+        "previous-policy",
+        "previous-catalog",
+        "shards",
+        "active-policy",
+        "catalog",
+    ]
+    result = json.loads(capsys.readouterr().out)["copies"]
+    assert [entry["manifest_policy_generation"] for entry in result[:2]] == [1, 2]
+    assert result[-1]["reason"] == "missing_recovery_configuration"
+
+
 @pytest.mark.parametrize("missing_cipher", [False, True])
 def test_native_audit_checks_payload_ciphers_across_all_signed_objects(
     native_inventory, capsys, missing_cipher

@@ -66,9 +66,18 @@ def inventory(raw):
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        profile = copy.get("recovery_profile")
+        if "recovery_profile" in copy and (
+            fmt not in ("managed_afe", "native_repository")
+            or not isinstance(profile, str)
+            or not profile.strip()
+        ):
+            raise ValueError(f"invalid recovery profile at index {i}")
         required = {
             "directory_key": ("owner",),
-            "native_repository": ("policy", "signature_set"),
+            "native_repository": ("policy", "signature_set")
+            if profile is None
+            else ("signature_set",),
         }
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
@@ -84,12 +93,10 @@ def inventory(raw):
                 raise ValueError(
                     f"managed_afe requires unique table names at index {i}"
                 )
-        if "recovery_profile" in copy and (
-            fmt != "managed_afe"
-            or not isinstance(copy["recovery_profile"], str)
-            or not copy["recovery_profile"].strip()
-        ):
-            raise ValueError(f"invalid managed recovery profile at index {i}")
+        if fmt == "native_repository" and profile is not None and "policy" in copy:
+            raise ValueError(
+                f"native recovery profile supplies the policy at index {i}"
+            )
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -183,19 +190,24 @@ def native_objects(manifest):
 
 
 def verify_native_repository(copy, args, root, verified_sources, blob_reports):
-    if not (
-        args.archive_keyring
-        and args.native_catalog_keyring
-        and args.manifest_openssl_library
-    ):
+    profile_name = copy.get("recovery_profile")
+    if profile_name is None:
+        profile = dict(
+            policy=args.inventory.parent / copy["policy"],
+            catalog_keyring=args.native_catalog_keyring,
+            shard_keyring=args.archive_keyring,
+        )
+    else:
+        profile = args.native_profiles.get(profile_name, {})
+    if not (profile and all(profile.values()) and args.manifest_openssl_library):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
     expected = copy["sha256"]
     manifest_path = root / "manifests" / expected
-    policy_path = args.inventory.parent / copy["policy"]
     signature_path = args.inventory.parent / copy["signature_set"]
+    policy_path = profile["policy"]
     keyrings = {
-        "catalog": Path(args.native_catalog_keyring),
-        "encrypted_shard": Path(args.archive_keyring),
+        "catalog": Path(profile["catalog_keyring"]),
+        "encrypted_shard": Path(profile["shard_keyring"]),
     }
     deadline = time.monotonic() + args.timeout
     try:
@@ -206,6 +218,8 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 return {"status": "unverified", "reason": "invalid_source_type"}
             initial_sources[path] = file_generation(info)
         sources = list(initial_sources.items())
+        if profile_name is not None:
+            sources.append(args.native_profiles_generation)
         with manifest_path.open("rb") as reader:
             encoded = reader.read(MAX_REPOSITORY_MANIFEST_BYTES + 1)
         if len(encoded) > MAX_REPOSITORY_MANIFEST_BYTES:
@@ -356,13 +370,12 @@ def recovery_generation(path):
     return path, file_generation(info)
 
 
-def load_managed_profiles(path):
+def load_recovery_profiles(path, field_names):
     path = path.absolute()
     observed = recovery_generation(path)
     document = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(document, dict) or not document:
-        raise ValueError("expected a nonempty object of managed recovery profiles")
-    field_names = {"archive_keyring", "options", "operator_secret"}
+        raise ValueError("expected a nonempty object of recovery profiles")
     profiles = {}
     for name, profile in document.items():
         if (
@@ -374,12 +387,12 @@ def load_managed_profiles(path):
                 for value in profile.values()
             )
         ):
-            raise ValueError("invalid managed recovery profile")
+            raise ValueError("invalid recovery profile")
         profiles[name] = {
             field: path.parent / value for field, value in profile.items()
         }
     if not current_generations([observed]):
-        raise ValueError("managed recovery profiles changed while loading")
+        raise ValueError("recovery profiles changed while loading")
     return profiles, observed
 
 
@@ -610,6 +623,11 @@ def main(argv=None):
         help="authorized native backup catalog recovery keyring",
     )
     parser.add_argument(
+        "--native-recovery-profiles",
+        type=Path,
+        help="trusted JSON map of named native repository recovery profiles",
+    )
+    parser.add_argument(
         "--manifest-openssl-library",
         help="trusted OpenSSL 3.5+ library for native backup attestations",
     )
@@ -660,15 +678,25 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
-    args.managed_profiles = {}
-    if args.managed_recovery_profiles is not None:
-        try:
+    args.managed_profiles, args.native_profiles = {}, {}
+    try:
+        if args.managed_recovery_profiles is not None:
             args.managed_profiles, args.managed_profiles_generation = (
-                load_managed_profiles(args.managed_recovery_profiles)
+                load_recovery_profiles(
+                    args.managed_recovery_profiles,
+                    {"archive_keyring", "options", "operator_secret"},
+                )
             )
-        except (OSError, ValueError) as exc:
-            print(f"Invalid managed recovery profiles ({exc})", file=sys.stderr)
-            return 2
+        if args.native_recovery_profiles is not None:
+            args.native_profiles, args.native_profiles_generation = (
+                load_recovery_profiles(
+                    args.native_recovery_profiles,
+                    {"catalog_keyring", "shard_keyring", "policy"},
+                )
+            )
+    except (OSError, ValueError) as exc:
+        print(f"Invalid recovery profiles ({exc})", file=sys.stderr)
+        return 2
     verified_sources = {}
     blob_reports = {}
     results = [
