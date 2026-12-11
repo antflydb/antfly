@@ -3169,8 +3169,8 @@ pub const Server = struct {
         std.debug.assert(previous_active > 0);
         const previous_permits = self.request_permits.fetchAdd(1, .release);
         std.debug.assert(previous_permits < self.config.max_request_tasks);
-        if (previous_permits == 0 and self.config.h1_request_admission_wait_ms > 0)
-            self.connectionIo().futexWake(u32, &self.request_permits.raw, std.math.maxInt(u32));
+        if (self.config.h1_request_admission_wait_ms > 0)
+            self.connectionIo().futexWake(u32, &self.request_permits.raw, 1);
     }
 
     fn waitForH1RequestPermit(self: *Self, ctx: *const Context) Io.Cancelable!bool {
@@ -3180,7 +3180,12 @@ pub const Server = struct {
             .raw = .fromMilliseconds(self.config.h1_request_admission_wait_ms),
         });
         _ = self.waiting_h1_requests.fetchAdd(1, .monotonic);
-        defer _ = self.waiting_h1_requests.fetchSub(1, .monotonic);
+        defer {
+            const waiters = self.waiting_h1_requests.fetchSub(1, .monotonic);
+            // A selected waiter may expire or cancel before taking its permit.
+            if (waiters > 1 and self.request_permits.load(.acquire) != 0)
+                io.futexWake(u32, &self.request_permits.raw, 1);
+        }
         while (true) {
             if (ctx.isCancellationRequested()) return error.Canceled;
             if (self.shutdown_mode.load(.acquire) != 0 or Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return false;
@@ -6163,6 +6168,16 @@ test "buffered HTTP/1 requests wait for handler capacity within their admission 
 
     const State = struct {
         var calls = std.atomic.Value(u32).init(0);
+        fn readResponse(socket: *Socket, buffer: []u8) ![]const u8 {
+            var used: usize = 0;
+            while (used < buffer.len) {
+                const n = try socket.recv(buffer[used..]);
+                if (n == 0) return buffer[0..used];
+                used += n;
+            }
+            return error.ResponseTooLarge;
+        }
+
         fn handler(ctx: *Context) anyerror!Response {
             try std.testing.expectEqualStrings("body", (try ctx.body()).?);
             _ = calls.fetchAdd(1, .monotonic);
@@ -6205,7 +6220,7 @@ test "buffered HTTP/1 requests wait for handler capacity within their admission 
     try expiring.setRecvTimeout(5_000);
     try expiring.sendAll(request);
     var response: [1024]u8 = undefined;
-    const rejected = response[0..try expiring.recv(&response)];
+    const rejected = try State.readResponse(&expiring, &response);
     try std.testing.expect(mem.indexOf(u8, rejected, " 503 ") != null);
     try std.testing.expect(mem.indexOf(u8, rejected, "\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\"") != null);
     try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
@@ -6222,7 +6237,7 @@ test "buffered HTTP/1 requests wait for handler capacity within their admission 
     try std.testing.expectEqual(@as(u32, 0), State.calls.load(.acquire));
     server.finishRequest();
     held = false;
-    const applied = response[0..try queued.recv(&response)];
+    const applied = try State.readResponse(&queued, &response);
     try std.testing.expect(mem.indexOf(u8, applied, " 200 ") != null);
     try std.testing.expectEqual(@as(u32, 1), State.calls.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), server.runtimeStats().peak_active_requests);
