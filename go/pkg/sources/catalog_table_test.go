@@ -17,6 +17,7 @@ package sources
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestRunnerRetiresCatalogWithoutPurgingContent(t *testing.T) {
@@ -170,4 +173,72 @@ func TestPublisherCreatesCatalogThroughExistingTableRoute(t *testing.T) {
 	if !created {
 		t.Fatal("catalog table was not created")
 	}
+}
+
+type catalogBudgetClient struct {
+	CatalogTableClient
+	budgets []int64
+}
+
+func (c *catalogBudgetClient) Query(_ context.Context, _ string, body []byte) ([]byte, error) {
+	var request struct {
+		TimeoutMS int64 `json:"timeout_ms"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	c.budgets = append(c.budgets, request.TimeoutMS)
+	time.Sleep(200 * time.Millisecond)
+	return []byte(`{"responses":[{"status":200,"remote_snapshot":"cut","hits":{"hits":[]}}]}`), nil
+}
+
+func TestCatalogReadsShareServerExecutionBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		client := &catalogBudgetClient{}
+		store := CatalogStore{Client: client}
+		ids := make([]string, 101)
+		for i := range ids {
+			ids[i] = fmt.Sprint(i)
+		}
+		if _, err := store.Read(ctx, ids); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.budgets) != 2 || client.budgets[0] != 1000 || client.budgets[1] != 800 {
+			t.Fatalf("unexpected page budgets %v", client.budgets)
+		}
+		time.Sleep(time.Second)
+		if _, err := store.Read(ctx, ids); err != context.DeadlineExceeded || len(client.budgets) != 2 {
+			t.Fatalf("expired read dispatched: %v %v", err, client.budgets)
+		}
+	})
+}
+
+func TestCatalogPublisherChargesRetryBackoffToPageDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var budgets []int64
+		publisher := &Publisher{Endpoint: "https://instance.example", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+			var body struct {
+				TimeoutMS int64 `json:"timeout_ms"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			budgets = append(budgets, body.TimeoutMS)
+			if len(budgets) == 1 {
+				time.Sleep(200 * time.Millisecond)
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"responses":[{"status":200,"live_read":true,"hits":{"hits":[]}}]}`)), Request: r}, nil
+		})}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := (CatalogStore{Client: publisher}).Read(ctx, []string{"one"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(budgets) != 2 || budgets[0] != 1000 || budgets[1] != 700 {
+			t.Fatalf("retry budgets %v", budgets)
+		}
+	})
 }

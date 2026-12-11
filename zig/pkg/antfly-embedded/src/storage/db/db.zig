@@ -7874,7 +7874,8 @@ pub const DB = struct {
     ) ![]index_manager_mod.IndexManager.ObservedDynamicFieldCapabilitySet {
         if (comptime storage_engine.enabled) return storage_engine.call("observedDynamicFieldCapabilitySetsAlloc", .{ self, alloc, observation });
         try observation.checkActive();
-        if (observation.execution_deadline_ns != null or observation.cancellation != null) {
+        // Status reads may omit optional field evidence while a writer owns the database.
+        if (observation.coverage_read_mode == .cached_only or observation.execution_deadline_ns != null or observation.cancellation != null) {
             if (!self.core.tryLockApplyShared()) return error.StorageReadTemporarilyUnavailable;
         } else {
             lockApplyShared(self);
@@ -182052,4 +182053,36 @@ test "db durable replay notification advances paused producer and resolver targe
     try std.testing.expectEqual(sequence, db.promotion_runtime.?.stats().target_sequence);
     try std.testing.expect(!db.resolution_runtime.?.worker_started.load(.acquire));
     try std.testing.expect(!db.promotion_runtime.?.worker_started.load(.acquire));
+}
+
+test "cached field observation yields to an active storage writer" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("cached-observation-writer");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const Guard = struct {
+        db: *DB,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn run(g: *@This()) void {
+            g.db.core.lockApplyExclusive();
+            defer g.db.core.unlockApplyExclusive();
+            g.held.set(std.testing.io);
+            // Bound the regression on implementations that block instead of yielding.
+            g.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {};
+        }
+    };
+    var guard = Guard{ .db = &db };
+    const worker = try std.Thread.spawn(.{}, Guard.run, .{&guard});
+    defer {
+        guard.release.set(std.testing.io);
+        worker.join();
+    }
+    guard.held.waitUncancelable(std.testing.io);
+    if (db.observedDynamicFieldCapabilitySetsAlloc(a, .{ .coverage_read_mode = .cached_only })) |sets| {
+        defer a.free(sets);
+        for (sets) |*set| set.deinit(a);
+        return error.ExpectedStorageReadTemporarilyUnavailable;
+    } else |err| try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, err);
 }
