@@ -24,6 +24,15 @@ test("a table is created, opened, changed and dropped", async ({ page }) => {
   await expect(breadcrumb(page)).toHaveText(/Tables.*Create table/);
   const create = content(page).getByRole("button", { name: "Create table" });
   await expect(create).toHaveAccessibleDescription(/\S/);
+  // Pressed with no name, it creates nothing: the field says why, takes the
+  // focus, and the page announces how many fields need a change.
+  await create.click();
+  const name = content(page).getByLabel("Table name");
+  await expect(name).toBeFocused();
+  await expect(name).toHaveAttribute("aria-invalid", "true");
+  await expect(name).toHaveAccessibleDescription(/Enter a table name\./);
+  await expect(content(page).getByText("1 field needs a change.")).toBeAttached();
+  await expect(page).toHaveURL(/\/tables\/new$/);
   await content(page).getByLabel("Table name").fill("orders");
   await content(page).getByRole("button", { name: "Add document type" }).click();
   await content(page).getByLabel("Document type", { exact: true }).fill("order");
@@ -31,7 +40,9 @@ test("a table is created, opened, changed and dropped", async ({ page }) => {
     .getByLabel("Detect from JSON")
     .fill('{"_type":"order","total":12.5,"note":"rush"}');
   await content(page).getByRole("button", { name: "Detect fields" }).click();
-  await expect(content(page).getByText("2 fields were added.")).toBeVisible();
+  await expect(
+    content(page).getByText("2 fields were added, from documents of 1 document type.")
+  ).toBeVisible();
   await expect(create).toBeEnabled();
   await create.click();
 
@@ -39,7 +50,11 @@ test("a table is created, opened, changed and dropped", async ({ page }) => {
   await expect(content(page).getByRole("heading", { level: 1, name: "orders" })).toBeVisible();
   await expect(breadcrumb(page)).toHaveText(/Tables.*orders/);
   await expect(content(page).getByText("1 document type, version 0")).toBeVisible();
-  await expect(content(page).getByText("Needs documents")).toBeVisible();
+  // Each retrieval page says what it still needs.
+  const retrieval = content(page).getByRole("table", { name: "Retrieval" });
+  const search = retrieval.getByRole("row", { name: /^Search / });
+  await expect(search).toContainText("Setup needed");
+  await expect(search).toContainText("Needs documents");
   // The sidebar is inside the table, and shows its status.
   const sidebar = page.locator('[data-sidebar="sidebar"]').first();
   await expect(sidebar.getByRole("link", { name: "All tables" })).toBeVisible();

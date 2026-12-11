@@ -97,6 +97,15 @@ test("a secret is added, opened, changed and deleted", async ({ page }) => {
   await expect(add).toHaveAccessibleDescription(/\S/);
   await content(page).getByRole("combobox", { name: "Provider" }).click();
   await page.getByRole("option", { name: "A custom key" }).click();
+  // Pressed with no key, it adds nothing: the key field says why and takes the
+  // focus, and the page announces what needs a change.
+  await add.click();
+  const keyField = content(page).getByLabel("Key");
+  await expect(keyField).toBeFocused();
+  await expect(keyField).toHaveAttribute("aria-invalid", "true");
+  await expect(keyField).toHaveAccessibleDescription(/Enter a key\./);
+  await expect(content(page).getByText(/\d fields? needs? a change\./)).toBeAttached();
+  await expect(page).toHaveURL(/\/secrets\/new$/);
   await content(page).getByLabel("Key").fill("internal.token");
   await content(page).getByLabel("Value", { exact: true }).fill("first-value");
   await expect(add).toBeEnabled();

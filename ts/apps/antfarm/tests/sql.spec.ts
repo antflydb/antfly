@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import { breadcrumb, content, installTablesApi } from "./tables-api";
 
@@ -74,6 +74,19 @@ test("a statement is run with Cmd or Ctrl+Enter and read as a table and as Raw",
 
   await content(page).getByLabel("Statement").fill("SELECT id, title FROM docs WHERE id > $1");
   await content(page).getByLabel("Positional parameters").fill("[1]");
+  // A link with the focus keeps the key: the browser opens the link in a new
+  // tab, which this test closes unloaded, and nothing runs.
+  const elsewhere = (route: Route) =>
+    route.request().frame().page() === page ? route.fallback() : route.abort();
+  await page.context().route("**/*", elsewhere);
+  const link = page.locator('[data-sidebar="sidebar"]').getByRole("link").first();
+  await link.focus();
+  const opened = page.context().waitForEvent("page");
+  await link.press("ControlOrMeta+Enter");
+  await (await opened).close();
+  await page.context().unroute("**/*", elsewhere);
+  await expect(page).toHaveURL(/\/sql$/);
+  expect(api.asked).toEqual([]);
   await content(page).getByLabel("Statement").press("ControlOrMeta+Enter");
   const rows = content(page).getByRole("table", { name: "Rows" });
   await expect(rows.getByRole("row")).toHaveCount(3);
