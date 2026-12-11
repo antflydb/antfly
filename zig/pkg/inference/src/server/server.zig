@@ -2605,7 +2605,7 @@ fn serverGenerateTimingEnabled() bool {
     return platform.env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
 }
 
-fn logWhisperTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
+fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
     std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
@@ -6630,11 +6630,7 @@ pub const Node = struct {
                 else
                     unreachable,
                 .metal => |resident| if (comptime build_options.enable_metal)
-                    .{ .metal = .{
-                        .resident = resident,
-                        .session = model.session,
-                        .text = try InklingMetal.TextPipeline.init(allocator, model.getTokenizer(), control, input, config, limit, resident.model.text.model_max_length, .{}),
-                    } }
+                    .{ .metal = try InklingMetal.ServingPipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) }
                 else
                     unreachable,
                 .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
@@ -6963,7 +6959,7 @@ pub const Node = struct {
             defer estimate.deinit();
             const prompt_tokens = estimate.token_count;
             if (executor_contract.batch.max_input_tokens_per_item) |limit| if (prompt_tokens > limit) return error.InferenceInputTokensExceeded;
-            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
+            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, estimate.media_admission);
             var media_lease = try model.session.withAdmissionControl(execution_control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes);
             defer media_lease.deinit();
             const execution = try @import("../pipelines/pjrt_generation_request.zig").Request.create(allocator, io, model, model_path, .{
@@ -7103,6 +7099,7 @@ pub const Node = struct {
             admission_amounts = try admission_amounts.merge(
                 try model_manager_mod.projectorRunAdmissionAmounts(
                     model.manifest,
+                    model.session,
                     backend_kind,
                     prompt_estimate.media_admission,
                 ),
@@ -7752,7 +7749,9 @@ pub const Node = struct {
 
     fn warmSelectedTranscriber(self: *Node, allocator: std.mem.Allocator, model: WarmModel, selected: ResolvedModel) !void {
         const model_path = selected.path;
-        _ = try self.model_manager.publicationForRequest(model_path, self.bindModelSelection(selected, null));
+        var manifest = try self.loadBoundManifest(allocator, model_path, false, self.bindModelSelection(selected, null));
+        defer manifest.deinit();
+        if (manifest.native_arch_hint == .parakeet) return self.warmSelectedLoadOnlyModel(model, selected);
         const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
         if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
             defer allocator.free(paths.encoder);
@@ -9851,7 +9850,7 @@ pub const Node = struct {
         // Match the fixture's actual preprocessing geometry, including when an
         // operator supplies a larger image than the default processor limit.
         const estimate = try qwen3vl_projector.estimateAdmissionForBackend(&.{fixture}, cfg, .{}, qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()));
-        const one = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, if (cuda_backend) .cuda else .metal, .{
+        const one = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, if (cuda_backend) .cuda else .metal, .{
             .host_scratch_bytes = estimate.host_scratch_bytes,
             .backend_scratch_bytes = estimate.backend_scratch_bytes,
         });
@@ -10593,7 +10592,7 @@ pub const Node = struct {
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
         var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .verify_greedy_pair = features.verify_greedy_pair, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
-        const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
+        const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend, estimate.media_admission);
         const frame = estimate.media_admission.frame_workspace;
         try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
         // Exactly one GPU gate owner encodes a geometry-compatible batch.
@@ -11264,7 +11263,7 @@ pub const Node = struct {
             var page_budget = runtime.tier.memory.RunBudget.init(limits);
             const chunk = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(if (backend == .cuda) &page_budget else &budget, &components, estimate.token_count, @intCast(payload.max_tokens), @min(estimate.token_count, 2048));
             const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(payload.max_tokens), chunk);
-            try memory.add(cfg, estimate.token_count, @intCast(payload.max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission));
+            try memory.add(cfg, estimate.token_count, @intCast(payload.max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend, estimate.media_admission));
             task.* = .{ .pipeline = undefined, .prompt = estimate, .payload = payload, .item = item, .lease = try coordinator.acquire(.{ .requested_units = 1, .prompt_bytes = payload.prompt.len, .prompt_tokens = estimate.token_count, .prefill_chunk_limit = chunk, .max_tokens = payload.max_tokens }), .image = .{payload.image}, .parts = .{ .{ .image = 0 }, .{ .text = payload.prompt } }, .start = undefined };
             initialized += 1;
         }
@@ -13222,7 +13221,7 @@ pub const Node = struct {
     }
 
     /// Execute ASR over the media pass's borrowed PCM. This route performs no
-    /// download or container decode and shares the standalone Whisper settings.
+    /// download or container decode and shares the server transcriber settings.
     pub fn transcribePcmDirectWithControl(self: *Node, allocator: std.mem.Allocator, model_name: []const u8, pcm: @import("../pipelines/audio.zig").PcmAudio, request: transcribing_api.Request, supplied_control: InferenceExecutionControl) !transcribing_api.Response {
         if (pcm.sample_rate == 0 or pcm.samples.len == 0) return error.UnsupportedAudioInput;
         var control = self.bindExecutionControl(null, supplied_control);
@@ -13280,23 +13279,26 @@ pub const Node = struct {
     }
 
     fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, diarization_options: speaker_embedding_mod.DiarizeOptions) !long_transcription.Result {
-        var whisper = WhisperRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
-        defer whisper.deinit();
-        var stage: WhisperRuntimeStage = .manifest;
-        try self.loadWhisperRuntime(&whisper, null, 0, control, &stage);
+        var transcriber = TranscriberRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
+        defer transcriber.deinit();
+        var stage: TranscriberRuntimeStage = .manifest;
+        try self.loadTranscriberRuntime(&transcriber, null, 0, control, &stage);
         if (expected_revision) |expected| {
             // Media replay pins the loaded native generation. A composite
             // needs its own portable revision before it can satisfy that pin.
-            const handle = whisper.model_handle orelse return error.ModelConfigurationChanged;
+            const handle = transcriber.model_handle orelse return error.ModelConfigurationChanged;
             try validateLoadedMediaRevision(expected, handle.get().resolution_revision);
         }
         const timestamps = (request.timestamps orelse false) or (request.diarization orelse false);
         const admitted_workspace = @import("../backends/admitted_allocator.zig").AdmittedAllocator.fromAllocator(work);
-        if (whisper.encoder.backend() == .native) if (admitted_workspace) |workspace|
-            try workspace.bindSession(whisper.encoder.withAdmissionControl(control));
-        var pipeline = try whisper.pipeline(request.language, max_working_bytes, control, timestamps, .full);
-        if (whisper.encoder.backend() == .native)
-            pipeline.native_workspace = admitted_workspace;
+        var pipeline = transcriber.pipeline(request.language, max_working_bytes, control, timestamps, .full) catch |err| switch (err) {
+            error.UnsupportedParakeetLanguage => return error.UnsupportedAudioReadCapability,
+            else => return err,
+        };
+        if (pipeline == .whisper and transcriber.encoder.backend() == .native) {
+            if (admitted_workspace) |workspace| try workspace.bindSession(transcriber.encoder.withAdmissionControl(control));
+            pipeline.whisper.native_workspace = admitted_workspace;
+        }
 
         // The same windowed path the HTTP handler takes: clips longer than
         // one Whisper window are cut at pauses and decoded window by window,
@@ -17307,6 +17309,7 @@ pub const Node = struct {
             const admission_limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, self.defaultGenerationLimits(backend_class), self.config.generation_budget_overrides.limits());
             const admission_amounts = model_manager_mod.projectorRunAdmissionAmounts(
                 model.manifest,
+                model.session,
                 backend_kind,
                 projector_media,
             ) catch |err| return inferenceFailureResponse(ctx, err);
@@ -18472,6 +18475,7 @@ pub const Node = struct {
             .cache_dtype = body.cache_dtype orelse (if (native_transfer != null) "f16" else null),
             .cache_compaction_ratio = body.cache_compaction_ratio,
             .kv_cache_mode = if (selected_kv) .select_v1 else .exact_hybrid,
+            .kv_cache_mode_explicit = body.kv_cache != null,
             .prompt_cache_enabled = self.config.prompt_cache.enabled and (body.prompt_cache orelse true) and prompt_cache_key != null,
             .prompt_cache_key = prompt_cache_key,
         };
@@ -18663,7 +18667,7 @@ pub const Node = struct {
 
         if (comptime build_options.enable_cuda) {
             if (Qwen4Cuda.Runtime.fromSession(model.session)) |resident| {
-                if (body.context_management != null or body.kv_cache != null or native_transfer != null or requested_draft_model_name != null or
+                if (body.context_management != null or selected_kv or native_transfer != null or requested_draft_model_name != null or
                     body.speculation_calibration != null or tool_parser != null or inkling_tools.items.len != 0 or body.tool_choice != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedQwen4Request);
@@ -18687,15 +18691,10 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = body.reasoning_effort;
-                const ChatOptions = @import("../architectures/inkling2_chat.zig").ChatOptions;
-                const effort = if (raw_effort) |value| ChatOptions.parseEffort(value) catch |err|
-                    return generationErrorResponse(ctx, err) else null;
                 var pipeline: inkling.ServingPipeline = .{
                     .resident = resident,
                     .session = model.session,
                     .text = inkling.TextPipeline.init(ctx.allocator, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, resident.model.text.model_max_length, .{
-                        .effort = effort,
                         .tools = inkling_tools.items,
                         .choice = parsed_tool_choice,
                     }) catch |err| return generationErrorResponse(ctx, err),
@@ -18720,11 +18719,7 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = body.reasoning_effort;
-                const effort = if (raw_effort) |value| inkling.ChatOptions.parseEffort(value) catch |err|
-                    return generationErrorResponse(ctx, err) else null;
                 var pipeline = inkling.Pipeline.initChat(ctx.allocator, resident, model.session, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, .{
-                    .effort = effort,
                     .tools = inkling_tools.items,
                     .choice = parsed_tool_choice,
                 }) catch |err|
@@ -19431,7 +19426,7 @@ pub const Node = struct {
             admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(.{ .host_scratch_bytes = native_host_reservation });
         }
         const projector_amounts = if (generateMessagesHaveMedia(effective_messages))
-            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend_kind, prompt_estimate.media_admission)
+            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend_kind, prompt_estimate.media_admission)
         else
             runtime.tier.memory.AdmissionAmounts{};
         admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(projector_amounts);
@@ -20028,7 +20023,7 @@ pub const Node = struct {
         defer slot.release();
         // Pay the host preprocessing envelope before provider work. Compiled
         // stage calls separately admit their device work and returned buffers.
-        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
+        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, estimate.media_admission);
         var preparation = model.session.withAdmissionControl(control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes) catch |err|
             return inferenceFailureResponse(ctx, err);
         defer preparation.deinit();
@@ -25112,6 +25107,7 @@ pub const Node = struct {
         if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
         if (manifest.model_type == .transcriber and (prompt != null or max_tokens != null)) return error.UnsupportedAudioReadCapability;
+        if (manifest.native_arch_hint == .parakeet and options.language != null) return error.UnsupportedAudioReadCapability;
         if (options.diarization orelse false) {
             const speaker_path = try self.resolveSpeakerModelPath();
             self.allocator.free(speaker_path);
@@ -25137,7 +25133,7 @@ pub const Node = struct {
         try control.check();
         var manifest = try manifest_mod.loadListingFromDir(a, model_path);
         defer manifest.deinit();
-        const whisper = manifest.model_type == .transcriber;
+        const transcriber = manifest.model_type == .transcriber;
         const audio_admission = audioDecodeAdmission(self, bytes.len);
         if (control.request_slot_admitted) try self.reserveAdmissionUnits(audio_admission.units) else try self.acquireAdmissionUnits(audio_admission.units);
         var reserved_units = audio_admission.units;
@@ -25159,15 +25155,15 @@ pub const Node = struct {
             if (info.total_samples != 0 and info.total_samples != decoded.samples.len) return error.InvalidAudioInput;
         }
         const duration_ms = @import("../pipelines/vad.zig").samplesToMs(decoded.sample_rate, decoded.samples.len);
-        try @import("../documents/audio.zig").capabilities(whisper).validateDuration(duration_ms);
-        if (!whisper and @as(u128, decoded.samples.len) > @as(u128, decoded.sample_rate) * 30) return error.AudioTooLong;
+        try @import("../documents/audio.zig").capabilities(transcriber).validateDuration(duration_ms);
+        if (!transcriber and @as(u128, decoded.samples.len) > @as(u128, decoded.sample_rate) * 30) return error.AudioTooLong;
         var metadata = AudioMetadata{ .duration_ms = duration_ms };
-        if (whisper) {
+        if (transcriber) {
             const contract = try resolvedInferenceExecutorContract(self, "transcribe", &manifest);
             try validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .media_parts_per_item = 1, .has_audio = true, .encoded_media_bytes = bytes.len });
             var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = options.diarization }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_estimated_words = false });
             defer result.deinit();
-            logWhisperTiming("read", model_path, &result);
+            logTranscriptionTiming("read", model_path, &result);
             metadata.language = options.language orelse result.language;
             metadata.language_source = if (options.language != null) .forced else if (result.language != null) .detected else .unknown;
             var unresolved_speaker = false;
@@ -26349,7 +26345,55 @@ pub const Node = struct {
     // Voice: push-to-talk dictation and streaming transcription sessions.
     // -----------------------------------------------------------------------
 
-    const WhisperRuntimeStage = enum {
+    const parakeet_session = @import("../execution/parakeet_session.zig");
+    const parakeet_transcription = @import("../pipelines/parakeet_transcription.zig");
+
+    const TranscriberPipeline = union(enum) {
+        whisper: transcription_mod.TranscriptionPipeline,
+        parakeet: parakeet_transcription.Pipeline,
+
+        pub fn encodePromptText(self: *TranscriberPipeline, allocator: std.mem.Allocator, prompt: []const u8) ![]i32 {
+            return switch (self.*) {
+                inline else => |*pipeline| pipeline.encodePromptText(allocator, prompt),
+            };
+        }
+
+        /// Caller frees the result's `sequences`. Parakeet has no dictionary biasing yet.
+        pub fn buildDictionaryBias(self: *TranscriberPipeline, entries: []const []const u8) !transcription_mod.DictionaryBias {
+            return switch (self.*) {
+                .whisper => |*pipeline| pipeline.buildDictionaryBias(entries),
+                .parakeet => .{},
+            };
+        }
+
+        pub fn setDictionarySequences(self: *TranscriberPipeline, sequences: []const i32) void {
+            switch (self.*) {
+                .whisper => |*pipeline| pipeline.dictionary_sequences = sequences,
+                .parakeet => {},
+            }
+        }
+
+        pub fn lockLanguage(self: *TranscriberPipeline, language: []const u8) bool {
+            return switch (self.*) {
+                inline else => |*pipeline| pipeline.lockLanguage(language),
+            };
+        }
+
+        pub fn transcribePcmConditioned(self: *TranscriberPipeline, samples: []const f32, rate: u32, prefix: []const i32) !transcription_mod.TranscribeResult {
+            return switch (self.*) {
+                inline else => |*pipeline| pipeline.transcribePcmConditioned(samples, rate, prefix),
+            };
+        }
+
+        pub fn transcribePcmConditionedObserved(self: *TranscriberPipeline, samples: []const f32, rate: u32, prefix: []const i32, observation: *transcription_mod.WindowDecodeObservation) !transcription_mod.TranscribeResult {
+            return switch (self.*) {
+                .whisper => |*pipeline| pipeline.transcribePcmConditionedObserved(samples, rate, prefix, observation),
+                .parakeet => |*pipeline| pipeline.transcribePcmConditioned(samples, rate, prefix),
+            };
+        }
+    };
+
+    const TranscriberRuntimeStage = enum {
         resolve,
         manifest,
         contract,
@@ -26359,11 +26403,11 @@ pub const Node = struct {
         language,
     };
 
-    /// One resolved Whisper transcriber. Owns the model handles until
+    /// One resolved transcriber. Owns the model handles until
     /// `deinit`; pipelines built from it borrow those handles and the
     /// forced-decoder scratch, so the runtime must not move while a pipeline
     /// is alive.
-    const WhisperRuntime = struct {
+    const TranscriberRuntime = struct {
         node: *Node,
         allocator: std.mem.Allocator,
         model_path: ?[]const u8 = null,
@@ -26378,7 +26422,7 @@ pub const Node = struct {
         prompt_cache: ?*const whisper_prompt_mod.PromptCache = null,
         prompt_scratch: [3]whisper_prompt_mod.ForcedDecoderId = undefined,
 
-        pub fn deinit(self: *WhisperRuntime) void {
+        pub fn deinit(self: *TranscriberRuntime) void {
             if (self.composite_handle) |*handle| handle.release();
             self.composite_handle = null;
             if (self.model_handle) |*handle| handle.release();
@@ -26389,20 +26433,47 @@ pub const Node = struct {
             self.model_path = null;
         }
 
-        fn validateLanguage(self: *WhisperRuntime, language: ?[]const u8) !void {
+        fn parakeetSession(self: *const TranscriberRuntime) ?backends_mod.Session {
+            const session = (self.model_handle orelse return null).get().session;
+            if (parakeet_session.sampleRate(session) == null) return null;
+            return session;
+        }
+
+        fn validatePrompt(self: *const TranscriberRuntime, prompt: ?[]const u8) !void {
+            if (prompt != null and self.parakeetSession() != null) return error.UnsupportedTranscriptPrompt;
+        }
+
+        fn validateLanguage(self: *TranscriberRuntime, language: ?[]const u8) !void {
+            if (self.parakeetSession() != null) {
+                if (language != null) return error.UnsupportedParakeetLanguage;
+                return;
+            }
+
             const cache = self.prompt_cache orelse return error.WhisperPromptCacheUnavailable;
             _ = try cache.resolve(&self.prompt_scratch, language);
         }
 
         /// Build a transcription pipeline that borrows this runtime.
         fn pipeline(
-            self: *WhisperRuntime,
+            self: *TranscriberRuntime,
             language: ?[]const u8,
             max_decode_working_bytes: usize,
             control: InferenceExecutionControl,
             timestamps: bool,
             audio_context: transcription_mod.AudioContext,
-        ) !transcription_mod.TranscriptionPipeline {
+        ) !TranscriberPipeline {
+            if (self.parakeetSession()) |session| {
+                try self.validateLanguage(language);
+                var limit = (try resolvedInferenceExecutorContract(self.node, "transcribe", &self.manifest.?)).batch.max_output_tokens_per_item;
+                if (control.audio_output_token_limit) |request_limit| limit = @min(limit orelse request_limit, request_limit);
+                return .{ .parakeet = .{
+                    .allocator = self.allocator,
+                    .session = session,
+                    .control = control,
+                    .tokens_remaining = limit,
+                    .max_decode_working_bytes = max_decode_working_bytes,
+                } };
+            }
             const cache = self.prompt_cache orelse return error.WhisperPromptCacheUnavailable;
             const forced_ids = try cache.resolveWithTimestamps(&self.prompt_scratch, language, timestamps);
             var result = transcription_mod.TranscriptionPipeline.init(
@@ -26439,7 +26510,7 @@ pub const Node = struct {
             if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
                 result.memory_trace_model_key = std.hash.Wyhash.hash(0, self.model_path orelse "");
             result.batch_dispatch = self.node.tensorBatchDispatch(.transcribe);
-            return result;
+            return .{ .whisper = result };
         }
     };
 
@@ -26447,34 +26518,34 @@ pub const Node = struct {
     /// `stage` names the step that failed so the caller can map it to the
     /// staged HTTP responses used by dictation and sessions. `runtime` is left
     /// deinit-safe on every path.
-    fn acquireWhisperRuntime(
+    fn acquireTranscriberRuntime(
         self: *Node,
-        whisper: *WhisperRuntime,
+        transcriber: *TranscriberRuntime,
         io: std.Io,
         model_name: []const u8,
         declared_mime: ?[]const u8,
         encoded_media_bytes: usize,
         control: InferenceExecutionControl,
-        stage: *WhisperRuntimeStage,
+        stage: *TranscriberRuntimeStage,
     ) !void {
         stage.* = .resolve;
-        const selected = try self.resolveRequestModelSelection(whisper.allocator, io, model_name, "transcribers");
-        whisper.model_path = selected.path;
-        whisper.model_selection = selected.binding();
-        try self.loadWhisperRuntime(whisper, declared_mime, encoded_media_bytes, control, stage);
+        const selected = try self.resolveRequestModelSelection(transcriber.allocator, io, model_name, "transcribers");
+        transcriber.model_path = selected.path;
+        transcriber.model_selection = selected.binding();
+        try self.loadTranscriberRuntime(transcriber, declared_mime, encoded_media_bytes, control, stage);
     }
 
-    /// One loader for native and encoder/decoder Whisper bundles, shared by
+    /// One loader for native transcribers and encoder/decoder Whisper bundles, shared by
     /// document reading, direct PCM consumers, dictation and sessions.
-    fn loadWhisperRuntime(self: *Node, whisper: *WhisperRuntime, declared_mime: ?[]const u8, encoded_media_bytes: usize, supplied_control: InferenceExecutionControl, stage: *WhisperRuntimeStage) !void {
+    fn loadTranscriberRuntime(self: *Node, transcriber: *TranscriberRuntime, declared_mime: ?[]const u8, encoded_media_bytes: usize, supplied_control: InferenceExecutionControl, stage: *TranscriberRuntimeStage) !void {
         var control = supplied_control;
-        if (whisper.model_selection) |selection| control.model_selection = selection;
-        const allocator = whisper.allocator;
-        errdefer whisper.deinit();
-        const model_path = whisper.model_path orelse return error.ModelNotFound;
+        if (transcriber.model_selection) |selection| control.model_selection = selection;
+        const allocator = transcriber.allocator;
+        errdefer transcriber.deinit();
+        const model_path = transcriber.model_path orelse return error.ModelNotFound;
         stage.* = .manifest;
-        whisper.manifest = try self.loadBoundManifest(allocator, model_path, false, control);
-        const manifest = &whisper.manifest.?;
+        transcriber.manifest = try self.loadBoundManifest(allocator, model_path, false, control);
+        const manifest = &transcriber.manifest.?;
         stage.* = .contract;
         const executor_contract = try resolvedInferenceExecutorContract(self, "transcribe", manifest);
         if (declared_mime) |mime| {
@@ -26489,32 +26560,38 @@ pub const Node = struct {
         });
 
         stage.* = .load;
+        if (manifest.native_arch_hint == .parakeet) {
+            transcriber.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
+            stage.* = .unsupported_model;
+            if (transcriber.parakeetSession() == null) return error.UnsupportedTranscriberProvider;
+            return;
+        }
         const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
         if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
             defer allocator.free(paths.encoder);
             defer allocator.free(paths.decoder);
-            whisper.composite_handle = try self.model_manager.acquireCompositeRuntime(
+            transcriber.composite_handle = try self.model_manager.acquireCompositeRuntime(
                 model_path,
                 &.{ paths.encoder, paths.decoder },
                 .whisper,
                 control,
             );
-            const assets = whisper.composite_handle.?.get();
-            whisper.encoder = assets.encoder.?.session;
-            whisper.decoder = assets.decoder.?.session;
-            whisper.tokenizer = assets.tokenizer();
-            whisper.decoder_config = assets.decoder_config;
+            const assets = transcriber.composite_handle.?.get();
+            transcriber.encoder = assets.encoder.?.session;
+            transcriber.decoder = assets.decoder.?.session;
+            transcriber.tokenizer = assets.tokenizer();
+            transcriber.decoder_config = assets.decoder_config;
             stage.* = .prompt_cache;
-            whisper.prompt_cache = if (assets.prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
+            transcriber.prompt_cache = if (assets.prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
         } else |_| {
-            whisper.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
-            const model = whisper.model_handle.?.get();
+            transcriber.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
+            const model = transcriber.model_handle.?.get();
             stage.* = .unsupported_model;
             const whisper_config = session_factory.getWhisperConfig(model.session) orelse return error.UnsupportedTranscriberProvider;
-            whisper.encoder = model.session;
-            whisper.decoder = model.session;
-            whisper.tokenizer = model.getTokenizer();
-            whisper.decoder_config = .{
+            transcriber.encoder = model.session;
+            transcriber.decoder = model.session;
+            transcriber.tokenizer = model.getTokenizer();
+            transcriber.decoder_config = .{
                 .max_length = @intCast(whisper_config.max_target_positions),
                 .decoder_start_token_id = whisper_config.decoder_start_token_id,
                 .vocab_size = whisper_config.vocab_size,
@@ -26523,11 +26600,11 @@ pub const Node = struct {
                 .n_mels = whisper_config.num_mel_bins,
             };
             stage.* = .prompt_cache;
-            whisper.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
+            transcriber.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
         }
     }
 
-    fn whisperRuntimeFailureResponse(ctx: *httpx.Context, stage: WhisperRuntimeStage, err: anyerror) !httpx.Response {
+    fn transcriberRuntimeFailureResponse(ctx: *httpx.Context, stage: TranscriberRuntimeStage, err: anyerror) !httpx.Response {
         if (err == error.OutOfMemory) return err;
         return switch (stage) {
             .resolve => requestModelResolutionError(ctx, err),
@@ -26543,7 +26620,11 @@ pub const Node = struct {
             }),
             .language => ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
-                .message = "language is not supported by this Whisper model",
+                .message = switch (err) {
+                    error.UnsupportedTranscriptPrompt => "this transcription model does not support transcript prompts",
+                    error.UnsupportedParakeetLanguage => "Parakeet does not support forcing a language",
+                    else => "language is not supported by this Whisper model",
+                },
             }),
         };
     }
@@ -26650,7 +26731,7 @@ pub const Node = struct {
         return .{ .segments = segments, .words = words };
     }
 
-    pub const max_transcript_prompt_bytes: usize = transcription_mod.max_prompt_text_bytes;
+    pub const max_transcript_prompt_bytes: usize = 1024;
 
     /// Stable prefix-cache key for a cleanup rule set: same model and same
     /// rendered system prompt share cached prefill blocks.
@@ -26663,9 +26744,15 @@ pub const Node = struct {
     }
 
     /// The dictionary biases the decoder; a transcript prompt, if any, still conditions it.
-    fn prepareTranscriptDictionary(pipeline: *transcription_mod.TranscriptionPipeline, dictionary: ?[]const []const u8) !?transcription_mod.DictionaryBias {
+    fn prepareTranscriptDictionary(pipeline: *TranscriberPipeline, dictionary: ?[]const []const u8) !?transcription_mod.DictionaryBias {
         const entries = dictionary orelse return null;
         return try pipeline.buildDictionaryBias(entries[0..@min(entries.len, dictation_mod.max_dictionary_entries)]);
+    }
+
+    /// A prompt of only whitespace conditions nothing.
+    fn transcriptPrompt(explicit: ?[]const u8) ?[]const u8 {
+        const trimmed = std.mem.trim(u8, explicit orelse return null, " \t\r\n");
+        return if (trimmed.len == 0) null else trimmed;
     }
 
     fn transcriptDictionaryCount(value: ?usize) ?i64 {
@@ -26725,6 +26812,7 @@ pub const Node = struct {
         if (body.transcript_prompt) |prompt| if (prompt.len > max_transcript_prompt_bytes) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "transcript_prompt exceeds the maximum length" });
         };
+        const transcript_prompt = transcriptPrompt(body.transcript_prompt);
         var vad_config = vad_mod.Config{};
         if (body.vad) |requested| applyVadTuning(&vad_config, requested) catch
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "invalid vad configuration" });
@@ -26802,44 +26890,43 @@ pub const Node = struct {
             else => return unsupportedAudioResponse(ctx, "unsupported or corrupt audio input"),
         };
         defer decoded.deinit();
-        // Whisper consumes 16 kHz mono; resample once rather than per window.
-        const pcm = audio_mod.copyOrResample(ctx.allocator, decoded.samples, decoded.sample_rate, audio_mod.WHISPER_SAMPLE_RATE) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
-        };
-        defer ctx.allocator.free(pcm);
-
         var dictionary_entries_used: ?usize = if (body.dictionary != null) 0 else null;
         var transcript: long_transcription.Result = blk: {
-            var whisper = WhisperRuntime{ .node = self, .allocator = ctx.allocator };
-            defer whisper.deinit();
-            var stage: WhisperRuntimeStage = .resolve;
-            self.acquireWhisperRuntime(
-                &whisper,
+            var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
+            defer transcriber.deinit();
+            var stage: TranscriberRuntimeStage = .resolve;
+            self.acquireTranscriberRuntime(
+                &transcriber,
                 ctx.io,
                 model_name,
                 decoded_audio_mime,
                 media_budget.used_bytes,
                 execution_control,
                 &stage,
-            ) catch |err| return whisperRuntimeFailureResponse(ctx, stage, err);
-            var pipeline = whisper.pipeline(body.language, audio_admission.max_decode_working_bytes, execution_control, body.timestamps orelse true, audioContextFromRequest(body.audio_context, .full)) catch |err|
-                return whisperRuntimeFailureResponse(ctx, .language, err);
+            ) catch |err| return transcriberRuntimeFailureResponse(ctx, stage, err);
+            transcriber.validatePrompt(transcript_prompt) catch |err| return transcriberRuntimeFailureResponse(ctx, .language, err);
+            var pipeline = transcriber.pipeline(body.language, audio_admission.max_decode_working_bytes, execution_control, body.timestamps orelse true, audioContextFromRequest(body.audio_context, .full)) catch |err|
+                return transcriberRuntimeFailureResponse(ctx, .language, err);
             const dictionary = try prepareTranscriptDictionary(&pipeline, body.dictionary);
             defer if (dictionary) |selection| ctx.allocator.free(selection.sequences);
             if (dictionary) |selection| dictionary_entries_used = selection.entries_used;
+            // Whisper always uses 16 kHz. Parakeet resamples each window
+            // directly from the input rate to the checkpoint's rate.
+            const resample_whisper = pipeline == .whisper and decoded.sample_rate != audio_mod.WHISPER_SAMPLE_RATE;
+            const pcm = if (resample_whisper) audio_mod.copyOrResample(ctx.allocator, decoded.samples, decoded.sample_rate, audio_mod.WHISPER_SAMPLE_RATE) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
+            } else decoded.samples;
+            defer if (resample_whisper) ctx.allocator.free(pcm);
             break :blk long_transcription.transcribeLong(
                 ctx.allocator,
                 &pipeline,
                 pcm,
-                audio_mod.WHISPER_SAMPLE_RATE,
-                .{
-                    .initial_prompt = body.transcript_prompt,
-                    .dictionary_bias = dictionary,
-                    .vad = vad_config,
-                    .control = execution_control,
-                },
+                if (resample_whisper) audio_mod.WHISPER_SAMPLE_RATE else decoded.sample_rate,
+                .{ .initial_prompt = transcript_prompt, .dictionary_bias = dictionary, .vad = vad_config, .control = execution_control },
             ) catch |err| switch (err) {
+                error.AudioTooLarge => return audioTooLargeResponse(ctx),
+                error.ResourceLimitExceeded => return modelResourceLimitResponse(ctx),
                 error.UnsupportedAudioFormat => return unsupportedAudioResponse(ctx, "unsupported audio input"),
                 error.OutOfMemory => return err,
                 error.Timeout, error.Cancelled, error.Canceled => return inferenceFailureResponse(ctx, err),
@@ -26852,7 +26939,7 @@ pub const Node = struct {
         };
         defer transcript.deinit();
         transcript.requireComplete() catch |err| return documentFailureResponse(ctx, err);
-        logWhisperTiming("dictate", model_name, &transcript);
+        logTranscriptionTiming("dictate", model_name, &transcript);
 
         const dictation_id = try allocDictationId(ctx.allocator);
         defer ctx.allocator.free(dictation_id);
@@ -27251,7 +27338,8 @@ pub const Node = struct {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "transcript_prompt exceeds the maximum length" });
         };
         var streaming_with_prompt = streaming_config;
-        streaming_with_prompt.initial_prompt = body.transcript_prompt;
+        const transcript_prompt = transcriptPrompt(body.transcript_prompt);
+        streaming_with_prompt.initial_prompt = transcript_prompt;
         var dictionary: ?transcription_mod.DictionaryBias = null;
         defer if (dictionary) |selection| ctx.allocator.free(selection.sequences);
 
@@ -27265,20 +27353,25 @@ pub const Node = struct {
 
         // Resolve and load the transcriber now so a bad model or language
         // fails at create time and the first append finds a warm model.
-        {
-            var whisper = WhisperRuntime{ .node = self, .allocator = ctx.allocator };
-            defer whisper.deinit();
-            var stage: WhisperRuntimeStage = .resolve;
-            self.acquireWhisperRuntime(&whisper, ctx.io, model_name, null, 0, execution_control, &stage) catch |err|
-                return whisperRuntimeFailureResponse(ctx, stage, err);
+        const parakeet_revision = load: {
+            var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
+            defer transcriber.deinit();
+            var stage: TranscriberRuntimeStage = .resolve;
+            self.acquireTranscriberRuntime(&transcriber, ctx.io, model_name, null, 0, execution_control, &stage) catch |err|
+                return transcriberRuntimeFailureResponse(ctx, stage, err);
+            transcriber.validateLanguage(body.language) catch |err| return transcriberRuntimeFailureResponse(ctx, .language, err);
+            transcriber.validatePrompt(transcript_prompt) catch |err| return transcriberRuntimeFailureResponse(ctx, .language, err);
             if (body.dictionary != null) {
-                var pipeline = whisper.pipeline(body.language, std.math.maxInt(usize), execution_control, true, streaming_with_prompt.audio_context) catch |err|
-                    return whisperRuntimeFailureResponse(ctx, .language, err);
+                var pipeline = transcriber.pipeline(body.language, std.math.maxInt(usize), execution_control, true, streaming_with_prompt.audio_context) catch |err|
+                    return transcriberRuntimeFailureResponse(ctx, .language, err);
                 dictionary = try prepareTranscriptDictionary(&pipeline, body.dictionary);
                 streaming_with_prompt.dictionary_bias = dictionary;
-            } else whisper.validateLanguage(body.language) catch |err|
-                return whisperRuntimeFailureResponse(ctx, .language, err);
-        }
+            }
+            break :load if (transcriber.parakeetSession() != null)
+                transcriber.model_handle.?.get().resolution_revision orelse return error.ModelConfigurationChanged
+            else
+                null;
+        };
 
         var random: [transcription_sessions.id_len / 2]u8 = undefined;
         fillRandomBytes(&random) catch return ctx.status(500).json(.{ .@"error" = "INTERNAL_ERROR", .message = "entropy unavailable" });
@@ -27286,6 +27379,7 @@ pub const Node = struct {
             .id = transcription_sessions.formatId(random),
             .model = model_name,
             .language = body.language,
+            .parakeet_revision = parakeet_revision,
             .streaming = streaming_with_prompt,
             .dictionary_entries_used = if (dictionary) |selection| selection.entries_used else null,
             .ttl_seconds = ttl_seconds,
@@ -27488,10 +27582,15 @@ pub const Node = struct {
         };
         defer self.transcription_sessions.release(entry, platform.time.monotonicNs());
 
+        var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
+        defer transcriber.deinit();
+        if (entry.parakeet_revision != null) {
+            if (try self.loadSessionTranscriber(ctx, entry, &transcriber, execution_control)) |response| return response;
+        }
+
         if (samples) |chunk| {
-            const chunk_ms: u64 = (@as(u64, chunk.len) * 1000) / @max(sample_rate, 1);
-            if (!self.transcription_sessions.canBuffer(entry, chunk_ms)) return transcriptionSessionCapacity(ctx);
-            entry.session.append(chunk, sample_rate) catch |err| switch (err) {
+            self.transcription_sessions.append(entry, chunk, sample_rate) catch |err| switch (err) {
+                error.SessionCapacity => return transcriptionSessionCapacity(ctx),
                 error.SessionBufferFull => return ctx.status(413).json(.{
                     .@"error" = "SESSION_BUFFER_FULL",
                     .message = "session audio buffer is full; send commit: true or wait for an endpoint before appending more",
@@ -27501,20 +27600,20 @@ pub const Node = struct {
             };
         }
 
-        var whisper = WhisperRuntime{ .node = self, .allocator = ctx.allocator };
-        defer whisper.deinit();
-        var stage: WhisperRuntimeStage = .resolve;
-        self.acquireWhisperRuntime(&whisper, ctx.io, entry.model, null, 0, execution_control, &stage) catch |err|
-            return whisperRuntimeFailureResponse(ctx, stage, err);
-        var pipeline = whisper.pipeline(entry.language, audio_admission.max_decode_working_bytes, execution_control, true, entry.session.config.audio_context) catch |err|
-            return whisperRuntimeFailureResponse(ctx, .language, err);
+        if (entry.parakeet_revision == null) {
+            if (try self.loadSessionTranscriber(ctx, entry, &transcriber, execution_control)) |response| return response;
+        }
+        var pipeline = transcriber.pipeline(entry.language, audio_admission.max_decode_working_bytes, execution_control, true, entry.session.config.audio_context) catch |err|
+            return transcriberRuntimeFailureResponse(ctx, .language, err);
 
         var events = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
         defer {
-            for (events.items) |*event| event.deinit(ctx.allocator);
-            events.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
+            events.deinit(entry.session.allocator);
         }
         entry.session.process(&pipeline, &events, commit) catch |err| switch (err) {
+            error.AudioTooLarge => return audioTooLargeResponse(ctx),
+            error.ResourceLimitExceeded => return modelResourceLimitResponse(ctx),
             error.OutOfMemory => return err,
             error.Timeout, error.Cancelled, error.Canceled => return inferenceFailureResponse(ctx, err),
             error.InferenceOutputTokensExceeded => return inferenceExecutorContractFailureResponse(ctx, err),
@@ -27523,6 +27622,7 @@ pub const Node = struct {
             else
                 return ctx.status(500).json(.{ .@"error" = "INFERENCE_FAILED", .message = internalErrorMessage("INFERENCE_FAILED", err) }),
         };
+        defer self.publishSessionEvents(ctx, entry, &events);
 
         var api_events = try transcriptionEventsToApi(ctx.allocator, events.items);
         defer api_events.deinit(ctx.allocator);
@@ -27535,17 +27635,29 @@ pub const Node = struct {
             .buffered_ms = @intCast(stats.buffered_ms),
             .total_ms = @intCast(stats.total_ms),
         });
-        // The response is serialized; hand the events to any event stream on
-        // this session. publish takes ownership, so the deferred free skips them.
-        self.publishSessionEvents(ctx, entry, &events);
         return response;
+    }
+
+    fn loadSessionTranscriber(self: *Node, ctx: *httpx.Context, entry: *const transcription_sessions.Entry, transcriber: *TranscriberRuntime, control: InferenceExecutionControl) !?httpx.Response {
+        var stage: TranscriberRuntimeStage = .resolve;
+        self.acquireTranscriberRuntime(transcriber, ctx.io, entry.model, null, 0, control, &stage) catch |err|
+            return try transcriberRuntimeFailureResponse(ctx, stage, err);
+        const actual = if (transcriber.parakeetSession() != null)
+            transcriber.model_handle.?.get().resolution_revision
+        else
+            null;
+        if (std.meta.eql(entry.parakeet_revision, actual)) return null;
+        return try ctx.status(409).json(.{
+            .@"error" = "MODEL_CONFIGURATION_CHANGED",
+            .message = "the transcription model changed; create a new session",
+        });
     }
 
     /// Move produced events onto the session's event stream queue.
     fn publishSessionEvents(self: *Node, ctx: *httpx.Context, entry: *transcription_sessions.Entry, events: *std.ArrayListUnmanaged(streaming_transcription.Event)) void {
         if (events.items.len == 0) return;
         self.transcription_sessions.publish(entry, events.items, ctx.io) catch {
-            for (events.items) |*event| event.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
         };
         events.clearRetainingCapacity();
     }
@@ -27660,9 +27772,10 @@ pub const Node = struct {
         var payload: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer payload.deinit();
         var batch = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
+        const event_allocator = self.transcription_sessions.allocator;
         defer {
-            for (batch.items) |*event| event.deinit(ctx.allocator);
-            batch.deinit(ctx.allocator);
+            for (batch.items) |*event| event.deinit(event_allocator);
+            batch.deinit(event_allocator);
         }
         writeSessionStreamMessage(&writer, &payload, .{ .type = "session.open", .session_id = session_id }) catch |err| {
             writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
@@ -27674,20 +27787,23 @@ pub const Node = struct {
             .clock = .awake,
         } };
         while (true) {
-            const alive = self.transcription_sessions.drain(entry, &batch) catch |err| {
+            const drained = self.transcription_sessions.drain(entry, &batch) catch |err| {
                 writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
                 break;
             };
+            if (drained.missed_finals) {
+                writeSessionStreamError(&writer, &payload, session_id, "SESSION_EVENT_BACKLOG_OVERFLOW", "the event feed missed finals; consult the audio upload response");
+            }
             if (batch.items.len > 0) {
                 const wrote = writeSessionEvents(ctx.allocator, &writer, &payload, session_id, batch.items);
-                for (batch.items) |*event| event.deinit(ctx.allocator);
+                for (batch.items) |*event| event.deinit(event_allocator);
                 batch.clearRetainingCapacity();
                 wrote catch |err| {
                     writeInternalStreamError(&writer, "STREAM_WRITE_FAILED", err);
                     break;
                 };
             }
-            if (!alive) {
+            if (!drained.alive) {
                 writeSessionStreamMessage(&writer, &payload, .{ .type = "session.closed", .session_id = session_id }) catch {};
                 break;
             }
@@ -27749,13 +27865,11 @@ pub const Node = struct {
         };
         defer self.transcription_sessions.release(entry, platform.time.monotonicNs());
 
-        var whisper = WhisperRuntime{ .node = self, .allocator = ctx.allocator };
-        defer whisper.deinit();
-        var stage: WhisperRuntimeStage = .resolve;
-        self.acquireWhisperRuntime(&whisper, ctx.io, entry.model, null, 0, execution_control, &stage) catch |err|
-            return whisperRuntimeFailureResponse(ctx, stage, err);
-        var pipeline = whisper.pipeline(entry.language, audio_admission.max_decode_working_bytes, execution_control, true, entry.session.config.audio_context) catch |err|
-            return whisperRuntimeFailureResponse(ctx, .language, err);
+        var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
+        defer transcriber.deinit();
+        if (try self.loadSessionTranscriber(ctx, entry, &transcriber, execution_control)) |response| return response;
+        var pipeline = transcriber.pipeline(entry.language, audio_admission.max_decode_working_bytes, execution_control, true, entry.session.config.audio_context) catch |err|
+            return transcriberRuntimeFailureResponse(ctx, .language, err);
 
         // The response starts before the body is consumed. Closing the
         // HTTP/1.1 connection afterwards keeps the exchange well formed even
@@ -27774,8 +27888,8 @@ pub const Node = struct {
 
         var events = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
         defer {
-            for (events.items) |*event| event.deinit(ctx.allocator);
-            events.deinit(ctx.allocator);
+            for (events.items) |*event| event.deinit(entry.session.allocator);
+            events.deinit(entry.session.allocator);
         }
         var chunk = std.ArrayListUnmanaged(u8).empty;
         defer chunk.deinit(ctx.allocator);
@@ -27824,7 +27938,7 @@ pub const Node = struct {
         self: *Node,
         ctx: *httpx.Context,
         entry: *transcription_sessions.Entry,
-        pipeline: *transcription_mod.TranscriptionPipeline,
+        pipeline: *TranscriberPipeline,
         bytes: []const u8,
         format: api.TranscriptionAudioFormat,
         sample_rate: u32,
@@ -27840,21 +27954,33 @@ pub const Node = struct {
                 return false;
             };
             defer ctx.allocator.free(samples);
-            entry.session.append(samples, sample_rate) catch |err| {
-                writeSessionStreamError(writer, payload, session_id, if (err == error.SessionBufferFull) "SESSION_BUFFER_FULL" else "UNSUPPORTED_AUDIO", @errorName(err));
+            self.transcription_sessions.append(entry, samples, sample_rate) catch |err| {
+                const code = switch (err) {
+                    error.SessionCapacity => "SESSION_CAPACITY",
+                    error.SessionBufferFull => "SESSION_BUFFER_FULL",
+                    error.OutOfMemory => "OUT_OF_MEMORY",
+                    error.UnsupportedAudioFormat => "UNSUPPORTED_AUDIO",
+                };
+                writeSessionStreamError(writer, payload, session_id, code, @errorName(err));
                 return false;
             };
         } else if (!commit) return true;
         entry.session.process(pipeline, events, commit) catch |err| {
-            writeSessionStreamError(writer, payload, session_id, if (isInferenceExecutorContractError(err)) generateExecutorContractError(err).batch.code else if (isTransientInferenceCapacityError(err)) "MODEL_RESOURCE_BUSY" else "INFERENCE_FAILED", @errorName(err));
+            const code = switch (err) {
+                error.AudioTooLarge => "AUDIO_TOO_LARGE",
+                error.ResourceLimitExceeded => "MODEL_RESOURCE_LIMIT",
+                else => if (isInferenceExecutorContractError(err)) generateExecutorContractError(err).batch.code else if (isTransientInferenceCapacityError(err)) "MODEL_RESOURCE_BUSY" else "INFERENCE_FAILED",
+            };
+            writeSessionStreamError(writer, payload, session_id, code, @errorName(err));
             return false;
         };
+        self.transcription_sessions.refresh(entry);
         if (events.items.len == 0) return !ctx.isCancellationRequested();
+        defer self.publishSessionEvents(ctx, entry, events);
         writeSessionEvents(ctx.allocator, writer, payload, session_id, events.items) catch |err| {
             if (!generationStreamWriteIsPeerDisconnect(err)) writeInternalStreamError(writer, "STREAM_WRITE_FAILED", err);
             return false;
         };
-        self.publishSessionEvents(ctx, entry, events);
         return !ctx.isCancellationRequested();
     }
 
@@ -29774,7 +29900,7 @@ pub const Node = struct {
                 .message = "this reader owns sessions per request and has no persistent model instance",
             });
             runtime_id = handle.get().runtime_id;
-        } else if (request.task == .transcriber or request.task == .rewriter or
+        } else if ((request.task == .transcriber and manifest.native_arch_hint != .parakeet) or request.task == .rewriter or
             (request.task == .extractor and rebel_mod.isRebelModel(ctx.allocator, resolved_path)))
         {
             const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
@@ -39687,6 +39813,40 @@ test "Qwen3-VL read admission includes one serial multimodal generation" {
     );
     try std.testing.expectEqual(@as(usize, 5), generation_units);
     try std.testing.expect(generation_units > estimateReadAdmissionUnits(1, null));
+}
+
+test "Qwen3-VL external GGUF generation serves from its session-owned projector" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const model_path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_GENERATION_GGUF_DIR") orelse return error.SkipZigTest;
+    const allocator = std.heap.smp_allocator;
+    var node = try Node.init(allocator, .{
+        .models_dir = std.fs.path.dirname(model_path) orelse ".",
+        .process_termination_available = true,
+    });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    try node.warmModel(allocator, .{ .name = model_path, .kind = .generator, .backend = .metal });
+    var handle = (try node.model_manager.acquireCachedFromDir(model_path)) orelse return error.ModelNotFound;
+    defer handle.release();
+    const model = handle.get();
+    const projector = session_factory.getSessionProjector(model.session) orelse return error.MissingProjector;
+    try std.testing.expect(try model.ensureProjectorStore() == null);
+    const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .metal, .{});
+    try std.testing.expectEqual(@as(usize, 0), media.host_weight_bytes);
+
+    const prompt = "What number is on the invoice?";
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const messages = [_]generation.Message{.{
+        .role = "user",
+        .content = prompt,
+        .image_bytes = images,
+        .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } },
+    }};
+    const result = try node.generateMessagesDirectMaxTokens(allocator, model_path, &messages, 1, null, false, null, false, null);
+    defer allocator.free(result);
+    try std.testing.expectEqual(projector, session_factory.getSessionProjector(model.session).?);
+    try std.testing.expect(model.projector_store == null);
 }
 
 test "Qwen3-VL direct read rejects insufficient generation capacity before fetching media" {
@@ -57600,14 +57760,14 @@ test "Whisper HTTP pipelines inherit narrowed output policy and preserve typed f
     var ids: [0]whisper_prompt_mod.ForcedDecoderId = .{};
     var languages: [0]whisper_prompt_mod.LanguageToken = .{};
     const cache = whisper_prompt_mod.PromptCache{ .allocator = a, .automatic_ids = &ids, .language_tokens = &languages, .transcribe_id = 50359, .no_timestamps_id = 50363 };
-    var whisper = Node.WhisperRuntime{ .node = &node, .allocator = a, .prompt_cache = &cache, .manifest = .{ .allocator = a, .model_type = .transcriber, .inputs = &inputs, .capabilities = &capabilities } };
+    var whisper = Node.TranscriberRuntime{ .node = &node, .allocator = a, .prompt_cache = &cache, .manifest = .{ .allocator = a, .model_type = .transcriber, .inputs = &inputs, .capabilities = &capabilities } };
     var pipeline = try whisper.pipeline(null, 1024, .{}, false, .full);
-    try std.testing.expectEqual(@as(?usize, 32), pipeline.output_token_budget.remaining);
+    try std.testing.expectEqual(@as(?usize, 32), pipeline.whisper.output_token_budget.remaining);
     const document_pipeline = try whisper.pipeline(null, 1024, .{ .audio_output_token_limit = 7 }, false, .full);
-    try std.testing.expectEqual(@as(?usize, 7), document_pipeline.output_token_budget.remaining);
+    try std.testing.expectEqual(@as(?usize, 7), document_pipeline.whisper.output_token_budget.remaining);
     const larger_document = try whisper.pipeline(null, 1024, .{ .audio_output_token_limit = 100 }, false, .full);
-    try std.testing.expectEqual(@as(?usize, 32), larger_document.output_token_budget.remaining);
-    pipeline.output_token_budget.remaining = 0;
+    try std.testing.expectEqual(@as(?usize, 32), larger_document.whisper.output_token_budget.remaining);
+    pipeline.whisper.output_token_budget.remaining = 0;
     try std.testing.expectError(error.InferenceOutputTokensExceeded, pipeline.transcribePcmConditioned(&.{0.1}, 16000, &.{}));
     var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
     defer request.deinit();
@@ -62962,4 +63122,186 @@ test "resident reader placement returns a measured floor without decoding" {
             }
         } else try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded.count());
     }
+}
+
+test "Parakeet serves dictation and streaming partials and finals through one managed model" {
+    if (!build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const model = "transcribers/test/parakeet";
+    try tmp.dir.createDirPath(io, model);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = model ++ "/config.json",
+        .data =
+        \\{"model_type":"parakeet_ctc","vocab_size":2,"encoder_config":{"hidden_size":4,"intermediate_size":4,"num_hidden_layers":1,"num_attention_heads":1,"num_mel_bins":4,"conv_kernel_size":3,"subsampling_conv_channels":2,"subsampling_factor":2}}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = model ++ "/tokenizer.json",
+        .data =
+        \\{"model":{"type":"BPE","vocab":{"▁hello":0,"<pad>":1},"merges":[]}}
+        ,
+    });
+    const Weight = struct { name: []const u8, shape: []const usize };
+    var weights: std.ArrayList(Weight) = .empty;
+    defer weights.deinit(a);
+    const Add = struct {
+        fn pair(allocator: std.mem.Allocator, out: *std.ArrayList(Weight), comptime name: []const u8, shape: []const usize, bias: []const usize) !void {
+            try out.append(allocator, .{ .name = name ++ ".weight", .shape = shape });
+            if (bias.len != 0) try out.append(allocator, .{ .name = name ++ ".bias", .shape = bias });
+        }
+    };
+    try Add.pair(a, &weights, "encoder.subsampling.layers.0", &.{ 2, 1, 3, 3 }, &.{2});
+    try Add.pair(a, &weights, "encoder.subsampling.linear", &.{ 4, 4 }, &.{4});
+    const layer = "encoder.layers.0.";
+    inline for (.{ "norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2", "norm_out", "conv.norm" }) |name| {
+        try Add.pair(a, &weights, layer ++ name, &.{4}, &.{4});
+    }
+    inline for (.{ "feed_forward1.linear1", "feed_forward1.linear2", "feed_forward2.linear1", "feed_forward2.linear2", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj" }) |name| {
+        try Add.pair(a, &weights, layer ++ name, &.{ 4, 4 }, &.{4});
+    }
+    try Add.pair(a, &weights, layer ++ "self_attn.relative_k_proj", &.{ 4, 4 }, &.{});
+    try Add.pair(a, &weights, layer ++ "conv.pointwise_conv1", &.{ 8, 4, 1 }, &.{8});
+    try Add.pair(a, &weights, layer ++ "conv.depthwise_conv", &.{ 4, 1, 3 }, &.{4});
+    try Add.pair(a, &weights, layer ++ "conv.pointwise_conv2", &.{ 4, 4, 1 }, &.{4});
+    inline for (.{ "self_attn.bias_u", "self_attn.bias_v", "conv.norm.running_mean", "conv.norm.running_var" }) |name| {
+        try weights.append(a, .{ .name = layer ++ name, .shape = &.{4} });
+    }
+    try Add.pair(a, &weights, "ctc_head", &.{ 2, 4 }, &.{2});
+
+    // All-zero weights make the greedy CTC head choose token zero on
+    // every frame. CTC must collapse those repeated tokens to one word.
+    var header: std.Io.Writer.Allocating = .init(a);
+    defer header.deinit();
+    try header.writer.writeByte('{');
+    var weight_bytes: usize = 0;
+    for (weights.items, 0..) |weight, i| {
+        if (i != 0) try header.writer.writeByte(',');
+        try header.writer.print("\"{s}\":{{\"dtype\":\"F32\",\"shape\":", .{weight.name});
+        try std.json.Stringify.value(weight.shape, .{}, &header.writer);
+        var size: usize = @sizeOf(f32);
+        for (weight.shape) |dim| size *= dim;
+        try header.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ weight_bytes, weight_bytes + size });
+        weight_bytes += size;
+    }
+    try header.writer.writeByte('}');
+    while (header.written().len % @alignOf(f32) != 0) try header.writer.writeByte(' ');
+    const file = try a.alloc(u8, 8 + header.written().len + weight_bytes);
+    defer a.free(file);
+    @memset(file, 0);
+    std.mem.writeInt(u64, file[0..8], header.written().len, .little);
+    @memcpy(file[8..][0..header.written().len], header.written());
+    try tmp.dir.writeFile(io, .{ .sub_path = model ++ "/model.safetensors", .data = file });
+
+    const models_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(models_dir);
+    var node = try Node.init(a, .{ .models_dir = models_dir });
+    defer node.deinit();
+    node.session_manager.preferred_backends = &.{.native};
+    node.model_manager.session_manager.preferred_backends = &.{.native};
+    try node.attachIo(io);
+
+    // Alternating samples exercise a speech window with the energy VAD.
+    var samples: [8000]f32 = undefined;
+    for (&samples, 0..) |*sample, i| sample.* = if (i % 16 < 8) 0.25 else -0.25;
+    var direct = try node.transcribePcmDirectWithControl(a, "test/parakeet", .{ .samples = &samples, .sample_rate = 16000 }, .{ .url = "" }, .{ .io = io });
+    defer transcribing_api.deinitResponse(a, &direct);
+    try std.testing.expectEqualStrings("hello", direct.text.?);
+    var limited = try node.transcribePcmDirectWithControl(a, "test/parakeet", .{ .samples = &samples, .sample_rate = 16000 }, .{ .url = "" }, .{
+        .io = io,
+        .audio_output_token_limit = 0,
+    });
+    defer transcribing_api.deinitResponse(a, &limited);
+    try std.testing.expectEqualStrings("truncated", limited.status.?);
+
+    const wav_b64 = try voiceTestSilentWavBase64(a, samples.len);
+    defer a.free(wav_b64);
+    const wav = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(wav_b64));
+    defer a.free(wav);
+    try std.base64.standard.Decoder.decode(wav, wav_b64);
+    for (samples, 0..) |sample, i| std.mem.writeInt(i16, wav[44 + i * 2 ..][0..2], @intFromFloat(sample * 32768), .little);
+    _ = std.base64.standard.Encoder.encode(wav_b64, wav);
+    const dictate_body = try std.json.Stringify.valueAlloc(a, .{ .model = "test/parakeet", .audio = wav_b64 }, .{});
+    defer a.free(dictate_body);
+    var dictated = try voiceTestPost(a, &node, "/ai/v1/dictate", dictate_body);
+    defer dictated.deinit();
+    try std.testing.expectEqual(@as(u16, 200), dictated.status.code);
+    const dictation = try std.json.parseFromSlice(api.DictateResponse, a, dictated.body.?, .{});
+    defer dictation.deinit();
+    try std.testing.expectEqualStrings("hello", dictation.value.text);
+
+    const model_path = try std.fs.path.join(a, &.{ models_dir, model });
+    defer a.free(model_path);
+    var audio_run = document_contract.Run{ .limits = .{} };
+    defer audio_run.deinit();
+    const read = try node.documentReadAudio(a, model_path, wav, null, null, .{ .timestamps = true }, .{ .io = io }, &audio_run);
+    defer a.free(read.text);
+    defer if (read.audio_json) |json| a.free(json);
+    try std.testing.expectEqualStrings("hello", read.text);
+    try std.testing.expect(read.audio_json != null);
+
+    var unsupported = try voiceTestPost(a, &node, "/ai/v1/transcription/sessions", "{\"model\":\"test/parakeet\",\"transcript_prompt\":\"hello\"}");
+    defer unsupported.deinit();
+    try std.testing.expectEqual(@as(u16, 400), unsupported.status.code);
+    try std.testing.expectEqual(@as(usize, 0), node.transcription_sessions.count());
+
+    var created = try voiceTestPost(a, &node, "/ai/v1/transcription/sessions", "{\"model\":\"test/parakeet\",\"partial_interval_ms\":100}");
+    defer created.deinit();
+    if (created.status.code != 200) std.debug.print("Parakeet session creation returned {d}: {s}\n", .{ created.status.code, created.body orelse "" });
+    try std.testing.expectEqual(@as(u16, 200), created.status.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, created.body.?, .{});
+    defer parsed.deinit();
+    const id = parsed.value.object.get("id").?.string;
+    const pcm = std.mem.sliceAsBytes(&samples);
+    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(pcm.len));
+    defer a.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, pcm);
+    const append_body = try std.json.Stringify.valueAlloc(a, .{ .audio = encoded, .format = "pcm_f32" }, .{});
+    defer a.free(append_body);
+
+    for ([_][]const u8{ append_body, "{\"commit\":true}" }, [_][]const u8{ "partial", "final" }) |body, kind| {
+        var request_arena = std.heap.ArenaAllocator.init(a);
+        defer request_arena.deinit();
+        const request_allocator = request_arena.allocator();
+        var request = try httpx.Request.init(request_allocator, .POST, "/ai/v1/transcription/sessions/x/audio");
+        defer request.deinit();
+        try request.setJson(body);
+        var ctx = httpx.Context.init(request_allocator, io, &request);
+        defer ctx.deinit();
+        var response = try node.appendTranscriptionAudio(&ctx, id);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        const result = try std.json.parseFromSlice(api.TranscriptionEventList, a, response.body.?, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.value.data.len);
+        try std.testing.expectEqualStrings(kind, result.value.data[0].type);
+        try std.testing.expectEqualStrings("hello", result.value.data[0].text);
+    }
+
+    var runtimes = try node.model_manager.runtimeSnapshot(a, null);
+    defer runtimes.deinit();
+    try std.testing.expectEqual(@as(usize, 1), runtimes.entries.len);
+    try std.testing.expectEqual(backends_mod.BackendType.native, runtimes.entries[0].backend.?);
+
+    // Unmanaged directories stay resident until explicitly unloaded. Reload
+    // the checkpoint after changing its preprocessing revision.
+    try std.testing.expectEqual(.unloaded, node.model_manager.unloadRuntime(runtimes.entries[0].runtime_id));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = model ++ "/preprocessor_config.json",
+        .data = "{\"sampling_rate\":16000,\"preemphasis\":0.95}",
+    });
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/transcription/sessions/x/audio");
+    defer request.deinit();
+    try request.setJson(append_body);
+    var ctx = httpx.Context.init(a, io, &request);
+    defer ctx.deinit();
+    var stale = try node.appendTranscriptionAudio(&ctx, id);
+    defer stale.deinit();
+    try std.testing.expectEqual(@as(u16, 409), stale.status.code);
+    const entry = try node.transcription_sessions.acquire(id, platform.time.monotonicNs(), io);
+    defer node.transcription_sessions.release(entry, platform.time.monotonicNs());
+    try std.testing.expectEqual(@as(u64, 500), entry.session.stats().total_ms);
+    try std.testing.expectEqual(@as(u64, 0), entry.session.stats().buffered_ms);
 }

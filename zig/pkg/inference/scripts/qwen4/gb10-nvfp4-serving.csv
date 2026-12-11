@@ -1,0 +1,13 @@
+workload,trial,clients,prompt_tokens_per_client,unit,original_native,updated_native,vllm,vllm_repeat,original_short_repeat,native_replies_matching_original
+essay,1,1,62,output_tokens/s,37.665441,43.003192,40.365956,40.184842,,1
+essay,2,1,62,output_tokens/s,37.584442,43.012745,40.180987,39.965881,,1
+essay,3,1,62,output_tokens/s,37.800684,42.961150,40.330860,38.809960,,1
+four,1,4,67,aggregate_output_tokens/s,92.836044,101.565992,124.632644,123.537853,,4
+four,2,4,67,aggregate_output_tokens/s,94.471907,102.683739,123.569763,123.763460,,4
+four,3,4,67,aggregate_output_tokens/s,92.843616,102.332056,124.380824,123.799084,,4
+short,1,1,41,seconds_to_first_text,0.416814,0.428570,0.095091,0.090825,0.454267,1
+short,2,1,42,seconds_to_first_text,0.398628,0.401515,0.085266,0.084872,0.437606,1
+short,3,1,41,seconds_to_first_text,0.403272,0.402883,0.085048,0.086271,0.438093,1
+long,1,1,9024,seconds_to_first_text,9.205544,4.315291,1.517729,1.494544,,1
+long,2,1,9022,seconds_to_first_text,9.233333,4.329719,1.493449,1.484768,,1
+long,3,1,9024,seconds_to_first_text,9.222166,4.321958,1.471143,1.473772,,1

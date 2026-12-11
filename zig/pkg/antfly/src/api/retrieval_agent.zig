@@ -787,7 +787,86 @@ fn executeInternal(
     exec_options: ExecuteOptions,
 ) !EncodedResponse {
     if (body.len == 0) return error.InvalidRetrievalAgentRequest;
+    // Stage-shaped queries lower to the ranked fields the agent plans and
+    // refines with, exactly as `/query` lowers them.
+    const lowered_body = try lowerStageShapedQueriesAlloc(alloc, body);
+    defer if (lowered_body) |owned| alloc.free(owned);
+    return executeLowered(alloc, runner, generation_runner, lowered_body orelse body, event_sink, exec_options);
+}
 
+/// Lowers each `queries[i]` written in the stage shape (`text`, `vector`,
+/// `retrievers`, `rerank`, ...). The agent refines one ranked list per query,
+/// so a query that lowers to several fused lists is refused; split it into
+/// separate queries instead. Null when no query uses the stage shape.
+fn lowerStageShapedQueriesAlloc(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
+    if (!query_contract.mayUsePublicQueryShape(body)) return null;
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const queries = root.object.getPtr("queries") orelse return null;
+    if (queries.* != .array) return null;
+    var changed = false;
+    for (queries.array.items) |*query| {
+        if (query.* != .object) continue;
+        const encoded = try std.json.Stringify.valueAlloc(arena, query.*, .{});
+        const lowered = (query_contract.lowerPublicQueryShapeAlloc(arena, encoded) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidRetrievalAgentRequest,
+        }) orelse continue;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, lowered, .{ .parse_numbers = false });
+        if (value != .object) return error.InvalidRetrievalAgentRequest;
+        for (value.object.keys()) |key| if (key.len != 0 and key[0] == '_') return error.UnsupportedRetrievalAgentRequest;
+        query.* = value;
+        changed = true;
+    }
+    if (!changed) return null;
+    return try std.json.Stringify.valueAlloc(alloc, root, .{});
+}
+
+test "retrieval agent lowers stage-shaped queries to the lists it refines" {
+    const a = std.testing.allocator;
+    const lowered = (try lowerStageShapedQueriesAlloc(a,
+        \\{"query":"How do I configure OAuth?","queries":[
+        \\ {"table":"docs","text":"oauth","query":{"term":{"field":"kind","value":1.12345678901234567890123456}},"limit":5},
+        \\ {"table":"docs","semantic_search":"oauth","indexes":["emb"]}]}
+    )).?;
+    defer a.free(lowered);
+    try std.testing.expect(std.mem.indexOf(u8, lowered, "1.12345678901234567890123456") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, lowered, .{});
+    defer parsed.deinit();
+    // The natural-language question is the agent's own field, untouched.
+    try std.testing.expectEqualStrings("How do I configure OAuth?", parsed.value.object.get("query").?.string);
+    const first = parsed.value.object.get("queries").?.array.items[0].object;
+    try std.testing.expect(first.get("full_text_search") != null);
+    try std.testing.expect(first.get("text") == null);
+    // `query` keeps deciding membership, wrapped as a non-scoring filter.
+    try std.testing.expect(first.get("query").?.object.get("bool").?.object.get("filter") != null);
+    // Legacy queries pass through as written.
+    const second = parsed.value.object.get("queries").?.array.items[1].object;
+    try std.testing.expectEqualStrings("oauth", second.get("semantic_search").?.string);
+    // Bodies without stage keys are not rewritten.
+    try std.testing.expect(try lowerStageShapedQueriesAlloc(a, "{\"query\":\"q\",\"queries\":[{\"table\":\"t\",\"semantic_search\":\"q\"}]}") == null);
+    // Several fused lists cannot be refined as one; split them into queries.
+    try std.testing.expectError(error.UnsupportedRetrievalAgentRequest, lowerStageShapedQueriesAlloc(a,
+        \\{"query":"q","queries":[{"table":"t","retrievers":{
+        \\ "a":{"text":{"query":{"match":{"field":"body","text":"x"}}}},
+        \\ "b":{"text":{"query":{"match":{"field":"title","text":"x"}}}}}}]}
+    ));
+}
+
+fn executeLowered(
+    alloc: std.mem.Allocator,
+    runner: QueryRunner,
+    generation_runner: ?GenerationRunner,
+    body: []const u8,
+    event_sink: ?EventSink,
+    exec_options: ExecuteOptions,
+) !EncodedResponse {
     var parsed = std.json.parseFromSlice(metadata_openapi.RetrievalAgentRequest, alloc, body, .{}) catch {
         return error.InvalidRetrievalAgentRequest;
     };

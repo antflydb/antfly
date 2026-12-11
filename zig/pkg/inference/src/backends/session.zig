@@ -930,6 +930,7 @@ pub const RunGeometry = struct {
     output_bytes: usize,
     output_kv_bytes: usize = 0,
     workspace_bytes: usize = 0,
+    host_preprocess_bytes: usize = 0,
 };
 
 /// A pipeline-qualified projection, independent of the backend implementing it.
@@ -3159,6 +3160,7 @@ pub const Session = struct {
             request.output_bytes = resolved.output_bytes;
             request.output_kv_bytes = resolved.output_kv_bytes;
             request.workspace_bytes = resolved.workspace_bytes;
+            request.host_preprocess_bytes = @max(request.host_preprocess_bytes, resolved.host_preprocess_bytes);
         }
     }
 

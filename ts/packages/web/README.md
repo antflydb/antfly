@@ -129,11 +129,11 @@ The response is text only; the model may return an empty transcript.
 To bias the transcript toward known names and terms, pass `prompt`, as in
 `client.transcribe({ audio: file, prompt: "Glossary: Antfly, GLiNER, EmbeddingGemma." })`.
 Whisper reads the prompt as text that came before the audio, so earlier
-transcript works too. The prompt is not returned. Only its last tokens are used
-(223 for OpenAI checkpoints), and they reduce the positions left for `max_tokens`.
-A prompt may be at most 1,024 bytes, and control tokens spelled out in it,
-such as `<|endoftext|>`, are ignored. Native Antfly applies the same rules to
-`transcript_prompt`; both run the same code.
+transcript works too. The runtime reads the last 8,192 UTF-16 code units of the
+prompt and rejects control tokens such as `<|endoftext|>` within that text. It
+keeps up to the last 223 tokens on OpenAI checkpoints. These tokens and the
+`<|startofprev|>` marker reduce the positions available for `max_tokens`.
+A prompt requires a checkpoint that provides that marker.
 A prompt is a hint: it improves spellings the model nearly had, and on silence
 or a very short clip it can make the model invent a sentence.
 

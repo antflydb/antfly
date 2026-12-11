@@ -266,18 +266,25 @@ pub const TranscribeResult = struct {
     }
 };
 
-pub const maxPromptPrefixTokens = whisper_model.maxPromptPrefixTokens;
-pub const max_prompt_text_bytes = whisper_model.max_prompt_text_bytes;
+/// Longest conditioning prefix Whisper accepts: half the decoder context
+/// minus the `<|startofprev|>` token.
+pub fn maxPromptPrefixTokens(max_length: usize) usize {
+    return (max_length / 2) -| 1;
+}
+
 pub const DictionaryBias = whisper_model.DictionaryBias;
 
 /// Point a transcriber at the names to prefer, or clear them. A transcriber
-/// without `dictionary_sequences` (a test double) ignores the dictionary.
+/// with neither `setDictionarySequences` nor `dictionary_sequences` (a test double) ignores the dictionary.
 pub fn applyDictionaryBias(transcriber: anytype, bias: ?DictionaryBias) void {
     const Transcriber = switch (@typeInfo(@TypeOf(transcriber))) {
         .pointer => |pointer| pointer.child,
         else => return,
     };
-    if (@hasField(Transcriber, "dictionary_sequences")) transcriber.dictionary_sequences = if (bias) |value| value.sequences else &.{};
+    const sequences: []const i32 = if (bias) |value| value.sequences else &.{};
+    if (@hasDecl(Transcriber, "setDictionarySequences")) {
+        transcriber.setDictionarySequences(sequences);
+    } else if (@hasField(Transcriber, "dictionary_sequences")) transcriber.dictionary_sequences = sequences;
 }
 
 pub const TranscriptionPipeline = struct {
@@ -358,7 +365,22 @@ pub const TranscriptionPipeline = struct {
     /// The result carries plain text tokens only; the pipeline adds the
     /// `<|startofprev|>` marker itself. Caller owns the slice.
     pub fn encodePromptText(self: *TranscriptionPipeline, allocator: std.mem.Allocator, text: []const u8) ![]i32 {
-        return whisper_model.encodePromptText(allocator, self.tokenizer, self.config.eos_token_id, text);
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return allocator.alloc(i32, 0);
+        // Whisper prompts are tokenized with a leading space, like transcript text.
+        const spaced = try std.fmt.allocPrint(allocator, " {s}", .{trimmed});
+        defer allocator.free(spaced);
+        const ids = try self.tokenizer.encode(allocator, spaced);
+        errdefer allocator.free(ids);
+        // Drop anything the tokenizer treated as a special token; the prompt
+        // must not be able to inject control tokens.
+        var kept: usize = 0;
+        for (ids) |id| {
+            if (id < 0 or id >= self.config.eos_token_id) continue;
+            ids[kept] = id;
+            kept += 1;
+        }
+        return allocator.realloc(ids, kept);
     }
 
     /// Caller frees the result's `sequences` and points `dictionary_sequences` at them for the decodes they apply to.

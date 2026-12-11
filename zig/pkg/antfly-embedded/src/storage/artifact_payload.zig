@@ -317,6 +317,7 @@ pub const Store = struct {
         retain: *const fn (*anyopaque) void,
         release: *const fn (*anyopaque) void,
         prepare: *const fn (*anyopaque, []const Prepared) anyerror!void,
+        prepare_without_checkpoint: ?*const fn (*anyopaque, []const Prepared) anyerror!void = null,
         resolve: *const fn (*anyopaque, Allocator, []const u8, Reference) anyerror![]u8,
         resolve_dense_batch: ?*const fn (*anyopaque, []const DenseRead, usize, []f32, ?std.Io) anyerror!DenseReadStats = null,
         unresolved_commit: ?*const fn (*anyopaque) void = null,
@@ -496,8 +497,22 @@ pub const Session = struct {
         return stats;
     }
     pub fn prepareCommit(self: *Session) !void {
+        return self.prepareCommitWithAdmission(null);
+    }
+
+    pub fn prepareCommitWithAdmission(self: *Session, deferred: ?*?*Session) !void {
         if (self.durable or self.prepared.count() == 0) return;
-        try self.store.vtable.prepare(self.store.ptr, self.prepared.keys());
+        const prepare = if (deferred != null)
+            self.store.vtable.prepare_without_checkpoint orelse self.store.vtable.prepare
+        else
+            self.store.vtable.prepare;
+        prepare(self.store.ptr, self.prepared.keys()) catch |err| {
+            if (err == error.VectorPayloadAdmissionPending) if (deferred) |pending| {
+                self.retain();
+                pending.* = self;
+            };
+            return err;
+        };
         self.durable = true;
         self.prepared_once = true;
     }

@@ -17,7 +17,7 @@ import { createWasmAbi, deserializeWasmError } from './runtime/wasm-abi.js';
 import { resolvePreferredMemoryModel } from './runtime/wasm-capabilities.js';
 import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
-import { WhisperSession } from './runtime/whisper-session.js';
+import { normalizeWhisperPrompt, WhisperSession } from './runtime/whisper-session.js';
 
 // Antfly Inference Web: browser-based ML inference via WASM SIMD.
 // Optionally accelerates heavy ops (matmul, attention) via WebGPU compute
@@ -1014,7 +1014,7 @@ export class InferenceWeb {
     if (!(audio instanceof Blob || audio instanceof ArrayBuffer || audio instanceof Uint8Array)) {
       throw new TypeError('audio must be a Blob, ArrayBuffer or Uint8Array');
     }
-    if (prompt !== undefined && typeof prompt !== 'string') throw new TypeError('prompt must be a string');
+    const promptText = normalizeWhisperPrompt(prompt);
     if (dictionary !== undefined && (!Array.isArray(dictionary) || dictionary.some(entry => typeof entry !== 'string'))) {
       throw new TypeError('dictionary must be an array of strings');
     }
@@ -1023,9 +1023,9 @@ export class InferenceWeb {
     if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration) {
       throw new DOMException('Transcription was cancelled', 'AbortError');
     }
-    if (worker) return this._workerCall('whisper-run', { pcm, max_tokens, prompt, dictionary }, [pcm.samples.buffer]).then(r => r.result);
+    if (worker) return this._workerCall('whisper-run', { pcm, max_tokens, prompt: promptText, dictionary }, [pcm.samples.buffer]).then(r => r.result);
     this._getAbi();
-    return session.transcribe(pcm, max_tokens, prompt, dictionary);
+    return session.transcribe(pcm, max_tokens, promptText, dictionary);
   }
 
   async loadWhisperModel(source, config) {

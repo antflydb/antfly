@@ -329,6 +329,41 @@ pub const SeedReportSink = struct {
 };
 
 pub const BatchRequest = struct {
+    // The default struct parser reserves temporaries for every control in
+    // one stack frame. Decode a single field per call so a small replay
+    // packet also fits on a normal storage-worker stack in checked builds.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !BatchRequest {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var result: BatchRequest = .{};
+        const Field = std.meta.FieldEnum(BatchRequest);
+        var seen: std.EnumSet(Field) = .{};
+        while (true) {
+            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const name = switch (token) {
+                .object_end => return result,
+                inline .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            const field = std.meta.stringToEnum(Field, name);
+            if (token == .allocated_string) alloc.free(token.allocated_string);
+            if (field) |key| {
+                const duplicate = seen.contains(key);
+                if (duplicate and options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                switch (key) {
+                    inline else => |tag| try parseField(@tagName(tag), &result, alloc, source, options, !duplicate or options.duplicate_field_behavior == .use_last),
+                }
+                seen.insert(key);
+            } else if (options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else return error.UnknownField;
+        }
+    }
+
+    noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
+        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        if (keep) @field(result, name) = value;
+    }
+
     /// See `SeedReportSink`; set only on a single-group public write.
     seed_report: ?SeedReportSink = null,
     graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
@@ -2542,6 +2577,14 @@ pub const SearchRequest = struct {
         through: ?struct { table_id: u64, object_generation: u64, wal_lsn: u64 } = null,
     } = null,
     aggregations_json: []const u8 = "",
+    /// Aggregations a caller will compute over this result's hits. When each
+    /// field they read is a typed doc-value column, hits carry those values
+    /// as their stored body instead of the stored document
+    /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
+    doc_value_aggregations_json: []const u8 = "",
+    /// Set by the local storage owner after selecting a column-backed
+    /// aggregation plan. Derived membership may then rely on live identity.
+    aggregation_doc_value_scan: bool = false,
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2607,6 +2650,9 @@ pub const SearchRequest = struct {
     /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
     relation_aggregations_json: []const u8 = "",
     relation_aggregation_sources: RelationAggregationSources = .{},
+    /// Coordinator only: every relation beyond the page an aggregation `from`
+    /// or a graph `result_ref` reads, by result set name.
+    captured_relations: []const []const u8 = &.{},
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2771,6 +2817,8 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "primary_text_index_name",
     "lake_read",
     "aggregations_json",
+    "doc_value_aggregations_json",
+    "aggregation_doc_value_scan",
     "count_only",
     "profile",
     "full_text",
@@ -2795,6 +2843,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "fusion_union",
     "relation_aggregations_json",
     "relation_aggregation_sources",
+    "captured_relations",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3163,6 +3212,72 @@ pub const RerankOrder = struct {
         return out[0..n];
     }
 
+    /// Each present stage's window: how many of its input it reranks. The
+    /// first stage's window is the retrieval window, and each later stage
+    /// reranks the top of its predecessor's output. A first stage without a
+    /// `candidate_count` covers what the stages after it need (so a model
+    /// reranker before `evaluate` orders every evaluated candidate); a later
+    /// one reranks everything its predecessor kept.
+    pub fn windows(self: RerankOrder, req: anytype, out: *[3]u32) []const u32 {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var specs: [3]Window = undefined;
+        for (stages, 0..) |stage, i| specs[i] = .{
+            .explicit = explicitStageWindow(req, stage),
+            .fallback = defaultStageWindow(req, stage),
+        };
+        return resolveWindows(specs[0..stages.len], out);
+    }
+
+    pub fn retrievalWindow(self: RerankOrder, req: SearchRequest) ?u32 {
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        var buf: [3]u32 = undefined;
+        const counts = self.windows(staged, &buf);
+        return if (counts.len > 0) counts[0] else null;
+    }
+
+    pub const Window = struct { explicit: ?u32, fallback: u32 };
+
+    pub fn resolveWindows(specs: []const Window, out: *[3]u32) []const u32 {
+        var i = specs.len;
+        while (i > 0) {
+            i -= 1;
+            const later = if (i + 1 < specs.len) out[i + 1] else 0;
+            out[i] = specs[i].explicit orelse @max(specs[i].fallback, later);
+        }
+        for (specs, 0..) |spec, j| {
+            if (j > 0 and spec.explicit == null) out[j] = out[j - 1];
+        }
+        return out[0..specs.len];
+    }
+
+    /// A later stage cannot rerank candidates an earlier stage dropped.
+    pub fn validateWindows(self: RerankOrder, req: anytype) !void {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var window_buf: [3]u32 = undefined;
+        const counts = self.windows(req, &window_buf);
+        if (stages.len > 1) for (stages[1..], 1..) |stage, j| {
+            if (explicitStageWindow(req, stage)) |count| if (count > counts[j - 1]) return error.InvalidQueryRequest;
+        };
+    }
+
+    fn explicitStageWindow(req: anytype, stage: RerankStage) ?u32 {
+        return switch (stage) {
+            .graph_metric => req.graph_metric_rerank.?.candidate_count,
+            .model => if (req.reranker.?.candidate_count) |count| std.math.cast(u32, count) orelse std.math.maxInt(u32) else null,
+            .evaluate => req.evaluation_limit,
+        };
+    }
+
+    fn defaultStageWindow(req: anytype, stage: RerankStage) u32 {
+        return switch (stage) {
+            .graph_metric => graphMetricRerankCandidateCount(req.graph_metric_rerank.?, req.offset, req.limit),
+            .model, .evaluate => req.offset +| req.limit,
+        };
+    }
+
     /// Whether retrieval applies the graph metric blend (it is first).
     pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
         if (self.graph_metric_at_coordinator) return false;
@@ -3193,6 +3308,9 @@ pub const NamedGraphRetriever = struct {
     /// Executor name of the ranked list the traversal starts from.
     start_set: []const u8,
     query: graph_query_mod.GraphQuery,
+    /// The retriever's `score` as JSON (`api/traverse_score.zig`); empty
+    /// for the default `path_cost`.
+    score_json: []const u8 = "",
 };
 
 pub const GraphMetricFreshness = enum {
@@ -3245,6 +3363,10 @@ pub const graph_metric_rerank_default_oversample: u32 = 4;
 
 pub fn graphMetricRerankCandidateCount(rerank: GraphMetricRerank, offset: u32, limit: u32) u32 {
     if (rerank.candidate_count) |count| return count;
+    return defaultGraphMetricWindow(offset, limit);
+}
+
+pub fn defaultGraphMetricWindow(offset: u32, limit: u32) u32 {
     const page_boundary = offset +| limit;
     const adaptive = offset +| (limit *| graph_metric_rerank_default_oversample);
     return @min(graph_metric_rerank_max_candidates, @max(page_boundary, adaptive));
@@ -3901,6 +4023,20 @@ pub const RelationAggregationSources = packed struct {
     fused: bool = false,
     retrievers: bool = false,
 };
+
+/// A retriever's list: `$full_text_results[.name]`, `$embeddings_results`,
+/// `$aknn_results.<index>` or `$retriever_results.<name>`.
+pub fn isRetrieverListRelation(name: []const u8) bool {
+    return std.mem.eql(u8, name, "$full_text_results") or std.mem.eql(u8, name, "$embeddings_results") or
+        std.mem.startsWith(u8, name, "$full_text_results.") or std.mem.startsWith(u8, name, "$aknn_results.") or
+        std.mem.startsWith(u8, name, "$retriever_results.");
+}
+
+/// Relations the coordinator captures for later readers: retriever lists,
+/// the fused window and the candidate window.
+pub fn isCapturedRelationName(name: []const u8) bool {
+    return isRetrieverListRelation(name) or std.mem.eql(u8, name, "$fused_results") or std.mem.eql(u8, name, "$candidates");
+}
 
 pub const RelationMembers = struct {
     name: []u8,
@@ -4741,6 +4877,33 @@ pub const ColumnarMaintenanceStats = struct {
 };
 
 pub const DBStats = struct {
+    /// Required owner facts for evaluating an alias milestone. Missing fields
+    /// must not acquire the idle/empty defaults of a diagnostic DBStats.
+    pub const AliasObservation = struct {
+        indexes: []DBIndexStats,
+        source_doc_count: u64,
+        async_indexing: AsyncIndexingStats,
+        enrichment: EnrichmentStats,
+        graph_metric_runtime: GraphMetricRuntimeStats,
+        resolution: ReplayStageStats,
+        promotion: ReplayStageStats,
+        resolver_replay: ResolverReplayDiagnostics,
+
+        pub fn fromStats(stats: *const DBStats) AliasObservation {
+            var observation: AliasObservation = undefined;
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(observation, name) = @field(stats.*, name);
+            return observation;
+        }
+
+        pub fn asStats(self: *const AliasObservation) DBStats {
+            var stats: DBStats = .{};
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(stats, name) = @field(self.*, name);
+            return stats;
+        }
+    };
+
     columnar_maintenance: ColumnarMaintenanceStats = .{},
     /// Process-local identity of the resident DB owner that sampled this
     /// status. Cache merge logic uses it only with an exact table root and
@@ -5108,6 +5271,18 @@ pub const RepairCapacityCheck = struct {
 };
 
 pub const ArtifactRepairRunOptions = struct {
+    /// Local control-plane fence. Providers supporting staged startup must
+    /// enter it before opening or mutating an owner. Never sent over the wire.
+    startup_publication: ?struct {
+        ptr: *anyopaque,
+        try_begin: *const fn (*anyopaque) bool,
+        /// Release any acquired publication admission before retiring an unpublished owner.
+        abandon: ?*const fn (*anyopaque) void = null,
+        cold_open: ?struct {
+            try_begin: *const fn (*anyopaque) bool,
+            end: *const fn (*anyopaque) void,
+        } = null,
+    } = null,
     /// Coordinator-only filter for already-dispatched index repair work.
     observe_index_groups: ?[]const u64 = null,
     expected_repair_groups: ?u64 = null,
@@ -6557,6 +6732,25 @@ test "graph relationship protocol gates document effects before extraction" {
         "{}",
     }) |document| try std.testing.expect(requiresGraphRelationshipProtocol(.{ .writes = &.{.{ .key = "a", .value = document }} }));
     try std.testing.expect(!requiresGraphRelationshipProtocol(.{}));
+}
+
+test "batch request decoding preserves duplicate and unknown field policies" {
+    const alloc = std.testing.allocator;
+    const duplicates = "{\"timestamp_ns\":1,\"timestamp_ns\":2}";
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{}));
+    var first = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqual(@as(u64, 1), first.value.timestamp_ns);
+    var last = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(u64, 2), last.value.timestamp_ns);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(BatchRequest, alloc, "{\"timestamp_ns\":1,\"timestamp_ns\":[]}", .{ .duplicate_field_behavior = .use_first }));
+    const unknown = "{\"future_control\":[{\"x\":1}],\"timestamp_ns\":3}";
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(BatchRequest, alloc, unknown, .{}));
+    var compatible = try std.json.parseFromSlice(BatchRequest, alloc, unknown, .{ .ignore_unknown_fields = true });
+    defer compatible.deinit();
+    try std.testing.expectEqual(@as(u64, 3), compatible.value.timestamp_ns);
+    try std.testing.expectEqual(SyncLevel.write, compatible.value.sync_level);
 }
 
 test "time series intent document scheme survives canonical prepare and atomic conversions" {

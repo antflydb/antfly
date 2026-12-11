@@ -525,6 +525,7 @@ required_symbols=(
   antfly_linear_q4_0_f32_tc_hmma
   antfly_linear_q4_0_f32_tc_hmma_bf16
   antfly_linear_q4_0_bf16_staged
+  antfly_linear_q4_0_bf16_staged_64x64
   antfly_activation_multiply_fused_gate_up_f32
   antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32
   antfly_rms_norm_f32_bf16

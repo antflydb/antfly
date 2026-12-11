@@ -16,7 +16,12 @@ class SemanticRetriever:
     template, effort and distance bounds.
 
         Attributes:
-            index (str):
+            index (str | Unset): Embedding index to search. When omitted, Antfly binds the table's only eligible
+                embeddings index: for `text`, a non-external index with an `embedder`, dense
+                before sparse; for `vector`, an index whose `dimension` matches the vector. No
+                eligible index is 400 `semantic_index_required`; several are 400
+                `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
+                indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
             text (str | Unset): Query text embedded with the index's embedder.
             vector (list[float] | Unset): Precomputed query vector.
             k (int | Unset): Nearest neighbors this list contributes; defaults to the candidate window.
@@ -26,7 +31,7 @@ class SemanticRetriever:
             min_distance (float | Unset): Exclude results closer than this; replaces `distance_over`.
     """
 
-    index: str
+    index: str | Unset = UNSET
     text: str | Unset = UNSET
     vector: list[float] | Unset = UNSET
     k: int | Unset = UNSET
@@ -56,11 +61,9 @@ class SemanticRetriever:
 
         field_dict: dict[str, Any] = {}
 
-        field_dict.update(
-            {
-                "index": index,
-            }
-        )
+        field_dict.update({})
+        if index is not UNSET:
+            field_dict["index"] = index
         if text is not UNSET:
             field_dict["text"] = text
         if vector is not UNSET:
@@ -81,7 +84,7 @@ class SemanticRetriever:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        index = d.pop("index")
+        index = d.pop("index", UNSET)
 
         text = d.pop("text", UNSET)
 

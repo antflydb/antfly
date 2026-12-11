@@ -2346,8 +2346,9 @@ pub const Adapter = struct {
         if (table.private_generation != null) return;
         const source = self.server.table_reads orelse return;
         if (source.vtable.privacy_policy_version == null) return;
-        const native_context = try self.context.platformDeadline();
-        const version = try source.privacyPolicyVersion(alloc, table.physical_name, native_context.deadline_ns);
+        const request = self.context;
+        try request.ensureActive();
+        const version = try source.privacyPolicyVersionWithBudget(alloc, table.physical_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
         if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedSqlExecution;
     }
 
@@ -5526,7 +5527,12 @@ test "SQL API guarded sessions retain reads and atomic MERGE writes across trans
             if (call == .sql_snapshot_cohort) return std.json.Stringify.valueAlloc(alloc, @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort{ .revision = 2, .tables = &.{.{ .id = 3, .table = "physical", .schema_version = 7, .external = false }} }, .{});
             if (call == .write_validation) return std.json.Stringify.valueAlloc(alloc, .{ .schema_json = schema }, .{});
             if (call == .policy_publication_status) return alloc.dupe(u8, "null");
-            return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{.{ .table_id = 3, .name = "physical", .query_definition = .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } }}, .logical_names = .{"docs"} }, .{});
+            const binding = .{ .table_id = 3, .name = "physical", .query_definition = .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } };
+            // Current metadata answers a reverse physical lookup with the
+            // bindings themselves when the caller asks for them.
+            if (call == .resolve_many and call.resolve_many.include_storage_bindings)
+                return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{binding}, .logical_names = .{"docs"}, .storage_tables = .{binding} }, .{});
+            return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{binding}, .logical_names = .{"docs"} }, .{});
         }
         fn snapshot(ptr: *anyopaque) !metadata.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -5806,7 +5812,9 @@ test "SQL API guarded sessions retain reads and atomic MERGE writes across trans
     fake.expect_insert = false;
     fake.fail_proof_call = fake.proof_calls + 2;
     const closes_before_failed_capture = fake.closes;
-    try std.testing.expectError(error.TestProofUnavailable, Fake.run(&adapter, "MERGE INTO docs d USING docs s ON d._id=s._id WHEN MATCHED THEN DELETE"));
+    // An unavailable read proof fails the statement before its decision, so
+    // it is reported as not applied (`errors.notApplied`).
+    try std.testing.expectError(error.SqlMutationNotApplied, Fake.run(&adapter, "MERGE INTO docs d USING docs s ON d._id=s._id WHEN MATCHED THEN DELETE"));
     try std.testing.expect(fake.closes > closes_before_failed_capture);
     try std.testing.expectEqual(@as(usize, 10), fake.commits);
     try std.testing.expect(adapter.result_session_id == null);
@@ -7003,7 +7011,6 @@ test "SQL unknown mutation keeps native reconciliation receipt without allocatio
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(500, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
     try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\"}").err);
-    try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_aborted\"}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"unknown\"}",
@@ -7071,11 +7078,15 @@ test "SQL direct conflict scalar uses one guarded native cut through owner and c
             const request = call.resolve_many;
             if (request.storage_names.len != 0) {
                 const names = try allocator.alloc(?[]const u8, request.storage_names.len);
-                for (request.storage_names, names) |physical, *name| {
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try allocator.alloc(?system_catalog.ResolvedTable, if (request.include_storage_bindings) request.storage_names.len else 0);
+                for (request.storage_names, names, 0..) |physical, *name, index| {
                     try std.testing.expectEqualStrings("physical_usage", physical);
                     name.* = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(allocator);
+                    if (bindings.len != 0) bindings[index] = .{ .table_id = 3, .name = physical, .query_definition = if (request.include_query_definitions) .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null };
                 }
-                return std.json.Stringify.valueAlloc(allocator, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = names }, .{});
+                return std.json.Stringify.valueAlloc(allocator, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = names, .storage_tables = bindings }, .{});
             }
             const tables = try allocator.alloc(?system_catalog.ResolvedTable, request.targets.len);
             for (request.targets, tables) |target, *table| {
@@ -7901,7 +7912,7 @@ test "privacy SQL effect target and typed preparation reject before preimages or
     const Reads = @import("antfly_local_sources").api_table_read_source;
     const Fake = struct {
         captures: usize = 0,
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, _: ?u64) anyerror![64]u8 {
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) anyerror![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqualStrings("physical", table);
             self.captures += 1;

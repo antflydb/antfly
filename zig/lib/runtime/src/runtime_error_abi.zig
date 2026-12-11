@@ -1320,6 +1320,10 @@ pub const Detail = enum(c_int) {
     external_transaction_decision_changed = 1228,
     body_buffer_allocation_failed = 1229,
     unsupported_hierarchy_grouping = 1230,
+    graph_metric_global_materialization_required = 1231,
+    semantic_index_required = 1232,
+    ambiguous_semantic_index = 1233,
+    ambiguous_text_index = 1234,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2239,6 +2243,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidEnrichmentConfig => status(.invalid_argument, .invalid_enrichment_config),
         error.UnsupportedQueryRequest, error.UnsupportedAggregation => status(.unsupported, .unsupported_query_request),
         error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_hierarchy_grouping),
+        error.GraphMetricGlobalMaterializationRequired => status(.unsupported, .graph_metric_global_materialization_required),
+        error.SemanticIndexRequired => status(.invalid_argument, .semantic_index_required),
+        error.AmbiguousSemanticIndex => status(.invalid_argument, .ambiguous_semantic_index),
+        error.AmbiguousTextIndex => status(.invalid_argument, .ambiguous_text_index),
         error.UnsupportedNodeFilterQuery => status(.invalid_argument, .unsupported_node_filter_query),
         error.UnsupportedFilterQueryRequest => status(.unsupported, .unsupported_filter_query_request),
         error.UnsupportedExclusionQueryRequest => status(.unsupported, .unsupported_exclusion_query_request),
@@ -3737,6 +3745,10 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
+        .graph_metric_global_materialization_required => "GraphMetricGlobalMaterializationRequired",
+        .semantic_index_required => "SemanticIndexRequired",
+        .ambiguous_semantic_index => "AmbiguousSemanticIndex",
+        .ambiguous_text_index => "AmbiguousTextIndex",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",

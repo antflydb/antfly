@@ -29,7 +29,7 @@ const missing = required.filter(name => !fs.existsSync(new URL(name, modelDir)))
 if (missing.length) throw new Error(`Missing Whisper model files in ${fileURLToPath(modelDir)}: ${missing.join(', ')}`);
 
 const { wasm, abi, size, offset } = await instantiateAntflyInferenceWasm(fileURLToPath(root), { memoryModel: 'wasm32' });
-assert.equal(wasm.whisper_abi_version(), 6);
+assert.equal(wasm.whisper_abi_version(), 4);
 const allocated = [];
 function alloc(Type, input) {
   const count = typeof input === 'number' ? input : input.length;

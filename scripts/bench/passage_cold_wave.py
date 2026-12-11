@@ -1,0 +1,98 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Score repeated eight-reader cold waves from the matched VM."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+def wave(path):
+    with path.open() as f:
+        rows = [r for r in map(json.loads, f) if r["warm"] is False]
+    ids = [r["ordinal"] for r in rows]
+    if len(ids) != 8 or len(set(ids)) != 8:
+        raise ValueError(f"{path.name} requires eight distinct cold ordinals")
+    timings = [r["seconds"] for r in rows]
+    ends = [r["completed_from_wave_start_s"] for r in rows]
+    if not all(math.isfinite(t) and t >= 0 for t in timings + ends):
+        raise ValueError(f"{path.name} contains an invalid clock")
+    if any(end < elapsed for end, elapsed in zip(ends, timings)):
+        raise ValueError(f"{path.name} request outlasts its wave clock")
+    correct = sum(
+        r.get("rank_and_scope_match") is True and r.get("status") == 200 for r in rows
+    )
+    return (
+        frozenset(ids),
+        timings,
+        dict(correct=correct, slowest_s=max(timings), wave_s=max(ends)),
+    )
+
+
+def compare(control, candidate):
+    if min(len(control), len(candidate)) < 2:
+        raise ValueError("need at least two independent cold starts per revision")
+    canonical = None
+    groups = []
+    for paths in (control, candidate):
+        timings = []
+        waves = []
+        for path in paths:
+            ids, elapsed, metrics = wave(path)
+            if canonical is None:
+                canonical = ids
+            elif ids != canonical:
+                raise ValueError("cold waves used different frozen queries")
+            timings.extend(elapsed)
+            waves.append(metrics)
+        p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
+        groups.append(dict(waves=waves, p95_s=p95))
+    old, new = groups
+    correct = all(w["correct"] == 8 for w in new["waves"])
+    limits = (
+        correct
+        and new["p95_s"] <= 2
+        and all(w["slowest_s"] <= 5 and w["wave_s"] <= 5 for w in new["waves"])
+    )
+    # Failed controls may terminate early. Compare durations only when every
+    # control completed the same work, and report the individual repetitions.
+    comparable = all(w["correct"] == 8 for w in old["waves"]) and correct
+    improved = comparable and all(
+        max(w[k] for w in new["waves"]) < min(w[k] for w in old["waves"])
+        for k in ("slowest_s", "wave_s")
+    )
+    return dict(
+        control=old,
+        candidate=new,
+        cold_latency_passed=limits,
+        all_waves_correct=comparable,
+        candidate_below_control_range=improved,
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("control", "candidate"):
+        parser.add_argument("--" + name, nargs="+", type=Path, required=True)
+    args = parser.parse_args()
+    paths = [p.resolve() for p in args.control + args.candidate]
+    if len(set(paths)) != len(paths):
+        parser.error("a receipt may be counted only once")
+    result = compare(args.control, args.candidate)
+    print(json.dumps(result, indent=2))
+    if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
+        raise SystemExit(1)

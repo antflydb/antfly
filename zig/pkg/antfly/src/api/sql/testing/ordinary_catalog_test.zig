@@ -148,6 +148,17 @@ const Source = struct {
                 break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
             },
             .read => |request| self.store.systemCatalogRead(alloc, group, request),
+            // DROP DATABASE/SCHEMA retire their scope through the metadata
+            // owner, exactly as the production system catalog routes them.
+            .scope_retirement_prepare => |request| blk: {
+                if (!context.setting_admin) return error.Forbidden;
+                break :blk self.store.prepareScopeRetirementManifestJsonWithContext(alloc, group, request, context);
+            },
+            .scope_retirement_submit => |request| @import("../../../system_catalog/operations.zig").submitScopeRetirement(self, alloc, context, request),
+            .scope_retirement_observation => |query| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk self.store.scopeRetirementObservationJson(alloc, group, query);
+            },
             .sql_type_bindings => |request| self.store.sqlTypeBindings(alloc, group, request, context),
             .constraint_name_prepare => |request| self.store.prepareConstraintNamesJsonWithContext(alloc, group, .{ .addition = request }, context),
             .constraint_name_check => |request| blk: {
@@ -208,9 +219,17 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
             source.lose = .after;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
-            try std.testing.expectEqual(.committed, receipt.state);
             try std.testing.expectEqual(@as(usize, index + 1), source.attempts);
             try std.testing.expectEqual(source.attempts, source.applied);
+            // DATABASE and SCHEMA drops retire their scope asynchronously: a
+            // lost reply leaves a token-recoverable receipt rather than an
+            // ordinary observed outcome. The scope retirement lifecycle tests
+            // own their recovery; here the drop must simply not be replayed.
+            if (std.mem.startsWith(u8, sql, "DROP DATABASE") or std.mem.startsWith(u8, sql, "DROP SCHEMA")) {
+                try std.testing.expect(receipt.state != .rejected);
+                continue;
+            }
+            try std.testing.expectEqual(.committed, receipt.state);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);
@@ -683,6 +702,66 @@ test "SQL catalog ordinary relation completion owns response identities before a
     }
 }
 
+test "SQL catalog ordinary schema preparation refreshes an incomplete route cut within the request budget" {
+    const router = @import("../../table_router.zig");
+    const metadata_api = @import("../../../metadata/api.zig");
+    const tables = @import("../../../metadata/table_manager.zig");
+    const State = struct {
+        calls: usize = 0,
+        table_records: [1]tables.TableRecord = .{.{ .table_id = 1, .name = "items" }},
+        range_records: [2]tables.RangeRecord = .{
+            .{ .table_id = 1, .group_id = 11, .range_id = 1, .start_key = "", .end_key = "x" },
+            .{ .table_id = 1, .group_id = 12, .range_id = 2, .start_key = "x", .end_key = null },
+        },
+        fn node(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn hosted(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
+            return .absent;
+        }
+        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+            return error.UnexpectedScalarRoute;
+        }
+        // The first observation precedes a newly published owner's route
+        // report; the transport must refresh the complete cut, not proceed.
+        fn resolve(raw: *anyopaque, alloc: A, groups: []const u64, _: router.RoutePolicy, budget: router.RouteBudget) !?[]router.GroupRoute {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try budget.check();
+            try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, groups);
+            self.calls += 1;
+            if (self.calls == 1) return null;
+            const routes = try alloc.alloc(router.GroupRoute, groups.len);
+            @memset(routes, .local);
+            return routes;
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = group, .metrics = .{} };
+        }
+        fn snapshot(raw: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = try status(raw), .tables = &self.table_records, .ranges = &self.range_records, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn freeSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn routing(raw: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .metadata_group_id = group, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .catalog_revision = 1, .tables = &self.table_records, .ranges = &self.range_records };
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    };
+    var state: State = .{};
+    var server = http.ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = std.testing.io } }, .{ .ptr = &state, .vtable = &.{ .status = State.status, .admin_snapshot = State.snapshot, .free_admin_snapshot = State.freeSnapshot, .routing_snapshot = State.routing, .linearizable_routing_snapshot = State.routing, .free_routing_snapshot = State.freeRouting } }, null, null);
+    defer server.deinit();
+    server.cfg.deployment_mode = .distributed;
+    server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve } };
+    var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
+    defer transport.deinit();
+    try transport.prepareCohort(&state.range_records, .{});
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try transport.refreshRoutes("items", .{});
+    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
+}
+
 test "SQL catalog ordinary schema preparation waits for the complete route cut before any admission" {
     const router = @import("../../table_router.zig");
     const State = struct {
@@ -717,8 +796,12 @@ test "SQL catalog ordinary schema preparation waits for the complete route cut b
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
     try transport.prepareCohort(&.{ .{ .group_id = 11, .table_id = 1, .start_key = "" }, .{ .group_id = 12, .table_id = 1, .start_key = "x" } }, .{});
-    try std.testing.expectEqual(@as(usize, 2), state.calls);
-    try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
+    // The cohort only records its groups. The complete route cut is resolved
+    // per table by the first preparation, inside the same request budget, so
+    // nothing is routed or admitted before a table's owners are known.
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, transport.groups);
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try std.testing.expect(transport.routes == null);
     try std.testing.expectEqual(@as(usize, 0), source.prepares);
     try std.testing.expectEqual(@as(usize, 0), source.attempts);
 }

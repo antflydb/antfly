@@ -53,19 +53,24 @@ pub const ChatOptions = struct {
     tools: []const tooling.ToolDefinition = &.{},
     choice: tooling.ParsedToolChoice = .auto,
 
+    pub const named_efforts = std.StaticStringMap(f64).initComptime(.{
+        .{ "none", 0.0 }, .{ "minimal", 0.1 }, .{ "low", 0.2 },  .{ "medium", 0.7 },
+        .{ "high", 0.9 }, .{ "xhigh", 0.99 },  .{ "max", 0.99 },
+    });
+
+    pub fn withRequestEffort(self: ChatOptions, raw: ?std.json.Value) !ChatOptions {
+        var options = self;
+        if (raw) |value| options.effort = try parseEffort(value) orelse self.effort;
+        return options;
+    }
+
     pub fn parseEffort(value: std.json.Value) !?f64 {
         const amount: f64 = switch (value) {
             .null => return null,
             .integer => |n| @floatFromInt(n),
             .float => |n| n,
             .number_string => |n| std.fmt.parseFloat(f64, n) catch return error.InvalidInkling2Effort,
-            .string => |name| blk: {
-                const efforts = .{ .none = 0.0, .minimal = 0.1, .low = 0.2, .medium = 0.7, .high = 0.9, .xhigh = 0.99, .max = 0.99 };
-                inline for (@typeInfo(@TypeOf(efforts)).@"struct".field_names) |key| {
-                    if (std.mem.eql(u8, name, key)) break :blk @field(efforts, key);
-                }
-                return error.InvalidInkling2Effort;
-            },
+            .string => |name| named_efforts.get(std.mem.trim(u8, name, " \t\r\n")) orelse return error.InvalidInkling2Effort,
             else => return error.InvalidInkling2Effort,
         };
         if (!std.math.isFinite(amount) or amount < 0 or amount > 0.99) return error.InvalidInkling2Effort;
@@ -139,6 +144,10 @@ pub const Prompt = struct {
                 try text.appendSlice(allocator, effort);
                 effort_written = true;
             }
+            const reasoning = if (std.mem.eql(u8, message.role, "assistant")) message.reasoning_content orelse "" else "";
+            if (reasoning.len > 0) {
+                for ([_][]const u8{ model_marker, reasoning_marker, reasoning, end_marker }) |part| try text.appendSlice(allocator, part);
+            }
             if (message.content_parts) |parts| {
                 for (parts) |part| switch (part) {
                     .text => |content| try appendText(&text, allocator, role, content),
@@ -155,7 +164,8 @@ pub const Prompt = struct {
                     if (!imageRole(message.role)) return error.InvalidInkling2Image;
                     try appendImage(&text, allocator, role, data, &markers);
                 }
-                if (!message.content_is_null) try appendText(&text, allocator, role, message.content);
+                if (!message.content_is_null and (message.content.len > 0 or reasoning.len == 0))
+                    try appendText(&text, allocator, role, message.content);
             }
             if (message.tool_calls) |calls| {
                 if (!std.mem.eql(u8, message.role, "assistant")) return error.InvalidInkling2ToolHistory;
@@ -448,6 +458,22 @@ test "Inkling chat frontend builds prompts and publishes tokens without a device
     try std.testing.expectEqual(Channel.reasoning, prompt.initial_channel.?);
     try std.testing.expect(prompt.count() > 0);
     try std.testing.expectEqual(@as(u32, 14), try turnEndToken(allocator, tokenizer));
+    const options: ChatOptions = .{};
+    for ([_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" }, [_]f64{ 0, 0.1, 0.2, 0.7, 0.9, 0.99, 0.99 }) |name, number| {
+        const named = try options.withRequestEffort(.{ .string = name });
+        const numeric = try options.withRequestEffort(.{ .float = number });
+        try std.testing.expectEqual(@as(?f64, number), named.effort);
+        try std.testing.expectEqual(named.effort, numeric.effort);
+    }
+    try std.testing.expectError(error.InvalidInkling2Effort, options.withRequestEffort(.{ .float = 1 }));
+    const replay = try Prompt.init(allocator, tokenizer, &.{.{
+        .role = "assistant",
+        .reasoning_content = "x",
+        .content = "",
+    }}, .{}, false);
+    defer replay.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(i32, replay.suffix, &.{ 10, 12, 1, 14 }) != null);
+    try std.testing.expect(std.mem.indexOf(i32, replay.suffix, &.{ 10, 11, 14 }) == null);
     const first = @embedFile("../pipelines/testdata/wide-rgba8.png");
     const second = @embedFile("../pipelines/testdata/wide-rgba16.png");
     const mixed = try Prompt.init(allocator, tokenizer, &.{.{

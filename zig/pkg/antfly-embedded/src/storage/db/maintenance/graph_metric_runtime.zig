@@ -4418,9 +4418,14 @@ test "db graph metric runtime background coordinator and worker pool loops publi
 
     try std.testing.expect(try waitForGraphMetricFresh(alloc, &db, "graph_idx", "pagerank", target_generation, 700));
 
+    // Publication becomes visible before the tick records its counters.
+    // Join both loops before inspecting their final accounting.
+    try std.testing.expect(coordinator_runtime.stats().started);
+    try std.testing.expect(worker_pool_runtime.stats().started);
+    coordinator_runtime.stopRuntime();
+    worker_pool_runtime.stopRuntime();
     {
         const coordinator_stats = coordinator_runtime.stats();
-        try std.testing.expect(coordinator_stats.started);
         try std.testing.expectEqual(Role.coordinator, coordinator_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-pagerank-pool-coordinator-owner"), coordinator_stats.runtime_id_hash);
         try std.testing.expectEqual(@as(u64, 0), coordinator_stats.worker_id_hash);
@@ -4437,7 +4442,6 @@ test "db graph metric runtime background coordinator and worker pool loops publi
     }
     {
         const worker_stats = worker_pool_runtime.stats();
-        try std.testing.expect(worker_stats.started);
         try std.testing.expectEqual(Role.worker_pool, worker_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-pagerank-pool-worker-owner"), worker_stats.runtime_id_hash);
         const expected_worker_hash = workerSetIdentityHash(workers[0..]);
@@ -4566,9 +4570,14 @@ test "db graph metric runtime background coordinator and worker pool loops publi
 
     try std.testing.expect(try waitForGraphMetricFresh(alloc, &db, "graph_idx", "eigenvector", target_generation, 700));
 
+    // Publication becomes visible before the tick records its counters.
+    // Join both loops before inspecting their final accounting.
+    try std.testing.expect(coordinator_runtime.stats().started);
+    try std.testing.expect(worker_pool_runtime.stats().started);
+    coordinator_runtime.stopRuntime();
+    worker_pool_runtime.stopRuntime();
     {
         const coordinator_stats = coordinator_runtime.stats();
-        try std.testing.expect(coordinator_stats.started);
         try std.testing.expectEqual(Role.coordinator, coordinator_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-eigenvector-pool-coordinator-owner"), coordinator_stats.runtime_id_hash);
         try std.testing.expectEqual(@as(u64, 0), coordinator_stats.worker_id_hash);
@@ -4585,7 +4594,6 @@ test "db graph metric runtime background coordinator and worker pool loops publi
     }
     {
         const worker_stats = worker_pool_runtime.stats();
-        try std.testing.expect(worker_stats.started);
         try std.testing.expectEqual(Role.worker_pool, worker_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-eigenvector-pool-worker-owner"), worker_stats.runtime_id_hash);
         const expected_worker_hash = workerSetIdentityHash(workers[0..]);
@@ -4713,9 +4721,14 @@ test "db graph metric runtime background coordinator and worker pool loops publi
 
     try std.testing.expect(try waitForGraphMetricPairFresh(alloc, &db, "graph_idx", "hits_authority", "hits_hub", target_generation, 700));
 
+    // Publication becomes visible before the tick records its counters.
+    // Join both loops before inspecting their final accounting.
+    try std.testing.expect(coordinator_runtime.stats().started);
+    try std.testing.expect(worker_pool_runtime.stats().started);
+    coordinator_runtime.stopRuntime();
+    worker_pool_runtime.stopRuntime();
     {
         const coordinator_stats = coordinator_runtime.stats();
-        try std.testing.expect(coordinator_stats.started);
         try std.testing.expectEqual(Role.coordinator, coordinator_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-hits-pool-coordinator-owner"), coordinator_stats.runtime_id_hash);
         try std.testing.expectEqual(@as(u64, 0), coordinator_stats.worker_id_hash);
@@ -4732,7 +4745,6 @@ test "db graph metric runtime background coordinator and worker pool loops publi
     }
     {
         const worker_stats = worker_pool_runtime.stats();
-        try std.testing.expect(worker_stats.started);
         try std.testing.expectEqual(Role.worker_pool, worker_stats.role);
         try std.testing.expectEqual(std.hash.Wyhash.hash(0, "runtime-bg-hits-pool-worker-owner"), worker_stats.runtime_id_hash);
         const expected_worker_hash = workerSetIdentityHash(workers[0..]);

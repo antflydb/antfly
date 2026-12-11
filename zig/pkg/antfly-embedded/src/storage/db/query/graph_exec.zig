@@ -44,6 +44,8 @@ const graph_document_hydration_batch_size: usize = 4096;
 pub const NamedResultSet = struct {
     name: []const u8,
     hits: []const types.SearchHit,
+    /// A captured pre-rerank list whose hit bodies have already been released.
+    member_ids: ?[]const []const u8 = null,
     total_hits: u32,
     total_hits_relation: types.TotalHitsRelation = .exact,
     resolved_doc_set: ?*const doc_set.ResolvedDocSet = null,
@@ -108,6 +110,8 @@ pub const PatternQueryExecutor = struct {
         budgets: RequestGraphBudgets,
         scope: graph_query_mod.ExecutionScope,
     ) anyerror![]graph_pattern_mod.PatternMatch = null,
+    /// Lists every visible document for a `.all` anchor relation.
+    enumerate_visible_doc_ids: ?VisibleDocIdEnumerator = null,
     aggregate_conjunctive: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -236,7 +240,19 @@ pub const DocSetDocIdResolver = struct {
     ) anyerror!?[][]u8 = null,
     identity_read_generation: ?u64 = null,
     allow_qualified_identities: bool = false,
+    /// Enumerates a complete `.all` relation (a MATCH over the whole table),
+    /// bounded by the request's remaining anchor allowance.
+    enumerate_visible: ?VisibleDocIdEnumerator = null,
+    request: ?*const types.SearchRequest = null,
+    budget: ?*graph_pattern_mod.WorkBudget = null,
 };
+
+pub const VisibleDocIdEnumerator = *const fn (
+    ctx: ?*anyopaque,
+    alloc: Allocator,
+    req: *const types.SearchRequest,
+    budget: *graph_pattern_mod.WorkBudget,
+) anyerror![][]u8;
 
 pub const SearchGraphExecutor = struct {
     ctx: ?*anyopaque,
@@ -383,7 +399,8 @@ pub fn executeGraphQueries(
     var base_resolved_doc_set: ?doc_set.ResolvedDocSet = null;
     defer if (base_resolved_doc_set) |*set| set.deinit(alloc);
     var base_resolved_doc_set_ref: ?*const doc_set.ResolvedDocSet = null;
-    const match_all_anchor = graphQueriesNeedAllDocuments(graph_queries);
+    const match_all_anchor = req.query == .match_all and (req.full_text == null or req.full_text.? == .match_all) and
+        req.dense == null and req.sparse == null and graphQueriesNeedAllDocuments(graph_queries);
     if (match_all_anchor) {
         base_resolved_doc_set = .all;
         base_resolved_doc_set_ref = &base_resolved_doc_set.?;
@@ -1035,6 +1052,9 @@ pub fn executeSinglePatternQueryWithSets(
         .ctx = executor.ctx,
         .func = executor.resolve_doc_set_doc_ids,
         .identity_read_generation = req.identity_read_generation,
+        .enumerate_visible = executor.enumerate_visible_doc_ids,
+        .request = &req,
+        .budget = budgets.work,
     });
     defer freeOwnedKeySlice(alloc, start_keys);
     if (!executor.predicate_aware and searchRequestHasGraphPredicates(req)) {
@@ -1079,6 +1099,9 @@ pub fn executeSinglePatternQueryWithSets(
             .ctx = executor.ctx,
             .func = executor.resolve_doc_set_doc_ids,
             .identity_read_generation = req.identity_read_generation,
+            .enumerate_visible = executor.enumerate_visible_doc_ids,
+            .request = &req,
+            .budget = budgets.work,
         })
     else
         try alloc.alloc([]u8, 0);
@@ -1851,7 +1874,7 @@ fn buildGraphNodeHits(
             .id = id,
             .source_table = source_table,
             .doc_ordinal = doc_ordinal,
-            .score = @floatCast(node.distance),
+            .score = @floatCast(if (graph_query.retriever_score) |ranked| try ranked.score(ranked.ctx, node) else node.distance),
             .stored_data = stored_data,
         };
         initialized += 1;
@@ -5226,6 +5249,10 @@ pub fn resolveGraphSelectorFromSets(
                     return error.UnsupportedQueryRequest;
                 break :blk try resolveMatchBindingKeys(alloc, graph_result.matches, binding, result_ref.limit);
             }
+            if (set.member_ids) |ids| {
+                const count = if (result_ref.limit == 0) ids.len else @min(result_ref.limit, ids.len);
+                break :blk try cloneOwnedStringSlice(alloc, ids[0..count]);
+            }
             if (set.graph_result) |graph_result| {
                 if (graph_result.aggregates.len > 0) return error.InvalidQueryRequest;
                 // Non-pattern graph operations expose their composable output
@@ -5244,6 +5271,9 @@ pub fn resolveGraphSelectorFromSets(
             }
             if (result_ref.limit == 0) {
                 if (set.resolved_doc_set_complete) if (set.resolved_doc_set) |resolved_doc_set| {
+                    if (resolved_doc_set.* == .all) if (doc_set_resolver.enumerate_visible) |enumerate| if (doc_set_resolver.budget) |budget| {
+                        break :blk try enumerate(doc_set_resolver.ctx, alloc, doc_set_resolver.request orelse return error.InvalidArgument, budget);
+                    };
                     const resolve = doc_set_resolver.func orelse return error.UnsupportedQueryRequest;
                     const doc_ids = (try resolve(
                         doc_set_resolver.ctx,

@@ -48,7 +48,7 @@ export fn inference_error_kind() u32 {
 }
 
 export fn whisper_abi_version() u32 {
-    return 6;
+    return 4;
 }
 
 export fn init() void {}
@@ -612,28 +612,6 @@ export fn whisper_request_step(
         request_id,
         web_host.sliceConst(i64, dec_ids_ptr, dec_ids_len),
         web_host.sliceMut(f32, out_ptr, out_capacity),
-    ) catch |err| return fail(u32, err);
-}
-
-export fn whisper_prompt_prefix(
-    model_handle: u32,
-    tok_handle: u32,
-    start_of_prev: u32,
-    text_ptr: [*]const u8,
-    text_len: web_host.HostLen,
-    out_ptr: [*]i64,
-    out_capacity: web_host.HostLen,
-) u32 {
-    diagnostics.clear();
-    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
-    return web_whisper.promptPrefix(
-        ctx.allocator,
-        &ctx.runtime,
-        model,
-        tok_handle,
-        start_of_prev,
-        web_host.sliceConst(u8, text_ptr, text_len),
-        web_host.sliceMut(i64, out_ptr, out_capacity),
     ) catch |err| return fail(u32, err);
 }
 

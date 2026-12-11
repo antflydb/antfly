@@ -273,6 +273,9 @@ pub fn captureTableAdmission(server: *server_mod.ApiHttpServer, identity: ?serve
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
     const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try snapshot.validateRelations(lookup);
+    // A bound statement must still see the catalog incarnation it was
+    // prepared against; relation claims share that source epoch.
+    try context.checkCatalogIncarnation(snapshot.relation_epoch);
     var selected: usize = 0;
     while (selected < snapshot.relations.len and snapshot.relations[selected] == null) : (selected += 1) {}
     const owner = if (selected < snapshot.relations.len) snapshot.relations[selected].? else return null;
@@ -316,6 +319,9 @@ fn captureTableNameMutation(server: *server_mod.ApiHttpServer, identity: ?server
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
     const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try snapshot.validateRelations(lookup);
+    // A bound statement must still see the catalog incarnation it was
+    // prepared against; relation claims share that source epoch.
+    try context.checkCatalogIncarnation(snapshot.relation_epoch);
     for (snapshot.relations, lookup.relations) |maybe, candidate| {
         const found = maybe orelse continue;
         const target: domain.Target = .{ .database = candidate.database, .namespace = candidate.namespace, .table = found.logical_table };
@@ -2849,7 +2855,8 @@ test "SQL catalog ALTER submits native schema CAS without client generations" {
                 try std.testing.expect(context.setting_admin);
                 try std.testing.expectEqual(@as(u64, 17), call.relation_schema_mutate.guard.owner.table_id);
                 try std.testing.expectEqualStrings("items", call.relation_schema_mutate.guard.logical_table);
-                try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(1)), &call.relation_schema_mutate.guard.incarnation);
+                // Relation claims share the catalog source epoch (incarnation 2).
+                try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(2)), &call.relation_schema_mutate.guard.incarnation);
                 if (self.table_lookup) try std.testing.expectEqual(.table, call.relation_schema_mutate.guard.owner.kind);
                 if (self.path_lookup) try std.testing.expectEqualStrings("tenant", call.relation_schema_mutate.guard.target.namespace);
                 if (self.mutation_failure) |err| return err;
@@ -2892,7 +2899,7 @@ test "SQL catalog ALTER submits native schema CAS without client generations" {
                     if (!self.table_lookup) relations[1] = index_owner;
                     if (self.earlier_wrong_kind) relations[0] = index_owner;
                 }
-                return std.json.Stringify.valueAlloc(alloc, domain.ResolvedMany{ .revision = 9, .tables = &.{}, .relations = relations[0..call.resolve_many.relations.len], .relation_epoch = if (self.attested) .{ .revision = 9, .incarnation = @splat(1) } else null }, .{});
+                return std.json.Stringify.valueAlloc(alloc, domain.ResolvedMany{ .revision = 9, .tables = &.{}, .relations = relations[0..call.resolve_many.relations.len], .relation_epoch = if (self.attested) .{ .revision = 9, .incarnation = @splat(2) } else null }, .{});
             }
             return std.json.Stringify.valueAlloc(alloc, .{ .source_epoch = .{ .revision = 9, .incarnation = @as([16]u8, @splat(2)) }, .revision = 9, .tables = .{.{ .table_id = 17, .name = "table:immutable-17", .query_definition = .{ .schema_json = self.schema(), .read_schema_json = "", .indexes_json = "{}" } }} }, .{});
         }
@@ -2925,6 +2932,8 @@ test "SQL catalog ALTER submits native schema CAS without client generations" {
         defer ddl.deinit();
         const guard = try DdlGuard.encode(alloc, .{ .tables = &.{.{ .namespace = "public", .id = 17 }}, .schema_version = 7 });
         defer alloc.free(guard.bytes);
+        // ALTER resolves only its table relation.
+        source.table_lookup = true;
         try std.testing.expectError(error.CatalogGenerationChanged, executeBound(&server, null, .{ .bound_catalog_incarnation = @splat(1) }, "default", "public", .{ .result = alloc, .scratch = alloc }, .{ .catalog_ddl = ddl.statement.catalog_ddl }, null, guard));
         try std.testing.expectEqual(@as(usize, 0), source.updates);
     }
@@ -2972,6 +2981,9 @@ test "SQL catalog ALTER submits native schema CAS without client generations" {
     var guarded_alter = try @import("antfly_local_sources").sql_compiler.compile(alloc, "ALTER TABLE items ADD COLUMN spare TEXT", .{});
     defer guarded_alter.deinit();
     const guarded_input: catalog.Ddl = .{ .catalog_ddl = guarded_alter.statement.catalog_ddl };
+    // ALTER resolves only its table relation; the CREATE INDEX above left
+    // the fixture expecting a companion index lookup.
+    source.table_lookup = true;
     const attempts = source.mutation_attempts;
     source.wrong_kind = true;
     try std.testing.expectError(error.SqlWrongObjectType, execute(&server, null, .{}, "default", "public", alloc, guarded_input));

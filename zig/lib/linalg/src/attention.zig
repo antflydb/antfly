@@ -2234,6 +2234,233 @@ inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem
 /// Threading threshold for disentangled attention.  Same 4M-FMA floor sgemm
 /// uses, but `min_jobs_per_worker` is 1 since each (b, head) job is already
 /// substantial work (`3 * S^2 * D` FMAs).
+/// Transformer-XL relative-position attention over one sequence of
+/// `seq_len` tokens. `q_content`, `q_position`, `k`, `v` and `output` are
+/// row-major `[seq_len, heads * head_dim]`; `pos` is
+/// `[2 * seq_len - 1, heads * head_dim]` with row `seq_len - 1 - i + j`
+/// holding the embedding for query `i` and key `j`. For each head:
+///
+///   scores[i, j] = scale * (q_content[i] . k[j] + q_position[i] . pos[seq_len - 1 - i + j])
+///   output[i]    = softmax_j(scores[i, :]) . v
+///
+/// Work splits over (head, query block) items; each item runs two small
+/// GEMMs, a shifted add, a row softmax and a GEMM with `v`.
+pub fn relativeShiftAttentionHost(
+    allocator: std.mem.Allocator,
+    io: ?std.Io,
+    q_content: []const f32,
+    q_position: []const f32,
+    k: []const f32,
+    v: []const f32,
+    pos: []const f32,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    output: []f32,
+) !void {
+    if (seq_len == 0) return;
+    if (num_heads == 0 or head_dim == 0) return error.InvalidAttentionShape;
+    const width = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidAttentionShape;
+    const count = std.math.mul(usize, seq_len, width) catch return error.InvalidAttentionShape;
+    const positions = 2 * seq_len - 1;
+    if (q_content.len != count or q_position.len != count or k.len != count or v.len != count or output.len != count or pos.len != positions * width) return error.InvalidAttentionShape;
+
+    const layout = try relativeShiftScratchLayout(seq_len, num_heads, head_dim);
+    const buffer = try allocator.alloc(f32, layout.elements);
+    defer allocator.free(buffer);
+    const job: RelativeShift = .{
+        .sources = .{ q_content, q_position, k, v, pos },
+        .packed_data = buffer[0..layout.head_major],
+        .scratch = buffer[layout.head_major..],
+        .scratch_len = layout.worker_scratch,
+        .output = output,
+        .seq_len = seq_len,
+        .heads = num_heads,
+        .head_dim = head_dim,
+        .block = layout.block,
+        .blocks = layout.blocks,
+        .scale = scale,
+    };
+    try job.dispatch(io, layout.workers, .pack);
+    try job.dispatch(io, layout.workers, .attend);
+}
+
+pub fn relativeShiftAttentionScratchBytes(rows: usize, heads: usize, head_dim: usize) !usize {
+    if (rows == 0) return 0;
+    return std.math.mul(usize, (try relativeShiftScratchLayout(rows, heads, head_dim)).elements, @sizeOf(f32));
+}
+
+fn relativeShiftScratchLayout(rows: usize, heads: usize, head_dim: usize) !struct {
+    block: usize,
+    blocks: usize,
+    workers: usize,
+    head_major: usize,
+    worker_scratch: usize,
+    elements: usize,
+} {
+    const block = @min(RelativeShift.block_rows, rows);
+    const blocks = try std.math.divCeil(usize, rows, block);
+    const items = try std.math.mul(usize, heads, blocks);
+    const width = try std.math.mul(usize, heads, head_dim);
+    const work = @as(u64, 4) *| rows *| rows *| width;
+    const workers = pickAttentionWorkers(items, work);
+
+    // Pack full head-major operands and reuse each worker's score block.
+    const head_major = try std.math.mul(usize, (try std.math.mul(usize, 6, rows)) - 1, width);
+    const worker_width = try std.math.add(usize, try std.math.add(usize, try std.math.mul(usize, 2, rows), block - 1), head_dim);
+    const worker_scratch = try std.math.mul(usize, block, worker_width);
+    const elements = try std.math.add(usize, head_major, try std.math.mul(usize, workers, worker_scratch));
+    return .{ .block = block, .blocks = blocks, .workers = workers, .head_major = head_major, .worker_scratch = worker_scratch, .elements = elements };
+}
+
+const RelativeShift = struct {
+    const block_rows = 32;
+
+    sources: [5][]const f32,
+    packed_data: []f32,
+    scratch: []f32,
+    scratch_len: usize,
+    output: []f32,
+    seq_len: usize,
+    heads: usize,
+    head_dim: usize,
+    block: usize,
+    blocks: usize,
+    scale: f32,
+
+    const Phase = enum { pack, attend };
+    const Part = struct {
+        job: *const RelativeShift,
+        phase: Phase,
+        worker: usize,
+        workers: usize,
+
+        fn run(raw: *anyopaque) void {
+            const part: *const Part = @ptrCast(@alignCast(raw));
+            switch (part.phase) {
+                .pack => {
+                    var h = part.worker;
+                    while (h < part.job.heads) : (h += part.workers) part.job.pack(h);
+                },
+                .attend => {
+                    var item = part.worker;
+                    while (item < part.job.heads * part.job.blocks) : (item += part.workers) part.job.attend(item, part.worker);
+                },
+            }
+        }
+    };
+
+    fn dispatch(self: *const RelativeShift, io: ?std.Io, workers: usize, phase: Phase) !void {
+        var parts: [pool.max_workers]Part = undefined;
+        var jobs: [pool.max_workers]pool.Job = undefined;
+        for (0..workers) |w| {
+            parts[w] = .{ .job = self, .phase = phase, .worker = w, .workers = workers };
+            jobs[w] = .{ .fn_ptr = Part.run, .ctx = @ptrCast(&parts[w]) };
+        }
+        if (workers == 1) {
+            Part.run(@ptrCast(&parts[0]));
+        } else if (io) |runtime_io| {
+            try pool.dispatchJobsIo(runtime_io, jobs[0..workers]);
+        } else pool.dispatchJobs(jobs[0..workers]);
+    }
+
+    /// Rows of source `which` (`[rows, heads * head_dim]`) for head `h`.
+    fn headRows(self: *const RelativeShift, which: usize, h: usize) []f32 {
+        const t = self.seq_len;
+        const rows = if (which == 4) 2 * t - 1 else t;
+        const offset = which * t * self.heads * self.head_dim + h * rows * self.head_dim;
+        return self.packed_data[offset..][0 .. rows * self.head_dim];
+    }
+
+    fn pack(self: *const RelativeShift, h: usize) void {
+        const dh = self.head_dim;
+        const width = self.heads * dh;
+        for (self.sources, 0..) |source, which| {
+            const dst = self.headRows(which, h);
+            for (0..dst.len / dh) |row| @memcpy(dst[row * dh ..][0..dh], source[row * width + h * dh ..][0..dh]);
+        }
+    }
+
+    fn attend(self: *const RelativeShift, item: usize, worker: usize) void {
+        const t = self.seq_len;
+        const dh = self.head_dim;
+        const h = item / self.blocks;
+        const row0 = (item % self.blocks) * self.block;
+        const rows = @min(self.block, t - row0);
+        const span = t + rows - 1;
+        const scratch = self.scratch[worker * self.scratch_len ..][0..self.scratch_len];
+        const scores = scratch[0 .. rows * t];
+        const shifted = scratch[self.block * t ..][0 .. rows * span];
+        const context = scratch[self.block * t + self.block * (t + self.block - 1) ..][0 .. rows * dh];
+
+        // Query i needs position rows t-1-i .. 2t-2-i; for the block that is
+        // `span` rows starting at t - row0 - rows.
+        const pos_start = t - row0 - rows;
+        @memset(scores, 0);
+        @memset(shifted, 0);
+        _ = gemm.sgemmTransBAddSliceSelected(0, rows, t, dh, self.scale, self.headRows(0, h)[row0 * dh ..], self.headRows(2, h), scores);
+        _ = gemm.sgemmTransBAddSliceSelected(0, rows, span, dh, self.scale, self.headRows(1, h)[row0 * dh ..], self.headRows(4, h)[pos_start * dh ..], shifted);
+        for (0..rows) |a| {
+            const row = scores[a * t ..][0..t];
+            const bias = shifted[a * span + (rows - 1 - a) ..][0..t];
+            for (row, bias) |*value, b| value.* += b;
+            primitives.softmaxRow(row);
+        }
+        @memset(context, 0);
+        _ = gemm.sgemmAddSliceSelected(0, rows, dh, t, 1, scores, self.headRows(3, h), context);
+        const width = self.heads * dh;
+        for (0..rows) |a| @memcpy(self.output[(row0 + a) * width + h * dh ..][0..dh], context[a * dh ..][0..dh]);
+    }
+};
+
+test "relative shift attention matches a direct per-score reference" {
+    const allocator = std.testing.allocator;
+    // The last shape clears the threading floor.
+    for ([_][3]usize{ .{ 1, 1, 4 }, .{ 5, 2, 3 }, .{ 70, 3, 16 }, .{ 200, 4, 16 } }) |shape| {
+        const t, const heads, const dh = shape;
+        const width = heads * dh;
+        const p = 2 * t - 1;
+        var sources: [5][]f32 = undefined;
+        for (&sources, 0..) |*source, which| {
+            source.* = try allocator.alloc(f32, (if (which == 4) p else t) * width);
+            for (source.*, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * (7 + 2 * which) + which) % 31)) / 31 - 0.5;
+        }
+        defer for (sources) |source| allocator.free(source);
+        const out = try allocator.alloc(f32, t * width);
+        defer allocator.free(out);
+        const scale: f32 = 0.37;
+        try relativeShiftAttentionHost(allocator, null, sources[0], sources[1], sources[2], sources[3], sources[4], t, heads, dh, scale, out);
+
+        const row = try allocator.alloc(f32, t);
+        defer allocator.free(row);
+        for (0..heads) |h| for (0..t) |i| {
+            var max: f32 = -std.math.inf(f32);
+            for (0..t, row) |j, *score| {
+                var sum: f32 = 0;
+                for (0..dh) |c| {
+                    sum += sources[0][i * width + h * dh + c] * sources[2][j * width + h * dh + c];
+                    sum += sources[1][i * width + h * dh + c] * sources[4][(t - 1 - i + j) * width + h * dh + c];
+                }
+                score.* = sum * scale;
+                max = @max(max, score.*);
+            }
+            var total: f32 = 0;
+            for (row) |*score| {
+                score.* = @exp(score.* - max);
+                total += score.*;
+            }
+            for (0..dh) |c| {
+                var expected: f32 = 0;
+                for (0..t) |j| expected += row[j] / total * sources[3][j * width + h * dh + c];
+                try std.testing.expectApproxEqAbs(expected, out[i * width + h * dh + c], 1e-5);
+            }
+        };
+    }
+    var empty: [0]f32 = .{};
+    try std.testing.expectError(error.InvalidAttentionShape, relativeShiftAttentionHost(allocator, null, &.{1}, &.{1}, &.{1}, &.{1}, &.{1}, 1, 1, 2, 1, &empty));
+}
+
 fn pickAttentionWorkers(total_jobs: usize, total_work: u64) usize {
     const flops_floor: u64 = 4_000_000;
     if (total_work < flops_floor) return 1;

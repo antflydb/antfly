@@ -114,6 +114,14 @@ kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_h
     constexpr uint sum_offset = max_offset + 8u * sizeof(float);
     constexpr uint diagonal_offset = sum_offset + 8u * sizeof(float);
     constexpr uint stride = diagonal_offset + (64u + 512u) * sizeof(float);
+#ifdef ANTFLY_FLASH_FRAGMENT_LOAD_MASK
+    constexpr bool fragment_load = (ANTFLY_FLASH_FRAGMENT_LOAD_MASK & (hd == 256u ? 1u : 2u)) != 0;
+#else
+    constexpr bool fragment_load = false;
+#endif
+    // Each SIMD lane owns two adjacent columns of an 8-by-8 matrix.
+    const uint fragment_row = ((uint(lane) / 4u) & 4u) + ((uint(lane) / 2u) % 4u);
+    const uint fragment_col = ((uint(lane) / 4u) & 2u) * 2u + (uint(lane) % 2u) * 2u;
     const uint q0 = tg.x * 8u, h0 = tg.y * 2u;
     if (q0 >= p.q_len || h0 + 1u >= p.num_heads || p.head_dim != hd ||
         p.format != 3u || !p.page_size || (p.page_size & 7u) ||
@@ -167,7 +175,12 @@ kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_h
                                       make_filled_simdgroup_matrix<float, 8>(0.0f)};
         for (uint d = 0; d < hd; d += 8u) {
             simdgroup_half8x8 key;
-            simdgroup_load(key, kbase + d, k_stride, 0, true);
+            if constexpr (fragment_load) {
+                const device half *k = kbase + fragment_col * k_stride + d + fragment_row;
+                reinterpret_cast<thread half2 &>(key.thread_elements()) = half2(k[0], k[k_stride]);
+            } else {
+                simdgroup_load(key, kbase + d, k_stride, 0, true);
+            }
             for (uint a = 0; a < 2; ++a) {
                 simdgroup_half8x8 query;
                 simdgroup_load(query, (threadgroup half *)(shmem + a * stride) + d, hd);
@@ -228,7 +241,12 @@ kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_h
                 const uint column = kv_head_base + sgitg * 64u + d * 8u;
                 simdgroup_half8x8 value;
                 if (kc + first + 8u <= p.kv_tokens && phys != 0xffffffffu) {
-                    simdgroup_load(value, v_half + phys * p.v_row_stride + column, p.v_row_stride);
+                    if constexpr (fragment_load) {
+                        const device half *v = v_half + (phys + fragment_row) * p.v_row_stride + column + fragment_col;
+                        reinterpret_cast<thread half2 &>(value.thread_elements()) = half2(*reinterpret_cast<device const packed_half2 *>(v));
+                    } else {
+                        simdgroup_load(value, v_half + phys * p.v_row_stride + column, p.v_row_stride);
+                    }
                 } else {
                     threadgroup half *tail = (threadgroup half *)(shmem + score_offset) + sgitg * 64u;
                     simdgroup_barrier(mem_flags::mem_threadgroup);

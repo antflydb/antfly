@@ -93,6 +93,8 @@ fn causal_attention(
         workgroupBarrier();
     }
     let row_max = reduce_buf[0];
+    // Capture the maximum before any invocation reuses the scratch for sums.
+    workgroupBarrier();
 
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;

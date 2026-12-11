@@ -321,19 +321,27 @@ pub const SearchTextQueryExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
-    postprocess_controlled: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, types.SearchResult, bool, *const std.atomic.Value(bool)) anyerror!types.SearchResult = null,
-    postprocess: *const fn (
+    postprocess_with_visibility: ?*const fn (
+        ?*anyopaque,
+        Allocator,
+        types.SearchRequest,
+        types.SearchResult,
+        bool,
+        ?*const std.atomic.Value(bool),
+        bool,
+    ) anyerror!types.SearchResult = null,
+    postprocess: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
-    ) anyerror!types.SearchResult,
+    ) anyerror!types.SearchResult = null,
 
-    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool) !types.SearchResult {
-        if (self.worker_stop) |stop| if (self.postprocess_controlled) |run|
-            return run(self.ctx, a, req, raw, chunk_backed, stop);
-        return self.postprocess(self.ctx, a, req, raw, chunk_backed);
+    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, identity_visibility_proven: bool) !types.SearchResult {
+        if (self.postprocess_with_visibility) |run|
+            return run(self.ctx, a, req, raw, chunk_backed, self.worker_stop, identity_visibility_proven);
+        return self.postprocess.?(self.ctx, a, req, raw, chunk_backed);
     }
 };
 
@@ -1151,6 +1159,12 @@ pub fn searchComposed(
     // require those component-local bodies.
     const defer_component_bodies = composedDefersComponentBodies(req);
     var shared_req = req;
+    const capture = req.captured_relations.len > 0 and !req.fusion_union;
+    const capture_window = capture and req.relationAggregationsNeedWindow();
+    if (capture) {
+        shared_req.offset = 0;
+        shared_req.limit = req.offset +| req.limit;
+    }
     if (defer_component_bodies) shared_req.include_stored = false;
     if (shared_filter) |*filter| {
         shared_req.resolved_doc_filter = filter;
@@ -1356,6 +1370,12 @@ pub fn searchComposed(
         fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
         fusion_req.pruner = null;
     }
+    // In-process callers (Lite) capture the relations the request reads
+    // beyond the page; the fused window is the page plus its offset.
+    if (capture_window) {
+        fusion_req.offset = 0;
+        fusion_req.limit = shared_req.offset +| shared_req.limit;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1364,30 +1384,46 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
-
-    const fused_resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, base.hits);
-    try named_sets.append(alloc, .{
-        .name = "$fused_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-    try named_sets.append(alloc, .{
-        .name = "$query_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-
     try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
+    const window = if (capture) base.hits[0..@min(base.hits.len, shared_req.limit)] else base.hits;
+    const skip = if (capture) @min(window.len, req.offset) else 0;
+    const page = window[skip..];
+    if (capture) {
+        for (shared_req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) {
+                if (graph_exec.findNamedSetByRef(named_sets.items, name)) |set| try base.recordRelationMembers(name, set.hits);
+            } else {
+                try base.recordRelationMembers(name, window);
+            }
+        }
+    }
+
+    const fused_set: graph_exec.NamedResultSet = .{
+        .name = "$fused_results",
+        .hits = window,
+        .total_hits = if (capture_window) @intCast(window.len) else base.total_hits,
+        .total_hits_relation = base.total_hits_relation,
+        .resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, window),
+    };
+    try named_sets.append(alloc, fused_set);
+    if (shared_req.relation_aggregation_sources.candidates) {
+        var candidates = fused_set;
+        candidates.name = "$candidates";
+        try named_sets.append(alloc, candidates);
+    }
+    var page_set = fused_set;
+    page_set.name = "$query_results";
+    page_set.hits = page;
+    if (capture) page_set.total_hits = @intCast(page.len);
+    if (skip != 0) page_set.resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, page);
+    try named_sets.append(alloc, page_set);
 
     if (shared_req.graph_queries.len > 0) {
         const graph_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         try executor.attach_graph_results(executor.ctx, alloc, shared_req, &base, named_sets.items);
         if (bench_query_profile) graph_ns = platform_time.monotonicNs() - graph_start_ns;
     }
+    if (capture and page.len != base.hits.len) try pageCapturedWindow(&base, skip, window.len);
     if (collect_sort_profile) {
         try base.setOwnedSortProfile(if (requestHasSortPageOptions(shared_req))
             composedExactSortProfileOrFallback(shared_req, exact_component_sort_profile, composed_candidate_count, base.hits.len, platform_time.monotonicNs() - composed_start_ns)
@@ -1411,6 +1447,22 @@ pub fn searchComposed(
         );
     }
     return base;
+}
+
+/// Move the selected page after graph consumers release their window slices.
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+    const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
+    for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
+        for (discarded) |*hit| {
+            if (result.stored_data_allocator) |body_allocator| {
+                if (hit.stored_data) |body| body_allocator.free(body);
+                hit.stored_data = null;
+            }
+            hit.deinit(result.alloc);
+        }
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
@@ -1525,7 +1577,11 @@ fn appendEmbeddingsResultAlias(
     owned_results: *std.ArrayListUnmanaged(types.SearchResult),
     owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
 ) !void {
-    if (req.graph_queries.len == 0) return;
+    if (req.graph_queries.len == 0) {
+        for (req.captured_relations) |name| {
+            if (std.mem.eql(u8, name, "$embeddings_results")) break;
+        } else return;
+    }
     if (findComposedNamedSet(named_sets.items, "$embeddings_results") != null) return;
 
     var embedding_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;
@@ -1632,6 +1688,14 @@ fn approximateSortPageDiagnosticField(req: types.SearchRequest) []const u8 {
     }
     if (req.order_by.len > 0) return req.order_by[0].field;
     return "*";
+}
+
+/// `_score` descending, optionally followed by `_id` ascending: the order a
+/// top-k by score already defines, with ties broken by id.
+fn orderIsScoreOnly(order_by: []const types.SortField) bool {
+    if (order_by.len == 0 or order_by.len > 2) return false;
+    if (!sortFieldIsScore(order_by[0]) or !order_by[0].desc) return false;
+    return order_by.len == 1 or (sortFieldIsId(order_by[1]) and !order_by[1].desc);
 }
 
 fn sortFieldIsId(field: types.SortField) bool {
@@ -1866,6 +1930,10 @@ fn appendGraphRetrieverSets(
             },
             else => {},
         }
+        // Reached nodes take the retriever's `score`, seeded by the start list.
+        const scoring = try @import("../../../api/traverse_score.zig").NodeScoring.create(alloc, retriever.score_json, start.hits);
+        defer scoring.destroy(alloc);
+        query.retriever_score = scoring.callback();
         var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
         errdefer result.deinit();
         var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
@@ -1883,7 +1951,6 @@ fn appendGraphRetrieverSets(
                 hit.deinit(result.alloc);
                 continue;
             }
-            hit.score = 1.0 / (1.0 + @max(hit.score orelse 0, 0));
             kept.appendAssumeCapacity(hit.*);
         }
         // Every hit moved into `kept` or was released; retire the old array.
@@ -8220,7 +8287,9 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
-    owned_hit.sort_values = try values.toOwnedSlice(alloc);
+    const sort_values = try values.toOwnedSlice(alloc);
+    types.freeJsonValues(alloc, owned_hit.sort_values);
+    owned_hit.sort_values = sort_values;
     return .{ .hit = owned_hit, .keys = keys };
 }
 
@@ -8281,14 +8350,14 @@ fn sortAndPageSearchResultInPlace(
     observeSortCandidateSource(if (collect_sort_profile) &profile else null, "existing_hits");
     const alloc = result.alloc;
     const input_hits = result.hits;
-    result.hits = &.{};
-    const window_capacity = sortWindowCapacity(effective_req);
+    const window_capacity = @min(input_hits.len, sortWindowCapacity(effective_req));
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
     var window: []DecoratedSortHit = if (window_capacity > 0)
         try alloc.alloc(DecoratedSortHit, window_capacity)
     else
         &.{};
+    result.hits = &.{};
     var window_len: usize = 0;
     var processed_hits: usize = 0;
     var input_owned = true;
@@ -13557,7 +13626,7 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+    const coverage = snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         snapshot,
         field,
         mapping,
@@ -13569,7 +13638,16 @@ fn searchQueryCanUseMappedDocValues(
             .sort_or_legacy_filter
         else
             numeric_range_mode,
-    );
+    ) catch |err| switch (err) {
+        // Another reader can be loading the immutable range witness or the
+        // typed column coverage. Leave predicate evaluation to the existing
+        // fallback until that proof is published.
+        error.StorageReadTemporarilyUnavailable => {
+            try control.check();
+            return false;
+        },
+        else => return err,
+    };
     return coverage.status == .covered;
 }
 
@@ -17237,6 +17315,33 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Keep the ranked prefix and its boundary ties. The DB sort resolves public
+/// IDs within each tie. An unordered scorer result takes the full sort path.
+fn scoreWindowCandidates(
+    hits: []const search_mod.ScoredHit,
+    window: usize,
+    req: types.SearchRequest,
+    worker_stop: ?*const std.atomic.Value(bool),
+) ![]const search_mod.ScoredHit {
+    if (hits.len <= window) return hits;
+    const control: QueryExecutionControl = .{
+        .worker_stop = worker_stop,
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+    };
+    const boundary = hits[window - 1].score;
+    var kept = window;
+    var previous = hits[0].score;
+    for (hits, 0..) |hit, i| {
+        if (i % 1024 == 0) try control.check();
+        // Leave invalid scores to the same validation as an untrimmed page.
+        if (!std.math.isFinite(hit.score) or hit.score > previous) return hits;
+        if (i >= window and hit.score == boundary) kept = i + 1;
+        previous = hit.score;
+    }
+    return hits[0..kept];
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -17328,6 +17433,9 @@ pub fn searchTextQuery(
     var apply_broad_live_all_docs = can_apply_live_all_docs;
     var live_visibility: ?TextLiveVisibilityProducer = null;
     defer if (live_visibility) |*visibility| visibility.deinit();
+    // Identity proves every candidate visible at the read generation: all
+    // documents are visible, or the live identity filter constrains scoring.
+    var identity_visibility_proven = false;
     if (can_apply_live_all_docs and executor.live_filter_doc_set != null and !executor.native_count_visibility_exact) {
         const needs_full_visibility = if (executor.requires_full_candidate_visibility_filter) |requires|
             try requires(executor.ctx, effective_req.identity_read_generation)
@@ -17340,7 +17448,9 @@ pub fn searchTextQuery(
                 false;
             if (all_visible) {
                 apply_broad_live_all_docs = false;
+                identity_visibility_proven = true;
             } else if (try snapshot.hasDocOrdinalCoverage()) {
+                identity_visibility_proven = true;
                 live_visibility = .{
                     .alloc = alloc,
                     .snapshot = snapshot,
@@ -17546,7 +17656,7 @@ pub fn searchTextQuery(
             .total_hits = 0,
             .sort_profile = score_profile,
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, false);
     }
     const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
         executor,
@@ -17757,6 +17867,15 @@ pub fn searchTextQuery(
     var execute_ns: u64 = 0;
     var hits_ns: u64 = 0;
     var postprocess_ns: u64 = 0;
+    // A score-only order (`_score` desc, optionally `_id` asc) needs no field
+    // values: order the scored candidates in memory and verify stored
+    // presence for the requested window, growing it when rows are missing,
+    // as the unordered top-k does, instead of for every candidate. Composed
+    // reciprocal-rank fusion orders each source this way.
+    var score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
+        !chunk_backed and !group_chunk_parents and !effective_req.count_only and effective_req.limit != 0 and
+        effective_req.aggregations_json.len == 0 and effective_req.graph_queries.len == 0 and doc_predicate == null;
+    var score_window: u32 = @max(@as(u32, 16), (requested_visible_end +| 1) *| 2);
 
     while (true) {
         try checkSearchRequestDeadline(effective_req);
@@ -17812,8 +17931,13 @@ pub fn searchTextQuery(
         else
             null;
 
+        const candidate_hits = if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0)
+            try scoreWindowCandidates(result.hits, score_window, effective_req, executor.worker_stop)
+        else
+            result.hits;
+
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var hits = try alloc.alloc(types.SearchHit, result.hits.len);
+        var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
         var initialized: usize = 0;
         var owns_hits = true;
         errdefer {
@@ -17823,7 +17947,7 @@ pub fn searchTextQuery(
             }
         }
 
-        for (result.hits, 0..) |hit, i| {
+        for (candidate_hits, 0..) |hit, i| {
             if (i % 256 == 0) {
                 try (QueryExecutionControl{ .worker_stop = executor.worker_stop }).check();
             }
@@ -17885,6 +18009,20 @@ pub fn searchTextQuery(
         if (collect_score_timing) hits_ns += platform_time.monotonicNs() - hits_start_ns;
 
         owns_hits = false;
+        var skipped_score_candidates = false;
+        var score_window_full = false;
+        if (score_only_window) {
+            // Consumes `hits`: the cursor applies, then the window is kept.
+            var window: types.SearchResult = .{ .alloc = alloc, .hits = hits, .total_hits = result.total_hits, .graph_results = &.{} };
+            errdefer window.deinit();
+            var window_req = effective_req;
+            window_req.offset = 0;
+            window_req.limit = score_window;
+            try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
+            skipped_score_candidates = window.hits.len < result.hits.len;
+            score_window_full = window.hits.len >= score_window;
+            hits = window.hits;
+        }
         const postprocess_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         const exhaustive_candidate_window = candidate_limit >= full_candidate_limit and
             result.hits.len == @as(usize, result.total_hits);
@@ -17901,11 +18039,23 @@ pub fn searchTextQuery(
                 .gte => .gte,
             },
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, identity_visibility_proven and effective_req.aggregation_doc_value_scan and !chunk_backed);
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
         const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
+        if (skipped_score_candidates and out.hits.len < requested_visible_end) {
+            // A short page needs an exhaustion proof. Grow while the limit
+            // cut the window. If only the cursor cut it, verify the corpus
+            // once so the final page reports a consistent total.
+            out.deinit();
+            if (score_window_full) score_window = score_window *| 2 else score_only_window = false;
+            continue;
+        }
+        if (skipped_score_candidates) {
+            out.total_hits = visible_candidate_count;
+            out.total_hits_relation = .gte;
+        }
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
             paging,
             out,
@@ -19225,6 +19375,7 @@ fn searchDenseInternal(
     while (true) {
         var score_exactness = SortPlanExactness.approximate;
         var projected_source_profile = ProjectedSourceLoadProfile{};
+        defer profile.projected_document_batches +|= projected_source_profile.batch_count;
         const hbc_effective_k: u32 = if (full_candidate_window) candidate_window else score_order_k;
         // Adaptive hierarchy grouping can grow k well beyond the original
         // query page. Calibrate recall for the window actually sent to HBC on
@@ -25907,6 +26058,12 @@ fn textQueryToSearchQueryWithValues(
     runtime_schema: ?runtime_schema_mod.TableSchema,
     values: ?*ValueExecution,
 ) anyerror!search_mod.SearchQuery {
+    if (try expandUnfedAllAlloc(alloc, text_query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return textQueryToSearchQueryWithValues(alloc, expanded, text_analysis, runtime_schema, values);
+    }
     return switch (text_query) {
         .value => |spec| if (values) |execution| try execution.prepare(alloc, spec, text_analysis, runtime_schema) else return error.UnsupportedQueryRequest,
         .autocomplete => |query| blk: {
@@ -26071,6 +26228,82 @@ fn textQueryToSearchQueryWithValues(
     };
 }
 
+/// `_all` collects text a table's schema opts in (`x-antfly-include-in-all`);
+/// schemaless tables put every string there. When a declared schema feeds it
+/// nothing, a query on `_all` would match nothing, so it means what it does
+/// for a schemaless table: every declared text field. The expansion is a
+/// `should` over those fields plus the original `_all` clause, so an index
+/// that does hold `_all` postings (selected-field and member indexes) still
+/// matches. Nothing is reindexed; null leaves the query as written.
+/// Set while lowering an expansion: its own `_all` clause lowers as written.
+threadlocal var expanding_all = false;
+
+fn expandUnfedAllAlloc(alloc: Allocator, query: types.TextQuery, runtime_schema: ?runtime_schema_mod.TableSchema) !?types.TextQuery {
+    if (expanding_all) return null;
+    const field = switch (query) {
+        .match => |leaf| leaf.field,
+        .match_phrase => |leaf| leaf.field,
+        .prefix => |leaf| leaf.field,
+        .term => |leaf| leaf.field,
+        .fuzzy => |leaf| leaf.field,
+        .phrase => |leaf| leaf.field,
+        .multi_phrase => |leaf| leaf.field,
+        .wildcard => |leaf| leaf.field,
+        .regexp => |leaf| leaf.field,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field, "_all")) return null;
+    const schema = runtime_schema orelse return null;
+    if (!allFieldUnfed(schema)) return null;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
+    for (schema.full_text_documents) |document| for (document.fields) |text_field| {
+        // Roots only: companions (`.keyword`, `._2gram`, ...) never join `_all`.
+        if (!std.mem.eql(u8, text_field.emitted_name, text_field.path)) continue;
+        if (std.mem.eql(u8, text_field.emitted_name, "_all") or std.mem.eql(u8, text_field.analyzer, "keyword")) continue;
+        try names.put(alloc, text_field.emitted_name, {});
+    };
+    if (names.count() == 0) return null;
+    const clauses = try alloc.alloc(types.TextQuery, names.count() + 1);
+    for (names.keys(), clauses[0..names.count()]) |name, *clause| clause.* = withField(query, name);
+    clauses[names.count()] = withField(query, "_all");
+    return .{ .bool_query = .{ .should = clauses, .min_should = 1, .boost = textQueryBoost(query) } };
+}
+
+/// True when nothing in a declared schema writes into `_all` (see the
+/// document mapper's `_all` producers).
+fn allFieldUnfed(schema: runtime_schema_mod.TableSchema) bool {
+    if (!mapper_mod.runtimeHasSchemaDrivenText(schema)) return false;
+    for (schema.exact_fields) |exact| if (exact.mapping.include_in_all) return false;
+    for (schema.dynamic_templates) |template| if (template.mapping.include_in_all) return false;
+    for (schema.full_text_documents) |document| {
+        if (document.open_dynamic_paths.len != 0 or document.infer_type_dynamic_paths.len != 0) return false;
+        for (document.fields) |text_field| if (text_field.include_in_all) return false;
+        for (document.dynamic_rules) |rule| for (rule.variants) |variant| if (variant.include_in_all) return false;
+    }
+    return true;
+}
+
+fn textQueryBoost(query: types.TextQuery) f32 {
+    return switch (query) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.boost,
+        else => 1,
+    };
+}
+
+/// The same leaf on another field; the outer `should` carries its boost.
+fn withField(query: types.TextQuery, field: []const u8) types.TextQuery {
+    var copy = query;
+    switch (copy) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |*leaf| {
+            leaf.field = field;
+            leaf.boost = 1;
+        },
+        else => unreachable,
+    }
+    return copy;
+}
+
 // A missing clause means analysis removed its entire text. Keep actual
 // match-none queries and terms with no postings in the Boolean expression.
 fn lowerQueryStringClause(
@@ -26115,6 +26348,13 @@ fn lowerQueryStringClause(
         } };
     }
 
+    // Expand before pruning so each field's clause is pruned by its own analysis.
+    if (try expandUnfedAllAlloc(alloc, query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return lowerQueryStringClause(alloc, expanded, text_analysis, runtime_schema);
+    }
     var lowered = try textQueryToSearchQuery(alloc, query, text_analysis, runtime_schema);
     switch (lowered) {
         inline .match, .phrase => |*clause| {
@@ -28068,6 +28308,48 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
+}
+
+test "text on _all searches declared text fields when the schema feeds _all nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const text_analysis: introducer_mod.TextAnalysisConfig = .{};
+    const fields = [_]runtime_schema_mod.FullTextField{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
+        .{ .path = "body", .emitted_name = "body.keyword", .analyzer = "keyword" },
+        .{ .path = "title", .emitted_name = "title", .analyzer = "standard" },
+        .{ .path = "sku", .emitted_name = "sku", .analyzer = "keyword" },
+    };
+    const documents = [_]runtime_schema_mod.FullTextDocument{
+        .{ .name = "doc", .fields = &fields },
+        .{ .name = "other", .fields = fields[0..1] },
+    };
+    const declared: runtime_schema_mod.TableSchema = .{ .full_text_documents = &documents };
+    const query: types.TextQuery = .{ .match = .{ .field = "_all", .text = "computer", .boost = 2 } };
+
+    const expanded = try textQueryToSearchQuery(alloc, query, text_analysis, declared);
+    try std.testing.expect(expanded == .bool_query);
+    const should = expanded.bool_query.should;
+    // Root text fields, then `_all` itself; companions and keyword roots are out.
+    try std.testing.expectEqual(@as(usize, 3), should.len);
+    try std.testing.expectEqualStrings("body", should[0].match.field);
+    try std.testing.expectEqualStrings("title", should[1].match.field);
+    try std.testing.expectEqualStrings("_all", should[2].match.field);
+    try std.testing.expectEqual(@as(f32, 2), expanded.bool_query.boost);
+    try std.testing.expectEqual(@as(f32, 1), should[0].match.boost);
+
+    // A schema that opts fields into `_all`, and schemaless tables, keep `_all`.
+    var opted_fields = fields;
+    opted_fields[0].include_in_all = true;
+    const opted_documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &opted_fields }};
+    const opted = try textQueryToSearchQuery(alloc, query, text_analysis, .{ .full_text_documents = &opted_documents });
+    try std.testing.expectEqualStrings("_all", opted.match.field);
+    const schemaless = try textQueryToSearchQuery(alloc, query, text_analysis, null);
+    try std.testing.expectEqualStrings("_all", schemaless.match.field);
+    // Named fields are never rewritten.
+    const named = try textQueryToSearchQuery(alloc, .{ .match = .{ .field = "body", .text = "x" } }, text_analysis, declared);
+    try std.testing.expectEqualStrings("body", named.match.field);
 }
 
 test "multi_match bool_prefix index prefix uses trailing shingle window" {
@@ -32259,6 +32541,12 @@ test "score sort uses hit score and implicit id cursor" {
     defer first_page.deinit();
 
     const order_by = [_]types.SortField{.{ .field = "_score", .desc = true }};
+    try sortAndPageSearchResultInPlace(&first_page, .{
+        .order_by = &order_by,
+        .include_stored = false,
+        .limit = 2,
+    }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
+
     try sortAndPageSearchResultInPlace(&first_page, .{
         .order_by = &order_by,
         .include_stored = false,
@@ -43247,6 +43535,35 @@ test "time series exact keyword filters admit empty shards without accepting mis
     defer a.free(bytes);
     try writer.addSegment(bytes);
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+}
+
+test "cold numeric range proof contention declines the indexed plan" {
+    const a = std.testing.allocator;
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "retention_years", .source_field = "retention_years", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "match", .value = "{\"body\":\"page\",\"retention_years\":6}" },
+        .{ .key = "other", .value = "{\"body\":\"page\",\"retention_years\":2}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "retention_years", .min = 6, .max = 6, .inclusive_max = true } };
+    {
+        const directory = snapshot.segments[0].reader.encoded().numeric_range_directory.?;
+        try std.testing.expect(directory.lock.tryLock());
+        defer directory.lock.unlock();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
+        try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    }
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
+    defer a.free(matches);
+    try std.testing.expectEqualSlices(u32, &.{0}, matches);
 }
 
 test "optional numeric range coverage survives compaction and rejects unproven inputs" {
