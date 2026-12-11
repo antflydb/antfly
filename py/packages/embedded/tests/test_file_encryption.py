@@ -175,7 +175,11 @@ def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
         assert not dest.exists()
 
 
-def test_encrypted_multitable_archive_recovers_under_independent_keys(require_native, tmp_path):
+@pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
+def test_encrypted_multitable_archive_recovers_under_independent_keys(
+    require_native, tmp_path, monkeypatch, cipher, format_version
+):
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
     source = tmp_path / "original.aflite"
     writer = write_ring(tmp_path / "writer.json")
     archive_key = write_ring(tmp_path / "archive.json")
@@ -185,7 +189,7 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
     scratch = tmp_path / "stage"
     # A regular file makes a temporary plaintext archive beneath it impossible.
     scratch.write_bytes(b"unchanged")
-    marker = secrets.token_hex(160 * 1024)
+    marker = secrets.token_hex(300 * 1024)
     with af.create(source, file_keyring=writer) as db:
         db.create_table("patients", {})
         db.create_table("billing", {})
@@ -204,27 +208,47 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
     writer.unlink()
     source.unlink()
     damaged = tmp_path / "incomplete.afe"
-    damaged.write_bytes(original[:-1])
     appended = tmp_path / "trailing.afe"
-    appended.write_bytes(original + b"extra")
     modified = tmp_path / "terminal.afe"
-    modified.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-    assert marker[:64].encode() not in original
-    assert b"clinical-note" not in original
+    tampered = tmp_path / "body.afe"
+    destinations = []
     for backup, has_billing in ((archive, True), (scoped, False)):
+        retained = backup.read_bytes()
+        assert retained[:8] == b"ANTFLYE\n"
+        assert int.from_bytes(retained[8:10], "little") == format_version
+        assert marker[:64].encode() not in retained
+        assert b"clinical-note" not in retained
+        assert len(retained) > 256 * 1024
+        damaged.write_bytes(retained[:-1])
+        appended.write_bytes(retained + b"extra")
+        modified.write_bytes(retained[:-1] + bytes([retained[-1] ^ 1]))
+        middle = len(retained) // 2
+        tampered.write_bytes(retained[:middle] + bytes([retained[middle] ^ 1]) + retained[middle + 1 :])
         dest = tmp_path / f"{backup.stem}.aflite"
         with af.create(dest, file_keyring=recovery) as target:
             for artifact, keys in (
                 (damaged, archive_key),
                 (modified, archive_key),
                 (appended, archive_key),
+                (tampered, archive_key),
                 (backup, recovery),
             ):
                 with pytest.raises(af.errors.InvalidArgumentError):
                     target.import_encrypted_file(artifact, keyring=keys, staging_dir=scratch)
+                assert target.list_tables() == ["default"]
                 assert scratch.read_bytes() == b"unchanged"
+            with pytest.raises(af.errors.AntflyError):
+                target.import_encrypted_file(backup, keyring=tmp_path / "missing.json")
+            assert target.list_tables() == ["default"]
             target.import_encrypted_file(backup, keyring=archive_key)
             assert scratch.read_bytes() == b"unchanged"
+        destinations.append((dest, has_billing))
+
+    for path in (archive, scoped, damaged, appended, modified, tampered, archive_key):
+        path.unlink()
+    for dest, has_billing in destinations:
+        with pytest.raises(af.errors.AntflyError):
+            af.open_readonly(dest)
         with af.open_readonly(dest, file_keyring=recovery) as reader:
             assert reader.sql("SELECT note FROM vitals")["rows"] == [["clinical-note"]]
             with reader.open_table("patients") as patients:

@@ -150,6 +150,17 @@ no staging path. The macOS ARM64 Python tests covered a damaged final frame,
 truncation, trailing data, unavailable or incorrect keys, named documents,
 SQL records, and index and enrichment recovery in Lite and directory storage.
 Go, Rust and Node each restored an encrypted archive through the public SDK.
+
+The macOS arm64 Python SDK with native library SHA-256 prefix
+`386ee4d3cfc7` passed both AES-256-GCM and XChaCha20-Poly1305
+multi-table archive cases. For each suite, full and selected-table
+restores withheld table publication after missing or wrong keys, body or
+terminator tampering, truncation, or trailing data. After deleting the
+source database, all archive copies and the archive key, the restored
+files cold-opened under the destination key and returned their document
+and relational rows.
+[Python SDK archive test](../py/packages/embedded/tests/test_file_encryption.py)
+
 Same-namespace restores leave the validated canonical identity map in place.
 Complete document and relational image imports reuse the canonical coverage
 check from archive validation while the destination is unpublished. This
