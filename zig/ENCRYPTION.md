@@ -1079,6 +1079,9 @@ accepts the replacement and can read data replicated before and after the
 rollover. The native standby test exercises this sequence with the
 packaged Antfly server, HAProxy and OpenSSL 3.5.9 on macOS. Run it with the
 same proxy and OpenSSL binaries used for ingress qualification.
+The integrated arm64 package with SHA-256 prefix `7abef20537fa` passed
+the strict standby test, including CA rollover and rejection of the retired
+issuer.
 
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
