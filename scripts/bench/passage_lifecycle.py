@@ -15,13 +15,54 @@
 
 """Observe a stable serving row and a separately acknowledged replacement row."""
 
+import hashlib
 import json
 import math
+import random
+import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from urllib.error import HTTPError
+
+
+def bounded_supplied_batches(template, seed, *, batch_count=32, batch_size=32):
+    """Return the final marker and reproducible supplied-vector batches before timing."""
+    dims = len(template["vec"])
+    if min(batch_count, batch_size, dims) < 1:
+        raise ValueError("requires positive batch and vector dimensions")
+    rng = random.Random(seed)
+    pack = struct.Struct(f"<{dims}f")
+
+    def unit_vector():
+        raw = [rng.uniform(-1, 1) for _ in range(dims)]
+        norm = math.sqrt(sum(x * x for x in raw))
+        return [x / norm for x in raw]
+
+    # Stable IDs let the existing primary-document preflight detect reuse of
+    # a completed trial even when its runner generates a fresh receipt name.
+    marker = unit_vector()
+    attrs = {k: v for k, v in template.items() if k not in ("id", "vec", "_embeddings")}
+    batches = []
+    seen = set()
+    for batch in range(batch_count):
+        inserts = {}
+        for i in range(batch_size):
+            last = batch + 1 == batch_count and i + 1 == batch_size
+            vector = marker if last else unit_vector()
+            fingerprint = hashlib.sha256(pack.pack(*vector)).hexdigest()
+            if fingerprint in seen:
+                raise ValueError("duplicate supplied vector in bounded workload")
+            seen.add(fingerprint)
+            page = f"bounded-{fingerprint}#page=1"
+            ident = hashlib.sha256((attrs["tenant"] + "\0" + page).encode()).hexdigest()
+            doc = dict(attrs, page=page)
+            inserts[ident] = dict(doc, _embeddings={"vec": vector})
+            if last:
+                marker_row = dict(doc, id=ident, vec=vector)
+        batches.append(inserts)
+    return marker_row, batches
 
 
 def observe(query, expected, *, targeted):
@@ -463,6 +504,7 @@ def run_http(
     writer_auth,
     timeout=120,
     write_schedule=None,
+    preflight_absent_ids=(),
     scheduled=False,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
@@ -513,14 +555,15 @@ def run_http(
         )
     table = "/tables/" + quote(b, safe="")
     # A zero-hit vector query alone cannot detect an existing, unindexed document.
-    try:
-        request(table + "/documents/" + quote(row["id"], safe=""), writer_auth)
-    except HTTPError as e:
-        with e:
-            if e.code != 404:
-                raise
-    else:
-        raise ValueError("replacement document already exists")
+    for ident in dict.fromkeys((row["id"], *preflight_absent_ids)):
+        try:
+            request(table + "/documents/" + quote(ident, safe=""), writer_auth)
+        except HTTPError as e:
+            with e:
+                if e.code != 404:
+                    raise
+        else:
+            raise ValueError("replacement document already exists")
 
     def write():
         doc = {k: v for k, v in row.items() if k not in ("id", "vec")}

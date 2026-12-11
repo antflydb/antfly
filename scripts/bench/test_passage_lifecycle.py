@@ -17,8 +17,14 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
-from passage_lifecycle import LifecycleProbes, observe, qualify
+from unittest.mock import Mock, patch
+from passage_lifecycle import (
+    LifecycleProbes,
+    bounded_supplied_batches,
+    observe,
+    qualify,
+    run_http,
+)
 
 row = {"id": "known", "tenant": "a", "page": "p"}
 
@@ -30,6 +36,57 @@ def response(*docs):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_bounded_workload_binds_row_identity_to_supplied_coordinates(self):
+        template = dict(row, vec=[0.0] * 8)
+        args = dict(batch_count=2, batch_size=3)
+        marker, batches = bounded_supplied_batches(template, "control", **args)
+        self.assertEqual(
+            (marker, batches), bounded_supplied_batches(template, "control", **args)
+        )
+        other, _ = bounded_supplied_batches(template, "repeat", **args)
+        self.assertNotEqual(marker["id"], other["id"])
+        rows = {k: doc for batch in batches for k, doc in batch.items()}
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(list(batches[-1])[-1], marker["id"])
+        self.assertEqual(rows[marker["id"]]["_embeddings"]["vec"], marker["vec"])
+        self.assertEqual(rows[marker["id"]]["page"], marker["page"])
+
+    def test_partial_trial_rejected_before_dispatch(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        seen = []
+
+        def get(req, timeout):
+            seen.append(req.full_url.split("/")[-1])
+            if seen[-1] == "last":
+                raise HTTPError(req.full_url, 404, "missing", {}, BytesIO())
+            reply = BytesIO(b"{}")
+            reply.status = 200
+            return reply
+
+        plan = dict(
+            active_table="a",
+            replacement_table="b",
+            active_row=row,
+            replacement_row=dict(row, id="last", vec=[1.0]),
+        )
+        dispatch = Mock()
+        with patch("urllib.request.urlopen", side_effect=get):
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                run_http(
+                    "http://localhost",
+                    plan,
+                    "unused",
+                    active_auth="a",
+                    replacement_auth="b",
+                    writer_auth="w",
+                    write_schedule=dispatch,
+                    preflight_absent_ids=("first",),
+                )
+        self.assertEqual(seen, ["last", "first"])
+        dispatch.assert_not_called()
+
     def test_scheduled_reader_failure_after_successes_reaches_caller(self):
         from threading import Event
 
