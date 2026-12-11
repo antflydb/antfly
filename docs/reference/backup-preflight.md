@@ -120,7 +120,8 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
-`directory_primary_checkpoint`, `directory_wal_segment` or `native_repository`), and the lowercase
+`directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`
+or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -271,8 +272,20 @@ retention time. The audit rechecks both files and treats an incomplete or
 damaged record as unverified. Include retained segments that are older
 than the checkpoint as long as their ciphertext is still present on the
 copy. Segment evidence covers the physical log files named in the
-inventory. The directory's manifest journal and indexes have separate
-retention requirements.
+inventory.
+
+For each retained live manifest journal or live manifest checkpoint, run
+`antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
+A journal's sequence is the first edit sequence from its retained segment
+header. A checkpoint's sequence comes from the descriptor recorded when
+the checkpoint was published. The verifier authenticates the journal
+header and all edit pages, or every checkpoint page bound to its ID and
+sequence. It hashes the original ciphertext and reports frame counts by
+cipher. Use a `directory_manifest_artifact` entry with both verified
+digests and its enrolled `owner`, `envelope` path, `kind`, numeric
+`manifest_id` and numeric `sequence`. Include historical files that
+remain on the retained copy after a rollover. Track separately stored
+indexes and other artifacts in the retention inventory.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

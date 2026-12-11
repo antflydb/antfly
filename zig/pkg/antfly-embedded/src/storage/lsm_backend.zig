@@ -12210,6 +12210,13 @@ fn implementationTests() type {
             }
             const name = try set.pathAlloc(a, root, id, .journal);
             defer a.free(name);
+            const original = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1024 * 1024));
+            defer a.free(original);
+            const first_sequence = std.mem.readInt(u64, original[16..24], .little);
+            var original_input: std.Io.Reader = .fixed(original);
+            const before_rekey = try set.verifyJournalCiphertext(&original_input, original.len, &scope, id, first_sequence);
+            try std.testing.expect(before_rekey.chacha20_poly1305_frames > 0);
+            try std.testing.expectEqual(@as(u64, 0), before_rekey.aes256_gcm_frames);
             const codec = @import("lsm_backend/manifest_edit_cipher.zig");
             scope.setWriteSuite(.aes256_gcm);
             const wire = try codec.sealAlloc(a, &scope, id, sequence, "partial body that must never reach replay");
@@ -12223,6 +12230,12 @@ fn implementationTests() type {
                 try f.sync(io);
                 break :blk size;
             };
+            {
+                const broken = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1024 * 1024));
+                defer a.free(broken);
+                var input: std.Io.Reader = .fixed(broken);
+                try std.testing.expectError(error.InvalidManifest, set.verifyJournalCiphertext(&input, broken.len, &scope, id, first_sequence));
+            }
             var ro = opts;
             ro.backend.read_only = true;
             {
@@ -12238,6 +12251,20 @@ fn implementationTests() type {
                 defer db.close();
                 try std.testing.expectEqual(saved_size, try db.storage.?.fileSize(name));
                 try db.ingestSortedTableEntries(&.{.{ .key = "third", .value = "complete retry" }});
+            }
+            {
+                const complete = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1024 * 1024));
+                defer a.free(complete);
+                var input: std.Io.Reader = .fixed(complete);
+                const verified = try set.verifyJournalCiphertext(&input, complete.len, &scope, id, first_sequence);
+                try std.testing.expectEqual(before_rekey.chacha20_poly1305_frames, verified.chacha20_poly1305_frames);
+                try std.testing.expectEqual(@as(u64, 1), verified.aes256_gcm_frames);
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(complete, &digest, .{});
+                try std.testing.expectEqual(digest, verified.sha256);
+                complete[complete.len - 1] ^= 1;
+                input = .fixed(complete);
+                try std.testing.expectError(error.AuthenticationFailed, set.verifyJournalCiphertext(&input, complete.len, &scope, id, first_sequence));
             }
             scope.setWriteSuite(.xchacha20_poly1305);
             var db = try Backend.open(a, root, ro);

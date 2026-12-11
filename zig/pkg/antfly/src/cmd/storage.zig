@@ -36,26 +36,41 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
-    if (verify_checkpoint or verify_wal or std.mem.eql(u8, kind, "verify-directory-key")) {
+    const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
+    if (verify_checkpoint or verify_wal or verify_manifest or std.mem.eql(u8, kind, "verify-directory-key")) {
         const path = iterator.next() orelse return error.InvalidArguments;
-        const envelope_path = if (verify_wal) iterator.next() orelse return error.InvalidArguments else null;
+        const envelope_path = if (verify_wal or verify_manifest) iterator.next() orelse return error.InvalidArguments else null;
         const owner = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
         if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
         const local = @import("antfly_local_sources");
-        const json = if (envelope_path) |envelope| wal: {
-            const lane_name = iterator.next() orelse return error.InvalidArguments;
-            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, lane_name) orelse return error.InvalidArguments;
-            const segment = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-            if (envelope.len == 0 or segment == 0) return error.InvalidArguments;
+        const json = if (envelope_path) |envelope| artifact: {
+            const variant = iterator.next() orelse return error.InvalidArguments;
+            const identity = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            if (envelope.len == 0 or identity == 0) return error.InvalidArguments;
+            if (verify_manifest) {
+                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments;
+                const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+                const limit = try parseInputLimit(iterator);
+                break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = artifact_kind,
+                    .manifest_id = identity,
+                    .sequence = sequence,
+                }, limit);
+            }
+            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, variant) orelse return error.InvalidArguments;
             const limit = try parseInputLimit(iterator);
-            break :wal try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
+            break :artifact try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
                 .path = path,
                 .envelope = envelope,
                 .owner = owner,
                 .keyring = keyring,
                 .lane = lane,
-                .segment = segment,
+                .segment = identity,
             }, limit);
         } else if (verify_checkpoint) checkpoint: {
             const limit = try parseInputLimit(iterator);
@@ -268,6 +283,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

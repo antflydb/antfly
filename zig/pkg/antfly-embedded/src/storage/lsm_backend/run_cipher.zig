@@ -274,7 +274,7 @@ pub const Reader = struct {
         return self;
     }
 
-    pub const VerifiedCiphertext = struct { suite: Suite, sha256: [32]u8 };
+    pub const VerifiedCiphertext = struct { suite: Suite, sha256: [32]u8, logical_bytes: u64 };
 
     /// Authenticate every page and hash the exact ciphertext in one pass.
     /// The footer is fetched first for key derivation and hashed last.
@@ -307,7 +307,7 @@ pub const Reader = struct {
             offset += n;
         }
         digest.update(&footer);
-        return .{ .suite = reader.suite, .sha256 = digest.finalResult() };
+        return .{ .suite = reader.suite, .sha256 = digest.finalResult(), .logical_bytes = reader.length };
     }
 
     pub fn deinit(self: *Reader) void {

@@ -20,6 +20,7 @@ const std = @import("std");
 const storage_io = @import("storage_io.zig");
 const manifest = @import("../lsm/manifest.zig");
 const checkpoint_cipher = @import("manifest_checkpoint_cipher.zig");
+const edit_cipher = @import("manifest_edit_cipher.zig");
 const Protection = @import("wal_cipher.zig").Protection;
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
@@ -185,6 +186,60 @@ pub fn readSegmentHeader(allocator: Allocator, storage: Storage, path: []const u
     try storage.readFileRangeInto(allocator, path, 0, raw);
     if (try decodeHeader(raw, segment_magic, protected_segment_magic, id, scope) != expected_sequence) return error.InvalidManifest;
     return raw.len;
+}
+
+pub const CipherVerification = struct {
+    sha256: [32]u8,
+    aes256_gcm_frames: u64 = 0,
+    chacha20_poly1305_frames: u64 = 0,
+};
+
+/// Authenticate one retained journal segment in its actual sequence order.
+/// A complete retirement scan rejects a torn tail even if recovery can
+/// otherwise ignore it. The scratch buffer holds one page and its tag.
+pub fn verifyJournalCiphertext(input: *std.Io.Reader, size: u64, scope: *const Protection, id: u64, first_sequence: u64) !CipherVerification {
+    if (id == 0) return error.InvalidArgument;
+    if (scope.runs == null) return error.LsmProtectionModeMismatch;
+    var segment_header: [24 + mac_len]u8 = undefined;
+    if (size < segment_header.len) return error.InvalidManifest;
+    try input.readSliceAll(&segment_header);
+    if (try decodeHeader(&segment_header, segment_magic, protected_segment_magic, id, scope) != first_sequence) return error.InvalidManifest;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update(&segment_header);
+    var result: CipherVerification = .{ .sha256 = undefined };
+    var page_buffer: [edit_cipher.page_len + edit_cipher.tag_len]u8 = undefined;
+    var remaining = size - segment_header.len;
+    var sequence = first_sequence;
+    while (remaining > 0) {
+        var edit_header: [edit_cipher.header_len]u8 = undefined;
+        if (remaining < edit_header.len) return error.InvalidManifest;
+        try input.readSliceAll(&edit_header);
+        digest.update(&edit_header);
+        var frame = (try edit_cipher.openHeader(scope, id, sequence, &edit_header, std.math.maxInt(usize))) orelse return error.InvalidManifest;
+        defer frame.deinit();
+        if (frame.wire_len > remaining) return error.InvalidManifest;
+        var plain_left = frame.length;
+        var page: u64 = 0;
+        while (plain_left != 0) : (page += 1) {
+            const n = @min(plain_left, edit_cipher.page_len);
+            const wire = page_buffer[0 .. n + edit_cipher.tag_len];
+            try input.readSliceAll(wire);
+            digest.update(wire);
+            try frame.openPage(page, wire[0..n], wire[n..][0..edit_cipher.tag_len].*);
+            std.crypto.secureZero(u8, wire[0..n]);
+            plain_left -= n;
+        }
+        switch (frame.suite) {
+            .aes_256_gcm => result.aes256_gcm_frames += 1,
+            .chacha20_poly1305 => result.chacha20_poly1305_frames += 1,
+        }
+        remaining -= frame.wire_len;
+        sequence = std.math.add(u64, sequence, 1) catch return error.InvalidManifest;
+    }
+    var trailing: [1]u8 = undefined;
+    if (try input.readSliceShort(&trailing) != 0) return error.SourceFileChanged;
+    result.sha256 = digest.finalResult();
+    return result;
 }
 
 fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {
@@ -587,6 +642,49 @@ test "protected live manifest checkpoint streams and authenticates header body a
     try std.testing.expectEqual(limit, try writeCheckpointScoped(a, storage, root, 12, 11, 13, &source, limit, &scope));
     const streamed = try storage.readFileAlloc(a, path, limit);
     defer a.free(streamed);
+    {
+        const io = std.testing.io;
+        const keys = @import("../../common/directory_key.zig");
+        const backup_files = @import("../../common/backup_files.zig");
+        var temp = std.testing.tmpDir(.{});
+        defer temp.cleanup();
+        try temp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
+            \\{"active":"manifest","keys":[{"id":"manifest","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        const ring_path = try temp.dir.realPathFileAlloc(io, "keyring.json", a);
+        defer a.free(ring_path);
+        var ring: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+        const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-checkpoint" };
+        var material: keys.Material = .{ .key = @splat(0x21), .store_id = @splat(8) };
+        defer material.deinit();
+        const wrapped = try material.wrap(a, io, managed);
+        defer a.free(wrapped);
+        try temp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+        try temp.dir.writeFile(io, .{ .sub_path = "manifest-12.checkpoint", .data = streamed });
+        const envelope = try temp.dir.realPathFileAlloc(io, keys.basename, a);
+        defer a.free(envelope);
+        const retained = try temp.dir.realPathFileAlloc(io, "manifest-12.checkpoint", a);
+        defer a.free(retained);
+        var request: backup_files.DirectoryManifestArtifact = .{
+            .path = retained,
+            .envelope = envelope,
+            .owner = managed.owner,
+            .keyring = ring_path,
+            .kind = .checkpoint,
+            .manifest_id = 12,
+            .sequence = 11,
+        };
+        const report = try backup_files.verifyDirectoryManifestArtifact(a, io, request, 1024 * 1024);
+        defer a.free(report);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_frames").?.integer);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(streamed, &digest, .{});
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
+        request.sequence = 12;
+        try std.testing.expectError(error.AuthenticationFailed, backup_files.verifyDirectoryManifestArtifact(a, io, request, 1024 * 1024));
+    }
     try std.testing.expect(std.mem.indexOf(u8, streamed, "private lower row key") == null);
     try std.testing.expect(std.mem.indexOf(u8, streamed, "private metadata namespace") == null);
     try std.testing.expect(std.mem.indexOf(u8, streamed, bound[0..64]) == null);

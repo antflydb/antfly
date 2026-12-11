@@ -1655,6 +1655,13 @@ replay checkpoint. It checks the original ciphertext and rejects a
 truncated tail. The retirement check binds the result to the operator's
 independent inventory of segment and key-envelope digests.
 
+Audit retained live manifest journal segments and checkpoints from the
+same immutable copy. Journal evidence binds the segment ID and first
+sequence to each authenticated edit and reports its actual cipher.
+Checkpoint evidence binds the published ID and sequence to the
+authenticated page cipher. Keep the ciphertext and key-envelope
+digests in the retention catalog for each retained artifact.
+
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
 the AFSE records they seal. The local wrapper derives a one-time AES

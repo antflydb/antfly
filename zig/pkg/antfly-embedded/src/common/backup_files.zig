@@ -89,43 +89,126 @@ pub const DirectoryWalSegment = struct {
     segment: u64,
 };
 
+const DirectoryArtifact = struct {
+    file: std.Io.File,
+    file_stat: std.Io.File.Stat,
+    envelope_stat: std.Io.File.Stat,
+    envelope_bytes: []u8,
+    protection: directory_wal.Protection,
+    envelope_sha256: [64]u8,
+    wrapping_key_id: []const u8,
+
+    fn open(alloc: Allocator, io: std.Io, request: anytype, max_input: u64) !DirectoryArtifact {
+        const directory = @import("directory_key.zig");
+        const envelope = try Dir.cwd().openFile(io, request.envelope, .{ .follow_symlinks = false, .allow_directory = false });
+        defer envelope.close(io);
+        const key_stat = try envelope.stat(io);
+        if (key_stat.kind != .file or key_stat.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
+        const file = try Dir.cwd().openFile(io, request.path, .{ .follow_symlinks = false, .allow_directory = false });
+        errdefer file.close(io);
+        const initial = try file.stat(io);
+        if (initial.kind != .file) return error.InvalidBackupRequest;
+        if (key_stat.size > max_input or initial.size > max_input - key_stat.size) return error.BackupInputLimitExceeded;
+        const bytes = try alloc.alloc(u8, @intCast(key_stat.size));
+        errdefer alloc.free(bytes);
+        if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
+        var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
+        defer material.deinit();
+        const key_id = (try @import("secret_record.zig").decode(bytes)).key_id;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return .{
+            .file = file,
+            .file_stat = initial,
+            .envelope_stat = key_stat,
+            .envelope_bytes = bytes,
+            .protection = directory_wal.Protection.initForManaged(io, &material),
+            .envelope_sha256 = std.fmt.bytesToHex(digest, .lower),
+            .wrapping_key_id = key_id,
+        };
+    }
+
+    fn deinit(self: *DirectoryArtifact, alloc: Allocator, io: std.Io) void {
+        self.file.close(io);
+        self.protection.deinit();
+        alloc.free(self.envelope_bytes);
+    }
+
+    fn recheck(self: *const DirectoryArtifact, io: std.Io, request: anytype) !void {
+        try verifySourcePath(io, request.path, self.file_stat);
+        try verifySourcePath(io, request.envelope, self.envelope_stat);
+    }
+};
+
 pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: DirectoryWalSegment, max_input: u64) ![]u8 {
-    const directory = @import("directory_key.zig");
-    const envelope = try Dir.cwd().openFile(io, request.envelope, .{ .follow_symlinks = false, .allow_directory = false });
-    defer envelope.close(io);
-    const key_stat = try envelope.stat(io);
-    if (key_stat.kind != .file or key_stat.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
-    const file = try Dir.cwd().openFile(io, request.path, .{ .follow_symlinks = false, .allow_directory = false });
-    defer file.close(io);
-    const initial = try file.stat(io);
-    if (initial.kind != .file) return error.InvalidBackupRequest;
-    if (key_stat.size > max_input or initial.size > max_input - key_stat.size) return error.BackupInputLimitExceeded;
-    const bytes = try alloc.alloc(u8, @intCast(key_stat.size));
-    defer alloc.free(bytes);
-    if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
-    var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
-    var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
-    defer material.deinit();
-    var protection = directory_wal.Protection.initForManaged(io, &material);
-    defer protection.deinit();
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
     var buffer: [64 * 1024]u8 = undefined;
-    var input = file.reader(io, &buffer);
-    const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, initial.size, &protection, request.lane, request.segment);
-    try verifySourcePath(io, request.path, initial);
-    try verifySourcePath(io, request.envelope, key_stat);
-    var envelope_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &envelope_digest, .{});
+    var input = artifact.file.reader(io, &buffer);
+    const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, artifact.file_stat.size, &artifact.protection, request.lane, request.segment);
+    try artifact.recheck(io, request);
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "directory_wal_segment",
         .lane = @tagName(request.lane),
         .segment = request.segment,
-        .size_bytes = initial.size,
+        .size_bytes = artifact.file_stat.size,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
-        .envelope_sha256 = std.fmt.bytesToHex(envelope_digest, .lower),
-        .store_id = std.fmt.bytesToHex(material.store_id, .lower),
-        .wrapping_key_id = (try @import("secret_record.zig").decode(bytes)).key_id,
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
         .aes256_gcm_records = verified.aes256_gcm_records,
         .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
+    }, .{});
+}
+
+pub const DirectoryManifestArtifact = struct {
+    pub const Kind = enum { journal, checkpoint };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    manifest_id: u64,
+    sequence: u64,
+};
+
+pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: DirectoryManifestArtifact, max_input: u64) ![]u8 {
+    const manifest_set = @import("../storage/lsm_backend/manifest_set.zig");
+    const checkpoint = @import("../storage/lsm_backend/manifest_checkpoint_cipher.zig");
+    const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = artifact.file.reader(io, &buffer);
+    const size = artifact.file_stat.size;
+    const evidence: manifest_set.CipherVerification = switch (request.kind) {
+        .journal => try manifest_set.verifyJournalCiphertext(&input.interface, size, &artifact.protection, request.manifest_id, request.sequence),
+        .checkpoint => block: {
+            const scan = try alloc.alloc(u8, sorted_run.batch_bytes);
+            defer alloc.free(scan);
+            const wire = @import("../segment_source.zig").Source.borrowedFileReader(&input, size);
+            const verified = try checkpoint.verifyCiphertext(wire, &artifact.protection, request.manifest_id, request.sequence, scan);
+            break :block .{
+                .sha256 = verified.sha256,
+                .aes256_gcm_frames = @intFromBool(verified.suite == .aes_256_gcm),
+                .chacha20_poly1305_frames = @intFromBool(verified.suite == .chacha20_poly1305),
+            };
+        },
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_manifest_artifact",
+        .kind = @tagName(request.kind),
+        .manifest_id = request.manifest_id,
+        .sequence = request.sequence,
+        .size_bytes = size,
+        .sha256 = std.fmt.bytesToHex(evidence.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .aes256_gcm_frames = evidence.aes256_gcm_frames,
+        .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
     }, .{});
 }
 

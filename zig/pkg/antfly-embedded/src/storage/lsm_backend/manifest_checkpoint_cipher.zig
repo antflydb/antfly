@@ -37,6 +37,15 @@ fn pageProtection(scope: *const Protection, sequence: u64) !pages.Protection {
     return result;
 }
 
+pub fn verifyCiphertext(source: segments.Source, scope: *const Protection, id: u64, sequence: u64, buffer: []u8) !pages.Reader.VerifiedCiphertext {
+    if (id == 0) return error.InvalidArgument;
+    var key = try pageProtection(scope, sequence);
+    defer key.deinit();
+    const evidence = try pages.Reader.verifyCiphertext(source, &key, id, buffer);
+    if (evidence.logical_bytes < header_len) return error.InvalidManifest;
+    return evidence;
+}
+
 pub fn physicalSize(logical: usize) !usize {
     return std.math.cast(usize, try pages.physicalSize(logical)) orelse error.FileTooBig;
 }

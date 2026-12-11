@@ -584,6 +584,99 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
 
 
 @pytest.mark.parametrize(
+    ("kind", "mode", "exit_code", "status"),
+    [
+        ("journal", "verified", 1, "uses_retiring_archive_cipher"),
+        ("checkpoint", "verified", 0, "verified"),
+        ("journal", "wrong_sequence", 2, "unverified"),
+        ("checkpoint", "wrong_count", 2, "unverified"),
+        ("journal", "wrong_envelope", 2, "unverified"),
+    ],
+)
+def test_directory_manifest_audit_covers_both_formats(
+    tmp_path, monkeypatch, capsys, kind, mode, exit_code, status
+):
+    artifact = tmp_path / "manifest"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "manifest:4",
+                        "path": artifact.name,
+                        "format": "directory_manifest_artifact",
+                        "envelope": envelope.name,
+                        "sha256": "aa" * 32,
+                        "envelope_sha256": "bb" * 32,
+                        "owner": "primary",
+                        "kind": kind,
+                        "manifest_id": 4,
+                        "sequence": 0,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-manifest",
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            kind,
+            "4",
+            "0",
+        ]
+        report = dict(
+            format="directory_manifest_artifact",
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            kind=kind,
+            manifest_id=4,
+            sequence=int(mode == "wrong_sequence"),
+            sha256="aa" * 32,
+            envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
+            aes256_gcm_frames=2 if mode == "wrong_count" else 1,
+            chacha20_poly1305_frames=int(kind == "journal"),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "chacha20-poly1305",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode == "verified":
+        assert result["manifest_cipher_counts"] == {
+            "aes256-gcm": 1,
+            "chacha20-poly1305": int(kind == "journal"),
+        }
+        assert result["sequence"] == 0
+    else:
+        assert "manifest_cipher_counts" not in result
+
+
+@pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
         ("complete", 1, "requires_key"),

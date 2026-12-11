@@ -39,6 +39,10 @@ WAL_CIPHERS = {
     "aes256_gcm_records": "aes256-gcm",
     "xchacha20_poly1305_records": "xchacha20-poly1305",
 }
+MANIFEST_CIPHERS = {
+    "aes256_gcm_frames": "aes256-gcm",
+    "chacha20_poly1305_frames": "chacha20-poly1305",
+}
 
 
 def unique_fields(pairs):
@@ -73,6 +77,7 @@ def inventory(raw):
             "directory_key",
             "directory_primary_checkpoint",
             "directory_wal_segment",
+            "directory_manifest_artifact",
             "managed_afe",
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
@@ -93,6 +98,7 @@ def inventory(raw):
             "directory_key": ("owner",),
             "directory_primary_checkpoint": ("owner",),
             "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
+            "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "native_repository": ("policy", "signature_set")
             if profile is None
             else ("signature_set",),
@@ -108,6 +114,17 @@ def inventory(raw):
         ):
             raise ValueError(
                 f"invalid WAL segment identity or envelope digest at index {i}"
+            )
+        if fmt == "directory_manifest_artifact" and (
+            copy.get("kind") not in ("journal", "checkpoint")
+            or type(copy.get("manifest_id")) is not int
+            or not 0 < copy["manifest_id"] < 2**64
+            or type(copy.get("sequence")) is not int
+            or not 0 <= copy["sequence"] < 2**64
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid manifest identity or envelope digest at index {i}"
             )
         if fmt == "managed_afe":
             tables = copy.get("tables")
@@ -635,9 +652,16 @@ def verify_directory_checkpoint(
     }
 
 
-def verify_directory_wal_segment(
+def verify_directory_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
+    is_wal = copy["format"] == "directory_wal_segment"
+    position_fields = (
+        ("lane", "segment") if is_wal else ("kind", "manifest_id", "sequence")
+    )
+    command_name = (
+        "verify-directory-wal-segment" if is_wal else "verify-directory-manifest"
+    )
     envelope = args.inventory.parent / copy["envelope"]
     try:
         observed = [recovery_generation(Path(keyring))]
@@ -657,20 +681,19 @@ def verify_directory_wal_segment(
         command = [
             args.antfly,
             "storage",
-            "verify-directory-wal-segment",
+            command_name,
             source,
             envelope,
             copy["owner"],
             keyring,
-            copy["lane"],
-            str(copy["segment"]),
+            *(str(copy[field]) for field in position_fields),
         ]
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
-        if report["format"] != "directory_wal_segment":
+        if report["format"] != copy["format"]:
             return {"status": "unverified", "reason": "unexpected_format"}
         if (
             report["sha256"] != copy["sha256"]
@@ -683,18 +706,26 @@ def verify_directory_wal_segment(
             or not key
             or not isinstance(object_id, str)
             or not re.fullmatch("[0-9a-f]{32}", object_id)
-            or report["lane"] != copy["lane"]
-            or type(report["segment"]) is not int
-            or report["segment"] != copy["segment"]
+            or any(
+                type(report[field]) is not type(copy[field])
+                or report[field] != copy[field]
+                for field in position_fields
+            )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
-        counts = {suite: report[name] for name, suite in WAL_CIPHERS.items()}
+        names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
+        counts = {suite: report[name] for name, suite in names.items()}
         if any(type(count) is not int or count < 0 for count in counts.values()):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         if (
             type(report["size_bytes"]) is not int
             or report["size_bytes"] != initial.st_size
-            or bool(sum(counts.values())) != bool(initial.st_size)
+            or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
+            or (
+                not is_wal
+                and copy["kind"] == "checkpoint"
+                and sum(counts.values()) != 1
+            )
         ):
             return {"status": "unverified", "reason": "incomplete_scan"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -706,10 +737,9 @@ def verify_directory_wal_segment(
         ),
         "wrapping_key_id": key,
         "object_id": object_id,
-        "lane": report["lane"],
-        "segment": report["segment"],
+        **{field: report[field] for field in position_fields},
         "envelope_sha256": report["envelope_sha256"],
-        "wal_cipher_counts": counts,
+        ("wal_cipher_counts" if is_wal else "manifest_cipher_counts"): counts,
     }
 
 
@@ -752,6 +782,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_key": args.directory_keyring,
             "directory_primary_checkpoint": args.directory_keyring,
             "directory_wal_segment": args.directory_keyring,
+            "directory_manifest_artifact": args.directory_keyring,
             "afe": args.archive_keyring,
         }[fmt]
     if keyring is None or (
@@ -762,8 +793,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return verify_directory_checkpoint(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
-    if fmt == "directory_wal_segment":
-        return verify_directory_wal_segment(
+    if fmt in ("directory_wal_segment", "directory_manifest_artifact"):
+        return verify_directory_artifact(
             copy, args, source_path, keyring, profile_generation, verified_sources
         )
     command = [args.antfly]
@@ -1052,8 +1083,12 @@ def main(argv=None):
             "manifest_cipher",
             "run_cipher_counts",
             "wal_cipher_counts",
+            "manifest_cipher_counts",
             "lane",
             "segment",
+            "kind",
+            "manifest_id",
+            "sequence",
             "envelope_sha256",
             "destruction_receipt",
             "destruction_receipt_sha256",
