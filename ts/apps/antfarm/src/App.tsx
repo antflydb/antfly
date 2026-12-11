@@ -149,7 +149,14 @@ function AppContent() {
 
   return (
     <Routes>
-      <Route path={LOGIN_PATH} element={<SignInPage />} />
+      <Route
+        path={LOGIN_PATH}
+        element={
+          <Console>
+            <SignInPage />
+          </Console>
+        }
+      />
       <Route
         path="/*"
         element={

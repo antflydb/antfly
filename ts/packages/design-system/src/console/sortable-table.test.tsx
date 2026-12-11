@@ -206,9 +206,14 @@ describe("LinkTable, sorting", () => {
     renderAt("");
     await user.click(screen.getByRole("button", { name: "Name", description: "Sort ascending" }));
 
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    // The provider's region for a new page stays empty: a sort order is not a new page.
+    const arrival = document.querySelector('[data-slot="page-arrival"]');
+    expect(arrival).toBeEmptyDOMElement();
+    expect(screen.queryAllByRole("status").filter((region) => region !== arrival)).toEqual([]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(document.querySelector("[aria-live]")).toBeNull();
+    expect(
+      Array.from(document.querySelectorAll("[aria-live]")).filter((region) => region !== arrival)
+    ).toEqual([]);
   });
 
   it("keeps each row one link, with its status and its row actions", () => {

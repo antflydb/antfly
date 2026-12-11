@@ -22,6 +22,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react";
+import { PageArrival } from "./page-arrival";
 
 /** The props the templates pass to a link. `href` is a path inside the app. */
 export interface ConsoleLinkProps extends Omit<AnchorHTMLAttributes<HTMLAnchorElement>, "href"> {
@@ -78,18 +79,33 @@ const serverPathname = (): string => "";
 const ConsoleContext = createContext<ConsoleRouter | null>(null);
 
 export interface ConsoleProviderProps extends ConsoleRouter {
+  /**
+   * The product's name: "Antfarm". When it is given, the browser's title
+   * names the page: "Indexes · books · Antfarm".
+   */
+  product?: string;
   children: ReactNode;
 }
 
-/** Supplies the app's router to every console template beneath it. */
+/**
+ * Supplies the app's router to every console template beneath it. On a move
+ * to another page it moves the focus to the page's heading and announces the
+ * page, as `PageArrival` says.
+ */
 export function ConsoleProvider({
   Link,
   navigate,
   pathname,
+  product,
   children,
 }: ConsoleProviderProps): React.JSX.Element {
   const value = useMemo(() => ({ Link, navigate, pathname }), [Link, navigate, pathname]);
-  return <ConsoleContext.Provider value={value}>{children}</ConsoleContext.Provider>;
+  return (
+    <ConsoleContext.Provider value={value}>
+      {children}
+      <PageArrival pathname={pathname} product={product} />
+    </ConsoleContext.Provider>
+  );
 }
 
 /** The app's router, or the browser's own when there is no provider. */

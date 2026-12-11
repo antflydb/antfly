@@ -118,6 +118,12 @@ export {
 } from "./highlighted-text";
 export { ListFilter, type ListFilterProps } from "./list-filter";
 export { ListPage, type ListPageProps } from "./list-page";
+export {
+  CONSOLE_CONTENT_ID,
+  ConsoleContent,
+  documentTitle,
+  SkipToContent,
+} from "./page-arrival";
 export { PageError, type PageErrorProps } from "./page-error";
 export { PageInRange } from "./page-in-range";
 export type {

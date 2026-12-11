@@ -1,4 +1,5 @@
 import { SidebarInset, SidebarProvider, Toaster } from "@antfly/design-system";
+import { ConsoleContent, SkipToContent } from "@antfly/design-system/console";
 import type { ReactNode } from "react";
 import { ConnectionStatusBanner } from "@/components/connection-status-banner";
 import { AppHeader } from "@/components/layout/app-header";
@@ -12,11 +13,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   useApplyDensity();
   return (
     <SidebarProvider className="af-dashboard">
+      <SkipToContent />
       <AppSidebar />
       <SidebarInset>
         <AppHeader />
         <ConnectionStatusBanner />
-        <main className="af-app-content flex-1 px-4 pt-4 pb-6 sm:px-6">{children}</main>
+        <ConsoleContent className="af-app-content flex-1 px-4 pt-4 pb-6 outline-none sm:px-6">
+          {children}
+        </ConsoleContent>
       </SidebarInset>
       <Toaster theme={theme} />
     </SidebarProvider>

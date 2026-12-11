@@ -15,7 +15,12 @@ export function Console({ children }: { children: ReactNode }) {
     [go]
   );
   return (
-    <ConsoleProvider Link={RouterLink} navigate={navigate} pathname={useLocation().pathname}>
+    <ConsoleProvider
+      Link={RouterLink}
+      navigate={navigate}
+      pathname={useLocation().pathname}
+      product="Antfarm"
+    >
       {children}
     </ConsoleProvider>
   );
