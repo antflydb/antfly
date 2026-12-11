@@ -5113,6 +5113,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         const wait_io = wait_io_impl.io();
         const transition_wait_ns = 5 * std.time.ns_per_s;
         var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
+        const trace_start = if (controls.trace_query_id != null) platform_time.monotonicNs() else 0;
+        var registry_retries: usize = 0;
+        var transition_retries: usize = 0;
+        var slot_retries: usize = 0;
+        var polled_ns: u64 = 0;
+        defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         var reason = initial_error;
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .point_read = controls.point_request != null };
         defer self.cold_open.unsubscribe(&waiter);
@@ -5129,6 +5135,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.StorageKernelOwnerRegistryContended => controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
+            if (controls.trace_query_id != null) switch (reason) {
+                error.StorageKernelOwnerRegistryContended => registry_retries += 1,
+                error.StorageKernelOwnerTransitionRequired => transition_retries += 1,
+                error.StorageKernelColdSlotBusy => slot_retries += 1,
+                else => {},
+            };
             if (joined) {
                 // This request needs the cold-open reservation. Exclude only
                 // the observed recovery wait from the ordinary contention
@@ -5139,7 +5151,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try waitForColdOpen(&waiter, controls);
                 deadline_ns +|= platform_time.monotonicNs() -| start;
             } else {
+                const poll_start = if (controls.trace_query_id != null) platform_time.monotonicNs() else 0;
                 try wait_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+                if (controls.trace_query_id != null) polled_ns += platform_time.monotonicNs() -| poll_start;
             }
             try controls.check();
             return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, retry_controls) catch |err| switch (err) {
