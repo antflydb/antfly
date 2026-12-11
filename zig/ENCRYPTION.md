@@ -1569,6 +1569,9 @@ same signer keys and a version 2 AES policy, it exited with
 old XChaCha20 write setting present. This covers predecessors that
 already validate the required policy file. Repository permissions must
 also fence writers that can launch without that file.
+Set `ANTFLY_PRE_BACKUP_CIPHER_POLICY_BIN` to a pinned predecessor package
+when running the hosted backup signer tests to repeat this startup check.
+[Hosted backup qualification](e2e/antfly/test_hosted_backup_signers.py)
 
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
 CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs

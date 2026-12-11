@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import select
+import socket
 import ssl
 import subprocess
 import time
@@ -203,6 +204,96 @@ class ManifestSigner:
             if len(body) == 173:
                 return body
         pytest.fail("signer did not receive its statement before the deadline")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_hosted_cipher_policy_rejects_predecessor_at_startup(tmp_path):
+    previous = os.environ.get("ANTFLY_PRE_BACKUP_CIPHER_POLICY_BIN")
+    if previous is None:
+        pytest.skip("requires a package from before hosted cipher policy enrollment")
+    predecessor = resolve_binary_path(previous)
+    required = tmp_path / "required-writer-policy.json"
+    document = {
+        "version": 1,
+        "repository_id": "01" * 32,
+        "generation": 1,
+        "mldsa_public_key": "02" * 2592,
+        "slhdsa_public_key": "03" * 64,
+    }
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("ANTFLY_")
+    }
+    env.update(
+        ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY=str(required),
+        ANTFLY_INTERNAL_SERVICE_SECRET=secrets.token_urlsafe(48),
+        ANTFLY_INTERNAL_SERVICE_ISSUER="cipher-policy-qualification",
+        TMPDIR=str(tmp_path),
+    )
+
+    def probe(ports, label, *, opens_listener):
+        raft, api = ports.reserve_many(2)
+        command = [
+            predecessor,
+            "metadata",
+            "--id",
+            "1",
+            "--data-dir",
+            tmp_path / label,
+            "--raft-host",
+            "127.0.0.1",
+            "--raft-port",
+            str(raft),
+            "--api-host",
+            "127.0.0.1",
+            "--api-port",
+            str(api),
+            "--auth",
+            "false",
+            "--health",
+            "false",
+        ]
+        process = ports.handoff_to(
+            (raft, api),
+            lambda: subprocess.Popen(
+                command,
+                cwd=tmp_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ),
+        )
+
+        def ready_or_exited():
+            try:
+                with socket.create_connection(("127.0.0.1", api), timeout=0.25):
+                    return "listening"
+            except OSError:
+                return "exited" if process.poll() is not None else None
+
+        try:
+            state = wait_until(ready_or_exited, timeout_s=30)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                output, _ = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, _ = process.communicate(timeout=10)
+        assert state == ("listening" if opens_listener else "exited"), output
+        if not opens_listener:
+            assert process.returncode != 0
+            assert "InvalidBackupAttestationPolicy" in output
+
+    with LoopbackPortReservations() as ports:
+        required.write_text(json.dumps(document))
+        env["ANTFLY_BACKUP_WRITE_CIPHER"] = "xchacha20-poly1305"
+        probe(ports, "predecessor-version-one", opens_listener=True)
+        required.write_text(
+            json.dumps({**document, "version": 2, "write_cipher": "aes256-gcm"})
+        )
+        probe(ports, "predecessor-version-two", opens_listener=False)
 
 
 @pytest.mark.e2e_resource("antfly_process")
