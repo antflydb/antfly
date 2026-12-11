@@ -122,6 +122,7 @@ describe("an index's name", () => {
     expect(indexNameError(" ")).toBe("Enter an index name.");
     expect(indexNameError("a.b")).toContain("cannot be used");
     expect(indexNameError("new")).toContain('"new"');
+    expect(indexNameError("NEW")).toBe('An index cannot be named "NEW".');
   });
 });
 

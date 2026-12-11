@@ -180,6 +180,7 @@ describe("a username", () => {
     expect(usernameError("two words")).toContain("This username cannot be used.");
     expect(usernameError("a/b")).toContain("This username cannot be used.");
     expect(usernameError("new")).toBe('A username cannot be "new".');
+    expect(usernameError("New")).toBe('A username cannot be "New".');
   });
 });
 

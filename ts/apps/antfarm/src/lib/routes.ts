@@ -84,7 +84,7 @@ export const TOOLS = {
 /** The table an address is under and what follows it, or null outside a table. */
 export function parseTableRoute(pathname: string): { table: string; rest: string } | null {
   const match = pathname.match(/^\/tables\/([^/]+)(?:\/(.*))?$/);
-  if (!match?.[1] || match[1] === "new") return null;
+  if (!match?.[1] || match[1].toLowerCase() === "new") return null;
   let table: string;
   try {
     table = decodeURIComponent(match[1]);

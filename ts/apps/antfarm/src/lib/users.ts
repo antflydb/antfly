@@ -289,7 +289,8 @@ export function usernameError(value: string): string | null {
   if (!username) return "Enter a username.";
   if (!USERNAME_PATTERN.test(username)) return `This username cannot be used. ${USERNAME_RULE}`;
   // The address of Create user would be taken for this user's page.
-  if (username === "new") return 'A username cannot be "new".';
+  // The router matches addresses without regard to case, so "New" is taken too.
+  if (username.toLowerCase() === "new") return `A username cannot be "${username}".`;
   return null;
 }
 

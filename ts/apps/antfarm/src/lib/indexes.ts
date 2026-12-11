@@ -246,7 +246,8 @@ export function indexNameError(value: string): string | null {
   if (!name) return "Enter an index name.";
   if (!INDEX_NAME_PATTERN.test(name)) return `This name cannot be used. ${INDEX_NAME_RULE}`;
   // The address of Create index would be taken for this index's page.
-  if (name === "new") return 'An index cannot be named "new".';
+  // The router matches addresses without regard to case, so "New" is taken too.
+  if (name.toLowerCase() === "new") return `An index cannot be named "${name}".`;
   return null;
 }
 

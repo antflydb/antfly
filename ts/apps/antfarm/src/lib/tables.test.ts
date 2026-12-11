@@ -132,6 +132,7 @@ describe("a table's name", () => {
     expect(tableNameError("has space")).toContain("letters, numbers, dots, dashes or underscores");
     expect(tableNameError("a/b")).toContain("cannot be used");
     expect(tableNameError("new")).toContain('"new"');
+    expect(tableNameError("New")).toBe('A table cannot be named "New".');
   });
 });
 

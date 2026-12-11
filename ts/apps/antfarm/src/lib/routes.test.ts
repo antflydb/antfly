@@ -14,6 +14,7 @@ describe("addresses", () => {
 
   it("does not take Create table or an instance page for a table", () => {
     expect(parseTableRoute("/tables/new")).toBeNull();
+    expect(parseTableRoute("/tables/New")).toBeNull();
     expect(parseTableRoute("/secrets")).toBeNull();
     expect(parseTableRoute("/")).toBeNull();
   });

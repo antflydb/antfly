@@ -114,7 +114,8 @@ export function secretKeyError(value: string): string | null {
   if (!key) return "Enter a key.";
   if (!SECRET_KEY_PATTERN.test(key)) return `This key cannot be used. ${SECRET_KEY_RULE}`;
   // The address of Add secret would be taken for this key's page.
-  if (key === "new") return 'A key cannot be "new".';
+  // The router matches addresses without regard to case, so "New" is taken too.
+  if (key.toLowerCase() === "new") return `A key cannot be "${key}".`;
   return null;
 }
 

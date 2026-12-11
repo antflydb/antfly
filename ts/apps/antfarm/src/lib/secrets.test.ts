@@ -53,6 +53,7 @@ describe("a secret's key", () => {
     expect(secretKeyError("has space")).toContain("letters, numbers, dots, dashes or underscores");
     expect(secretKeyError("a/b")).toContain("cannot be used");
     expect(secretKeyError("new")).toContain("new");
+    expect(secretKeyError("New")).toBe('A key cannot be "New".');
   });
 });
 

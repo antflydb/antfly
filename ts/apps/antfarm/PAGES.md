@@ -261,6 +261,10 @@ An old address of a table page with no `table` in it redirects to Tables with
 `/data/playground/*` address redirects to Tables. An unknown `section` redirects to the
 table's Overview.
 
+A table, index, secret key or user cannot be named "new" in any mix of capitals, and a
+graph or eval set cannot either: addresses match without regard to case, so the page
+for that name would be the Create page.
+
 ## 4. Table pages
 
 The server asks for the Admin permission on a table to change it: to save its schema, to

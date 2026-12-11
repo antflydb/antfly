@@ -307,7 +307,8 @@ export function tableNameError(value: string): string | null {
   if (!name) return "Enter a table name.";
   if (!TABLE_NAME_PATTERN.test(name)) return `This name cannot be used. ${TABLE_NAME_RULE}`;
   // The address of Create table would be taken for this table's page.
-  if (name === "new") return 'A table cannot be named "new".';
+  // The router matches addresses without regard to case, so "New" is taken too.
+  if (name.toLowerCase() === "new") return `A table cannot be named "${name}".`;
   return null;
 }
 
