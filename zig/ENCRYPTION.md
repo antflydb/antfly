@@ -595,6 +595,17 @@ each repository separately from its TLS policy.
 | Offline backup or checkpoint manifest signatures | Evaluate stateless hash-based SLH-DSA under FIPS 205, starting with manifests signed once per archive or checkpoint. Benchmark signature creation, verification and the full recovery reader on supported platforms. Enable an independently enrolled SLH-DSA verifier only once the recovery format and reader can enforce it. On OpenSSL 3.5.9 the SHA2-256s and SHA2-256f signatures were 29,792 and 49,856 bytes, respectively. Both verified the original test manifest and rejected an altered one. [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) |
 | Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
 
+Before recommending a new archive suite, record its security assumptions,
+standard and parameter set, independent public analyses, and the exact
+provider builds that write and recover it. Qualify the emitted format with
+an independent implementation. For manifests, demonstrate that recovery
+rejects an invalid signature from either family. For a recipient profile
+that requires both KEMs, demonstrate that recovery fails with either
+recipient key missing and succeeds after a cold restore using both.
+Record signature and envelope sizes, writer and recovery times, and the
+time needed to withdraw a suite and produce a recoverable successor.
+[Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/) · [NCSC cryptographic agility guidance](https://www.ncsc.gov.uk/blogs/cryptographic-agility-part-of-your-pqc-migration)
+
 Antfly implements the ML-KEM and ML-DSA profiles described here and
 supports offline SLH-DSA verification of recovery software. Native
 repository backup and cold restore have been tested with both manifest
