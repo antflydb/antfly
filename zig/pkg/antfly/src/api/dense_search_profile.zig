@@ -30,6 +30,7 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_runtime_txn_ns = profile.hbc_runtime_txn_ns,
         .hbc_admission_wait_ns = profile.hbc_admission_wait_ns,
         .hbc_scan_admission_wait_ns = profile.hbc_scan_admission_wait_ns,
+        .hbc_scan_bandwidth_queue_ns = profile.hbc_scan_bandwidth_queue_ns,
         .hbc_rerank_admission_wait_ns = profile.hbc_rerank_admission_wait_ns,
         .hbc_admission_estimated_scan_bytes = profile.hbc_admission_estimated_scan_bytes,
         .hbc_admission_selected_scan_bytes = profile.hbc_admission_selected_scan_bytes,

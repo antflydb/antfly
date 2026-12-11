@@ -19519,6 +19519,7 @@ fn searchDenseInternal(
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;
+            profile.hbc_scan_bandwidth_queue_ns = profiled.profile.scan_bandwidth_queue_ns;
             profile.hbc_rerank_admission_wait_ns = profiled.profile.rerank_admission_wait_ns;
             profile.hbc_admission_estimated_scan_bytes = profiled.profile.admission_estimated_scan_bytes;
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;

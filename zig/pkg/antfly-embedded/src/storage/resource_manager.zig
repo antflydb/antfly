@@ -585,6 +585,7 @@ pub const DenseSearchAdmissionStats = struct {
 pub const DenseSearchCancellation = admission.Cancellation;
 
 pub const DenseSearchAdmissionLease = struct {
+    queue_ns: u64 = 0,
     manager: ?*ResourceManager = null,
     bytes: u64 = 0,
 
@@ -596,6 +597,7 @@ pub const DenseSearchAdmissionLease = struct {
 };
 
 const DenseSearchWaiterPayload = struct {
+    queue_ns: u64 = 0,
     bytes: u64,
     enqueued_ns: u64,
 };
@@ -1714,7 +1716,8 @@ pub const ResourceManager = struct {
             const waiter = self.dense_search_waiters.pop().?;
             self.dense_search_queued_queries -|= 1;
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
-            self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            self.dense_search_wait_ns +|= waiter.payload.queue_ns;
             waiter.handoff.publish();
         }
     }
@@ -1777,7 +1780,7 @@ pub const ResourceManager = struct {
             self.cancelDenseSearchWaiter(&waiter);
             return err;
         };
-        return .{ .manager = self, .bytes = bytes };
+        return .{ .manager = self, .bytes = bytes, .queue_ns = waiter.payload.queue_ns };
     }
 
     fn releaseDenseSearchBandwidth(self: *ResourceManager, bytes: u64) void {
@@ -5005,16 +5008,19 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     var manager = ResourceManager.init(.{ .dense_search_bandwidth_capacity_bytes = 10 });
     defer manager.deinit(std.testing.allocator);
     var first = try manager.acquireDenseSearchBandwidth(7, null, null);
+    try std.testing.expectEqual(@as(u64, 0), first.queue_ns);
 
     const State = struct {
         manager: *ResourceManager,
         bytes: u64,
         order_counter: *std.atomic.Value(u32),
+        queue_ns: u64 = 0,
         order: std.atomic.Value(u32) = .init(0),
         release: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
             var lease = self.manager.acquireDenseSearchBandwidth(self.bytes, null, null) catch unreachable;
+            self.queue_ns = lease.queue_ns;
             const order = self.order_counter.fetchAdd(1, .acq_rel) + 1;
             self.order.store(order, .release);
             while (!self.release.load(.acquire)) platform_time.yieldBriefly();
@@ -5047,6 +5053,8 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     try std.testing.expectEqual(@as(u64, 8), stats.peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 1), stats.peak_active_queries);
     try std.testing.expectEqual(@as(u64, 2), stats.waits);
+    try std.testing.expect(heavy.queue_ns > 0 and light.queue_ns > 0);
+    try std.testing.expectEqual(stats.wait_ns, heavy.queue_ns + light.queue_ns);
 }
 
 test "dense search bandwidth admission removes cancelled waiters" {

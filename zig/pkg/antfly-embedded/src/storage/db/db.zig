@@ -161634,6 +161634,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             hbc_runtime_txn_ns: u64 = 0,
             hbc_admission_wait_ns: u64 = 0,
             hbc_scan_admission_wait_ns: u64 = 0,
+            hbc_scan_bandwidth_queue_ns: u64 = 0,
             hbc_rerank_admission_wait_ns: u64 = 0,
             hbc_native_leaf_lookup_ns: u64 = 0,
             hbc_leaf_score_ns: u64 = 0,
