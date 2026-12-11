@@ -89,6 +89,8 @@ fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: 
     return segment.build();
 }
 
+const WavePostingHints = vi.quantized_directory.WavePostingHints;
+
 const Caller = struct {
     id: usize,
     elapsed: u64 = 0,
@@ -96,6 +98,7 @@ const Caller = struct {
     sparse: bool,
     opening_effort: bool = false,
     adjacent_on_access: bool = false,
+    wave_hints: ?*WavePostingHints = null,
     opening_plan: ?*const OpeningPlan = null,
     singletons: []vi.quantized_directory.VerifiedReader = &.{},
     metadata_only: bool,
@@ -277,13 +280,16 @@ const Caller = struct {
             for (slots) |slot| if (slot < leaves and q.canGroupColdEntry(slot)) {
                 remaining.set(slot);
             };
+            if (self.wave_hints) |hints| hints.register(std.testing.io, remaining);
             for (slots) |slot| {
                 if (slot >= leaves) {
                     try checkPosting(&self.singletons[slot - leaves], @as(usize, slot) + 1);
                     continue;
                 }
-                const span = q.planAdjacentSpan(&remaining, slot);
-                var hint = q.adviseAdjacent(slot, span);
+                var hint = if (self.wave_hints) |hints|
+                    hints.advise(std.testing.io, q, slot)
+                else
+                    q.adviseAdjacent(slot, q.planAdjacentSpan(&remaining, slot));
                 defer hint.release();
                 try checkPosting(q, @as(usize, slot) + 1);
             }
@@ -322,7 +328,7 @@ test "cold posting directory traversal benchmark" {
         .original;
     const Mode = enum { random, normal, checksum, directory };
     const sparse = std.c.getenv("ANTFLY_BENCH_POSTING_SPARSE") != null;
-    const Verification = enum { fresh, fresh_demand, validated, adjacent };
+    const Verification = enum { fresh, fresh_demand, validated, adjacent, shared_adjacent };
     const verification = if (std.c.getenv("ANTFLY_BENCH_POSTING_VERIFICATION")) |value|
         std.meta.stringToEnum(Verification, std.mem.span(value)) orelse return error.InvalidVerificationMode
     else
@@ -351,7 +357,7 @@ test "cold posting directory traversal benchmark" {
     } else null;
     defer if (opening) |plan| plan.deinit();
     const opening_plan = if (opening) |*plan| &plan.value else null;
-    if (verification == .adjacent and !opening_effort) return error.InvalidVerificationWorkload;
+    if ((verification == .adjacent or verification == .shared_adjacent) and !opening_effort) return error.InvalidVerificationWorkload;
     if (opening_effort and verification == null) return error.InvalidVerificationWorkload;
     const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
     const presence = if (std.c.getenv("ANTFLY_BENCH_POSTING_PRESENCE")) |raw|
@@ -511,6 +517,11 @@ test "cold posting directory traversal benchmark" {
             std.debug.print("POSTING_PRESENCE_EVICTION pages={d}\n", .{pages});
         }
         for ([_]bool{ false, true }) |warm| {
+            var wave_hints: ?WavePostingHints = if (verification == .shared_adjacent)
+                .{ .pending = try std.DynamicBitSetUnmanaged.initEmpty(a, leaves) }
+            else
+                null;
+            defer if (wave_hints) |*hints| hints.pending.deinit(a);
             var gate: std.Io.Event = .unset;
             var ready = std.atomic.Value(usize).init(0);
             var callers: [8]Caller = undefined;
@@ -526,7 +537,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .mixed_presence = mixed_presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent or verification == .shared_adjacent, .wave_hints = if (wave_hints) |*hints| hints else null, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .mixed_presence = mixed_presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
