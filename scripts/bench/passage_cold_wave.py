@@ -151,7 +151,11 @@ def load_db_plan(path, input_receipt):
 
 def db_wave(path, plan, width, *, warm=False):
     """Read a Zig DB receipt whose successful test checked the source digest."""
-    lines = path.read_text().splitlines()
+    # Zig writes its progress prefix without a newline before the first event.
+    lines = [
+        re.sub(r"^\d+/\d+ [^\n]*?\.\.\.(?=passage_)", "", line)
+        for line in path.read_text().splitlines()
+    ]
     phase = str(warm).lower()
     if any(line.startswith("passage_shortlist ") for line in lines):
         raise ValueError(f"{path}: shortlist capture is an untimed diagnostic")
