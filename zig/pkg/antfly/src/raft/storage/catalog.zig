@@ -82,6 +82,7 @@ pub const ReplicaBootstrapMode = enum {
     persisted,
     fetch_snapshot,
     quepaxa_genesis,
+    native_raft_return,
 };
 
 pub const SnapshotBootstrapRecord = struct {
@@ -296,6 +297,7 @@ pub const ReplicaBootstrapSource = union(enum) {
     empty,
     persisted,
     quepaxa_genesis,
+    native_raft_return,
     raft_snapshot_fetch: SnapshotBootstrapRecord,
     backup_db_snapshot_restore: BackupRestoreBootstrapRecord,
 };
@@ -314,6 +316,38 @@ pub const ReplicaRecord = struct {
     initial_fk_root_generation: u64 = 0,
     snapshot_bootstrap: ?SnapshotBootstrapRecord = null,
     backup_restore_bootstrap: ?BackupRestoreBootstrapRecord = null,
+    /// The independent approval required for a returned native shard.
+    native_return_plan: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: ReplicaRecord, writer: anytype) !void {
+        try writer.beginObject();
+        const fields = @typeInfo(ReplicaRecord).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, field_type| {
+            const value = @field(self, name);
+            var emit_field = true;
+            if (@typeInfo(field_type) == .optional) {
+                const is_return_plan = comptime std.mem.eql(u8, name, "native_return_plan");
+                // Ordinary placements retain the previous durable JSON shape.
+                emit_field = value != null or (!is_return_plan and writer.options.emit_null_optional_fields);
+            }
+            if (emit_field) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
+
+    pub fn validateNativeReturn(self: ReplicaRecord) !void {
+        if (self.bootstrap_mode != .native_raft_return) {
+            if (self.native_return_plan != null) return error.InvalidNativeRaftReturnPlacement;
+            return;
+        }
+        const plan = self.native_return_plan orelse return error.InvalidNativeRaftReturnPlacement;
+        if (std.mem.allEqual(u8, &plan, 0) or self.initial_fk_root_generation != 0 or
+            self.snapshot_bootstrap != null or self.backup_restore_bootstrap != null)
+            return error.InvalidNativeRaftReturnPlacement;
+    }
 
     pub fn clone(self: ReplicaRecord, alloc: std.mem.Allocator) !ReplicaRecord {
         var cloned = self;
@@ -338,13 +372,13 @@ pub const ReplicaRecord = struct {
 
     pub fn bootstrapSource(self: ReplicaRecord) ReplicaBootstrapSource {
         if (self.bootstrap_mode == .quepaxa_genesis) return .quepaxa_genesis;
+        if (self.bootstrap_mode == .native_raft_return) return .native_raft_return;
         if (self.backup_restore_bootstrap) |record| return .{ .backup_db_snapshot_restore = record };
         if (self.snapshot_bootstrap) |record| return .{ .raft_snapshot_fetch = record };
         return switch (self.bootstrap_mode) {
             .empty => .empty,
-            .persisted => .persisted,
-            .fetch_snapshot => .persisted,
-            .quepaxa_genesis => unreachable,
+            .persisted, .fetch_snapshot => .persisted,
+            .quepaxa_genesis, .native_raft_return => unreachable,
         };
     }
 };
@@ -356,6 +390,7 @@ pub fn eqlReplicaRecord(left: ReplicaRecord, right: ReplicaRecord) bool {
     if (left.bootstrap_mode != right.bootstrap_mode) return false;
     if (left.metadata_version != right.metadata_version) return false;
     if (left.initial_fk_root_generation != right.initial_fk_root_generation) return false;
+    if (!std.meta.eql(left.native_return_plan, right.native_return_plan)) return false;
     if ((left.snapshot_bootstrap == null) != (right.snapshot_bootstrap == null)) return false;
     if ((left.backup_restore_bootstrap == null) != (right.backup_restore_bootstrap == null)) return false;
     if (left.snapshot_bootstrap) |snapshot| {
@@ -405,10 +440,12 @@ pub fn runtimeBootstrapFromRecord(
     alloc: std.mem.Allocator,
     record: ReplicaRecord,
 ) !raft_engine.runtime.ReplicaBootstrap {
+    try record.validateNativeReturn();
     return switch (record.bootstrapSource()) {
         .empty => .empty,
         .persisted => .persisted,
         .quepaxa_genesis => error.WrongReplicaConsensus,
+        .native_raft_return => error.ReplicaAdmissionRejected,
         .raft_snapshot_fetch => |snapshot| .{ .fetch_snapshot = try snapshot.toRuntime(alloc) },
         .backup_db_snapshot_restore => .persisted,
     };

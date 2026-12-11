@@ -16,6 +16,7 @@
 //! Read a sealed predecessor from an old replica using a receiver-specific key.
 const std = @import("std");
 const http = @import("antfly_local_sources").common_http_http_common;
+const operation = @import("antfly_local_sources").api_operation;
 
 pub fn Client(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -23,6 +24,8 @@ pub fn Client(comptime Log: type) type {
         const Self = @This();
         group: u64,
         epoch: u64,
+        /// An inherited-history donor serves a cut from the preceding epoch.
+        history_epoch: ?u64 = null,
         donor: u64,
         receiver: u64,
         /// Identity authorized by the receiver's placement. Null selects an
@@ -35,9 +38,11 @@ pub fn Client(comptime Log: type) type {
         transport: http.RequestExecutor,
         max_bytes: usize,
         timeout_ms: u32,
+        context: operation.RequestContext = .{},
 
         const Result = struct { response: http.HttpResponse, message: Wire.Message };
         fn call(self: *const Self, a: std.mem.Allocator, index: u64, message: Wire.Message) !Result {
+            try self.context.ensureActive();
             const request: Wire.Frame = .{ .from = self.receiver, .to = self.donor, .slot = .{ .group = self.group, .configuration = self.epoch, .index = index }, .message = message };
             const frame = try Wire.encode(a, &self.key, self.max_bytes, request);
             defer a.free(frame);
@@ -45,7 +50,9 @@ pub fn Client(comptime Log: type) type {
             defer if (resolved) |uri| a.free(uri);
             const uri = resolved orelse self.endpoint;
             if (uri.len == 0) return error.UnknownPeer;
-            var response = try self.transport.execute(a, .{ .method = .POST, .uri = uri, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = self.timeout_ms });
+            var cancellation = http.RequestCancellation.fromToken(self.context.cancellation);
+            const timeout = @min(self.timeout_ms, (try self.context.remainingTimeoutMs()) orelse self.timeout_ms);
+            var response = try self.transport.execute(a, .{ .method = .POST, .uri = uri, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = timeout, .cancellation = &cancellation });
             errdefer response.deinit(a);
             if (response.status != 200) return error.HandoffUnavailable;
             const reply = try Wire.decode(&self.key, self.max_bytes, response.body);
@@ -58,7 +65,7 @@ pub fn Client(comptime Log: type) type {
             defer r.response.deinit(a);
             const b = r.message.history_bound;
             if (!std.meta.eql(b.incarnation, self.expected_incarnation)) return error.WrongPredecessorIncarnation;
-            return .{ .group = self.group, .epoch = self.epoch, .application = b.application, .incarnation = b.incarnation, .anchor = .{ .index = b.index, .hash = b.hash } };
+            return .{ .group = self.group, .epoch = self.history_epoch orelse self.epoch, .application = b.application, .incarnation = b.incarnation, .anchor = .{ .index = b.index, .hash = b.hash }, .snapshot_base = b.snapshot_base };
         }
 
         const Content = struct {
@@ -79,7 +86,7 @@ pub fn Client(comptime Log: type) type {
             var r = try self.call(a, index, .history_lookup);
             errdefer r.response.deinit(a);
             const e = r.message.history_entry;
-            if (e.epoch == 0 or e.epoch > self.epoch) return error.InvalidHistoricalEpoch;
+            if (e.epoch == 0 or e.epoch > (self.history_epoch orelse self.epoch)) return error.InvalidHistoricalEpoch;
             const control = try Log.isControl(e.content.value, e.content.request, e.content.bytes);
             return .{ .slot = .{ .group = self.group, .configuration = e.epoch, .index = index }, .value = e.content.value, .disposition = if (control) .reconfigure else .execute, .content = .{ .request = e.content.request, .data = e.content.bytes, .owned = r.response } };
         }

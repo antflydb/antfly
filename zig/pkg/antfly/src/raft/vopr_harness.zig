@@ -2247,6 +2247,7 @@ const SimulationDescriptorFactory = struct {
                 .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
+                .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => blk: {
                     const from = self.fetch_from orelse return error.MissingSnapshotBootstrap;
                     const snapshot_id = self.fetch_snapshot_id orelse return error.MissingSnapshotBootstrap;

@@ -22,14 +22,73 @@ const InitialPlacementProof = @import("fk_generation_publication.zig").InitialPl
 pub const max_bytes = 1024 * 1024;
 pub const Backend = enum { raft, quepaxa };
 
+pub const RestoreReservation = struct {
+    plan_id: [16]u8,
+    plan_digest: [32]u8,
+
+    fn validate(self: RestoreReservation) !void {
+        if (std.mem.allEqual(u8, &self.plan_id, 0) or std.mem.allEqual(u8, &self.plan_digest, 0))
+            return error.InvalidInitialPlacement;
+    }
+};
+
+const transition_state = @import("transition_state.zig");
+
+pub const SplitReservation = struct {
+    transition_id: u64,
+    attempt_epoch: u64,
+    source_group_id: u64,
+
+    pub fn fromRecord(record: transition_state.SplitTransitionRecord) SplitReservation {
+        return .{ .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .source_group_id = record.source_group_id };
+    }
+
+    pub fn allowsDestination(record: transition_state.SplitTransitionRecord) bool {
+        return record.rollback_reason == null and switch (record.phase) {
+            .bootstrap_peer, .replay_deltas, .cutover_pending, .finalizing => true,
+            else => false,
+        };
+    }
+
+    pub fn validate(self: SplitReservation, destination_group_id: u64) !void {
+        try group_ids.requireDataGroupId(self.source_group_id);
+        if (self.transition_id == 0 or self.attempt_epoch == 0 or self.source_group_id == destination_group_id)
+            return error.InvalidInitialPlacement;
+    }
+};
+
+pub const SplitOwner = struct {
+    table_name: []const u8,
+    start_key: []const u8,
+    end_key: []const u8,
+    identity: transition_state.TransitionIdentity,
+    publication: ?@import("quepaxa_split_cutover.zig").Publication = null,
+
+    pub fn jsonStringify(self: SplitOwner, writer: anytype) !void {
+        try writePlacementJson(self, writer, &.{"publication"});
+    }
+};
+
 pub const AdmissionRequest = struct {
     group_id: u64,
     node_id: u64,
     store_id: u64,
+    restore: bool = false,
+    split: ?SplitReservation = null,
+    retained_merge: ?u64 = null,
+
+    pub fn jsonStringify(self: AdmissionRequest, writer: anytype) !void {
+        return writePlacementJson(self, writer, &.{ "restore", "split", "retained_merge" });
+    }
 
     pub fn validate(self: AdmissionRequest) !void {
         try group_ids.requireDataGroupId(self.group_id);
         if (self.node_id == 0 or self.store_id == 0) return error.InvalidInitialPlacement;
+        if (self.retained_merge) |id| if (id == 0 or self.split != null) return error.InvalidInitialPlacement;
+        if (self.split) |proof| {
+            if (self.restore) return error.InvalidInitialPlacement;
+            try proof.validate(self.group_id);
+        }
     }
 };
 
@@ -50,15 +109,25 @@ pub const PrivateInitial = struct {
     }
 };
 
+pub const RestoreOwner = struct {
+    table_name: []const u8,
+    scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope,
+    published: bool,
+};
+
 pub const Admission = struct {
     pub const max_wire_bytes = 128 * 1024;
 
     genesis: Genesis,
     intent: PlacementIntent,
     private_initial: ?PrivateInitial = null,
+    restore_owner: ?RestoreOwner = null,
+    split_owner: ?SplitOwner = null,
+    successor: ?@import("quepaxa_successor_plan.zig").Serving = null,
+    retained_range: ?manager.RangeRecord = null,
 
     pub fn jsonStringify(self: Admission, writer: anytype) !void {
-        try writePlacementJson(self, writer, "private_initial");
+        try writePlacementJson(self, writer, &.{ "private_initial", "restore_owner", "split_owner", "successor", "retained_range" });
     }
 };
 
@@ -68,9 +137,11 @@ pub const Genesis = struct {
     /// Same order as the voter roster in every published placement.
     members: []const Member,
     fk_reservation: ?InitialPlacementProof = null,
+    restore_reservation: ?RestoreReservation = null,
+    split_reservation: ?SplitReservation = null,
 
     pub fn jsonStringify(self: Genesis, writer: anytype) !void {
-        try writePlacementJson(self, writer, "fk_reservation");
+        try writePlacementJson(self, writer, &.{ "fk_reservation", "restore_reservation", "split_reservation" });
     }
 
     pub const Member = struct {
@@ -85,6 +156,15 @@ pub const Genesis = struct {
         if (self.table_id == 0 or self.members.len == 0 or self.members.len > 255)
             return error.InvalidInitialPlacement;
         try validateReservation(self.table_id, self.fk_reservation);
+        if (self.restore_reservation) |proof| {
+            try proof.validate();
+            if (self.fk_reservation != null or self.members.len != 3) return error.InvalidInitialPlacement;
+        }
+        if (self.split_reservation) |proof| {
+            try proof.validate(self.group_id);
+            if (self.fk_reservation != null or self.restore_reservation != null or self.members.len != 3)
+                return error.InvalidInitialPlacement;
+        }
         for (self.members, 0..) |member, i| {
             if (member.node_id == 0 or member.store_id == 0 or member.root_incarnation == 0 or
                 std.mem.allEqual(u8, &member.root_public_key, 0)) return error.InvalidInitialPlacement;
@@ -105,10 +185,18 @@ pub const Genesis = struct {
     }
 
     pub fn matchesPlacement(self: Genesis, placement: PlacementIntent) bool {
+        return placement.record.metadata_version == 1 and self.matchesPlacementRoster(placement);
+    }
+
+    pub fn matchesSuccessorPlacement(self: Genesis, placement: PlacementIntent) bool {
+        return placement.record.metadata_version > 1 and self.matchesPlacementRoster(placement);
+    }
+
+    fn matchesPlacementRoster(self: Genesis, placement: PlacementIntent) bool {
         const record = placement.record;
         if (record.group_id != self.group_id or record.bootstrap_mode != .quepaxa_genesis or
             record.replica_id == 0 or record.replica_id > self.members.len or
-            record.metadata_version != 1 or record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null)) or
+            record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null)) or
             record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
             placement.peer_node_ids.len != self.members.len or placement.learner_node_ids.len != 0 or
             placement.serving_state != .serving or placement.relocation_generation != 0)
@@ -127,9 +215,12 @@ pub const Command = struct {
     group_id: u64,
     placements: []const PlacementIntent,
     fk_reservation: ?InitialPlacementProof = null,
+    restore_reservation: ?RestoreReservation = null,
+    split_reservation: ?SplitReservation = null,
+    canceling_restore: bool = false,
 
     pub fn jsonStringify(self: Command, writer: anytype) !void {
-        try writePlacementJson(self, writer, "fk_reservation");
+        try writePlacementJson(self, writer, &.{ "fk_reservation", "restore_reservation", "split_reservation", "canceling_restore" });
     }
 
     pub fn validate(self: Command) !void {
@@ -140,6 +231,17 @@ pub const Command = struct {
         if (mode != .empty and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         try validateReservation(self.table_id, self.fk_reservation);
         if (self.fk_reservation != null and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
+        if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
+        if (self.restore_reservation) |proof| {
+            try proof.validate();
+            if (self.fk_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+                return error.InvalidInitialPlacement;
+        }
+        if (self.split_reservation) |proof| {
+            try proof.validate(self.group_id);
+            if (self.fk_reservation != null or self.restore_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+                return error.InvalidInitialPlacement;
+        }
         if (mode == .quepaxa_genesis and self.placements.len > 255) return error.InvalidInitialPlacement;
         for (self.placements, 0..) |placement, i| {
             const record = placement.record;
@@ -171,15 +273,42 @@ fn validateReservation(table: u64, proof: ?InitialPlacementProof) !void {
     }
 }
 
-fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []const u8) !void {
+pub fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []const []const u8) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
-        if (!std.mem.eql(u8, name, optional) or @field(value, optional) != null) {
+        var include = true;
+        inline for (optional) |field| {
+            if (comptime std.mem.eql(u8, name, field)) {
+                include = if (@TypeOf(@field(value, name)) == bool) @field(value, name) else @field(value, name) != null;
+            }
+        }
+        if (include) {
             try writer.objectField(name);
             try writer.write(@field(value, name));
         }
     }
     try writer.endObject();
+}
+
+pub fn splitEligible(table: manager.TableRecord, source: manager.RangeRecord) bool {
+    return eligible(table, source) and table.desired_replica_count == 3 and
+        table.storage.engine == .local and table.storage_migration == null and table.sql_materialized_view_id == null;
+}
+
+pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager.RangeRecord {
+    return .{
+        .group_id = record.destination_group_id,
+        .range_id = record.destination_group_id,
+        .table_id = record.table_contract.table_id,
+        .start_key = record.split_key orelse return null,
+        .end_key = record.source_range_end,
+        .doc_identity_shard_id = record.table_contract.target_identity.shard_id,
+        .doc_identity_range_id = record.table_contract.target_identity.range_id,
+    };
+}
+
+pub fn eligibleRestore(table: manager.TableRecord) bool {
+    return table.sql_persistence == null and table.desired_replica_count == 3;
 }
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {

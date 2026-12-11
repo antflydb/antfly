@@ -24,6 +24,7 @@ pub const test_sources = [_][]const u8{
     "enrichment_compute_test.zig",
     "kernel_owner_handoff_reopen_test.zig",
     "kernel_owner_legacy_terminal_test.zig",
+    "kernel_wal_owner.zig",
 };
 
 /// Exercise the same storage archive linked by serving and embedded consumers.

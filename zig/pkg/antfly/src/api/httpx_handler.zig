@@ -1571,7 +1571,8 @@ pub const AntflyApiHandler = struct {
         const contract = @import("online_merge_io.zig").contract;
         const path = ctx.request.uri.path;
         if (!std.mem.startsWith(u8, path, routes.internal_groups_prefix) or
-            !std.mem.endsWith(u8, path, routes.online_merge_io_suffix)) return;
+            (!std.mem.endsWith(u8, path, routes.online_merge_io_suffix) and
+                !std.mem.endsWith(u8, path, @import("../replication/online_merge_write.zig").suffix))) return;
         const raw = ctx.header(contract.remaining_ms_header) orelse return;
         const budget_ms = std.fmt.parseUnsigned(u32, raw, 10) catch {
             ctx.application_deadline_invalid = true;
@@ -1781,6 +1782,15 @@ pub const AntflyApiHandler = struct {
         return ctx.text(message);
     }
 
+    fn metadataMutationNotAppliedResponse(ctx: *httpx.Context, message: []const u8) !httpx.Response {
+        try ctx.setHeader(
+            metadata_http_routes.Routes.raft_mutation_outcome_header,
+            metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        );
+        try ctx.setHeader("Retry-After", "1");
+        return textResponse(ctx, 503, message);
+    }
+
     fn metadataMutationOutcomeUnknownResponse(ctx: *httpx.Context) !httpx.Response {
         try ctx.setHeader(
             metadata_http_routes.Routes.raft_mutation_outcome_header,
@@ -1972,6 +1982,14 @@ pub const AntflyApiHandler = struct {
 
         const group_prefix = routes.internal_groups_prefix ++ ":group_id";
         const table_prefix = group_prefix ++ "/tables/:table_name";
+        const native_return_path = table_prefix ++ "/native-return-source";
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(native_return_path, @import("../replication/return_source_control.zig").max_request_bytes, httpx.Handler.bind(self, internalNativeReturnSource));
+        } else try server.post(native_return_path, httpx.Handler.bind(self, internalNativeReturnSource));
+        const successor = @import("../replication/quepaxa_successor_control.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(table_prefix ++ successor.suffix, successor.max_request_bytes, httpx.Handler.bind(self, internalQuePaxaSuccessor));
+        } else try server.post(table_prefix ++ successor.suffix, httpx.Handler.bind(self, internalQuePaxaSuccessor));
         const internal_table_prefix = routes.internal_tables_prefix ++ ":table_name";
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(table_prefix ++ routes.source_retirement_control_suffix, @import("source_retirement_operations.zig").wire.max_request_bytes, httpx.Handler.bind(self, internalSourceRetirementControl))
@@ -2055,6 +2073,22 @@ pub const AntflyApiHandler = struct {
         try server.post(group_prefix ++ routes.shard_ops_observe_split_suffix, httpx.Handler.bind(self, internalObserveSplit));
         try server.post(group_prefix ++ routes.shard_ops_observe_merge_suffix, httpx.Handler.bind(self, internalObserveMerge));
         try server.post(group_prefix ++ routes.shard_ops_execute_suffix, httpx.Handler.bind(self, internalExecuteTransition));
+        const split_import = @import("../replication/split_import.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(group_prefix ++ split_import.suffix, split_import.max_request_bytes, httpx.Handler.bind(self, internalSplitImport))
+        else
+            try server.post(group_prefix ++ split_import.suffix, httpx.Handler.bind(self, internalSplitImport));
+        const split_cutover = @import("../metadata/quepaxa_split_cutover.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(group_prefix ++ split_cutover.suffix, split_cutover.max_request_bytes, httpx.Handler.bind(self, internalSplitCutoverReceipt))
+        else
+            try server.post(group_prefix ++ split_cutover.suffix, httpx.Handler.bind(self, internalSplitCutoverReceipt));
+        try server.post(group_prefix ++ split_cutover.readiness_suffix, httpx.Handler.bind(self, internalSplitCutoverReadiness));
+        const shard_work = @import("../replication/shard_work_routing.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(group_prefix ++ shard_work.suffix, shard_work.max_request_bytes, httpx.Handler.bind(self, internalShardWorkOwner))
+        else
+            try server.post(group_prefix ++ shard_work.suffix, httpx.Handler.bind(self, internalShardWorkOwner));
         try server.post(table_prefix ++ routes.batch_suffix, httpx.Handler.bind(self, internalGroupBatch));
         try server.post(table_prefix ++ routes.backup_shard_suffix, httpx.Handler.bind(self, internalGroupBackupShard));
         try server.post(table_prefix ++ routes.restore_owner_suffix, httpx.Handler.bind(self, internalGroupRestoreOwner));
@@ -2067,6 +2101,11 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.schema_validation_prepare_suffix, httpx.Handler.bind(self, internalGroupSchemaValidationPrepare));
         try server.post(table_prefix ++ routes.row_policy_install_suffix, httpx.Handler.bind(self, internalGroupRowPolicyInstall));
         try server.post(table_prefix ++ routes.online_merge_io_suffix, httpx.Handler.bind(self, internalGroupOnlineMergeIo));
+        const merge_write = @import("../replication/online_merge_write.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(table_prefix ++ merge_write.suffix, merge_write.max_body_bytes, httpx.Handler.bind(self, internalGroupOnlineMergeWrite))
+        else
+            try server.post(table_prefix ++ merge_write.suffix, httpx.Handler.bind(self, internalGroupOnlineMergeWrite));
         try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").suffix, httpx.Handler.bind(self, internalGroupPublicationCapture));
         try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").capacity_suffix, httpx.Handler.bind(self, internalGroupPublicationCapacity));
         try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_suffix, httpx.Handler.bind(self, internalGroupPublicationOutbox));
@@ -3314,6 +3353,67 @@ pub const AntflyApiHandler = struct {
         return ctx.json(progress);
     }
 
+    fn internalNativeReturnSource(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer service.deinit(self.api_server.alloc);
+        if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const admin = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "return administration unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "return administrative grant required");
+        const wire = @import("../replication/return_source_control.zig");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing return control request");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "return control request too large");
+        authority.verify(admin.secret, admin.issuer, .admin, body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid return administrative grant");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid return path");
+        defer params.deinit(ctx.allocator);
+        const parsed = std.json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid return control request");
+        defer parsed.deinit();
+        const port = self.api_server.cfg.native_return_source orelse return textResponse(ctx, 503, "return source unavailable");
+        switch (port.execute(port.ptr, ctx.allocator, params.group_id, params.table_name, parsed.value, operationContext(ctx, null))) {
+            .success => |body_bytes| {
+                defer ctx.allocator.free(body_bytes);
+                try ctx.setHeader("Content-Type", "application/json");
+                return ctx.response.body(body_bytes).build();
+            },
+            .failure => |failure| return textResponse(ctx, failure.status, failure.message),
+        }
+    }
+
+    fn internalQuePaxaSuccessor(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer service.deinit(self.api_server.alloc);
+        if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const admin = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "successor administration unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "successor administrative grant required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null)
+            return textResponse(ctx, 400, "successor control deadline required");
+        const wire = @import("../replication/quepaxa_successor_control.zig");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing successor control request");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "successor control request too large");
+        authority.verify(admin.secret, admin.issuer, .admin, body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid successor administrative grant");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid successor path");
+        defer params.deinit(ctx.allocator);
+        const parsed = std.json.parseFromSlice(wire.Command, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid successor control request");
+        defer parsed.deinit();
+        parsed.value.validate(params.group_id, params.table_name) catch return textResponse(ctx, 400, "successor request does not match path");
+        const port = self.api_server.cfg.quepaxa_successor orelse return textResponse(ctx, 503, "successor control unavailable");
+        switch (port.execute(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null))) {
+            .success => |body_bytes| {
+                defer ctx.allocator.free(body_bytes);
+                try ctx.setHeader("Content-Type", "application/json");
+                return ctx.response.body(body_bytes).build();
+            },
+            .failure => |failure| return textResponse(ctx, failure.status, failure.message),
+        }
+    }
+
     fn internalReplicationSnapshotAttestation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
@@ -3484,6 +3584,30 @@ pub const AntflyApiHandler = struct {
         return ctx.json(result);
     }
 
+    fn internalGroupOnlineMergeWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.online_merge_write orelse return textResponse(ctx, 503, "online merge writer unavailable");
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
+        defer params.deinit(ctx.allocator);
+        const wire = @import("../replication/online_merge_write.zig");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "online merge command required");
+        if (body.len > wire.max_body_bytes) return textResponse(ctx, 413, "online merge command too large");
+        const request = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid online merge command");
+        defer request.deinit();
+        port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null)) catch |err| return switch (err) {
+            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => textResponse(ctx, 400, "invalid online merge command"),
+            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "online merge authority changed"),
+            error.Canceled, error.Cancelled => textResponse(ctx, 408, "online merge command canceled"),
+            error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "online merge command timed out"),
+            else => textResponse(ctx, 503, "online merge command outcome pending"),
+        };
+        return textResponse(ctx, 204, "");
+    }
+
     fn internalGroupOnlineMergeIo(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
@@ -3493,11 +3617,27 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid online merge scope or receipt");
         if (parsed.value.ownerGroup() != params.group_id) return textResponse(ctx, 409, "online merge owner changed");
-        const port = self.api_server.cfg.online_merge_io orelse return textResponse(ctx, 503, "online merge unavailable");
-        const result = port.execute(ctx.allocator, params.group_id, params.table_name, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        const wire = @import("online_merge_io.zig");
+        const context = operationContext(ctx, null);
+        const result = if (ctx.header(wire.work_header)) |encoded| owned: {
+            const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+            var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+            defer identity.deinit(self.api_server.alloc);
+            if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+            if (encoded.len > wire.work_routing.max_response_bytes) return textResponse(ctx, 400, "invalid shard work authority");
+            const work = std.json.parseFromSlice(wire.work_routing.Assignment, ctx.allocator, encoded, .{}) catch
+                return textResponse(ctx, 400, "invalid shard work authority");
+            defer work.deinit();
+            const port = self.api_server.cfg.owned_online_merge_io orelse return textResponse(ctx, 503, "owned online merge unavailable");
+            break :owned port.execute(ctx.allocator, params.group_id, params.table_name, parsed.value, work.value, context);
+        } else ordinary: {
+            const port = self.api_server.cfg.online_merge_io orelse return textResponse(ctx, 503, "online merge unavailable");
+            break :ordinary port.execute(ctx.allocator, params.group_id, params.table_name, parsed.value, context);
+        };
+        const reply = result catch |err| return switch (err) {
             error.OnlineSourcePinMissing, error.FileNotFound => textResponse(ctx, 409, "online merge source pin missing"),
             error.InvalidMergePage, error.InvalidSourceSnapshot, error.InvalidOnlineSourceCommand => textResponse(ctx, 400, "invalid online merge request"),
-            error.OnlineSourceScopeChanged, error.SourceSnapshotCutMismatch, error.MergeCopyFenced, error.MergePageSequenceGap => textResponse(ctx, 409, "online merge scope or receipt changed"),
+            error.OnlineSourceScopeChanged, error.ShardWorkChanged, error.SourceSnapshotCutMismatch, error.MergeCopyFenced, error.MergePageSequenceGap => textResponse(ctx, 409, "online merge scope or receipt changed"),
             error.TableTopologyProtocolUpgradeRequired => textResponse(ctx, 422, "online merge requires native host-path storage and row-derived indexes without coordinated constraints; graph, vector and algebraic artifact tails are not supported"),
             error.SourceSnapshotCorrupt, error.RetainedEffectsCorrupt => textResponse(ctx, 422, "online merge source integrity validation failed"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "online merge canceled"),
@@ -3508,9 +3648,9 @@ pub const AntflyApiHandler = struct {
                 break :blk textResponse(ctx, 503, "online merge owner unavailable");
             },
         };
-        defer ctx.allocator.free(result);
-        if (result.len > @import("online_merge_io.zig").contract.max_response_bytes) return textResponse(ctx, 413, "online merge response too large");
-        return jsonResponse(ctx, 200, result);
+        defer ctx.allocator.free(reply);
+        if (reply.len > wire.contract.max_response_bytes) return textResponse(ctx, 413, "online merge response too large");
+        return jsonResponse(ctx, 200, reply);
     }
 
     fn internalGroupRestoreOwner(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -4546,6 +4686,99 @@ pub const AntflyApiHandler = struct {
             record,
         ) catch |err| return internalTransitionErrorResponse(ctx, err, "group does not match transition");
         return ctx.json(observation);
+    }
+
+    fn internalShardWorkOwner(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const wire = @import("../replication/shard_work_routing.zig");
+        const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "shard work discovery request required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "shard work discovery request too large");
+        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid shard work discovery request");
+        defer parsed.deinit();
+        const port = self.api_server.cfg.shard_work_routing orelse return textResponse(ctx, 405, "shard work discovery unavailable");
+        const token = port.resolve(port.ptr, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+            error.Canceled, error.Cancelled => textResponse(ctx, 408, "shard work discovery canceled"),
+            error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "shard work discovery timed out"),
+            else => textResponse(ctx, 503, "shard work owner unavailable"),
+        };
+        return ctx.json(token);
+    }
+
+    fn internalSplitCutoverReadiness(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const wire = @import("../metadata/quepaxa_split_cutover.zig");
+        const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split readiness request required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split readiness request too large");
+        const parsed = std.json.parseFromSlice(wire.Readiness, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid split readiness request");
+        defer parsed.deinit();
+        const port = self.api_server.cfg.split_cutover_receipt orelse return textResponse(ctx, 405, "split receipts unavailable");
+        const ready = port.ready orelse return textResponse(ctx, 405, "split readiness unavailable");
+        return ctx.json(ready(port.ptr, group, parsed.value));
+    }
+
+    fn internalSplitCutoverReceipt(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const wire = @import("../metadata/quepaxa_split_cutover.zig");
+        const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split receipt request required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split receipt request too large");
+        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid split receipt request");
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid split receipt request");
+        if (parsed.value.group() != group) return textResponse(ctx, 400, "split receipt group mismatch");
+        const port = self.api_server.cfg.split_cutover_receipt orelse return textResponse(ctx, 405, "split receipts unavailable");
+        const result = port.capture(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+            error.PrefixChanged,
+            error.TopologyChanged,
+            error.SplitSourceProjectionNotReady,
+            error.SplitBootstrapIncomplete,
+            => textResponse(ctx, 409, @errorName(err)),
+            error.Cancelled, error.Canceled, error.DeadlineExceeded => textResponse(ctx, 408, "split receipt canceled"),
+            else => textResponse(ctx, 503, "split receipt unavailable"),
+        };
+        return ctx.json(result);
+    }
+
+    fn internalSplitImport(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const wire = @import("../replication/split_import.zig");
+        const group = (try internalGroupId(ctx)) orelse return textResponse(ctx, 400, "invalid group");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "split import request required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "split import too large");
+        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid split import");
+        defer parsed.deinit();
+        const port = self.api_server.cfg.split_import orelse return textResponse(ctx, 405, "split import unavailable");
+        port.apply(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+            error.InvalidBatchRequest => textResponse(ctx, 400, "invalid split import"),
+            error.TopologyChanged,
+            error.IdentityNamespaceMismatch,
+            error.ConflictingSplitTransition,
+            error.StaleSplitBootstrap,
+            error.SplitReplicationSequenceGap,
+            error.SplitBootstrapIncomplete,
+            => textResponse(ctx, 409, @errorName(err)),
+            error.Cancelled, error.Canceled => textResponse(ctx, 408, "split import canceled"),
+            else => textResponse(ctx, 503, "split import unavailable"),
+        };
+        return ctx.json(struct {}{});
     }
 
     fn internalExecuteTransition(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11480,6 +11713,7 @@ pub const AntflyApiHandler = struct {
                 error.RaftMutationDeadlineExceeded => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata mutation deadline exceeded before admission; retry later");
                 },
+                error.MetadataMutationNotApplied => return metadataMutationNotAppliedResponse(ctx, "Table creation was superseded before application. Retry later."),
                 error.MetadataMutationOutcomeUnknown => {
                     return metadataMutationOutcomeUnknownResponse(ctx);
                 },
@@ -11608,6 +11842,7 @@ pub const AntflyApiHandler = struct {
                 error.RaftMutationDeadlineExceeded => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata mutation deadline exceeded before admission; retry later");
                 },
+                error.MetadataMutationNotApplied => return metadataMutationNotAppliedResponse(ctx, "Table deletion was superseded before application. Retry later."),
                 error.MetadataMutationOutcomeUnknown => {
                     return metadataMutationOutcomeUnknownResponse(ctx);
                 },

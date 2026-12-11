@@ -1885,6 +1885,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             return try apply_store.reconcileAuthoritativeOwner(alloc, self.lease.owner().handle, self.lease.entry.group_id, expected, false, 256, 2 * 1024 * 1024);
         }
 
+        pub fn splitImportProgress(self: *TransitionLease, range: db_types.ByteRange) !abi.SplitImportProgress {
+            var progress: abi.SplitImportProgress = .{};
+            try kernel_error_identity.statusToError(abi.antfly_storage_owner_split_import_progress(self.lease.owner().handle, .fromSlice(range.start), .fromSlice(range.end), &progress));
+            return progress;
+        }
+
         pub fn splitHistoryPolicy(self: *TransitionLease) !?@import("antfly_local_sources").storage_committed_history.Policy {
             return self.lease.owner().splitHistoryPolicy();
         }
@@ -2354,7 +2360,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         request: storage_snapshot_source.PrepareRequest,
     ) !*anyopaque {
         _ = ptr;
-        const snapshot = try client.Snapshot.prepare(.{
+        const encoded: abi.SnapshotPrepareRequest = .{
             .path = .fromSlice(request.path),
             .table_name = .fromSlice(request.table_name),
             .group_id = request.group_id,
@@ -2367,7 +2373,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             .encoded_snapshot = .fromSlice(request.encoded_snapshot),
             .projection_store = request.projection_store,
             .expected_applied_index = request.expected_applied_index,
-        });
+        };
+        const snapshot = if (request.import_origin) |origin|
+            try client.Snapshot.prepareImport(encoded, origin)
+        else
+            try client.Snapshot.prepare(encoded);
         return snapshot.handle orelse error.StorageKernelFailure;
     }
 
@@ -3705,6 +3715,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             .execution_io = context.deadline_io,
             .cancellation = context.cancellation,
         }, .read_index);
+        return self.onlineMergeIoAfterBarrier(alloc, group_id, table_name, request, context);
+    }
+
+    /// The caller has already established a read barrier for this mounted owner.
+    pub fn onlineMergeIoAfterBarrier(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, request: @import("antfly_local_sources").storage_db_online_merge_io_contract.Request, context: @import("antfly_local_sources").api_operation.RequestContext) ![]u8 {
+        try context.ensureActive();
+        try request.validate();
+        if (request.ownerGroup() != group_id) return error.OnlineSourceScopeChanged;
         const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
@@ -3763,6 +3781,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
         defer descriptor.deinit(self.alloc);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, descriptor.view(), false, .resident, descriptor.readControls(.{}));
+        defer lease.deinit();
+    }
+
+    /// Reopen the physical donor described by private catalog admission.
+    pub fn prepareRetainedOnlineMergeOwner(
+        self: *ProvisionedKernelOwnerSource,
+        io: std.Io,
+        table: @import("../metadata/table_manager.zig").TableRecord,
+        range: @import("../metadata/table_manager.zig").RangeRecord,
+    ) !void {
+        const projection = try table_catalog.descriptorProjectionFromTableRange(self.alloc, table, range);
+        var descriptor = try self.loadDescriptorFromProjection(self.alloc, range.group_id, projection);
+        defer descriptor.deinit(self.alloc);
+        std.Io.Dir.cwd().access(io, descriptor.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+            else => return err,
+        };
+        var lease = try self.leaseTransitionOwner(range.group_id, table.name, descriptor.view());
         defer lease.deinit();
     }
 
@@ -5529,8 +5565,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         status: abi.TxnStatus,
         commit_version: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.resolve(
             txn_id.bytes,
             participant.slice(),
@@ -5545,8 +5580,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn transactionRecoveryResolveExternal(ptr: ?*anyopaque, txn_id: *const abi.TxnId, participant: abi.BorrowedBytes, status: abi.TxnStatus, version: u64, owner_bytes: abi.BorrowedBytes) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         const Owner = @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner;
         if (owner_bytes.len != Owner.encoded_len or owner_bytes.ptr == null) return .invalid_external_decision_owner;
         if (participant.len != 0 and participant.ptr == null) return .invalid_argument;
@@ -5563,8 +5597,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         ptr: ?*anyopaque,
         owner_participant: abi.BorrowedBytes,
     ) callconv(.c) u8 {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return 0));
-        const source = self.transaction_recovery_source orelse return 0;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return 0));
         return @intFromBool(source.owns(owner_participant.slice()));
     }
 
@@ -5574,8 +5607,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         owner_participant: abi.BorrowedBytes,
         participant: abi.BorrowedBytes,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.acknowledge(
             txn_id.bytes,
             owner_participant.slice(),
@@ -5585,8 +5617,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn transactionRecoveryAcknowledgeMany(ptr: ?*anyopaque, txn_id: *const abi.TxnId, owner_participant: abi.BorrowedBytes, participants_ptr: ?[*]const abi.BorrowedBytes, participants_len: usize) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         if (participants_len == 0 or participants_len > 64) return .invalid_argument;
         const bytes = (participants_ptr orelse return .invalid_argument)[0..participants_len];
         var members: [64][]const u8 = undefined;
@@ -5602,8 +5633,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         cutoff_timestamp: u64,
         retained_cutoff_timestamp: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        const source = self.transaction_recovery_source orelse return .invalid_argument;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         source.cleanup(
             txn_id.bytes,
             owner_participant.slice(),
@@ -5624,8 +5654,23 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .ok;
     }
 
+    fn openTransactionRecoveryScope(ptr: ?*anyopaque, group_id: u64, owner: abi.BorrowedBytes, result: *?*anyopaque) callconv(.c) abi.Status {
+        result.* = null;
+        const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = source.scope_port orelse return .invalid_argument;
+        const scope = (port.open(port.ptr, group_id, owner.slice()) catch |err| return transactionRecoveryStatus(err)) orelse return .ok;
+        result.* = &scope.source;
+        return .ok;
+    }
+
+    fn closeTransactionRecoveryScope(ptr: *anyopaque) callconv(.c) void {
+        const source: *transaction_recovery_source.Source = @ptrCast(@alignCast(ptr));
+        const scope: *transaction_recovery_source.Source.Scope = @fieldParentPtr("source", source);
+        scope.close(scope);
+    }
+
     fn transactionRecoveryConfig(self: *ProvisionedKernelOwnerSource) abi.TransactionRecoveryConfig {
-        const source = self.transaction_recovery_source orelse return .{};
+        const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
         if (!options.enabled) return .{};
         return .{
@@ -5634,7 +5679,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .replicated_metadata = @intFromBool(options.replicated_metadata),
             .interval_ms = options.interval_ms,
             .cutoff_ns = options.cutoff_ns,
-            .callback_ctx = self,
+            .callback_ctx = source,
+            .completion_ctx = self,
+            .open_scope_fn = if (source.scope_port != null and options.replicated_metadata) openTransactionRecoveryScope else null,
+            .close_scope_fn = if (source.scope_port != null and options.replicated_metadata) closeTransactionRecoveryScope else null,
             .owner_id = .fromSlice(options.owner_id),
             .resolve_participant_fn = transactionRecoveryResolve,
             .resolve_external_participant_fn = transactionRecoveryResolveExternal,
@@ -15296,8 +15344,8 @@ test "raft batch round trips external transaction recovery authority through nat
     try std.testing.expectError(error.ExternalTransactionDecisionRequired, callback(config, @splat(4), "peer", .committed, 20, expected));
     const txn: abi.TxnId = .{ .bytes = @splat(4) };
     const encoded = try expected.encode();
-    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control, &txn, .fromSlice("peer"), .committed, 20, .fromSlice(encoded[0..79])));
-    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control, &txn, .fromSlice("peer"), .committed, 20, .{ .len = Owner.encoded_len }));
+    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control.transaction_recovery_source.?, &txn, .fromSlice("peer"), .committed, 20, .fromSlice(encoded[0..79])));
+    try std.testing.expectEqual(abi.Status.invalid_external_decision_owner, ProvisionedKernelOwnerSource.transactionRecoveryResolveExternal(&control.transaction_recovery_source.?, &txn, .fromSlice("peer"), .committed, 20, .{ .len = Owner.encoded_len }));
     config.resolve_external_participant_fn = null;
     try std.testing.expectError(error.ExternalTransactionDecisionRequired, callback(config, @splat(4), "peer", .committed, 20, expected));
     try std.testing.expectEqual(@as(usize, 3), probe.calls);

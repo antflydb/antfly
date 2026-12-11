@@ -497,6 +497,7 @@ test "membership handoff resumes every WAL boundary and preserves two generation
     var expected = middle.config;
     expected.parent = null;
     var offline = try Five.recoverInstalled(a, &full, expected);
+    try std.testing.expectError(error.WrongSuccessor, offline.requirePredecessorPlan(a, @splat(14)));
     offline.deinit();
     expected.members = wrong;
     try std.testing.expectError(error.ReplicaManifestMismatch, Five.recoverInstalled(a, &full, expected));
@@ -753,6 +754,123 @@ test "a cold backup preserves an unannounced slow decision across a later round"
     }
 }
 
+test "competing proposers agree after reordered traffic and repeated cold restarts" {
+    const Core = qp.Slot(u64, 3);
+    const Replica = qp.WalStore(u64, 3, TestWal);
+    const Delivery = union(enum) {
+        request: struct { from: u8, to: u8, value: Core.Request },
+        reply: struct { from: u8, to: u8, value: Core.Reply },
+    };
+    const Transport = struct {
+        fn broadcast(pending: *std.ArrayListUnmanaged(Delivery), proposer: *Core.Proposer, node: u8, random: std.Random) !void {
+            for (0..3) |index| {
+                const to: u8 = @intCast(index);
+                const request = try proposer.request(to, random);
+                try pending.append(std.testing.allocator, .{ .request = .{ .from = node, .to = to, .value = request } });
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    var latest_step: u64 = 0;
+    var histories_with_a_decision: usize = 0;
+
+    for (0..96) |seed| {
+        errdefer std.debug.print("QuePaxa reordered restart schedule seed={d}\n", .{seed});
+        var draws = std.Random.DefaultPrng.init(seed);
+        const random = draws.random();
+        var wals: [3]TestWal = @splat(.{ .allocator = a });
+        defer for (&wals) |*wal| wal.deinit();
+        var replicas: [3]Replica = undefined;
+        var opened: usize = 0;
+        defer for (replicas[0..opened]) |*replica| replica.deinit();
+        var proposers: [3]Core.Proposer = undefined;
+        var pending: std.ArrayListUnmanaged(Delivery) = .empty;
+        defer pending.deinit(a);
+        for (&replicas, &wals, &proposers, 0..) |*replica, *wal, *proposer, node| {
+            replica.* = try Replica.open(a, wal, node + 1);
+            opened += 1;
+            proposer.* = try Core.Proposer.init(id, @intCast(node), node + 1, replica);
+            try Transport.broadcast(&pending, proposer, @intCast(node), random);
+        }
+        var chosen: ?u64 = null;
+
+        for (0..1200) |tick| {
+            const node = random.uintLessThan(u8, replicas.len);
+            switch (random.uintLessThan(u8, 32)) {
+                0 => {
+                    const reopened = try Replica.open(a, &wals[node], @as(u64, node) + 1);
+                    replicas[node].deinit();
+                    replicas[node] = reopened;
+                    proposers[node] = try Core.Proposer.init(id, node, tick + 4, &replicas[node]);
+                    // Requests and replies already in flight survive the restart.
+                    try Transport.broadcast(&pending, &proposers[node], node, random);
+                },
+                1...2 => {
+                    const proposer = &proposers[node];
+                    if (proposer.decided != null) continue;
+                    try Transport.broadcast(&pending, proposer, node, random);
+                },
+                3...30 => {
+                    if (pending.items.len == 0) continue;
+                    switch (pending.swapRemove(random.uintLessThan(usize, pending.items.len))) {
+                        .request => |delivery| {
+                            const reply = try Core.Recorder.record(id, delivery.value, &replicas[delivery.to]);
+                            latest_step = @max(latest_step, reply.step);
+                            try pending.append(a, .{ .reply = .{ .from = delivery.to, .to = delivery.from, .value = reply } });
+                        },
+                        .reply => |delivery| switch (try proposers[delivery.to].receive(delivery.from, delivery.value)) {
+                            .decide => |value| {
+                                try std.testing.expectEqual(chosen orelse value, value);
+                                chosen = value;
+                            },
+                            .broadcast => {
+                                const proposer = &proposers[delivery.to];
+                                try Transport.broadcast(&pending, proposer, delivery.to, random);
+                            },
+                            .wait => {},
+                        },
+                    }
+                },
+                31 => {
+                    if (pending.items.len == 0) continue;
+                    _ = pending.swapRemove(random.uintLessThan(usize, pending.items.len));
+                },
+                else => unreachable,
+            }
+        }
+        histories_with_a_decision += @intFromBool(chosen != null);
+
+        // Stop the competing proposers and discard their undelivered traffic.
+        // A cold surviving majority must recover the prior decision, if any.
+        const missing = seed % replicas.len;
+        const first = (missing + 1) % replicas.len;
+        const second = (missing + 2) % replicas.len;
+        for ([_]usize{ first, second }) |voter| {
+            const reopened = try Replica.open(a, &wals[voter], voter + 1);
+            replicas[voter].deinit();
+            replicas[voter] = reopened;
+        }
+        var recovery = try Core.Proposer.init(id, @intCast(first), 2000, &replicas[first]);
+        for (0..64) |_| {
+            const request = try recovery.request(first, random);
+            const reply = try Core.Recorder.record(id, request, &replicas[first]);
+            try std.testing.expectEqual(.wait, try recovery.receive(first, reply));
+            const other_request = try recovery.request(second, random);
+            const other_reply = try Core.Recorder.record(id, other_request, &replicas[second]);
+            switch (try recovery.receive(second, other_reply)) {
+                .decide => |value| {
+                    try std.testing.expectEqual(chosen orelse value, value);
+                    break;
+                },
+                .broadcast => {},
+                .wait => return error.MajorityDidNotRespond,
+            }
+        } else return error.MajorityDidNotDecide;
+    }
+    try std.testing.expect(histories_with_a_decision > 0);
+    try std.testing.expect(latest_step >= 12);
+}
+
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(1, TestWal);
@@ -816,6 +934,7 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     const Log = qp.ReplicaLog(1, TestWal);
     const base: qp.membership.Anchor = .{ .index = 701, .hash = @splat(0x47) };
     const cfg: Log.Config = .{ .node = 10, .group = 3, .epoch = 1, .members = .{10}, .application = 41, .snapshot_base = base };
+    try std.testing.expectError(error.InvalidConfiguration, cfg.genesisIdentity());
     var wal: TestWal = .{ .allocator = a };
     defer wal.deinit();
     const value = Log.digest(90, "value");
@@ -863,6 +982,7 @@ test "a Raft return seals exactly its authorized slot and survives an ambiguous 
         defer log.deinit();
         try log.retain(value, 0, &encoded);
         try std.testing.expectError(error.ParentNotSealed, log.raftReturn(a));
+        try std.testing.expectEqual(@as(?u64, null), log.raftReturnCut());
         try std.testing.expectError(error.WrongSlot, log.propose(1, value));
         const slot = try log.slot(1);
         const vote: Log.Request = .{ .slot = slot, .step = 4, .proposal = .{ .value = value, .priority = 7, .author = 0 } };
@@ -884,6 +1004,7 @@ test "a Raft return seals exactly its authorized slot and survives an ambiguous 
     var restarted = try Log.recover(a, &wal, cfg);
     defer restarted.deinit();
     try std.testing.expectEqualDeep(return_plan, try restarted.raftReturn(a));
+    try std.testing.expectEqual(@as(?u64, return_plan.cut), restarted.raftReturnCut());
     try std.testing.expectEqual(@as(u64, 2), (try restarted.handoffInfo(a)).anchor.index);
     try std.testing.expectError(error.ConfigurationSealed, restarted.propose(3, value));
     try std.testing.expectError(error.UnknownVoter, restarted.authorizeHandoff(a, 73));
@@ -891,4 +1012,52 @@ test "a Raft return seals exactly its authorized slot and survives an ambiguous 
     defer successor.deinit();
     try std.testing.expectError(error.WrongSuccessor, Log.installSuccessor(a, &successor, &restarted, 7, .{7}));
     try std.testing.expectEqual(@as(u64, 0), successor.lastLsn());
+}
+
+test "an ordered imported prefix survives successor installation and cold reopen" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const base: qp.membership.Anchor = .{ .index = 701, .hash = @splat(0x47) };
+    const cfg: Log.Config = .{
+        .node = 1,
+        .group = 12,
+        .epoch = 1,
+        .members = .{1},
+        .application = 41,
+        .incarnation = @splat('f'),
+        .ordered_membership = true,
+        .snapshot_base = base,
+    };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    var old = try Log.create(a, &wal, cfg);
+    defer old.deinit();
+    const value = Log.digest(75, "first QuePaxa write");
+    try old.retain(value, 75, "first QuePaxa write");
+    try std.testing.expectError(error.HistoricalSlot, old.propose(base.index, value));
+    try old.learnFrom(1, try old.slot(base.index + 1), value);
+    const bytes = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(bytes);
+    const seal = Log.sealDigest(bytes);
+    try old.retain(seal, 0, bytes);
+    try old.learnFrom(1, try old.slot(base.index + 2), seal);
+
+    var successor_wal: TestWal = .{ .allocator = a };
+    defer successor_wal.deinit();
+    var successor = try Log.installSuccessor(a, &successor_wal, &old, 2, .{2});
+    defer successor.deinit();
+    try std.testing.expectEqual(try old.prefixHash(base.index + 2), try successor.prefixHash(base.index + 2));
+    try successor.learnFrom(2, try successor.slot(base.index + 3), value);
+    var expected = successor.config;
+    expected.parent = null;
+    var reopened = try Log.recoverInstalled(a, &successor_wal, expected);
+    defer reopened.deinit();
+    try std.testing.expectEqual(base.hash, try reopened.prefixHash(base.index));
+    try std.testing.expectError(error.SnapshotRequired, reopened.prefixHash(base.index - 1));
+    try std.testing.expectEqual(@as(?u64, base.index + 1), try reopened.receipt(75, value));
+    try std.testing.expectEqual(try successor.prefixHash(base.index + 3), try reopened.prefixHash(base.index + 3));
+    expected.snapshot_base.?.hash[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
+    expected.snapshot_base = null;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
 }

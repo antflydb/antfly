@@ -78,16 +78,25 @@ pub const ReplicaDescriptorFactory = struct {
         build_descriptor: *const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) anyerror!raft_engine.runtime.ReplicaDescriptor,
         free_descriptor: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, desc: *raft_engine.runtime.ReplicaDescriptor) void = null,
         accepts_record: ?*const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) bool = null,
+        accepts_native_return: ?*const fn (ptr: *anyopaque, record: catalog.ReplicaRecord) bool = null,
     };
 
     pub fn acceptsRecord(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) bool {
         if (record.bootstrap_mode == .quepaxa_genesis) return false;
+        record.validateNativeReturn() catch return false;
+        if (record.bootstrap_mode == .native_raft_return) {
+            const accepts_return = self.vtable.accepts_native_return orelse return false;
+            return accepts_return(self.ptr, record);
+        }
         const accepts_record = self.vtable.accepts_record orelse return true;
         return accepts_record(self.ptr, record);
     }
 
     pub fn buildDescriptor(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
         if (record.bootstrap_mode == .quepaxa_genesis) return error.WrongReplicaConsensus;
+        try record.validateNativeReturn();
+        if (record.bootstrap_mode == .native_raft_return and !self.acceptsRecord(record))
+            return error.ReplicaAdmissionRejected;
         return try self.vtable.build_descriptor(self.ptr, record);
     }
 
@@ -2018,6 +2027,7 @@ test "host can ensure and remove a replica" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };

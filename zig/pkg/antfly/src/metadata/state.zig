@@ -560,6 +560,7 @@ pub fn deriveStoreCandidateInfo(
                 alloc.free(candidate.failure_domain);
                 candidate.failure_domain = try alloc.dupe(u8, record.failure_domain);
             } else if (health_priority == candidate.health_priority and storePressureLess(record, candidate.*)) {
+                candidate.store_id = record.store_id;
                 candidate.available_bytes = record.available_bytes;
                 candidate.lease_pressure = record.lease_pressure;
                 candidate.read_load = record.read_load;

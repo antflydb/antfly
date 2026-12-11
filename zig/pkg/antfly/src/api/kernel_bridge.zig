@@ -381,6 +381,7 @@ const OpaqueHttpxHandler = struct {
         all,
         all_without_probes,
         generated_with_probes,
+        restore,
     };
 
     handle: *anyopaque,
@@ -494,6 +495,7 @@ const OpaqueHttpxHandler = struct {
                 .all => {},
                 .all_without_probes => if (is_probe) continue,
                 .generated_with_probes => if (!is_generated and !is_probe) continue,
+                .restore => if (!@import("http_routes.zig").isPublicRestorePath(path)) continue,
             }
             const route = try alloc.create(RuntimeRoute);
             errdefer alloc.destroy(route);
@@ -640,6 +642,11 @@ fn copyKernelResponse(
 /// Installs kernel-owned authentication for host-registered `/internal/v1`
 /// routes. Test builds use the direct registrar, which already installs the
 /// same middleware; production opaque builds cross the ABI explicitly.
+pub fn registerRestoreRoutes(handler: *HttpxHandler, server: *httpx.Server) !void {
+    if (comptime direct_codegen) return error.UnsupportedOperation;
+    try handler.registerRoutesWithOptions(server, .restore);
+}
+
 pub fn installHostInternalServiceAuth(handler: *HttpxHandler, server: *httpx.Server) !void {
     if (comptime direct_codegen) return;
     try handler.installHostInternalServiceAuth(server);

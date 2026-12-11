@@ -2059,6 +2059,7 @@ test "metadata server can expose admin listener endpoints" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };

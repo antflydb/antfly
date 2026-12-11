@@ -17,6 +17,7 @@
 pub const primary = @import("primary.zig");
 pub const standby = @import("standby.zig");
 pub const fencing = @import("fencing.zig");
+pub const promotion = @import("promotion.zig");
 pub const rejoin = @import("rejoin.zig");
 pub const session = @import("session.zig");
 pub const read_gate = @import("read_gate.zig");

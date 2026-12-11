@@ -388,6 +388,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     });
     receipt_module.addImport("quepaxa", quepaxa_mod);
+    receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });
     handoff_step.dependOn(&b.addRunArtifact(receipt_tests).step);
     const source_tests = b.createModule(.{

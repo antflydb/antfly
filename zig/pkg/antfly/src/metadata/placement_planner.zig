@@ -468,7 +468,7 @@ fn chooseNextCandidate(
     return best_node;
 }
 
-fn chooseNextRepairCandidate(
+pub fn chooseNextRepairCandidate(
     ordered: []const u64,
     selected: []const u64,
     candidate_domains: []const CandidateDomain,

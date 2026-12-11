@@ -829,77 +829,83 @@ pub const ManagedHttpHost = struct {
 };
 
 pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBuilder {
-    return if (comptime linked_storage)
-        (DataApplySnapshotBuilder{ .store = store }).builder()
-    else
-        store.snapshotBuilder();
+    return dataApplySnapshotBuilderWithHistory(store, .prune);
 }
 
-const DataApplySnapshotBuilder = struct {
-    store: *data_apply_client.RaftApplyStore,
+pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: DataApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
+    return if (comptime linked_storage)
+        (DataApplySnapshotBuilder(history){ .store = store }).builder()
+    else
+        store.snapshotBuilderWithHistory(history);
+}
 
-    fn builder(self: @This()) state_machine.SnapshotBuilder {
-        return .{
-            .ptr = self.store,
-            .vtable = &.{
-                .build_snapshot = buildSnapshot,
-                .prepare_snapshot = prepareSnapshot,
-                .install_snapshot = installSnapshot,
-                .apply_batch = applyBatch,
-                .requires_apply_delegate = requiresApplyDelegate,
-            },
-        };
-    }
+fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) type {
+    return struct {
+        store: *data_apply_client.RaftApplyStore,
 
-    fn requiresApplyDelegate(ptr: *anyopaque) bool {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        return store.native_source_delegate;
-    }
-
-    fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        return try store.buildSnapshot(alloc, group_id);
-    }
-
-    fn prepareSnapshot(
-        ptr: *anyopaque,
-        group_id: u64,
-        applied_index: u64,
-    ) !?raft_engine.runtime.storage_iface.SnapshotSource {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        var prepared = (try store.prepareSnapshot(group_id, applied_index)) orelse return null;
-        errdefer prepared.deinit();
-        if (prepared.requiresNative()) {
-            const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-            const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
-            errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
-            try prepared.attachNative(capture);
+        fn builder(self: @This()) state_machine.SnapshotBuilder {
+            return .{
+                .ptr = self.store,
+                .vtable = &.{
+                    .build_snapshot = buildSnapshot,
+                    .prepare_snapshot = prepareSnapshot,
+                    .install_snapshot = installSnapshot,
+                    .apply_batch = applyBatch,
+                    .requires_apply_delegate = requiresApplyDelegate,
+                },
+            };
         }
-        const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
-        source.* = .{ .prepared = prepared };
-        return source.source();
-    }
 
-    fn installSnapshot(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        commit_index: u64,
-        snapshot: []const u8,
-    ) !void {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
-            const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
-            return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+        fn requiresApplyDelegate(ptr: *anyopaque) bool {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return store.native_source_delegate;
         }
-        try store.installSnapshot(group_id, commit_index, snapshot);
-    }
 
-    fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
-        const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
-    }
-};
+        fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return try store.buildSnapshot(alloc, group_id);
+        }
+
+        fn prepareSnapshot(
+            ptr: *anyopaque,
+            group_id: u64,
+            applied_index: u64,
+        ) !?raft_engine.runtime.storage_iface.SnapshotSource {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            var prepared = (try store.prepareSnapshotWithHistory(group_id, applied_index, history)) orelse return null;
+            errdefer prepared.deinit();
+            if (prepared.requiresNative()) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
+                errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
+                try prepared.attachNative(capture);
+            }
+            const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
+            source.* = .{ .prepared = prepared };
+            return source.source();
+        }
+
+        fn installSnapshot(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            group_id: u64,
+            commit_index: u64,
+            snapshot: []const u8,
+        ) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+            }
+            try store.installSnapshot(group_id, commit_index, snapshot);
+        }
+
+        fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
+        }
+    };
+}
 
 const DataApplyPreparedSnapshotSource = struct {
     prepared: data_apply_client.RaftApplyStore.PreparedSnapshot,

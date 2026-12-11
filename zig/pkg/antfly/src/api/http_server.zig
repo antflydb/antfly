@@ -1442,10 +1442,7 @@ test "cluster backup maintenance queue expires inactive repositories" {
     current.destroy(alloc);
 }
 
-pub const RestoreExecutionGuard = struct {
-    ptr: *anyopaque,
-    is_current: *const fn (ptr: *anyopaque, leadership_term: u64) bool,
-};
+pub const RestoreExecutionGuard = restore_jobs.ExecutionGuard;
 
 fn restoreWorkerAuthorityMatches(
     current_owner_id: u64,
@@ -1769,6 +1766,8 @@ pub const ApiHttpServerConfig = struct {
     shard_ops: ?raft_mod.ShardOperationAdapter = null,
     shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
     routed_raft_batch_writer: ?internal_group_operations.RoutedRaftBatchWriter = null,
+    native_return_source: ?@import("../replication/return_source_control.zig").Port = null,
+    quepaxa_successor: ?@import("../replication/quepaxa_successor_control.zig").Port = null,
     native_source_plan_control: ?@import("source_plan_operations.zig").ControlPort = null,
     native_source_plan_observe: ?@import("source_plan_operations.zig").ObservePort = null,
     native_source_scope_control: ?@import("source_scope_control_operations.zig").Port = null,
@@ -1788,6 +1787,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_resolution: ?@import("history_resolution_operations.zig").Port = null,
     native_history_decision: ?@import("history_decision_operations.zig").Port = null,
     native_history_owner: ?@import("history_owner_operations.zig").Port = null,
+    routed_history_owner: ?@import("history_owner_operations.zig").Port = null,
     native_split_cut: ?@import("topology_history_operations.zig").Split.Port = null,
     native_merge_cut: ?@import("topology_history_operations.zig").Merge.Port = null,
     native_artifact_history: ?@import("artifact_history_operations.zig").Port = null,
@@ -1797,6 +1797,9 @@ pub const ApiHttpServerConfig = struct {
     /// Borrowed metadata receipt/topology notification generation. It affects
     /// only scheduling; every resumed owner operation revalidates its fences.
     restore_owner_progress_generation: ?*const std.atomic.Value(u64) = null,
+    shard_work_routing: ?@import("../replication/shard_work_routing.zig").Port = null,
+    split_cutover_receipt: ?@import("../metadata/quepaxa_split_cutover.zig").Port = null,
+    split_import: ?@import("../replication/split_import.zig").Port = null,
     restore_owner: ?@import("restore_owner.zig").Port = null,
     restore_parent_activation: ?@import("restore_parent_activation.zig").Port = null,
     fk_generation_parent: ?@import("relational_fk_generation_publication.zig").Port = null,
@@ -1809,6 +1812,8 @@ pub const ApiHttpServerConfig = struct {
     table_retirement_preparation: ?@import("table_retirement_preparation.zig").Port = null,
     row_policy_install: ?@import("row_policy_install.zig").Port = null,
     online_merge_io: ?@import("online_merge_io.zig").Port = null,
+    owned_online_merge_io: ?@import("online_merge_io.zig").OwnedPort = null,
+    online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,
@@ -1839,6 +1844,9 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    /// QuePaxa data workers can drive SQL recovery concurrently. Metadata
+    /// transitions and native participant receipts fence each recovery step.
+    sql_transaction_maintenance_concurrent: bool = false,
     dag_preparation: ?@import("distributed_txn.zig").ExternalDagPreparation = null,
     dag_source_resolver: ?@import("distributed_txn.zig").DagSourceResolver = null,
     prepared_transaction_group_id: u64 = @import("antfly_local_sources").common_group_ids.main_metadata_group_id,
@@ -2572,6 +2580,14 @@ pub const StatusSource = struct {
     /// Returns the authoritative resulting job; callers must verify their
     /// exact state/owner receipt instead of treating Raft admission as success.
     pub fn applyRestoreStaging(self: StatusSource, alloc: std.mem.Allocator, command_json: []const u8, request: api_operation.RequestContext) ![]u8 {
+        if (request.restore_work) |owner| {
+            const staging = @import("../metadata/restore_staging.zig");
+            return self.systemCatalog(alloc, request, .{ .restore_worker_apply = .{
+                .owner = owner,
+                .command_json = command_json,
+                .progress_only = try staging.isProgressCommand(alloc, command_json),
+            } });
+        }
         const callback = self.vtable.apply_restore_staging orelse return error.UnsupportedOperation;
         return BoundaryAbi.call("apply_restore_staging", self.boundary_dispatch, callback, .{ self.ptr, alloc, command_json, request });
     }
@@ -6486,11 +6502,13 @@ pub const ApiHttpServer = struct {
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
         };
         if (self.cfg.session_maintenance_local_only) {
-            // Metadata issuers own native source ACK cleanup and the ancestor
-            // journal, independently of data-owner repair/activation work.
-            // A failed local session quantum must not starve either supervisor.
+            // The metadata issuer owns prepared decisions and native source
+            // cleanup even when session maintenance is local-only.
             defer {
-                if (self.mutationBackgroundExecutionPermitted()) self.runSqlLockMaintenanceOnce();
+                if (self.mutationBackgroundExecutionPermitted()) {
+                    self.runPreparedRecoveryOnce();
+                    self.runSqlLockMaintenanceOnce();
+                }
                 self.runScopeRetirementMaintenanceOnce();
             }
             return self.runLocalSessionMaintenanceOnce();
@@ -6600,20 +6618,7 @@ pub const ApiHttpServer = struct {
         self.ensurePendingIndexInstallationWorker() catch |err| {
             std.log.warn("failed to resume pending index installation reconciliation err={s}", .{@errorName(err)});
         };
-        if (self.sql_prepared_work_mutex.tryLock()) {
-            defer self.sql_prepared_work_mutex.unlock();
-            const now = platform_time.monotonicNs();
-            if (now >= self.sql_prepared_work_due_ns) {
-                self.sql_prepared_work_due_ns = now +| std.time.ns_per_s;
-                @import("sql/session/prepared_coordinator.zig").advanceWork(self, &self.sql_prepared_work_cursor) catch |err| switch (err) {
-                    error.UnsupportedSqlExecution, error.TableTopologyProtocolUpgradeRequired, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown, error.CommitVisibilityNotSatisfied, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.CommitPropagationIncomplete, error.Timeout, error.Canceled, error.DeadlineExceeded => {},
-                    else => {
-                        diagnosePreparedRecoveryRestoreBound(err);
-                        std.log.warn("prepared transaction participant recovery deferred err={s}", .{@errorName(err)});
-                    },
-                };
-            }
-        }
+        self.runPreparedRecoveryOnce();
         self.scheduleSqlNotificationMaintenance() catch {};
         self.runSqlLockMaintenanceOnce();
         try self.runLocalSessionMaintenanceOnce();
@@ -8064,6 +8069,36 @@ pub const ApiHttpServer = struct {
         };
         self.lake_gc_token = null;
         advance = self.lake_gc_store_index >= observed.stores.len;
+    }
+
+    fn runPreparedRecoveryOnce(self: *ApiHttpServer) void {
+        if (!self.sql_prepared_work_mutex.tryLock()) return;
+        defer self.sql_prepared_work_mutex.unlock();
+        const now = platform_time.monotonicNs();
+        if (now < self.sql_prepared_work_due_ns) return;
+        self.sql_prepared_work_due_ns = now +| std.time.ns_per_s;
+        @import("sql/session/prepared_coordinator.zig").advanceWork(self, &self.sql_prepared_work_cursor) catch |err| switch (err) {
+            error.UnsupportedSqlExecution,
+            error.TableTopologyProtocolUpgradeRequired,
+            error.CatalogGenerationChanged,
+            error.MetadataMutationNotApplied,
+            error.MetadataMutationOutcomeUnknown,
+            error.SqlPreparedTransactionNotFound,
+            error.CommitDecisionUnknown,
+            error.CommitVisibilityNotSatisfied,
+            error.EnrichmentWaitCanceled,
+            error.EnrichmentWaitTimeout,
+            error.EnrichmentRetryInProgress,
+            error.CommitPropagationIncomplete,
+            error.Timeout,
+            error.Canceled,
+            error.DeadlineExceeded,
+            => {},
+            else => {
+                diagnosePreparedRecoveryRestoreBound(err);
+                std.log.warn("prepared transaction participant recovery deferred err={s}", .{@errorName(err)});
+            },
+        };
     }
 
     pub fn runSqlLockMaintenanceOnce(self: *ApiHttpServer) void {
@@ -23297,7 +23332,11 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    const RestoreCancellation = struct { job_id: u64, attempt_id: u64 };
+    const RestoreCancellation = struct {
+        job_id: u64,
+        attempt_id: u64,
+        owner: ?api_operation.GroupWorkToken = null,
+    };
 
     const StagedRestoreControl = struct {
         server: *ApiHttpServer,
@@ -23309,7 +23348,7 @@ pub const ApiHttpServer = struct {
         }
         fn context(self: *const @This()) api_operation.RequestContext {
             const io = self.server.sharedApiIo();
-            return .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() + 30 * std.time.ns_per_s, .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled }, .fanout_io = if (io) |value| @import("antfly_runtime_abi").io_abi.Borrow.init(&value) else null };
+            return .{ .setting_admin = true, .restore_work = self.restore.owner, .deadline_ns = platform_time.monotonicNs() + 30 * std.time.ns_per_s, .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled }, .fanout_io = if (io) |value| @import("antfly_runtime_abi").io_abi.Borrow.init(&value) else null };
         }
     };
 
@@ -25163,9 +25202,8 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    fn resolveStagedRestoreWithoutSource(self: *ApiHttpServer, state: restore_jobs.JobState) !?[]u8 {
+    fn resolveStagedRestoreWithoutSource(self: *ApiHttpServer, state: restore_jobs.JobState, restore: RestoreCancellation) !?[]u8 {
         const stages = @import("../metadata/restore_staging.zig");
-        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id };
         var control = StagedRestoreControl{ .server = self, .restore = restore };
         const context = control.context();
         const id = try stages.idForAttempt(state.job_id, state.staging_attempt_id);
@@ -29617,7 +29655,7 @@ pub const ApiHttpServer = struct {
         self.restore_schedule_mutex.unlock();
     }
 
-    fn executeStoredClusterRestore(self: *ApiHttpServer, state: restore_jobs.JobState, location: *backups_api.BackupLocation, defer_source_checks: bool) cluster_api_http.ClusterApi.ExecuteRestoreError![]u8 {
+    fn executeStoredClusterRestore(self: *ApiHttpServer, state: restore_jobs.JobState, restore: RestoreCancellation, location: *backups_api.BackupLocation, defer_source_checks: bool) cluster_api_http.ClusterApi.ExecuteRestoreError![]u8 {
         return executePublicClusterRestoreWithCancellation(self, self.alloc, .{
             .backup_id = state.backup_id,
             .location = state.location,
@@ -29632,10 +29670,7 @@ pub const ApiHttpServer = struct {
             .defer_source_checks = defer_source_checks,
             .restore_mode = state.restore_mode,
             .routine_mappings = state.routine_mappings,
-        }, location, state.restore_mode, state.destination_authorization_principal, .{
-            .job_id = state.job_id,
-            .attempt_id = state.attempt_id,
-        }, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{});
+        }, location, state.restore_mode, state.destination_authorization_principal, restore, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{});
     }
 
     fn handleRestoreExecutionFailure(self: *ApiHttpServer, state: restore_jobs.JobState, err: anyerror) !void {
@@ -29653,6 +29688,7 @@ pub const ApiHttpServer = struct {
     fn runRestoreJob(
         self: *ApiHttpServer,
         job_id: u64,
+        generation: u64,
         attempt_id_out: *u64,
         begin_established_out: *bool,
     ) !void {
@@ -29661,6 +29697,10 @@ pub const ApiHttpServer = struct {
             try self.restore_job_store.requeuePending(job_id);
             return;
         }
+        const owner: ?api_operation.GroupWorkToken = if (self.cfg.restore_execution_guard) |guard|
+            if (guard.capture) |capture| try capture(guard.ptr, generation) else null
+        else
+            null;
         const begin = (try self.restore_job_store.beginAttempt(
             self.alloc,
             job_id,
@@ -29680,6 +29720,7 @@ pub const ApiHttpServer = struct {
         const state = parsed.value;
         if (state.phase != .running or state.attempt_id != begin.attempt_id)
             return error.CorruptRestoreJobStore;
+        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id, .owner = owner };
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and state.scope != .cluster and state.source_kind != .cluster_cohort) {
             const failed = try self.restore_job_store.fail(self.alloc, state, "hot-standby restore requires a dependency-complete native cluster cohort");
             self.alloc.free(failed);
@@ -29688,7 +29729,7 @@ pub const ApiHttpServer = struct {
         if (state.staging_attempt_id != 0) {
             // Owner cleanup/publication never requires source repository
             // credentials or availability after a staging attempt exists.
-            const result = self.resolveStagedRestoreWithoutSource(state) catch |err| {
+            const result = self.resolveStagedRestoreWithoutSource(state, restore) catch |err| {
                 if (err == error.Cancelled or err == error.RestoreStagingFailed or err == error.RestoreNameConflict or err == error.RestoreDependentView) {
                     const failed = try self.restore_job_store.fail(self.alloc, state, if (state.staging_failure.len != 0) state.staging_failure else @errorName(err));
                     self.alloc.free(failed);
@@ -29725,7 +29766,7 @@ pub const ApiHttpServer = struct {
                 // retry before resolving source credentials or opening a root.
                 var unused_root = [_]u8{'.'};
                 var unused_location: backups_api.BackupLocation = .{ .file = &unused_root };
-                const recovered: ?[]u8 = self.executeStoredClusterRestore(state, &unused_location, true) catch |err| switch (err) {
+                const recovered: ?[]u8 = self.executeStoredClusterRestore(state, restore, &unused_location, true) catch |err| switch (err) {
                     error.RestoreValidationPending => null,
                     else => {
                         try self.handleRestoreExecutionFailure(state, err);
@@ -29741,7 +29782,7 @@ pub const ApiHttpServer = struct {
         };
         var repair_cancellation = RestoreRepairCancellation{
             .server = self,
-            .restore = .{ .job_id = state.job_id, .attempt_id = state.attempt_id },
+            .restore = restore,
         };
         var location = backups_api.openBackupLocationWithOptions(self.alloc, state.location, .{
             .secret_store = self.cfg.secret_store,
@@ -29772,7 +29813,7 @@ pub const ApiHttpServer = struct {
                         .admitted_table_ordinals = if (state.cluster_binding) |binding| binding.selected_ordinals else null,
                         .restore_mode = state.restore_mode,
                         .routine_mappings = state.routine_mappings,
-                    }, &location, state.restore_mode, state.destination_authorization_principal, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{}) catch |err| {
+                    }, &location, state.restore_mode, state.destination_authorization_principal, restore, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{}) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         if (restoreJobErrorIsRetryable(err)) {
                             const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(err), restoreRetryDelayNs(err, state.job_id, state.attempt_id));
@@ -29797,7 +29838,7 @@ pub const ApiHttpServer = struct {
                 var independent = try backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, state.backup_id, state.backup_id);
                 defer independent.deinit(self.alloc);
                 if (independent.content_policy == .schema_only or try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json)) {
-                    const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, state.destination_authorization_principal) catch |failure| {
+                    const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
                         if (restoreJobErrorIsFenced(failure)) return error.RestoreJobFenced;
                         if (restoreJobErrorIsRetryable(failure)) {
                             const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(failure), restoreRetryDelayNs(failure, state.job_id, state.attempt_id));
@@ -29822,7 +29863,7 @@ pub const ApiHttpServer = struct {
                 var restored_via_metadata = false;
                 if (!restore_jobs.containsTableIndex(state.published_table_ranges orelse &.{}, 0)) {
                     if (!restore_jobs.tableAttempted(state, 0)) {
-                        self.checkpointRestoreTableStarted(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                        self.checkpointRestoreTableStarted(restore, 0) catch |err| {
                             if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                             const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                             self.alloc.free(failed);
@@ -29851,7 +29892,7 @@ pub const ApiHttpServer = struct {
                         // distributed restore intent to wait on below.
                         error.RestoreDurabilityConfirmed => restored_via_metadata = false,
                         error.RestoreDurabilityPending => {
-                            self.checkpointRestoreTableDurabilityPending(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |checkpoint_err| {
+                            self.checkpointRestoreTableDurabilityPending(restore, 0) catch |checkpoint_err| {
                                 if (restoreJobErrorIsFenced(checkpoint_err)) return error.RestoreJobFenced;
                                 const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(checkpoint_err));
                                 self.alloc.free(failed);
@@ -29882,7 +29923,7 @@ pub const ApiHttpServer = struct {
                             return;
                         },
                     };
-                    self.checkpointRestoreTablePublished(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                    self.checkpointRestoreTablePublished(restore, 0) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                         self.alloc.free(failed);
@@ -29903,14 +29944,14 @@ pub const ApiHttpServer = struct {
                     };
                 }
                 if (restored_via_metadata and !self.cfg.deployment_mode.isStandalone()) {
-                    self.waitForDistributedRestoreCompletion(table_name, state.location, state.backup_id, state.backup_id, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, null) catch |err| {
+                    self.waitForDistributedRestoreCompletion(table_name, state.location, state.backup_id, state.backup_id, restore, null) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                         self.alloc.free(failed);
                         return;
                     };
                 }
-                self.checkpointRestoreTableCompleted(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                self.checkpointRestoreTableCompleted(restore, 0) catch |err| {
                     if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                     const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                     self.alloc.free(failed);
@@ -29919,7 +29960,7 @@ pub const ApiHttpServer = struct {
                 if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
                 break :blk try backups_api.encodeRestoreTriggered(self.alloc);
             },
-            .cluster => self.executeStoredClusterRestore(state, &location, false) catch |err| {
+            .cluster => self.executeStoredClusterRestore(state, restore, &location, false) catch |err| {
                 try self.handleRestoreExecutionFailure(state, err);
                 return;
             },
@@ -30428,6 +30469,7 @@ const RestoreJobWork = struct {
             var begin_established = false;
             self.server.runRestoreJob(
                 self.job_id,
+                self.leadership_term,
                 &self.attempt_id,
                 &begin_established,
             ) catch |err| {
@@ -30578,6 +30620,7 @@ fn restoreJobErrorIsFenced(err: anyerror) bool {
         err == error.MetadataProposalSuperseded or
         err == error.MetadataProposalApplyTimeout or
         err == error.MetadataMutationOutcomeUnknown or
+        err == error.MetadataMutationNotApplied or
         metadata_authority.isRetryableError(err);
 }
 
@@ -30599,6 +30642,7 @@ test "restore job ownership failures remain retryable" {
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataProposalSuperseded));
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataProposalApplyTimeout));
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.MetadataMutationNotApplied));
     try std.testing.expect(restoreJobErrorIsFenced(error.ArtifactIndexSourcesTemporarilyUnavailable));
     try std.testing.expect(!restoreJobErrorIsFenced(error.InvalidArguments));
     try std.testing.expect(restoreJobFailureRequiresRecovery(false, error.OutOfMemory));
@@ -30622,7 +30666,7 @@ pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
     pub fn work(server: *ApiHttpServer, job_id: u64) !void {
         var attempt: u64 = 0;
         var established = false;
-        server.runRestoreJob(job_id, &attempt, &established) catch |err| {
+        server.runRestoreJob(job_id, server.restore_leadership_term.load(.acquire), &attempt, &established) catch |err| {
             if (err == error.AsyncRestoreUnavailable) {
                 // This deterministic fixture drives the same durable FIFO
                 // itself instead of starting a production scheduler lane.
@@ -30903,7 +30947,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
     defer a.free(encoded);
     const restore: ApiHttpServer.RestoreCancellation = .{ .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
-    try std.testing.expectError(error.Timeout, server.driveStagedRestore(restore, worker.value.attempt_id, encoded, &.{table.name}));
+    try std.testing.expectError(error.Timeout, server.driveStagedRestore(restore, worker.value.attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 1), fixture.deliveries);
     try std.testing.expectEqual(@as(usize, 0), fixture.rounds);
     server.restore_job_store.deinit();
@@ -30919,7 +30963,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     try std.testing.expectEqual(worker.value.attempt_id, resumed.value.staging_attempt_id);
     const retry: ApiHttpServer.RestoreCancellation = .{ .job_id = resumed.value.job_id, .attempt_id = resumed.value.attempt_id };
 
-    try std.testing.expectError(error.Timeout, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, encoded, &.{table.name}));
+    try std.testing.expectError(error.Timeout, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 2), fixture.deliveries);
     try std.testing.expectEqual(@as(usize, 0), fixture.rounds);
     // Document/mixed/artifact jobs retain their original global preparation.
@@ -30933,7 +30977,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     const ordinary: stages.Job = .{ .plan = ordinary_plan, .plan_digest = try ordinary_plan.digest(a), .state = .activating, .revision = 7 };
     const ordinary_bytes = try std.json.Stringify.valueAlloc(a, ordinary, .{});
     defer a.free(ordinary_bytes);
-    try std.testing.expectError(error.SqlRelationOwnerChanged, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, ordinary_bytes, &.{table.name}));
+    try std.testing.expectError(error.SqlRelationOwnerChanged, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, ordinary_bytes));
     try std.testing.expectEqual(@as(usize, 1), fixture.rounds);
     try std.testing.expectEqual(@as(usize, 2), fixture.deliveries);
 }
@@ -31043,6 +31087,57 @@ test "restore worker authority is fenced across leadership reacquisition" {
     try std.testing.expect(!restoreWorkerAuthorityMatches(41, 7, 41, 7, guard));
     try std.testing.expect(!restoreWorkerAuthorityMatches(41, 9, 41, 7, guard));
     try std.testing.expect(restoreWorkerAuthorityMatches(41, 0, 41, 0, null));
+}
+
+test "restore worker authority is forwarded with a staged mutation" {
+    const Fixture = struct {
+        const token: api_operation.GroupWorkToken = .{
+            .engine = .quepaxa,
+            .group = 11,
+            .node = 13,
+            .generation = 7,
+            .incarnation = @splat(17),
+        };
+        const command = "{\"action\":\"imported\"}";
+        current_generation: u64 = 8,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnsupportedOperation;
+        }
+
+        fn apply(_: *anyopaque, a: std.mem.Allocator, command_json: []const u8, _: api_operation.RequestContext) ![]u8 {
+            try std.testing.expectEqualStrings(command, command_json);
+            return a.dupe(u8, "legacy");
+        }
+
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, request: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.setting_admin);
+            try std.testing.expectEqual(.restore_worker_apply, std.meta.activeTag(call));
+            const mutation = call.restore_worker_apply;
+            try std.testing.expectEqualStrings(command, mutation.command_json);
+            try std.testing.expect(mutation.progress_only);
+            try std.testing.expectEqualDeep(token, mutation.owner);
+            if (mutation.owner.generation != self.current_generation) return error.NotLeader;
+            return a.dupe(u8, "owned");
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: StatusSource = .{ .ptr = &fixture, .vtable = &.{
+        .status = Fixture.status,
+        .system_catalog = Fixture.catalog,
+        .apply_restore_staging = Fixture.apply,
+    } };
+    const request: api_operation.RequestContext = .{ .setting_admin = true, .restore_work = Fixture.token };
+    try std.testing.expectError(error.NotLeader, source.applyRestoreStaging(a, Fixture.command, request));
+    fixture.current_generation = Fixture.token.generation;
+    const owned = try source.applyRestoreStaging(a, Fixture.command, request);
+    defer a.free(owned);
+    try std.testing.expectEqualStrings("owned", owned);
+    const legacy = try source.applyRestoreStaging(a, Fixture.command, .{});
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("legacy", legacy);
 }
 
 fn restoreJobIdFromPath(path: []const u8) ?u64 {
@@ -54507,12 +54602,32 @@ test "api http server marks every proven table mutation pre-admission failure" {
         defer drop_response.deinit(alloc);
         try expectPublicMetadataMutationNotAdmittedTextResponse(drop_response, expected_body);
     }
+
+    var source = FakeSource{ .mutation_error = error.MetadataMutationNotApplied };
+    var server = ApiHttpServer.init(alloc, .{}, source.iface(), null, null);
+    defer server.deinit();
+
+    var superseded = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = "/tables/docs",
+        .content_type = "application/json",
+        .body = "{}",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After").?);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?,
+    );
+    try std.testing.expect(superseded.header(http_common.metadata_mutation_not_admitted_header) == null);
 }
 
 test "api http server retries only pre-admission public table drop failures" {
     const alloc = std.testing.allocator;
     const FailureMode = enum {
         transient_then_success,
+        superseded,
         explicit_ambiguous,
         linearizable_timeout,
         unexpected_http_status,
@@ -54541,6 +54656,7 @@ test "api http server retries only pre-admission public table drop failures" {
             self.drop_calls += 1;
             switch (self.mode) {
                 .transient_then_success => if (self.drop_calls == 1) return error.NotLeader,
+                .superseded => return error.MetadataMutationNotApplied,
                 .explicit_ambiguous => return error.MetadataMutationOutcomeUnknown,
                 .linearizable_timeout => return error.MetadataLinearizableReadTimeout,
                 .unexpected_http_status => return error.UnexpectedHttpStatus,
@@ -54564,6 +54680,22 @@ test "api http server retries only pre-admission public table drop failures" {
     defer recovered.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 204), recovered.status);
     try std.testing.expectEqual(@as(usize, 2), recovered_source.drop_calls);
+
+    var superseded_source = FakeSource{ .mode = .superseded };
+    var superseded_server = ApiHttpServer.init(alloc, .{}, superseded_source.iface(), null, null);
+    defer superseded_server.deinit();
+    var superseded = try executeHttpxTestRequest(&superseded_server, .{
+        .method = .DELETE,
+        .uri = "/tables/docs",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After").?);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?,
+    );
+    try std.testing.expectEqual(@as(usize, 1), superseded_source.drop_calls);
 
     const ambiguous_modes = [_]FailureMode{
         .explicit_ambiguous,
@@ -59737,7 +59869,7 @@ test "api http server cluster overwrite restores from read-only repository witho
     server.cfg.node_config = null;
     var attempt_id: u64 = 0;
     var established = false;
-    try server.runRestoreJob(recovery_state.value.job_id, &attempt_id, &established);
+    try server.runRestoreJob(recovery_state.value.job_id, server.restore_leadership_term.load(.acquire), &attempt_id, &established);
     try std.testing.expect(established);
     const finished = (try server.restore_job_store.loadCached(alloc, recovery_state.value.job_id)).?;
     defer alloc.free(finished);

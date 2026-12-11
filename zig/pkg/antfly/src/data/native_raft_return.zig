@@ -22,6 +22,94 @@ const receipts = @import("storage/raft_return_receipts.zig");
 const wire = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
+/// Check the current QuePaxa placement before staging a disjoint Raft roster.
+/// The caller has already verified the sealed image and read metadata at quorum.
+pub fn prepublicationStore(
+    snapshot: *const @import("../metadata/api.zig").AdminSnapshot,
+    table: *const @import("../metadata/table_manager.zig").TableRecord,
+    plan: handoff.ReturnPlan,
+    node_id: u64,
+    store_id: u64,
+) !*const @import("../metadata/table_manager.zig").StoreRecord {
+    const admin = @import("../metadata/admin.zig");
+    const manager = @import("../metadata/table_manager.zig");
+    const incarnation = snapshot.status.metadata_incarnation orelse return error.WrongReplicaPlacement;
+    // The catalog currently provisions the original epoch with a fixed roster.
+    if (plan.source_group != plan.target_group or plan.source_epoch != 1 or
+        !std.mem.eql(u8, &incarnation, &plan.source_incarnation))
+        return error.WrongReplicaPlacement;
+    for (plan.target_voters) |target| {
+        if (std.mem.indexOfScalar(u64, plan.source_voters, target) != null)
+            return error.WrongReplicaPlacement;
+    }
+    var seen: [255]bool = @splat(false);
+    var count: usize = 0;
+    if (plan.source_voters.len > seen.len) return error.WrongReplicaPlacement;
+    for (snapshot.placement_intents) |intent| {
+        const record = intent.record;
+        if (record.group_id != plan.source_group) continue;
+        const slot = std.mem.indexOfScalar(u64, plan.source_voters, record.local_node_id) orelse
+            return error.WrongReplicaPlacement;
+        if (seen[slot] or record.replica_id != slot + 1 or record.metadata_version != 1 or
+            record.bootstrap_mode != .quepaxa_genesis or record.initial_fk_root_generation != 0 or
+            record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+            record.native_return_plan != null or intent.store_id == 0 or intent.learner_node_ids.len != 0 or
+            intent.serving_state != .serving or intent.relocation_generation != 0 or
+            !std.mem.eql(u64, intent.peer_node_ids, plan.source_voters))
+            return error.WrongReplicaPlacement;
+        seen[slot] = true;
+        count += 1;
+    }
+    if (count != plan.source_voters.len or count == 0)
+        return error.WrongReplicaPlacement;
+
+    const store = admin.findStore(snapshot, store_id) orelse return error.WrongReplicaPlacement;
+    if (store.node_id != node_id or store.drain_requested or
+        !manager.placementRoleCompatible(table.placement_role, store.role))
+        return error.WrongReplicaPlacement;
+    for (snapshot.nodes) |node| {
+        if (node.node_id == node_id and manager.nodeLifecycleActive(node.lifecycle)) return store;
+    }
+    return error.WrongReplicaPlacement;
+}
+
+/// The approved plan and verification key are supplied separately.
+pub const Bundle = struct {
+    arena: std.heap.ArenaAllocator,
+    metadata: Metadata,
+    image: Image,
+
+    pub const Metadata = struct {
+        target_group: u64,
+        seals: []const handoff.Receipt,
+        receipts: []const handoff.ReplayReceipt,
+    };
+
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory: []const u8) !Bundle {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+        var dir = try std.Io.Dir.cwd().openDir(io, directory, .{});
+        defer dir.close(io);
+        const encoded = try dir.readFileAlloc(io, "return.json", alloc, .limited(64 * 1024 * 1024));
+        const metadata = try std.json.parseFromSliceLeaky(Metadata, alloc, encoded, .{ .allocate = .alloc_always });
+        if (metadata.target_group == 0) return error.InvalidHandoffPlan;
+        const limits = @import("../raft/storage/snapshot_payload_store.zig");
+        const bytes = try dir.readFileAlloc(io, "snapshot.bin", alloc, .limited(limits.max_payload_bytes));
+        if (bytes.len == 0) return error.HandoffSnapshotUnavailable;
+        const manifest = dir.readFileAlloc(io, "snapshot-manifest.bin", alloc, .limited(limits.max_application_manifest_bytes)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        return .{ .arena = arena, .metadata = metadata, .image = .{ .bytes = bytes, .manifest = manifest } };
+    }
+
+    pub fn deinit(self: *Bundle) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const Prepared = struct {
     image: Image,
     term: u64,

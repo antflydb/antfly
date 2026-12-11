@@ -1527,7 +1527,7 @@ pub const Operations = struct {
         return adapter.fetchMedianKey(alloc, group_id) catch |err| switch (err) {
             error.UnknownGroup => error.NotFound,
             error.UnsupportedOperation => error.Unsupported,
-            else => error.Internal,
+            else => mapCommonReadError(err) orelse error.Internal,
         };
     }
 

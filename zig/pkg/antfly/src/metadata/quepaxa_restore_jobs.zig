@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const jobs = @import("../api/restore_jobs.zig");
+const catalog = @import("quepaxa_catalog.zig");
+const metadata_jobs = @import("job_state.zig");
+const service = @import("service.zig");
+const storage = @import("storage/mod.zig");
+const staging = @import("restore_staging.zig");
+
+pub fn Store(comptime Group: type) type {
+    return struct {
+        pub fn persistence(group: *Group) jobs.ReplicatedPersistence {
+            return jobs.ReplicatedPersistence.fromLocal(group, .{
+                .load = load,
+                .get = get,
+                .put = put,
+                .create = create,
+                .create_with_staging = createWithStaging,
+                .delete = delete,
+                .delete_many = deleteMany,
+                .delete_matching = deleteMatching,
+            });
+        }
+
+        pub fn executionGuard(group: *Group) jobs.ExecutionGuard {
+            return .{ .ptr = group, .is_current = isCurrent, .capture = capture };
+        }
+
+        fn isCurrent(ptr: *anyopaque, generation: u64) bool {
+            return groupFrom(ptr).locallyHoldsWork(generation);
+        }
+
+        fn capture(ptr: *anyopaque, generation: u64) !metadata_jobs.WorkToken {
+            const token = try groupFrom(ptr).acquireWork();
+            if (token.generation != generation) return error.NotLeader;
+            return token;
+        }
+
+        fn groupFrom(ptr: *anyopaque) *Group {
+            return @ptrCast(@alignCast(ptr));
+        }
+
+        fn load(ptr: *anyopaque, a: std.mem.Allocator) ![]jobs.ReplicatedPersistence.OwnedRow {
+            const group = groupFrom(ptr);
+            const cut = try group.readCut();
+            const rows = try group.store.listRestoreJobRows(a, cut.group);
+            errdefer group.store.freeRestoreJobRows(a, rows);
+            const out = try a.alloc(jobs.ReplicatedPersistence.OwnedRow, rows.len);
+            for (rows, out) |row, *owned| owned.* = .{ .key = row.key, .value = row.value };
+            a.free(rows);
+            return out;
+        }
+
+        fn get(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+            const group = groupFrom(ptr);
+            const token = try group.acquireWork();
+            return group.store.getRestoreJobRecord(a, token.group, key);
+        }
+
+        fn commit(group: *Group, generation: u64, command: storage.TransitionCommand) !metadata_jobs.WorkToken {
+            const token = try capture(group, generation);
+            const a = group.peer.alloc;
+            try storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
+            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
+            if (required > catalog.table_topology_version) {
+                const active = (try group.store.topologyActivation(token.group)) orelse
+                    return error.TableTopologyProtocolUpgradeRequired;
+                if (required > catalog.restore_topology_version or !active.satisfies(group.topologyActivation(required)))
+                    return error.TableTopologyProtocolUpgradeRequired;
+            }
+            const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+            const request_id = entropy.interface().int(u128) | 1;
+            for (0..4) |_| {
+                const receipt = group.publishWork(token, request_id, command) catch |err| switch (err) {
+                    // The exact-prefix proposal never applied. Keep the
+                    // captured owner and revalidate it at the next prefix.
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                _ = try group.waitForApplied(receipt);
+                return token;
+            }
+            return error.MetadataMutationNotApplied;
+        }
+
+        fn put(ptr: *anyopaque, key: []const u8, value: []const u8, generation: u64) !void {
+            const group = groupFrom(ptr);
+            const token = try commit(group, generation, .{ .upsert_restore_job = .{ .key = key, .value = value } });
+            const a = group.peer.alloc;
+            const committed = (try group.store.getRestoreJobRecord(a, token.group, key)) orelse
+                return error.RestoreJobCommitNotApplied;
+            defer a.free(committed);
+            if (!std.mem.eql(u8, committed, value)) return error.RestoreJobCommitNotApplied;
+        }
+
+        fn create(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8, value: []const u8, generation: u64) ![]u8 {
+            const group = groupFrom(ptr);
+            const token = try commit(group, generation, .{ .create_restore_job = .{ .key = key, .value = value } });
+            return (try group.store.getRestoreJobRecord(a, token.group, key)) orelse error.RestoreJobCommitNotApplied;
+        }
+
+        fn createWithStaging(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, generation: u64) ![]u8 {
+            const group = groupFrom(ptr);
+            const guard = try staging.PlanGuard.read(a, plan_json);
+            const cfg = group.peer.log.config;
+            try group.store.requireMetadataIncarnation(cfg.group, guard.expected_incarnation);
+            const token = try commit(group, generation, .{ .create_restore_job_with_staging = .{
+                .key = key,
+                .value = value,
+                .plan_json = plan_json,
+            } });
+            return (try group.store.getRestoreJobRecord(a, token.group, key)) orelse error.RestoreJobCommitNotApplied;
+        }
+
+        fn delete(ptr: *anyopaque, key: []const u8, generation: u64) !void {
+            return deleteMany(ptr, &.{key}, generation);
+        }
+
+        fn deleteMany(ptr: *anyopaque, keys: []const []const u8, generation: u64) !void {
+            if (keys.len == 0) return;
+            const group = groupFrom(ptr);
+            const token = try commit(group, generation, .{ .remove_restore_jobs = .{ .keys = keys } });
+            const a = group.peer.alloc;
+            for (keys) |key| {
+                if (try group.store.getRestoreJobValue(a, token.group, key)) |row| {
+                    a.free(row);
+                    return error.RestoreJobCommitNotApplied;
+                }
+            }
+        }
+
+        fn deleteMatching(ptr: *anyopaque, key: []const u8, value_hash: []const u8, generation: u64) !bool {
+            const group = groupFrom(ptr);
+            const token = try commit(group, generation, .{ .remove_restore_job_if_matches = .{
+                .key = key,
+                .value_hash = value_hash,
+            } });
+            const a = group.peer.alloc;
+            const current = (try group.store.getRestoreJobValue(a, token.group, key)) orelse return true;
+            defer a.free(current);
+            const digest = metadata_jobs.digest(current);
+            if (std.mem.eql(u8, &digest, value_hash)) return error.RestoreJobCommitNotApplied;
+            return false;
+        }
+    };
+}

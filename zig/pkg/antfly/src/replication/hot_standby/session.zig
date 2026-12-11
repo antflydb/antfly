@@ -13,11 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! In-process HA replication session.
+//! Hot-standby replication session and catch-up progress policy.
 //!
-//! This is the local equivalent of the future streaming transport loop. It
-//! pulls records from a primary slot, durably receives them on a standby, applies
-//! available records, and reports standby progress back to the primary.
+//! The in-process session pulls records from a primary slot, durably receives
+//! them on a standby, applies available records, and reports standby progress.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,6 +32,29 @@ pub const Result = struct {
     applied_count: usize,
     progress: standby_mod.Progress,
 };
+
+pub const CatchUpResult = struct {
+    received_count: usize,
+    applied_count: usize,
+    progress: standby_mod.Progress,
+    current_lsn: u64,
+    last_sent_lsn: u64,
+    next_lsn: u64,
+    end_of_wal: bool,
+};
+
+/// Transport EOF is insufficient while a durable receive prefix still awaits
+/// apply. A deferred local proof must yield to the caller's scheduler, not
+/// spin at EOF or be reported as completed replication.
+pub fn catchUpComplete(result: CatchUpResult) !bool {
+    if (result.end_of_wal and result.progress.applied_lsn == result.progress.received_lsn) return true;
+    if (result.received_count == 0 and result.applied_count == 0) {
+        if (result.progress.applied_lsn < result.progress.received_lsn)
+            return error.CatalogPublicationProofPending;
+        return error.InternalReplicationDidNotAdvance;
+    }
+    return false;
+}
 
 pub fn replicateAvailable(
     alloc: Allocator,

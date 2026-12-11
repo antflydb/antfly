@@ -43,17 +43,23 @@ pub const Results = struct {
     observer: Observer,
     group: u64,
     application: u64,
+    base_index: u64 = 0,
 
-    fn offset(index: u64) !u64 {
-        if (index == 0) return error.InvalidApplicationResult;
-        return std.math.mul(u64, index - 1, @sizeOf(Frame));
+    fn offset(self: Results, index: u64) !u64 {
+        if (index <= self.base_index) return error.InvalidApplicationResult;
+        return std.math.mul(u64, index - self.base_index - 1, @sizeOf(Frame));
+    }
+
+    fn endOffset(self: Results, index: u64) !u64 {
+        if (index < self.base_index) return error.InvalidApplicationResult;
+        return std.math.mul(u64, index - self.base_index, @sizeOf(Frame));
     }
 
     pub fn recover(self: Results, log: anytype, index: u64, hash: [32]u8) !bool {
-        const end = try std.math.mul(u64, index, @sizeOf(Frame));
+        const end = try self.endOffset(index);
         const length = try self.file.length(self.io);
         if (length < end or length - end > @sizeOf(Frame)) return error.InvalidApplicationResultsLength;
-        if (index > 0) {
+        if (index > self.base_index) {
             var frame: Frame = undefined;
             try self.read(index, &frame);
             if (!std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
@@ -85,19 +91,19 @@ pub const Results = struct {
     }
 
     fn read(self: Results, index: u64, frame: *Frame) !void {
-        if (try self.file.readPositionalAll(self.io, frame, try offset(index)) != frame.len or
+        if (try self.file.readPositionalAll(self.io, frame, try self.offset(index)) != frame.len or
             !valid(frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
     }
 
-    pub fn prefixBytes(index: u64) !usize {
-        return std.math.cast(usize, try std.math.mul(u64, index, @sizeOf(Frame))) orelse error.SnapshotTooLarge;
+    pub fn prefixBytes(self: Results, index: u64) !usize {
+        return std.math.cast(usize, try self.endOffset(index)) orelse error.SnapshotTooLarge;
     }
 
     pub fn validatePrefix(self: Results, log: anytype, index: u64, bytes: []const u8) !void {
-        if (bytes.len != try prefixBytes(index)) return error.InvalidApplicationResultsLength;
-        var hash = try log.prefixHash(0);
+        if (bytes.len != try self.prefixBytes(index)) return error.InvalidApplicationResultsLength;
+        var hash = try log.prefixHash(self.base_index);
         var frames = std.mem.window(u8, bytes, @sizeOf(Frame), @sizeOf(Frame));
-        var slot: u64 = 0;
+        var slot = self.base_index;
         while (frames.next()) |raw| {
             slot += 1;
             const frame: *const Frame = raw[0..@sizeOf(Frame)];
@@ -132,7 +138,7 @@ pub const Results = struct {
     // case the previous writer stopped between its write and file fsync.
     pub fn recoverRecord(self: Results, index: u64, value: u256, hash: [32]u8) !bool {
         var frame: Frame = undefined;
-        const n = try self.file.readPositionalAll(self.io, &frame, try offset(index));
+        const n = try self.file.readPositionalAll(self.io, &frame, try self.offset(index));
         if (n != frame.len or !valid(&frame)) return false;
         if (!self.matches(index, &frame) or std.mem.readInt(u256, frame[28..60], .big) != value or
             !std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
@@ -155,7 +161,7 @@ pub const Results = struct {
             if (result.primary_effect_absent and tag.len < tag_max) frame[primary_effect_absent_offset] = 1;
         }
         std.crypto.hash.Blake3.hash(frame[0..224], frame[224..], .{});
-        try self.file.writePositionalAll(self.io, &frame, try offset(index));
+        try self.file.writePositionalAll(self.io, &frame, try self.offset(index));
         try self.file.sync(self.io);
     }
 };

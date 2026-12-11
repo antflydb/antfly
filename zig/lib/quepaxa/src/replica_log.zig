@@ -44,16 +44,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             incarnation: ?[32]u8 = null,
             parent: ?qp.membership.Anchor = null,
             /// A separately verified application snapshot supplies the prefix
-            /// in a migrated, fixed configuration. Its hash binds the entire
-            /// source handoff including the exact application snapshot digest.
+            /// in a migrated configuration. Its hash binds the entire source
+            /// handoff and stays fixed as ordered voter configurations change.
             snapshot_base: ?qp.membership.Anchor = null,
 
             fn local(self: Config) !u8 {
                 if (self.group == 0 or self.epoch == 0) return error.InvalidConfiguration;
                 if (self.incarnation != null and !self.ordered_membership) return error.InvalidConfiguration;
                 if (self.snapshot_base) |base| {
-                    if (base.index == 0 or base.index == std.math.maxInt(u64) or self.epoch != 1 or self.application == 0 or
-                        self.ordered_membership or self.parent != null) return error.InvalidConfiguration;
+                    if (base.index == 0 or base.index == std.math.maxInt(u64) or self.application == 0)
+                        return error.InvalidConfiguration;
+                    if (self.ordered_membership) {
+                        if (self.incarnation == null or std.mem.allEqual(u8, &base.hash, 0)) return error.InvalidConfiguration;
+                        if (self.parent) |parent| if (parent.index <= base.index) return error.InvalidConfiguration;
+                    } else if (self.epoch != 1 or self.parent != null) return error.InvalidConfiguration;
                 }
                 if (self.ordered_membership) {
                     if ((self.parent == null) != (self.epoch == 1)) return error.InvalidConfiguration;
@@ -69,13 +73,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
 
             const ordered_size = 76 + 8 * voters;
-            const Manifest = [ordered_size + 32]u8;
+            const scoped_size = ordered_size + 32;
+            const anchored_size = scoped_size + 40;
+            const Manifest = [anchored_size]u8;
 
             /// Names the local bootstrap claim. Include the local voter and
             /// the exact versioned WAL manifest, including voter order.
             pub fn genesisIdentity(self: Config) ![32]u8 {
+                if (self.epoch != 1 or self.parent != null or (self.snapshot_base != null and !self.ordered_membership))
+                    return error.InvalidConfiguration;
+                return self.enrollmentIdentity();
+            }
+
+            /// Bind a local directory claim to the exact versioned WAL identity.
+            pub fn enrollmentIdentity(self: Config) ![32]u8 {
                 _ = try self.local();
-                if (self.epoch != 1 or self.parent != null or self.snapshot_base != null) return error.InvalidConfiguration;
                 var frame: Manifest = undefined;
                 var identity: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(self.manifest(&frame), &identity, .{});
@@ -83,7 +95,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
 
             fn manifest(self: Config, frame: *Manifest) []const u8 {
-                @memcpy(frame[0..4], if (self.incarnation != null) "QPL5" else if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
+                const anchored = self.ordered_membership and self.snapshot_base != null;
+                @memcpy(frame[0..4], if (anchored) "QPL6" else if (self.incarnation != null) "QPL5" else if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);
                 std.mem.writeInt(u64, frame[12..20], self.group, .little);
                 std.mem.writeInt(u64, frame[20..28], self.epoch, .little);
@@ -92,12 +105,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (!self.ordered_membership and self.application == 0) return frame[0..end];
                 std.mem.writeInt(u64, frame[end..][0..8], self.application, .little);
                 if (!self.ordered_membership and self.snapshot_base == null) return frame[0 .. end + 8];
-                const anchor = self.snapshot_base orelse self.parent orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
+                const anchor = (if (self.ordered_membership) self.parent else self.snapshot_base) orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
                 std.mem.writeInt(u64, frame[end + 8 ..][0..8], anchor.index, .little);
                 frame[end + 16 ..][0..32].* = anchor.hash;
                 if (self.incarnation) |id| {
-                    frame[ordered_size..].* = id;
-                    return frame;
+                    frame[ordered_size..][0..32].* = id;
+                    if (anchored) {
+                        const base = self.snapshot_base.?;
+                        std.mem.writeInt(u64, frame[scoped_size..][0..8], base.index, .little);
+                        frame[scoped_size + 8 ..][0..32].* = base.hash;
+                        return frame;
+                    }
+                    return frame[0..scoped_size];
                 }
                 return frame[0..ordered_size];
             }
@@ -105,9 +124,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// Provision only this derived key to a joining node for reading
             /// the sealed history of this specific predecessor configuration.
             pub fn handoffKey(self: Config, shared: [32]u8, receiver: u64) [32]u8 {
+                return self.historyKey(shared, receiver, "QuePaxa read-only history transfer v1");
+            }
+
+            pub fn inheritedHistoryKey(self: Config, shared: [32]u8, receiver: u64) [32]u8 {
+                return self.historyKey(shared, receiver, "QuePaxa read-only inherited history v1");
+            }
+
+            fn historyKey(self: Config, shared: [32]u8, receiver: u64, domain: []const u8) [32]u8 {
                 const voting_key = self.peerKey(shared);
                 var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&voting_key);
-                mac.update("QuePaxa read-only history transfer v1");
+                mac.update(domain);
                 var id: [8]u8 = undefined;
                 std.mem.writeInt(u64, &id, receiver, .little);
                 mac.update(&id);
@@ -154,6 +181,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub const History = qp.membership.History;
         pub const sealDigest = qp.membership.digest;
         pub const encodeSuccessor = qp.membership.encode;
+        pub const encodePlannedSuccessor = qp.membership.encodePlanned;
         pub const RaftReturn = qp.membership.RaftReturn;
         pub const SlotId = qp.SlotId;
         pub const Proposal = Core.Proposer;
@@ -217,8 +245,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const first = try wal.readAt(a, 1) orelse return error.MissingConsensusRecord;
             defer a.free(first.data);
             const scoped = expected.incarnation != null;
-            const size: usize = if (scoped) @sizeOf(Config.Manifest) else Config.ordered_size;
-            if (first.lsn != 1 or first.data.len != size or !std.mem.eql(u8, first.data[0..4], if (scoped) "QPL5" else "QPL3")) return error.ReplicaManifestMismatch;
+            const imported = expected.snapshot_base != null;
+            const size: usize = if (imported) Config.anchored_size else if (scoped) Config.scoped_size else Config.ordered_size;
+            if (first.lsn != 1 or first.data.len != size or !std.mem.eql(u8, first.data[0..4], if (imported) "QPL6" else if (scoped) "QPL5" else "QPL3")) return error.ReplicaManifestMismatch;
             var cfg = expected;
             const pos = Config.ordered_size - 40;
             cfg.parent = .{ .index = std.mem.readInt(u64, first.data[pos..][0..8], .little), .hash = first.data[pos + 8 ..][0..32].* };
@@ -681,7 +710,23 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn handoffInfo(self: *const Self, _: std.mem.Allocator) !History {
             try self.checkReady();
             const cut = self.sealed orelse return error.ParentNotSealed;
-            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .incarnation = self.config.incarnation, .anchor = .{ .index = cut, .hash = self.prefix_hash } };
+            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .incarnation = self.config.incarnation, .anchor = .{ .index = cut, .hash = self.prefix_hash }, .snapshot_base = self.config.snapshot_base };
+        }
+
+        /// A mounted successor keeps the sealed cut of its predecessor.
+        /// Its own decisions and votes are outside this transfer capability.
+        pub fn inheritedHistory(self: *const Self) !History {
+            try self.checkReady();
+            const cut = self.config.parent orelse return error.ParentHistoryRequired;
+            if (!self.activated) return error.IncompleteHandoff;
+            if (self.baseIndex() != 0) return error.SnapshotRequired;
+            return .{
+                .group = self.config.group,
+                .epoch = self.config.epoch - 1,
+                .application = self.config.application,
+                .incarnation = self.config.incarnation,
+                .anchor = cut,
+            };
         }
 
         pub fn authorizeHandoff(self: *Self, a: std.mem.Allocator, receiver: u64) !void {
@@ -689,6 +734,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const c = try self.fetch(a, self.decisions.get(cut).?);
             defer c.deinit(a);
             if (!qp.membership.contains(c.bytes(), receiver)) return error.UnknownVoter;
+        }
+
+        /// A Raft return seals the WAL one entry beyond the application image.
+        pub fn raftReturnCut(self: *const Self) ?u64 {
+            const cut = self.sealed orelse return null;
+            return self.payloads.get(self.decisions.get(cut).?).?.raft_cut;
         }
 
         /// Return the plan chosen by this sealed history. This evidence is
@@ -704,21 +755,73 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return RaftReturn.decode(content.bytes(), payload.successor_epoch);
         }
 
+        /// The catalog can attest this digest together with handoffInfo's cut.
+        pub fn successorPlanDigest(self: *Self, a: std.mem.Allocator) !?[32]u8 {
+            try self.checkReady();
+            const cut = self.sealed orelse return error.ParentNotSealed;
+            const value = self.decisions.get(cut).?;
+            const payload = try self.nativePayload(value, cut);
+            if (payload.raft_cut != null) return error.WrongSuccessor;
+            const content = try self.fetch(a, value);
+            defer content.deinit(a);
+            return qp.membership.planDigest(content.bytes(), payload.successor_epoch);
+        }
+
         /// Import from an authenticated source of a sealed old history. A terminal
         /// decision can only name one successor, even with disjoint voter sets.
         /// The host supplies a private WAL for the new voter. Retrying resumes
         /// a partial transfer; recover never mounts it before the activation sync.
         pub fn installSuccessor(a: std.mem.Allocator, wal: *Wal, old: anytype, node: u64, members: [voters]u64) !Self {
+            return installSuccessorWithConfig(a, wal, old, node, members, null, null);
+        }
+
+        /// The caller supplies a control-plane authorized identity and sealed
+        /// cut. Reject a different donor history before changing the WAL.
+        pub fn installAuthorizedSuccessor(a: std.mem.Allocator, wal: *Wal, old: anytype, expected: Config) !Self {
+            if (expected.parent == null) return error.ParentHistoryRequired;
+            _ = try expected.local();
+            return installSuccessorWithConfig(a, wal, old, expected.node, expected.members, expected, null);
+        }
+
+        /// Before modifying the WAL, match both the authorized history and the
+        /// catalog plan recorded in its terminal decision.
+        pub fn installPlannedSuccessor(a: std.mem.Allocator, wal: *Wal, old: anytype, expected: Config, plan: [32]u8) !Self {
+            if (expected.parent == null) return error.ParentHistoryRequired;
+            _ = try expected.local();
+            return installSuccessorWithConfig(a, wal, old, expected.node, expected.members, expected, plan);
+        }
+
+        /// Check a recovered successor against the catalog plan without
+        /// contacting the predecessor.
+        pub fn requirePredecessorPlan(self: *Self, a: std.mem.Allocator, expected: [32]u8) !void {
+            try self.checkReady();
+            const parent = self.config.parent orelse return error.ParentHistoryRequired;
+            if (!self.activated) return error.IncompleteHandoff;
+            if (parent.index <= self.baseIndex()) return error.SnapshotRequired;
+            const value = self.decisions.get(parent.index) orelse return error.IncompleteHandoff;
+            const terminal = try self.fetch(a, value);
+            defer terminal.deinit(a);
+            const plan = try qp.membership.planDigest(terminal.bytes(), self.config.epoch);
+            if (plan == null or !std.meta.eql(plan.?, expected)) return error.WrongSuccessor;
+        }
+
+        fn installSuccessorWithConfig(a: std.mem.Allocator, wal: *Wal, old: anytype, node: u64, members: [voters]u64, expected: ?Config, expected_plan: ?[32]u8) !Self {
             const history = try old.handoffInfo(a);
             const cut = history.anchor.index;
             if (cut == 0) return error.InvalidConfiguration;
             const epoch = try std.math.add(u64, history.epoch, 1);
+            const cfg: Config = .{ .node = node, .group = history.group, .epoch = epoch, .application = history.application, .incarnation = history.incarnation, .members = members, .ordered_membership = true, .parent = history.anchor, .snapshot_base = history.snapshot_base };
+            if (expected) |authorized| {
+                if (!std.meta.eql(cfg, authorized)) return error.WrongPredecessorHistory;
+            }
             const certificate = (try old.next(a, cut - 1)) orelse return error.ParentNotSealed;
             defer certificate.content.deinit(a);
-            const desired = try qp.membership.encode(a, epoch, &members);
-            defer a.free(desired);
-            if (certificate.disposition != .reconfigure or !std.mem.eql(u8, certificate.content.bytes(), desired)) return error.WrongSuccessor;
-            const cfg: Config = .{ .node = node, .group = history.group, .epoch = epoch, .application = history.application, .incarnation = history.incarnation, .members = members, .ordered_membership = true, .parent = history.anchor };
+            if (certificate.disposition != .reconfigure or !qp.membership.matchesVoters(certificate.content.bytes(), epoch, &members)) return error.WrongSuccessor;
+            const plan = try qp.membership.planDigest(certificate.content.bytes(), epoch);
+            if (expected == null and plan != null) return error.AuthorizedSuccessorRequired;
+            if (expected_plan) |required| {
+                if (plan == null or !std.meta.eql(plan.?, required)) return error.WrongSuccessor;
+            }
             var self = if (wal.lastLsn() == 0) try createManifest(a, wal, cfg) else try recoverFrames(a, wal, cfg);
             errdefer self.deinit();
             if (self.activated) return self;
@@ -749,9 +852,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 self.inherited_cuts.getLast() != anchor.index) return error.InvalidConsensusRecord;
             const final = try self.fetch(self.store.a, self.decisions.get(anchor.index).?);
             defer final.deinit(self.store.a);
-            const desired = try qp.membership.encode(self.store.a, self.config.epoch, &self.config.members);
-            defer self.store.a.free(desired);
-            if (!std.mem.eql(u8, final.bytes(), desired)) return error.WrongSuccessor;
+            if (!qp.membership.matchesVoters(final.bytes(), self.config.epoch, &self.config.members)) return error.WrongSuccessor;
         }
 
         fn importDecision(self: *Self, frame: []const u8) !void {

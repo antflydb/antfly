@@ -65,6 +65,10 @@ class MetadataCluster:
         catalog=False,
         initial_placement=False,
         placement_backend="raft",
+        reconcile_successors=False,
+        repair_placements=False,
+        repair_failed_stores=False,
+        automatic_split_bytes=None,
     ):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
@@ -89,12 +93,26 @@ class MetadataCluster:
             "--auth",
             "false",
         ]
+        if automatic_split_bytes is not None:
+            config = home / "split-config.json"
+            config.write_text(json.dumps({
+                "disable_shard_alloc": False,
+                "max_shard_size_bytes": automatic_split_bytes,
+                "max_shards_per_table": 2,
+            }))
+            command.extend(("--config", str(config)))
         if mode is not None:
             group = (1 << 63) | 1 if catalog else 901
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
             if initial_placement:
                 profile["initial_placement"] = True
                 profile["initial_placement_backend"] = placement_backend
+            if reconcile_successors:
+                profile["reconcile_successors"] = True
+            if repair_placements:
+                profile["repair_placements"] = True
+            if repair_failed_stores:
+                profile["repair_failed_stores"] = True
             if claim is not None:
                 profile["claim_from_generation"] = claim
             path = home / "profile.json"

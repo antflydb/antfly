@@ -86,7 +86,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 144 adds replica-local repair controls and the storage-owner table point projection.
 // Version 145 adds the committed work assignment for a QuePaxa data shard.
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
-pub const abi_version: u32 = 146;
+// Version 147 holds a recovery context for one transaction record across the owner ABI.
+pub const abi_version: u32 = 147;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -739,8 +740,10 @@ pub const DataApplySnapshotRequest = extern struct {
 };
 
 pub const DataApplyPrepareSnapshotRequest = extern struct {
+    pub const retain_source_history: u32 = 1;
+
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    flags: u32 = 0,
     group_id: u64 = 0,
     applied_index: u64 = 0,
 };
@@ -804,6 +807,8 @@ pub const DataApplyProjectionKind = enum(u32) {
     raft_return_receipt = 13,
     /// Verify the same receipt set and the published native primary.
     verify_native_raft_return = 14,
+    /// after_sequence=cut, after_key=approved import origin.
+    verify_native_raft_import = 15,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -972,6 +977,10 @@ pub const TransactionRecoveryCleanupFn = *const fn (
 /// Distributed control callbacks retained by a live owner for transaction
 /// recovery. Callback byte slices are borrowed only for each synchronous call.
 pub const TransactionRecoveryCompletionFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) Status;
+/// On success a null context skips the record. Otherwise mutation callbacks
+/// receive the scoped context until close_scope_fn releases it.
+pub const TransactionRecoveryOpenScopeFn = *const fn (?*anyopaque, u64, BorrowedBytes, *?*anyopaque) callconv(.c) Status;
+pub const TransactionRecoveryCloseScopeFn = *const fn (*anyopaque) callconv(.c) void;
 
 pub const TransactionRecoveryConfig = extern struct {
     enabled: u8 = 0,
@@ -990,6 +999,9 @@ pub const TransactionRecoveryConfig = extern struct {
     cleanup_transaction_fn: ?TransactionRecoveryCleanupFn = null,
     resolve_external_participant_fn: ?TransactionRecoveryResolveExternalFn = null,
     enqueue_completion_fn: ?TransactionRecoveryCompletionFn = null,
+    completion_ctx: ?*anyopaque = null,
+    open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
+    close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -2666,6 +2678,23 @@ pub extern fn antfly_storage_owner_artifact_publication_history(
     request: *const JsonOperationRequest,
     out_response: *OwnedBytes,
 ) callconv(.c) Status;
+pub const SplitImportProgress = extern struct {
+    transition_id: u64 = 0,
+    attempt_epoch: u64 = 0,
+    source_group_id: u64 = 0,
+    destination_group_id: u64 = 0,
+    sequence: u64 = 0,
+    complete: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_split_import_progress(
+    owner: ?*anyopaque,
+    expected_start: BorrowedBytes,
+    expected_end: BorrowedBytes,
+    out_progress: *SplitImportProgress,
+) callconv(.c) Status;
+
 pub extern fn antfly_storage_owner_split_history_policy(
     owner: ?*anyopaque,
     out_response: *OwnedBytes,
@@ -2731,6 +2760,12 @@ pub extern fn antfly_storage_owner_source_artifact_json(
     out: *OwnedBytes,
 ) Status;
 
+pub extern fn antfly_data_apply_store_begin_staged_group(
+    store: ?*anyopaque,
+    request: *const DataApplyGroupRequest,
+    out_transition: *?*anyopaque,
+) Status;
+
 pub extern fn antfly_storage_owner_online_merge_io_json(
     owner: ?*anyopaque,
     request: *const ControlledJsonOperationRequest,
@@ -2747,6 +2782,12 @@ pub extern fn antfly_storage_backup_pin_reclaim_json(
     context: ?*anyopaque,
     request: *const BackupPinReclaimRequest,
     out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_snapshot_prepare_import(
+    request: *const SnapshotPrepareRequest,
+    origin: *const [32]u8,
+    out_snapshot: *?*anyopaque,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_snapshot_prepare(

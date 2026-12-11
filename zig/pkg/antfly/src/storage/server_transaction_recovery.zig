@@ -127,6 +127,30 @@ pub fn recoverOnce(alloc: Allocator, store: anytype, config: Config) !types.Tran
 
 pub const RunSummary = driver.RunSummary;
 
+const RecordScope = struct {
+    config: Config,
+    scope: ?@import("server_transaction_recovery_contract.zig").Scope = null,
+
+    fn open(config: Config, owner: ?[]const u8, summary: *RunSummary) ?RecordScope {
+        const participant = owner orelse return .{ .config = config };
+        if (config.open_scope_fn) |enter| {
+            const scope = (enter(config.resolver_ctx.?, participant) catch {
+                summary.record_failures += 1;
+                return null;
+            }) orelse return null;
+            var scoped = config;
+            scoped.resolver_ctx = scope.ctx;
+            return .{ .config = scoped, .scope = scope };
+        }
+        if (config.owns_recovery_fn) |owns| if (!owns(config.resolver_ctx.?, participant)) return null;
+        return .{ .config = config };
+    }
+
+    fn deinit(self: RecordScope) void {
+        if (self.scope) |scope| scope.close(scope.ctx);
+    }
+};
+
 /// One cursor page for a host that schedules recovery from a replicated log.
 /// The worker sends through the supplied replicated callbacks and retains
 /// debt whenever a destination cannot confirm durable application.
@@ -233,12 +257,11 @@ fn runRecoveryPageWithConfig(
                 const participants = try manager.getParticipants(alloc, txn.txn_id);
                 defer transactions_mod.freeParticipantList(alloc, participants);
                 if (participants.len > 0) {
-                    if (config.owns_recovery_fn) |owns| {
-                        if (!owns(config.resolver_ctx.?, participants[0])) continue;
-                    }
+                    const scope = RecordScope.open(config, participants[0], &summary) orelse continue;
+                    defer scope.deinit();
                     summary.notification_attempts += 1;
-                    config.resolve_participant_fn.?(
-                        config.resolver_ctx.?,
+                    scope.config.resolve_participant_fn.?(
+                        scope.config.resolver_ctx.?,
                         txn.txn_id,
                         participants[0],
                         .aborted,
@@ -257,17 +280,29 @@ fn runRecoveryPageWithConfig(
         defer transactions_mod.freeParticipantList(alloc, participants);
         const owner_participant = if (participants.len > 0) participants[0] else null;
         if (config.replicated_metadata and owner_participant == null) return error.InvalidParticipant;
-        if (owner_participant) |owner| if (config.owns_recovery_fn) |owns| {
-            if (!owns(config.resolver_ctx.?, owner)) continue;
-        };
-
+        const unscoped = if (config.open_scope_fn == null)
+            RecordScope.open(config, owner_participant, &summary) orelse continue
+        else
+            null;
         const has_intents = try manager.hasIntents(txn.txn_id);
         const has_replication_outbox = if (config.replicated_metadata) false else try manager.hasReplicationOutbox(txn.txn_id);
+        const cutoff = now_ns -| config.cutoff_ns;
+        const retained_cutoff = now_ns -| config.retained_terminal_ns;
+        var observed_unresolved: ?[][]u8 = null;
+        defer if (observed_unresolved) |items| transactions_mod.freeParticipantList(alloc, items);
+        if (config.open_scope_fn != null and !has_intents and !has_replication_outbox and
+            !transactions_mod.terminalRetentionElapsed(txn, cutoff, retained_cutoff))
+        {
+            observed_unresolved = try manager.getUnresolvedParticipants(alloc, txn.txn_id);
+            if (observed_unresolved.?.len == 0) continue;
+        }
+        const scope = unscoped orelse RecordScope.open(config, owner_participant, &summary) orelse continue;
+        defer scope.deinit();
         var local_effects_resolved = true;
         if (has_intents or has_replication_outbox) {
             if (config.replicated_metadata) {
                 summary.notification_attempts += 1;
-                resolveParticipant(config, txn, owner_participant.?) catch {
+                resolveParticipant(scope.config, txn, owner_participant.?) catch {
                     summary.notification_failures += 1;
                     local_effects_resolved = false;
                 };
@@ -292,8 +327,8 @@ fn runRecoveryPageWithConfig(
             }
         }
 
-        const unresolved = try manager.getUnresolvedParticipants(alloc, txn.txn_id);
-        defer transactions_mod.freeParticipantList(alloc, unresolved);
+        const unresolved = observed_unresolved orelse try manager.getUnresolvedParticipants(alloc, txn.txn_id);
+        defer if (observed_unresolved == null) transactions_mod.freeParticipantList(alloc, unresolved);
         // Only the external registry has the complete source roster. A peer
         // replaying its own terminal decision cannot acknowledge the other
         // sources that still depend on this participant's DAG evidence.
@@ -302,8 +337,6 @@ fn runRecoveryPageWithConfig(
             continue;
         }
         var all_resolved = local_effects_resolved;
-        const retained_cutoff = now_ns -| config.retained_terminal_ns;
-
         var acknowledgements: AcknowledgementWindow = .{};
         for (unresolved) |participant| {
             // Retained coordinators use their self-acknowledgement as the
@@ -319,7 +352,7 @@ fn runRecoveryPageWithConfig(
                 continue;
             }
             summary.notification_attempts += 1;
-            resolveParticipant(config, txn, participant) catch {
+            resolveParticipant(scope.config, txn, participant) catch {
                 summary.notification_failures += 1;
                 all_resolved = false;
                 continue;
@@ -327,15 +360,14 @@ fn runRecoveryPageWithConfig(
             acknowledgements.members[acknowledgements.count] = participant;
             acknowledgements.count += 1;
             if (acknowledgements.count == acknowledgements.members.len) {
-                if (!try acknowledgements.flush(&manager, config, txn.txn_id, owner_participant, &summary)) all_resolved = false;
+                if (!try acknowledgements.flush(&manager, scope.config, txn.txn_id, owner_participant, &summary)) all_resolved = false;
             }
         }
-        if (!try acknowledgements.flush(&manager, config, txn.txn_id, owner_participant, &summary)) all_resolved = false;
+        if (!try acknowledgements.flush(&manager, scope.config, txn.txn_id, owner_participant, &summary)) all_resolved = false;
         if (config.replicated_metadata and all_resolved) {
-            const cutoff = now_ns -| config.cutoff_ns;
             if (transactions_mod.terminalRetentionElapsed(txn, cutoff, retained_cutoff)) {
-                config.cleanup_transaction_fn.?(
-                    config.resolver_ctx.?,
+                scope.config.cleanup_transaction_fn.?(
+                    scope.config.resolver_ctx.?,
                     txn.txn_id,
                     owner_participant.?,
                     cutoff,
@@ -919,17 +951,38 @@ test "transaction recovery executes production pass on borrowed VoprIo" {
 test "replicated recovery batches proven followers preserves uncertain debt and retains self handoff" {
     const alloc = std.testing.allocator;
     const Recorder = struct {
-        const Mode = enum { success, unsupported, unknown, committed_reply_loss };
+        const Mode = enum { success, unsupported, unknown, committed_reply_loss, revoked_scope };
         manager: *transactions_mod.TxnManager,
         mode: Mode,
         batches: usize = 0,
         singles: usize = 0,
         cleanups: usize = 0,
+        scope_open: bool = false,
+        revoked: bool = false,
+        closed: usize = 0,
+        fn openScope(ptr: *anyopaque, owner: []const u8) !?@import("server_transaction_recovery_contract.zig").Scope {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("owner", owner);
+            try std.testing.expect(!self.scope_open);
+            self.scope_open = true;
+            return .{ .ctx = ptr, .close = closeScope };
+        }
+        fn closeScope(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(self.scope_open);
+            self.scope_open = false;
+            self.closed += 1;
+        }
         fn owns(_: *anyopaque, owner: []const u8) bool {
             return std.mem.eql(u8, owner, "owner");
         }
-        fn resolve(_: *anyopaque, _: transactions_mod.TxnId, participant: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {
+        fn resolve(ptr: *anyopaque, _: transactions_mod.TxnId, participant: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {
             if (std.mem.eql(u8, participant, "failed")) return error.GroupLeaderUnavailable;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.mode == .revoked_scope) {
+                try std.testing.expect(self.scope_open);
+                self.revoked = true;
+            }
         }
         fn single(ptr: *anyopaque, txn: transactions_mod.TxnId, owner: []const u8, participant: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -950,6 +1003,10 @@ test "replicated recovery batches proven followers preserves uncertain debt and 
                     try self.manager.markParticipantsResolvedExtraBatch(txn, participants, .{});
                     return error.RaftBatchWriteOutcomeUnknown;
                 },
+                .revoked_scope => {
+                    try std.testing.expect(self.scope_open and self.revoked);
+                    return error.ShardWorkChanged;
+                },
                 .success => try self.manager.markParticipantsResolvedExtraBatch(txn, participants, .{}),
             }
         }
@@ -967,7 +1024,7 @@ test "replicated recovery batches proven followers preserves uncertain debt and 
         participant.* = try std.fmt.allocPrint(alloc, "member-{d}", .{i});
         initialized += 1;
     }
-    for ([_]Recorder.Mode{ .success, .unsupported, .unknown, .committed_reply_loss }) |mode| {
+    for ([_]Recorder.Mode{ .success, .unsupported, .unknown, .committed_reply_loss, .revoked_scope }) |mode| {
         var backend = mem_backend.Backend.init(alloc, .{});
         defer backend.close();
         var runtime_store = try backend.runtimeStore(alloc, .{});
@@ -987,6 +1044,7 @@ test "replicated recovery batches proven followers preserves uncertain debt and 
             .resolver_ctx = &recorder,
             .replicated_metadata = true,
             .owns_recovery_fn = Recorder.owns,
+            .open_scope_fn = if (mode == .revoked_scope) Recorder.openScope else null,
             .resolve_participant_fn = Recorder.resolve,
             .acknowledge_participant_fn = Recorder.single,
             .acknowledge_participants_fn = Recorder.many,
@@ -995,10 +1053,11 @@ test "replicated recovery batches proven followers preserves uncertain debt and 
         try std.testing.expectEqual(@as(usize, 3), recorder.batches);
         try std.testing.expectEqual(@as(usize, if (mode == .unsupported) 130 else 0), recorder.singles);
         try std.testing.expectEqual(@as(usize, 0), recorder.cleanups);
-        try std.testing.expectEqual(@as(u64, if (mode == .unknown or mode == .committed_reply_loss) 131 else 1), stats.notification_failures);
+        try std.testing.expectEqual(@as(usize, if (mode == .revoked_scope) 1 else 0), recorder.closed);
+        try std.testing.expectEqual(@as(u64, if (mode == .unknown or mode == .committed_reply_loss or mode == .revoked_scope) 131 else 1), stats.notification_failures);
         const unresolved = try manager.getUnresolvedParticipants(alloc, txn);
         defer transactions_mod.freeParticipantList(alloc, unresolved);
-        try std.testing.expectEqual(@as(usize, if (mode == .unknown) 132 else 2), unresolved.len);
+        try std.testing.expectEqual(@as(usize, if (mode == .unknown or mode == .revoked_scope) 132 else 2), unresolved.len);
         try std.testing.expectEqual(transactions_mod.TxnStatus.committed, try manager.getTransactionStatus(txn));
     }
 }

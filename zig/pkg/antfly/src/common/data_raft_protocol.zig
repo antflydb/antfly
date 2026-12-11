@@ -74,7 +74,12 @@ pub const batch_scalar_window_retirement_protocol_version: u16 = 76;
 /// reject the packet as a direct requirement they were not asked to meet.
 pub const batch_seed_preparation_protocol_version: u16 = 77;
 pub const batch_dag_constraint_protocol_version: u16 = 78;
-pub const batch_protocol_version: u16 = batch_dag_constraint_protocol_version;
+/// Version 79 can fence a canceled split attempt even before prepare has
+/// reached the source. Older peers cannot interpret the cancel command.
+pub const batch_split_cancel_protocol_version: u16 = 79;
+/// Version 80 qualifies the private split destination's typed apply results.
+pub const batch_split_destination_protocol_version: u16 = 80;
+pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

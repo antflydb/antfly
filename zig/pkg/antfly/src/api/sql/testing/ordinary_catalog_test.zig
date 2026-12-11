@@ -222,6 +222,34 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
     }
 }
 
+test "SQL catalog ordinary connectionless database creation returns a recoverable receipt" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/database-receipt", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    _ = try source.setup(alloc);
+    var server = source.server();
+    defer server.deinit();
+    server.cfg.setting_authority_secret = "test-catalog-secret";
+    server.cfg.setting_authority_issuer = "test-catalog";
+
+    source.lose = .after;
+    source.hide = true;
+    const outcome = try executeSql(&server, alloc, .{}, "CREATE DATABASE receipt_db");
+    const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
+    try std.testing.expectEqual(.unknown, receipt.state);
+    try std.testing.expectEqual(@as(usize, 1), source.applied);
+
+    source.hide = false;
+    const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
+    try std.testing.expectEqual(.committed, observed.state);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
+}
+
 test "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing" {
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();

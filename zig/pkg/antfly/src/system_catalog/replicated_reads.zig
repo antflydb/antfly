@@ -36,6 +36,11 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             try context.ensureActive();
             try request.validate();
         },
+        .sql_index_annotations => |request| {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+        },
         .policy_publication_status => |table_id| {
             try context.ensureActive();
             if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
@@ -80,6 +85,7 @@ pub fn project(
         }, .{}),
         .write_validation => |name| store.tableWriteValidation(a, group, name),
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
+        .sql_index_annotations => |request| store.getSqlIndexAnnotations(a, group, request),
         .sql_catalog_outcome => |request| store.sqlCatalogOutcome(a, group, request),
         .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
         .fk_generation_publication_status => |id| store.fkGenerationPublicationStatusJson(a, group, id),

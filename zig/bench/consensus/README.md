@@ -82,24 +82,73 @@ python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
 The SQL row check reads an acknowledged value from a cold majority and
 requires a retryable failure when only one QuePaxa voter remains. Omit
 `--quepaxa-data` to check the same SQL projection through Raft data voters.
-Add `--sql-ddl` with `--quepaxa-data` to exercise public `CREATE TABLE` with a
-primary key and verify its catalog identity after a cold metadata restart. The
-surviving data quorum also recovers an acknowledged insert and commits an
-update and delete.
+Use `--sql-ddl` with matching metadata and data engines to exercise public
+`CREATE TABLE` with a primary key and verify its catalog identity after a cold
+metadata restart. The surviving data quorum also recovers an acknowledged
+insert and commits an update and delete.
 
-Use `--sql-session` with `--quepaxa-data` to open a public SQL connection,
-execute a command, and run another command after a cold metadata majority
-restart. The harness then closes the connection and verifies that its ID
-cannot execute another command.
+Use the same `--sql-session` scenario with Raft or QuePaxa metadata and data
+servers. The harness retains a repeatable-read snapshot across a concurrent
+write and a cold metadata majority restart. It rolls back, commits an insert,
+update, and delete in one transaction, and checks all three effects on another
+voter. It then closes the connection and verifies that its ID cannot execute
+another command.
 
-Use `--sql-drop` with `--quepaxa-data` to retire a populated SQL table with
-no foreign-key parents. Both metadata voters must report the relation absent
-and still report it absent after a cold restart.
+```sh
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --sql-session \
+  --metadata-backend raft --data-backend raft
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --sql-session \
+  --metadata-backend quepaxa --data-backend quepaxa
+```
+
+Use `--sql-drop` with matching metadata and data engines to retire a populated
+SQL table with no foreign-key parents. Every catalog reader must report the
+relation absent before and after a cold restart. The fixture queries both
+surviving QuePaxa metadata voters or the active Raft metadata leader.
 Use `--sql-drop-cascade` to exercise the queued retirement worker for the same
 table and recover its committed operation receipt after the restart.
 Use `--sql-drop-cascade-views` to add two levels of ordinary views. The test
-executes a query through both views, verifies that RESTRICT refuses the drop,
-and checks that each catalog read sees the table and views disappear together.
+queries the nested view, verifies that RESTRICT refuses the drop, and checks
+that each catalog read sees the table and both views disappear together.
+Run either backend combination shown for `--sql-session` with this flag.
+Use `--sql-scope-retirement` with `--data-binary` to drop a schema containing a
+populated table or `--sql-database-retirement` to drop a populated database
+through the public SQL API. Select `--quepaxa-data` for QuePaxa metadata and data
+or `--metadata-backend raft` for Raft metadata and data. Both scenarios check
+catalog publication and recover the committed scope receipt after restarting
+the surviving metadata majority.
+Use `--sql-database-force` to add an idle SQL connection and check that an
+ordinary drop refuses it. The test pauses two data voters, admits the forced
+drop, and restarts the metadata majority while retirement is pending. It
+resumes the data voters and recreates the database with the same name after
+retirement completes. The original connection must stay invalid and a new
+connection must work.
+Use `--sql-database-prepared` to prepare writes on two independent shard
+groups before retiring the database. The test checks that the original
+prepared record and both participants survive cold metadata and data majority
+restarts. The test kills the data process that prepared the transaction
+without closing its SQL connection and keeps that process offline.
+`FORCE` must refuse to drop the database until `ROLLBACK PREPARED` resolves the
+transaction. Both rows must retain their original values before retirement
+proceeds.
+Use `--sql-database-prepared-commit` to resolve the same scenario with
+`COMMIT PREPARED`. A single query must see both new values after the commit
+and after another cold restart of the metadata and data majorities.
+Use `--sql-database-prepared-lost-reply` to withhold the data quorum while
+`COMMIT PREPARED` records its decision. The test kills the SQL process before
+it replies, then cold-starts a majority without that process. A surviving
+worker must finish the recorded commit without retrying `COMMIT PREPARED`.
+A query checks both values before and after another cold restart.
+Use `--sql-database-prepared-rollback-lost-reply` to lose the reply after a
+durable abort. Both original values must survive, and updates to both rows
+must succeed after background recovery releases their locks.
+
+Use `--sql-fk zig-out/bin/antfly-cli` with matching metadata and data
+engines to exercise foreign-key publication, enforcement after cold restarts,
+and a child insert racing a parent delete. The same workload and SQL assertions
+run with `--quepaxa-data` or `--metadata-backend raft`.
 
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
 Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
@@ -109,19 +158,233 @@ after admission. It waits for publication and restarts the majority again to
 verify the publication receipt. It then reads the original row and verifies
 that the published schema rejects a new NULL value.
 
+### Restore coordinator recovery
+
+Run the same metadata-only scenario on either backend.
+
+```sh
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --restore-coordinator --metadata-backend raft
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --restore-coordinator --metadata-backend quepaxa
+```
+
+The scenario checks that a restore cancellation requires a catalog grant.
+It records a cancellation for one identity and admits a plan for another.
+After a cold majority restart it verifies that the cancellation and the plan
+survived and can be replayed safely. The test registers a store after restore
+activation and checks that a stale backup checkpoint cannot create a cohort
+and that an unassigned data owner cannot read restore authority for the
+canceled identity or discover a target through the provisioning endpoint.
+The QuePaxa metadata HTTP suite also assigns a hidden target, checks its
+node-scoped projection, and removes the assignment to verify revocation.
+
+For a mixed-version QuePaxa run of the coordinator scenario, pass
+`--restore-previous-metadata-binary /path/to/older/antfly-metadata` with a
+QuePaxa executable built before restore activation support. One voter starts
+with that executable. The test requires the reservation to be refused,
+upgrades that voter, and then admits the same reservation.
+
+Run the hidden restore voter scenario with the production metadata and data
+binaries to check that the target stays out of public routing and that two
+restarted data voters recover the receipt after the proposer is stopped.
+
+```sh
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --metadata-backend quepaxa \
+  --data-backend quepaxa --restore-voter-mount
+```
+
+### Cold rejoin of a lagging data voter
+
+Run the same recovery scenario on either matching metadata and data backend.
+
+```sh
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --voter-rejoin --quepaxa-data
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --voter-rejoin --metadata-backend raft
+```
+
+The fixture stops a voter after a common applied prefix, then acknowledges 32
+inserts, an update and a delete on the remaining quorum. It cold-starts the
+lagging voter and one up-to-date voter, leaving the original writer offline.
+It checks the lagging voter's local applied position and reads every inserted
+row, the updated value and the deletion through its API.
+
+Use `--voter-log-loss --quepaxa-data` in place of
+`--voter-rejoin --quepaxa-data` to also take the lagging voter's shard
+directory offline. The fixture keeps its durable enrollment marker and
+checks that the missing log cannot supply a vote. With just one healthy voter
+left for that shard, a strong read must fail. A separate shard on the same
+servers must still serve strong reads and acknowledge a write. The fixture
+returns the original shard directory and verifies catch-up.
+
 ### Mixed reads and writes through the public API
 
-Run the same catalog harness with `--mixed-rows 8 24`. Run once with
-`--quepaxa-data` and once without it. Both runs use QuePaxa metadata and three
-data voters. Each client increments its own counter through the public batch
+Run the hosted recovery harness with `--mixed-rows 8 24`. To compare the two
+complete stacks, use `--metadata-backend raft --data-backend raft` for the
+control and `--metadata-backend quepaxa --data-backend quepaxa` for the
+candidate. QuePaxa metadata with Raft data remains available for isolating
+data-engine performance. Each run uses three metadata and three data voters.
+Each client increments its own counter through the public batch
 API with `sync_level: write`, then verifies the returned state through a
 strong point read on a different voter. The timed workload emits operations
 per second and separate update and read latency percentiles as JSON. Initial
 seeding, final verification, cleanup, and the rest of the recovery suite are
 outside the timed interval. The client retries explicitly unavailable strong
-reads within an eight-second limit and includes the retries in latency and
-throughput. The JSON report counts those retries. A failed write, exhausted
-read deadline, unexpected response, or mismatched value fails the run.
+reads within eight seconds and honors `Retry-After` for writes rejected by the
+public admission gate within a 35-second write budget. It also retries the
+HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` response within the same budget. This
+response identifies transport rejection before the application handler ran.
+The JSON report counts each retry class and includes its time in latency and
+throughput. An ambiguous write outcome, expired deadline, unexpected response,
+or mismatched value fails the run.
+
+Add `--mixed-default-schema` to both runs to use the built-in document schema
+without indexes, which is eligible for local QuePaxa batching. The QuePaxa report
+also counts applied log slots during the timed interval. In either engine, the
+fixture stops all three data voters and reopens the two that did not originate
+the writes. The cold majority must recover every counter at its final
+acknowledged value before the harness deletes the keys.
+
+One full-stack comparison using local Debug executables ran 400 updates and
+400 strong reads per stack with 16 clients and the built-in full-text index.
+Raft measured 177 operations/sec, with p99 update and read latencies of
+228 ms and 365 ms. QuePaxa measured 241 operations/sec, with p99 latencies of
+309 ms and 323 ms. Both cold data quorums recovered all 16 counters and
+verified current full-text postings.
+
+A later one-pair full-stack run with the same 16 clients and
+`--mixed-rows 16 25 --mixed-default-full-text` measured 323.49 operations/sec
+for QuePaxa and 253.73 for Raft. QuePaxa's update and read p99 latencies were
+218 ms and 260 ms. Raft's were 108 ms and 186 ms. Raft retried 195 strong
+reads after storage-unavailable responses. QuePaxa recorded no retries
+and applied the 400 updates in 139 slots. Both cold data quorums recovered
+all 16 counters.
+
+With 16 clients and 25 update/read pairs per client, two local Debug runs
+using the built-in document schema without indexes measured 483 and 537
+operations/sec after enabling HTTP write batching. The prior QuePaxa binary
+measured 183 and 277 operations/sec. QuePaxa applied 400 updates in 82 and 95
+slots after the change, compared with 400 slots in each prior run. One matched
+Raft data run measured 365 operations/sec. Both prior QuePaxa trials verified
+the cold counters and later hit HTTP 503 during cleanup. Both candidate
+trials completed the recovery suite.
+
+Use `--mixed-default-full-text` to retain Antfly's built-in full-text index.
+Each timed update alternates a text value and increments the document
+counter. The harness searches for the final text and checks that obsolete
+text returns no hits, both before and after cold recovery.
+Pass `--follower-data-binary` with a prior data executable to test the same
+workload with a new writer and a cold quorum running the prior version.
+
+At 16 clients and 25 pairs per client, two complete indexed Debug runs
+measured 548 and 622 operations/sec, applying 400 updates in 111 and 116
+slots. The prior QuePaxa binary measured 169 and 234 operations/sec with
+400 slots in each timed run. Both prior runs stopped during cold document
+reads. The matched Raft run completed at 354 operations/sec. In a separate
+eight-client run, two voters on the prior binary cold-recovered all eight
+counters and their final index hits after the new writer used 75 slots for
+200 updates.
+
+The first 32-client indexed attempt encountered executor saturation while reading
+table routing before write admission. With that read retried within the request
+deadline, and pending publication proof mapped to a retryable read response, two
+Debug runs with both servers rebuilt completed at 440 and 373 operations/sec.
+They applied 800 updates in 194 and 222 slots and recovered all counters and
+current text postings on a cold data quorum. The runs recorded 32 and 37 write
+admission retries and no strong-read retries. The 32-client p99 update latencies
+were 2.08 and 1.11 seconds. A repeat at 16 clients completed at 546 operations/sec
+with 44.5 ms p99 update latency and no admission or strong-read retries.
+The matched Raft data run at 32 clients completed at 315 operations/sec
+with 1.09 seconds p99 update latency. It used the same QuePaxa metadata backend.
+
+Add `--mixed-write-admission-limit 32` to both invocations to set a matched
+write admission limit. The defaults allow 16 concurrent writes and 32
+concurrent HTTP requests per data node. At 32 clients with the override, two
+QuePaxa Debug runs completed at 594 and 648 operations/sec versus 312 for one
+Raft data run. The QuePaxa runs recovered their counters and text postings on
+a cold quorum. Their p99 update latencies were 145 and 57 ms, versus 150 ms for
+Raft. All three runs reported zero write admission retries.
+
+At 64 clients with the same 32-write limit and distinct HTTP/1 dispatch
+rejections, QuePaxa completed the timed workload at 617 and 571 operations/sec
+versus 281 for Raft data. The first QuePaxa run completed recovery and
+verified all 64 counters and their text postings on the cold data quorum.
+The second timed run completed its 1,600 updates and 1,600 strong reads,
+then timed out during cold point-read verification on the second restarted
+voter. The two QuePaxa runs counted 134 and 126 write-dispatch retries and
+no write-admission retries. Their p99 strong reads were 451 and 494 ms.
+
+Four diagnostic reruns reproduced the cold timeout. The second voter started
+each read at applied slot 1 and reached slots 154–195 before the eight-second
+deadline, with the other voter already at slots 331–364. The background
+follower previously stopped after a transient storage-owner admission failure.
+It now uses the application state machine's retry policy and resumes from its
+durable checkpoint. The harness checks the second voter's local checkpoint
+against the acknowledging voter's cut in addition to reading all documents.
+After the fix, all three 64-client runs recovered the counters and full-text
+postings. The second voter had already applied the full cut before its first
+read in each run. Timed throughput was 452–555 operations/sec, with p99
+strong reads of 541–1,037 ms. The Raft control with the rebuilt data server
+and the same admission limit measured 291 operations/sec and a 1,508 ms p99
+strong read.
+
+`--mixed-read-concurrency` caps in-flight point reads per reader. Waiting for a
+client-side permit stays within the eight-second read deadline and counts in the
+latency. `--mixed-read-voters 2` assigns clients evenly to the two other
+voters. The report counts transport dispatch and storage readiness retries
+separately. Each read still requires `read_index` and checks the exact value.
+
+| Data engine | Reader voters | In-flight reads per voter | Operations/sec | p99 strong read (ms) | Read dispatch retries | Storage read retries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| QuePaxa | 1 | Uncapped | 625 | 417 | 5,844 | 286 |
+| Raft | 1 | Uncapped | 321 | 1,506 | 10,531 | 4,701 |
+| QuePaxa | 1 | 32 | 649 | 361 | 0 | 256 |
+| QuePaxa | 1 | 16 | 589 | 316 | 0 | 13 |
+| Raft | 1 | 16 | 306 | 1,523 | 0 | 4,317 |
+| QuePaxa | 1 | 8 | 548 | 329 | 0 | 0 |
+| QuePaxa | 2 | 16 | 801 | 131 | 0 | 15 |
+
+These 64-client Debug runs shared the 32-write admission override and the same
+QuePaxa metadata backend. The two-reader QuePaxa run passed cold recovery.
+With two uncapped readers, QuePaxa encountered a write executor saturation
+error. The two-reader Raft attempts encountered a network error during a
+write under both limits, before completing the timed sample.
+
+After extending the deadline-bounded executor retry to full catalog routing
+snapshots, the two uncapped-reader QuePaxa runs completed at 694 and 784
+operations/sec, with p99 strong reads of 125 and 133 ms. The two capped-reader
+runs measured 674 and 768 operations/sec, with p99 strong reads of 124 and
+98 ms. The cold quorum verified every counter and text posting in all four
+trials. One capped trial subsequently encountered an availability response in
+the separate Raft metadata schema check. The rebuilt Raft data control also
+encountered executor saturation during a write with two readers. QuePaxa
+recorded 3,272–3,972 write dispatch retries and zero read dispatch retries
+across the four runs.
+
+A longer run with two capped readers completed 6,400 updates and 6,400 strong
+reads at 692 operations/sec. The p99 strong read was 157 ms. The cold quorum
+recovered every counter and text posting, and the second voter had already
+applied slot 693 before its first verification read. The run counted 15,104
+write dispatch retries and zero read dispatch retries.
+
+An experimental data build let buffered HTTP/1 requests wait up to 100 ms
+for a handler permit. One 64-client QuePaxa run completed 6,400 updates and
+6,400 strong reads at 417 operations/sec, with 596 write-dispatch retries
+and a 1,129 ms p99 strong read. Its cold quorum recovered all counters and
+current text postings. Another trial stopped on an unknown write outcome.
+The 64-client controls stopped on write availability and store-report
+availability errors. The smaller 16-client trial completed 400 updates and
+400 strong reads at 424 operations/sec, with no dispatch retries and full
+cold recovery. The Raft trial stopped on executor saturation. These runs
+do not establish a throughput gain. Antfly leaves the HTTP wait disabled.
+
+In a separate 16-client rolling-version trial, the rebuilt writer served
+400 updates, and the two previous-version data voters recovered every counter
+and text posting after a cold restart. The trial then verified current writes
+and strong-read refusal after quorum loss.
 
 ## Measured results
 
@@ -297,7 +560,105 @@ To repeat the three-build comparison, supply a saved baseline replica.
 zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe -- --trials 6 --value-bytes 4096 --baseline-quepaxa /path/to/baseline/quepaxa-test-replica
 ```
 
+### QuePaxa voter replacement
+
+Run the hosted replacement scenario from `zig/` with both server binaries.
+
+```sh
+zig build runtime-artifact -Druntime-artifact-role=metadata
+zig build runtime-artifact -Druntime-artifact-role=data
+TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
+  python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --quepaxa-data --voter-replacement
+```
+
+The scenario stops an old voter, seals the predecessor with the surviving
+majority, and stages one retained voter and one fresh voter. After activation,
+it cold-starts a metadata majority and those two data voters, retries an
+original identified write, and checks a fresh write through the new
+configuration. It then stops the original donor and starts the unstaged voter.
+The two remaining voters must catch up and form a quorum for a new write.
+The scenario parks the newly admitted voter's WAL and checks that the same
+bootstrap path cannot recreate it or restore quorum.
+
+Use `--repeated-voter-replacement` with the same binaries to replace a
+second voter in that shard. The fixture drains each retiring node through
+the shared node shutdown route, asks the catalog for its replacement plan,
+and reserves that plan. The second cutover seals the current epoch with
+the original donor offline. After cold metadata recovery, both activations
+return their original receipts and the older seal request is rejected.
+A cold majority of the newest data voters must recover the write between
+cutovers, enforce the first write's idempotency key, and accept a new write.
+
+Use `--resume-voter-replacement` to stop the metadata processes after
+sealing a reserved cut. The fixture starts the surviving metadata voters
+with `"reconcile_successors": true` in their catalog profiles and waits
+for a new committed work owner. The reservation enrolls the metadata
+configuration's decoder capability while every voter is available. The
+new owner stages and activates the cut through the normal server
+endpoints with the former owner still offline. The test then verifies
+the original receipt and a fresh write on a cold data quorum.
+
+Use `--automatic-voter-replacement` to start metadata with
+`"repair_placements": true`. The fixture stops a data voter and records
+its drain using the shared node shutdown endpoint. The metadata work
+owner selects and reserves a successor at the catalog cut used for
+planning, then completes the cutover. The fixture sends no reserve,
+seal, stage, or activate requests and verifies the original receipt
+and a fresh write on a cold data quorum.
+
+Use `--outage-voter-replacement` to exercise
+`"repair_failed_stores": true`. The fixture kills a voter without
+recording a drain. The metadata work owner requires repeated transport
+failures on both registered endpoints. It checks that the reporter,
+status generation, and physical root still match before reserving a
+repair at the current catalog cut. Cold metadata and data majorities
+must recover the placement and the original write receipt.
+
+Use `--split-after-voter-replacement` to continue from that recovered
+placement. The fixture grows the successor shard past the split threshold,
+checks that both ranges use the successor voters, and reads all seeded
+documents after cold restarts of the metadata and data majorities.
+
 ### Cold handoff between engines
+
+To exercise production metadata cutover and the destination data processes
+from `zig/`, build both server binaries and run the process test.
+
+```sh
+zig build runtime-artifact -Druntime-artifact-role=metadata
+zig build runtime-artifact -Druntime-artifact-role=data
+zig build quepaxa-native-return-live-test
+```
+
+The test provisions a source placement through the metadata API, exports
+and seals the native image through source data processes, and restarts the
+image producer before collecting its attestation. It stages the image with
+the data CLI and submits the authenticated cutover to metadata. The test
+checks the imported request receipts and commits a fresh write after cold
+restarts of the metadata and destination majorities.
+
+Operators submit source commands to
+`POST /internal/v1/groups/{group_id}/tables/{table_name}/native-return-source`
+with an internal service credential and a body-bound administrative grant.
+
+- `draft` takes the destination identity and voter roster, an entry limit, and
+  a snapshot byte limit. It returns the plan, its hex digest, original replay
+  receipts, and base64 snapshot and manifest. This endpoint bounds each
+  draft to 4,096 entries and 32 MiB of snapshot and manifest bytes. Save
+  the draft image, manifest, and replay receipts durably before sealing.
+- `seal` takes the plan and its approved digest as 32 bytes. Submit it to the
+  image voter. The voter reproduces the approved image, durably records its
+  verification, and checks the prefix again before proposing the terminal
+  decision. A stale plan returns
+  a conflict and a retry of the same durable seal returns the original cut.
+  The terminal entry fences the old group and its background replay preserves
+  the application at the pre-seal index for reproducible attestation.
+- `attest` takes the approval and the draft's replay receipts. Collect a
+  source quorum including the image voter. Each attestation checks the
+  signer's durable sealed prefix. The image voter also checks its durable
+  record of the approved image.
+
 
 From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
 
@@ -308,13 +669,47 @@ zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /p
 
 The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.
 
-For a staged native Raft return, pass `--raft-return-authorizations <path>`
-to the distributed data server. The file is a JSON array with one item per
-local returned shard. Each item contains the signed export's `plan` object
+Pass `--raft-return-authorizations <path>` to the distributed data server
+for native Raft returns. The authorization file is a JSON array with one item
+per local returned shard. Each item contains the signed export's `plan` object
 and an `authorized` string containing the independently approved 32-byte
-plan digest in hexadecimal. The local node must be in the plan's target
-voter list, and the returned replica must have a persisted Raft catalog
-record and its staged WAL and native checkpoint.
+plan digest in hexadecimal.
+
+Schedule staging and cutover while the table definition and range topology
+are fixed. After the QuePaxa source has sealed, stop the destination process.
+Offline staging can read the original QuePaxa placement from live metadata. It
+requires the original roster in epoch 1, a disjoint target roster for the same
+shard, and a local disk that matches its enrolled store identity. Staging
+leaves the published placement alone. When metadata already contains a
+`native_raft_return` placement, that placement must carry the same approved
+plan digest. The integration fixture serves both phases.
+
+Run the data executable with its usual metadata, replica-root, node and store
+options, the authorization file, and `--stage-raft-return <directory>`. Use a
+destination root without a QuePaxa enrollment for that shard. The bundle directory contains these files.
+
+- `return.json` with `target_group`, `seals` and `receipts` from the sealed export.
+- `snapshot.bin` with the exported snapshot bytes.
+- `snapshot-manifest.bin` with the exported application manifest when present.
+
+The staging command uses the configured `antfly.quepaxa.peer_key` to check the
+source attestations. It also checks the local target voter, the approved digest
+and linearizable metadata placement. It installs the native checkpoint and
+exits before starting listeners. While metadata still lists the QuePaxa
+placement, successful staging reopens the durable Raft checkpoint and writes
+one JSON readiness receipt to standard output. Keep the receipt from every
+destination voter. Each receipt binds the approved plan and catalog identity
+to the enrolled store and disk. A retry at the same cut emits the same
+receipt. A destination that has advanced its Raft history cannot issue one.
+Submit the approved plan, catalog scope, and complete receipt set through
+the signed `native_raft_return_cutover` system-catalog operation with an
+administrative grant. A successful response reports `"applied": true`. Metadata
+checks every receipt against the enrolled store at apply time and replaces
+the source placement with the Raft roster in one transaction. Older metadata
+voters must upgrade before the command can be proposed. Once metadata
+publishes the placement, start each staged destination normally with the same
+authorization file. The staging command can also verify an already admitted
+destination.
 
 The server checks that the elected local Raft replica still owns the catalog
 route before honoring an `Idempotency-Key`. A changed payload conflicts
@@ -331,6 +726,17 @@ authorized voter set fixed. The linked-owner test
 separate roots. It tests a cold majority election, replay on the new leader,
 and recovery of the former leader over the peer transport. Deployment
 orchestration for staging and switching all voters remains open.
+
+The linked migration scenario can stage all three destination roots with the
+installed data executable. It supplies a fixed metadata fixture cut, checks
+placement rejection and live-owner exclusion, verifies receipt replay after
+cold quorum recovery, and reruns offline staging after the returned shard
+has accepted writes.
+
+```sh
+zig build runtime-artifact -Druntime-artifact-role=data
+ANTFLY_TEST_NATIVE_RETURN_DATA_BINARY="$PWD/zig-out/bin/antfly-data" zig build quepaxa-mounted-table-test
+```
 
 ## Public research-job lifecycle
 

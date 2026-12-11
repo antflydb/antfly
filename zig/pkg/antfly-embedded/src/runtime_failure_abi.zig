@@ -1099,6 +1099,10 @@ pub const Status = enum(u32) {
     transaction_prepare_aborted_graph_cycle = 1145,
     wrong_application_history = 1146,
     noncontiguous_application = 1147,
+    split_bootstrap_incomplete = 1148,
+    stale_split_bootstrap = 1149,
+    split_replication_sequence_gap = 1150,
+    conflicting_split_transition = 1151,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

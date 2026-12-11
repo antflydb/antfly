@@ -23,6 +23,9 @@ const managed_host = @import("../raft/managed_host.zig");
 const wal = @import("../storage/wal_runtime.zig");
 const state_machine = @import("../raft/state_machine/mod.zig");
 const placement = @import("../metadata/initial_placement.zig");
+const successor_plan = @import("../metadata/quepaxa_successor_plan.zig");
+const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const operation = @import("antfly_local_sources").api_operation;
 const metadata = @import("../metadata/api.zig");
 const table = @import("quepaxa_table.zig");
 const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
@@ -31,6 +34,15 @@ const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
 const linked_storage = @import("storage_source_options").control_only;
 
 pub const Router = quepaxa.Router(qp.wire);
+const handoff = @import("../replication/handoff.zig");
+const snapshot_image = @import("../replication/return_image.zig");
+
+pub const RaftImportBundle = struct {
+    plan: handoff.Plan,
+    authorization: handoff.Authorization,
+    seals: []const handoff.Receipt,
+    image: snapshot_image.Image,
+};
 
 pub const PlacementAuthority = struct {
     catalog: metadata.CatalogIdentity,
@@ -42,7 +54,12 @@ pub const PlacementAuthority = struct {
         const genesis = self.assignment.genesis;
         const intent = self.assignment.intent;
         try genesis.validate();
-        if (!genesis.matchesPlacement(intent) or intent.record.local_node_id != node) return error.WrongReplicaPlacement;
+        if (intent.record.local_node_id != node) return error.WrongReplicaPlacement;
+        if (self.assignment.successor) |active| {
+            try active.validate();
+            if (!active.plan.matchesSuccessor(genesis) or !genesis.matchesSuccessorPlacement(intent))
+                return error.WrongReplicaPlacement;
+        } else if (!genesis.matchesPlacement(intent)) return error.WrongReplicaPlacement;
         const member = genesis.members[@intCast(intent.record.replica_id - 1)];
         if (!std.meta.eql(member, self.local_root)) return error.WrongReplicaRoot;
     }
@@ -56,6 +73,9 @@ pub fn Replica(comptime voters: usize) type {
     return struct {
         const Self = @This();
         const Follower = quepaxa.Follower(Peer, Checkpoint);
+        pub const FollowerScheduler = Follower.Scheduler;
+        pub const HandoffClient = Peer.HandoffClient;
+        pub const LogConfig = Log.Config;
 
         pub const Options = struct {
             root: []const u8,
@@ -68,7 +88,23 @@ pub fn Replica(comptime voters: usize) type {
             peer: Peer.Config,
             apply: *TableApply,
             projection: *managed_host.DataApplyStore,
+            restore_descriptor: ?@import("../storage/kernel_owner_descriptor.zig").Descriptor = null,
             max_local_batch: usize = 32,
+            sql_lock_authorizer: ?table.SqlLockAuthorizer = null,
+            split_authority: ?@import("../api/http_server.zig").StatusSource = null,
+        };
+
+        pub const Successor = struct {
+            plan: successor_plan.Plan,
+            /// The authorized terminal slot and prefix hash.
+            cut: qp.membership.Anchor,
+            predecessor: ?Peer.HandoffClient = null,
+            max_replay_entries: usize,
+            context: operation.RequestContext = .{},
+            /// A quiesced predecessor on the same physical application root.
+            retained: ?*const Self = null,
+            /// An offline predecessor on the same physical application root.
+            retained_root: ?[]const u8 = null,
         };
 
         alloc: std.mem.Allocator,
@@ -80,19 +116,208 @@ pub fn Replica(comptime voters: usize) type {
         checkpoint: Checkpoint,
         peer: Peer,
         mount: Mount,
-        registration: table.TableHost.ReplicaRegistration(Router),
+        host: *table.TableHost,
+        placement_version: u64,
+        registration: ?table.TableHost.ReplicaRegistration(Router) = null,
+        application_quiesced: bool,
+        successor_checkpoint: ?struct { cut: successor_plan.ReadyCut, member: placement.Genesis.Member },
         follower: Follower,
+
+        /// Offline staging with an exclusive replica root. The caller must
+        /// retain the source placement fence until the catalog publishes the
+        /// new voters. This opens neither a peer listener nor a table route.
+        pub fn stageRaftImport(a: std.mem.Allocator, io: std.Io, node: u64, apply: *TableApply, bundle: RaftImportBundle) !void {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            const projection = apply.topology_apply_store orelse return error.MissingHandoffOrigin;
+            if (!projection.native_source_delegate or projection.no_sync) return error.WrongHandoffApplication;
+            const config = try bundle.plan.nativeLogConfig(Log, node, bundle.authorization, bundle.seals, bundle.image);
+            try verifyImportCatalog(apply, bundle.plan);
+
+            var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(a, apply.write_source.replica_root_dir, config.group, node);
+            defer layout.deinit(a);
+            const parent_path = std.fs.path.dirname(layout.root_dir) orelse return error.InvalidReplicaDirectory;
+            try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(io, parent_path);
+            const parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+            defer parent.close(io);
+            var genesis = try Genesis.open(io, parent, std.fs.path.basename(layout.root_dir), config, .provision);
+            defer genesis.deinit();
+            const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{layout.root_dir}, 0);
+            defer a.free(path);
+            var journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            defer journal.close();
+            var log = try genesis.openLog(a, &journal);
+            defer log.deinit();
+            var results: TableApply.QuePaxaResults = .{ .table = apply };
+            defer results.deinit();
+            var machine: state_machine.DataStateMachine = .{
+                .alloc = a,
+                .applied_sink = state_machine.noopAppliedIndexSink(),
+                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(projection, .retain),
+                .delegate = apply.stateMachine(),
+            };
+            var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
+                .plan = bundle.plan,
+                .authorization = bundle.authorization,
+                .seals = bundle.seals,
+                .image = bundle.image,
+                .installer = installRaftImage,
+                .ptr = apply,
+            });
+            defer checkpoint.deinit();
+            const cut = config.snapshot_base.?.index;
+            const projected = try projection.latestBatch(config.group) orelse return error.MissingHandoffOrigin;
+            if (try checkpoint.appliedIndex(config.group) != cut or log.committed != cut or projected.commit_index != cut)
+                return error.ConflictingHandoff;
+            try projection.verifyNativeRaftImport(config.group, cut, config.snapshot_base.?.hash);
+            try genesis.finish(&log, &checkpoint);
+        }
+
+        fn verifyImportCatalog(apply: *TableApply, plan: handoff.Plan) !void {
+            const native = plan.native orelse return error.WrongHandoffApplication;
+            const catalog = apply.write_source.catalog;
+            var snapshot = try catalog.adminSnapshot();
+            defer catalog.freeAdminSnapshot(&snapshot);
+            const incarnation = snapshot.status.metadata_incarnation orelse return error.WrongHandoffApplication;
+            if (snapshot.status.metadata_group_id != native.metadata_group or
+                !std.mem.eql(u8, &incarnation, &native.metadata_incarnation))
+                return error.WrongHandoffApplication;
+            const domain = @import("../metadata/domain.zig");
+            const range = domain.findAdminRange(&snapshot, plan.group) orelse return error.UnknownGroup;
+            const definition = domain.findAdminTable(&snapshot, range.table_id) orelse return error.TableNotFound;
+            if (definition.table_id != native.table_id or !std.mem.eql(u8, definition.name, native.table_name))
+                return error.WrongHandoffApplication;
+            const identity = @import("../replication/quepaxa_table_identity.zig");
+            if (plan.application != try identity.routed(native.metadata_group, incarnation, definition.table_id, definition.name))
+                return error.WrongHandoffApplication;
+        }
+
+        fn installRaftImage(ptr: *anyopaque, group: u64, cut: u64, origin: [32]u8, image: snapshot_image.Image) !void {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            const apply: *TableApply = @ptrCast(@alignCast(ptr));
+            const projection = apply.topology_apply_store orelse return error.MissingHandoffOrigin;
+            projection.verifyNativeRaftImport(group, cut, origin) catch |err| switch (err) {
+                error.MissingHandoffOrigin => {
+                    try apply.write_source.installNativeRaftImportGroupLocal(apply.alloc, projection.handle orelse return error.MissingHandoffOrigin, group, cut, origin, image.bytes);
+                    return projection.verifyNativeRaftImport(group, cut, origin);
+                },
+                else => return err,
+            };
+        }
 
         /// The parent directory must exist. The application, routers,
         /// transport and live peer resolver must outlive this replica.
         /// The caller supplies the current assignment and its immutable genesis.
         pub fn open(host: *table.TableHost, router: *Router, options: Options) !*Self {
+            const self = try openReplica(host, options, null);
+            errdefer self.deinit();
+            try self.publishServing(router);
+            return self;
+        }
+
+        /// Use a separate epoch directory and storage projection. Its local
+        /// assignment must already be authorized by the placement controller.
+        pub fn openSuccessor(host: *table.TableHost, router: *Router, options: Options, successor: Successor) !*Self {
+            const self = try stageSuccessor(host, options, successor);
+            errdefer self.deinit();
+            try self.publishServing(router);
+            return self;
+        }
+
+        /// Recover a successor in its own epoch directory and projection, and
+        /// durably apply the predecessor's cut without publishing either route.
+        /// The placement controller owns this replica until it can serve.
+        pub fn stageSuccessor(host: *table.TableHost, options: Options, successor: Successor) !*Self {
+            if (options.admission_root == null) return error.MissingReplicaAdmissionRoot;
+            if (options.projection.no_sync) return error.DurableSuccessorRequired;
+            return openReplica(host, options, successor);
+        }
+
+        /// Sign only after recovery verified and durably applied the sealed cut.
+        pub fn signSuccessorReadiness(self: *const Self, root: root_signing.State) !successor_plan.ReadyReceipt {
+            const checkpoint = self.successor_checkpoint orelse return error.NotSuccessorReplica;
+            return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root);
+        }
+
+        /// Called with the host's reconciliation lock held. Repeated calls
+        /// recover the same terminal slot after lost replies.
+        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, context: operation.RequestContext) !successor_plan.ReadyCut {
+            const cfg = self.log.config;
+            if (plan.group != cfg.group or plan.predecessor_epoch != cfg.epoch or plan.application != cfg.application or
+                !std.meta.eql(cfg.incarnation, @as(?[32]u8, plan.metadata_incarnation)) or plan.predecessor.len != voters or plan.successor.len != voters)
+                return error.WrongReplicaPlacement;
+            var members: [voters]u64 = undefined;
+            for (cfg.members, plan.predecessor, plan.successor, &members) |node, prior, next, *target| {
+                if (prior.node_id != node) return error.WrongReplicaPlacement;
+                target.* = next.node_id;
+            }
+            const digest = try plan.digest();
+            try context.ensureActive();
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
+        }
+
+        /// Stop local application against the old projection before staging a
+        /// retained root. Keep the sealed predecessor available as a donor.
+        pub fn quiesceSealedApplication(self: *Self, cut: successor_plan.ReadyCut) !void {
+            const registration = self.registration orelse return error.ReplicaNotServing;
+            {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                if (self.log.config.group != cut.group or self.log.config.epoch != cut.predecessor_epoch or
+                    self.log.sealed != @as(?u64, cut.cut.index) or !std.meta.eql(try self.log.prefixHash(cut.cut.index), cut.cut.hash))
+                    return error.WrongPredecessorHistory;
+            }
+            if (self.application_quiesced) return;
+            self.follower.stop();
+            try registration.application.unmount();
+            self.application_quiesced = true;
+        }
+
+        pub fn applySealedCut(self: *Self, cut: successor_plan.ReadyCut, context: operation.RequestContext) !void {
+            try self.quiesceSealedApplication(cut);
+            try context.ensureActive();
+            try self.peer.applyThrough(cut.cut.index, &self.checkpoint, 128);
+        }
+
+        /// The placement controller must authorize serving before calling this.
+        /// Like mounting and retirement, publication is serialized by the caller.
+        pub fn publishServing(self: *Self, router: *Router) !void {
+            if (self.registration != null) return error.ReplicaAlreadyOpen;
+            self.registration = try self.host.mountReplica(router, &self.mount);
+        }
+
+        fn openReplica(host: *table.TableHost, options: Options, successor: ?Successor) !*Self {
             const a = host.alloc;
             const io = host.io;
             var binding = options.binding;
             const authority = options.authority;
             const genesis = authority.assignment.genesis;
             try authority.requireLocalRoot(host.node);
+            const split_owner = authority.assignment.split_owner;
+            if ((genesis.split_reservation != null) != (split_owner != null) or
+                (split_owner != null) != (binding.split_binding != null)) return error.WrongReplicaPlacement;
+            if (split_owner) |split| {
+                const scope = binding.split_binding.?;
+                if (successor != null or options.admission_root == null or scope.destination_group != genesis.group_id or
+                    !std.meta.eql(scope.reservation, genesis.split_reservation.?) or !std.mem.eql(u8, split.table_name, binding.table) or
+                    split.start_key.len == 0 or (split.end_key.len != 0 and std.mem.order(u8, split.start_key, split.end_key) != .lt))
+                    return error.WrongReplicaPlacement;
+                try split.identity.validate();
+            }
+            const restore_owner = authority.assignment.restore_owner;
+            if ((genesis.restore_reservation != null) != (restore_owner != null) or
+                (restore_owner != null) != (options.restore_descriptor != null) or
+                (restore_owner != null) != (binding.restore_binding != null)) return error.WrongReplicaPlacement;
+            if (restore_owner) |restored| {
+                const scope = binding.restore_binding.?;
+                if (successor != null or options.admission_root == null or
+                    !std.mem.eql(u8, restored.table_name, binding.table) or
+                    !std.meta.eql(scope, try table.RestoreBinding.fromScope(restored.scope)) or
+                    !std.meta.eql(genesis.restore_reservation.?, scope.reservation)) return error.WrongReplicaPlacement;
+            }
             if (genesis.members.len != voters or genesis.table_id != binding.table_id or
                 !std.meta.eql(genesis.fk_reservation, binding.fk_reservation))
                 return error.WrongReplicaPlacement;
@@ -102,7 +327,7 @@ pub fn Replica(comptime voters: usize) type {
             }
             var members: [voters]u64 = undefined;
             for (&members, genesis.members) |*node, peer| node.* = peer.node_id;
-            const config: Log.Config = .{
+            var config: Log.Config = .{
                 .group = genesis.group_id,
                 .node = host.node,
                 .members = members,
@@ -117,6 +342,22 @@ pub fn Replica(comptime voters: usize) type {
                 return error.WrongTableHost;
             if (options.apply.topology_apply_store != options.projection)
                 return error.WrongTableProjection;
+
+            const ready_cut = if (successor) |input| planned: {
+                const plan = input.plan;
+                const ready = try successor_plan.ReadyCut.init(plan, .{ .index = input.cut.index, .hash = input.cut.hash });
+                if (plan.metadata_group != binding.metadata_group or
+                    !std.mem.eql(u8, &plan.metadata_incarnation, &binding.metadata_incarnation) or
+                    plan.application != config.application or !plan.matchesSuccessor(genesis))
+                    return error.WrongReplicaPlacement;
+                if (authority.assignment.successor) |active| {
+                    if (!std.meta.eql(ready, active.ready)) return error.WrongReplicaPlacement;
+                }
+                config.epoch = plan.predecessor_epoch + 1;
+                config.parent = input.cut;
+                break :planned ready;
+            } else null;
+            if (ready_cut == null and authority.assignment.successor != null) return error.WrongReplicaPlacement;
 
             const self = try a.create(Self);
             errdefer a.destroy(self);
@@ -139,7 +380,10 @@ pub fn Replica(comptime voters: usize) type {
                 null;
             defer if (admission_dir) |dir| dir.close(io);
             var marker_buf: [96]u8 = undefined;
-            const marker = try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}", .{config.group});
+            const marker = if (successor == null)
+                try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}", .{config.group})
+            else
+                try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}-epoch-{d}", .{ config.group, config.epoch });
             const admitted = if (admission_dir) |dir| blk: {
                 dir.access(io, marker, .{}) catch |err| switch (err) {
                     error.FileNotFound => break :blk false,
@@ -147,14 +391,40 @@ pub fn Replica(comptime voters: usize) type {
                 };
                 break :blk true;
             } else false;
-            self.genesis = try Genesis.open(io, parent, std.fs.path.basename(options.root), config, if (admitted) .recover else options.mode);
+            const published_split = if (split_owner) |split| split.publication != null else false;
+            if (published_split and !admitted) return error.MissingReplicaLog;
+            const mode = if (admitted or (restore_owner != null and restore_owner.?.published)) .recover else options.mode;
+            const name = std.fs.path.basename(options.root);
+            self.genesis = if (successor == null)
+                try Genesis.open(io, parent, name, config, mode)
+            else
+                try Genesis.openSuccessor(io, parent, name, config, mode);
             errdefer self.genesis.deinit();
+            if (successor != null and admitted and self.genesis.pending) return error.InvalidReplicaEnrollment;
+            if (successor) |input| {
+                if (mode == .recover and self.genesis.pending and input.max_replay_entries == 0)
+                    return error.IncompleteHandoff;
+            }
             const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
             self.journal = try wal.WAL.open(wal_path.ptr, wal.WalOptions{ .backend = .lsm });
             errdefer self.journal.close();
-            self.log = try self.genesis.openLog(a, &self.journal);
+            self.log = self.genesis.openLog(a, &self.journal) catch |err| recover: {
+                const input = successor orelse return err;
+                // An admitted voter may have cast new votes. Its WAL cannot be
+                // repaired by reinstalling the predecessor's sealed prefix.
+                if (admitted or !self.genesis.pending) return err;
+                if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
+                const donor = input.predecessor orelse return err;
+                break :recover try self.genesis.installPlannedSuccessorLog(a, &self.journal, &donor, ready_cut.?.plan_digest);
+            };
             errdefer self.log.deinit();
+            if (ready_cut) |ready| try self.log.requirePredecessorPlan(a, ready.plan_digest);
+            if (successor) |input| if (input.retained) |prior| {
+                if (!prior.application_quiesced or prior.mount.apply != options.apply)
+                    return error.WrongTableProjection;
+                try prior.checkpoint.seedSuccessor(self.genesis.dir, &self.log, input.context);
+            };
             self.results = .{ .table = options.apply, .native_first = if (binding.native_first) .{
                 .application = config.application,
                 .table_name = binding.table,
@@ -163,12 +433,54 @@ pub fn Replica(comptime voters: usize) type {
             self.machine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
-                .snapshot_builder = managed_host.dataApplySnapshotBuilder(options.projection),
+                // Recovery checks the latest projection against the QuePaxa
+                // WAL even when a snapshot was prepared on the source.
+                .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
                 .delegate = options.apply.stateMachine(),
+            };
+            if (successor) |input| if (input.retained_root) |path| {
+                if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {
+                    if (input.retained != null or std.mem.eql(u8, path, options.root) or
+                        !std.mem.eql(u8, std.fs.path.dirname(path) orelse ".", std.fs.path.dirname(options.root) orelse "."))
+                        return error.WrongReplicaPlacement;
+                    for (input.plan.predecessor) |member| {
+                        if (std.meta.eql(member, authority.local_root)) break;
+                    } else return error.WrongReplicaRoot;
+                    const old = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                        error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+                        else => return err,
+                    };
+                    defer old.close(io);
+                    const root_lock = try @import("../replication/replica_root.zig").lockReplica(io, old);
+                    defer root_lock.close(io);
+                    var cursor = Checkpoint.openWithResults(io, old, &self.log, self.machine.stateMachine(), .recover, self.results.observer()) catch |err| switch (err) {
+                        error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+                        else => return err,
+                    };
+                    defer cursor.deinit();
+                    try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
+                }
             };
             self.checkpoint = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
             try self.validateProjection(options.projection);
+            if (restore_owner) |value|
+                try self.prepareRestoreOwner(options, value);
+            if (successor) |input| {
+                const cut = config.parent.?.index;
+                for (0..input.max_replay_entries) |_| {
+                    if (try self.checkpoint.appliedIndex(config.group) >= cut) break;
+                    try input.context.ensureActive();
+                    const advanced = self.log.applyOne(a, &self.checkpoint) catch |err| {
+                        if (!self.checkpoint.isApplyRetryable(err) or input.context.deadline_ns == null) return err;
+                        try io.sleep(.fromMilliseconds(20), .awake);
+                        continue;
+                    };
+                    if (!advanced) return error.IncompleteHandoff;
+                }
+                if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
+                try self.validateProjection(options.projection);
+            }
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
                 const file = try dir.createFile(io, marker, .{ .truncate = false });
@@ -177,10 +489,55 @@ pub fn Replica(comptime voters: usize) type {
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
             self.peer = .{ .alloc = a, .io = io, .log = &self.log, .transport = options.executor, .config = peer_config };
-            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch };
+            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
-            self.registration = try host.mountReplica(router, &self.mount);
+            self.host = host;
+            self.placement_version = authority.assignment.intent.record.metadata_version;
+            self.registration = null;
+            self.application_quiesced = false;
+            self.successor_checkpoint = if (ready_cut) |cut| .{ .cut = cut, .member = authority.local_root } else null;
             return self;
+        }
+
+        fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner) !void {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const a = self.alloc;
+            const group = options.authority.assignment.genesis.group_id;
+            const descriptor = options.restore_descriptor orelse return error.WrongReplicaPlacement;
+            const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
+            const target = admitted.scope.target_namespace;
+            if (descriptor.sql_persistence != null or !descriptor.identity.eql(.{
+                .table_id = target.table_id,
+                .shard_id = target.shard_id,
+                .range_id = target.range_id,
+            })) return error.WrongReplicaPlacement;
+            const bootstrap = try std.json.parseFromSlice(staging.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
+            defer bootstrap.deinit();
+            try bootstrap.value.validate();
+            if (!std.mem.eql(u8, bootstrap.value.table_name, admitted.table_name) or
+                !std.meta.eql(options.binding.restore_binding.?, try table.RestoreBinding.fromScope(bootstrap.value.scope)))
+                return error.RestoreStagingScopeChanged;
+            const applied = try self.checkpoint.appliedIndex(group);
+            const native = options.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            if (applied > 1 or admitted.published) {
+                // The protocol barrier alone does not modify the native image.
+                // A replica that has applied restore commands needs its owner
+                // from the same physical root before it can replay or serve.
+                const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ options.admission_root.?, group });
+                defer a.free(path);
+                std.Io.Dir.cwd().access(self.genesis.io, path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+                    else => return err,
+                };
+            }
+            try native.primeRestoreOwner(group, admitted.table_name, descriptor);
+            if (applied > 1) {
+                const status = try native.restoreOwnerControl(a, group, admitted.table_name, descriptor, .{
+                    .scope = bootstrap.value.scope,
+                    .action = .status,
+                }, null, .{}, .{});
+                if (status.phase == .reserved) return error.ApplicationSnapshotRecoveryRequired;
+            }
         }
 
         fn validateProjection(self: *Self, projection: *managed_host.DataApplyStore) !void {
@@ -214,7 +571,13 @@ pub fn Replica(comptime voters: usize) type {
 
         /// Start catch-up after the serving endpoints are installed.
         pub fn startFollowing(self: *Self) !void {
+            if (self.registration == null or self.application_quiesced) return error.ReplicaNotServing;
             try self.follower.start();
+        }
+
+        pub fn scheduleFollowing(self: *Self, scheduler: *FollowerScheduler) !void {
+            if (self.registration == null or self.application_quiesced) return error.ReplicaNotServing;
+            try self.follower.startScheduled(scheduler);
         }
 
         pub fn appliedIndex(self: *Self) !u64 {
@@ -226,7 +589,12 @@ pub fn Replica(comptime voters: usize) type {
 
         pub fn deinit(self: *Self) void {
             self.follower.stop();
-            self.registration.unmount() catch unreachable;
+            if (self.registration) |registration| {
+                if (self.application_quiesced)
+                    registration.peer.unmount() catch unreachable
+                else
+                    registration.unmount() catch unreachable;
+            }
             self.checkpoint.deinit();
             self.results.deinit();
             self.log.deinit();

@@ -3703,7 +3703,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "staged restore worker rebuilds a dependency complete mixed portable cohort",
             "staged restore worker rewrites retained acknowledged writes and reopens hidden mixed owners",
             "restore admission unknown response preserves recovery",
-            "restore worker authority is fenced across leadership reacquisition",
+            "restore worker authority is ",
             "restore ownership backoff is interruptible without polling",
         },
         .test_runner = .{

@@ -131,9 +131,16 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub const SnapshotSourceHistory = enum { prune, retain };
+
     pub fn prepareSnapshot(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?PreparedSnapshot {
+        return self.prepareSnapshotWithHistory(group_id, applied_index, .prune);
+    }
+
+    pub fn prepareSnapshotWithHistory(self: *RaftApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?PreparedSnapshot {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_data_apply_store_prepare_snapshot(self.handle, &.{
+            .flags = if (history == .retain) abi.DataApplyPrepareSnapshotRequest.retain_source_history else 0,
             .group_id = group_id,
             .applied_index = applied_index,
         }, &handle));
@@ -171,6 +178,10 @@ pub const RaftApplyStore = struct {
     pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
         if (!self.native_source_delegate) return error.WrongHandoffApplication;
         try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied);
+    }
+
+    pub fn verifyNativeRaftImport(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
+        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0);
     }
 
     fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
@@ -513,6 +524,13 @@ pub const RaftApplyStore = struct {
             self.* = undefined;
         }
     };
+
+    pub fn beginStagedGroup(self: *RaftApplyStore, group: u64) !ActiveGroupTransition {
+        var handle: ?*anyopaque = null;
+        const request: abi.DataApplyGroupRequest = .{ .group_id = group };
+        try statusToError(abi.antfly_data_apply_store_begin_staged_group(self.handle, &request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
 
     pub const PreparedSnapshot = struct {
         handle: ?*anyopaque,

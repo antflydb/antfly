@@ -7038,6 +7038,8 @@ pub const ProvisionedTableWriteSource = struct {
     write_cache: ?*ProvisionedTableWriteCache = null,
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
+    routed_backup_source: ?TableWriteSource = null,
+    hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
     dropped_table_cleanup_outer_mutex: ?*Io.Mutex = null,
@@ -20676,6 +20678,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
                 .backup_table = backupTable,
                 .backup_pin_control = backupPinControl,
+                .backup_table_to_location = backupSealedTableToLocation,
                 .restore_table = restoreTable,
                 .begin_restore_lifecycle = beginRestoreLifecycle,
                 .finish_restore_lifecycle = finishRestoreLifecycle,
@@ -22390,6 +22393,24 @@ pub const ProvisionedTableWriteSource = struct {
         return try executeBackupPinControl(alloc, &db, group_id, request, control);
     }
 
+    fn backupSealedTableToLocation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        backup_id: []const u8,
+        format: backups_api.BackupFormat,
+        fence: backups_api.TableBackupFence,
+        location_uri: []const u8,
+        connection: []const u8,
+        location: *anyopaque,
+        control: backups_api.BackupOperationControl,
+    ) !?[]backups_api.ShardSnapshot {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (control.sealed_handles.len == 0) return null;
+        const routed = self.routed_backup_source orelse return null;
+        return try routed.backupTableToLocation(alloc, table_name, backup_id, format, fence, location_uri, connection, location, control);
+    }
+
     pub fn backupTable(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -22940,12 +22961,19 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        var worker_impl = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
+        var local_worker = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
+        // Restore validation stages groups in its private catalog. Use the
+        // local write owner for those groups until the live catalog publishes them.
+        var hosted_worker = if (catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable)
+            self.hosted_transaction_worker
+        else
+            null;
+        const worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(
             alloc,
             catalog,
-            worker_impl.worker(),
+            worker,
             txn_id,
             begin_timestamp,
             commit_version,
@@ -23673,7 +23701,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -23688,7 +23716,21 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null);
+    }
+
+    pub fn installNativeRaftImportGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        cut: u64,
+        origin: [32]u8,
+        encoded: []const u8,
+    ) !void {
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -23844,6 +23886,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
+        import_origin: ?[32]u8,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
         const state = try shard_state_store.GroupStateSnapshotStream.init(encoded);
@@ -23896,6 +23939,7 @@ pub const ProvisionedTableWriteSource = struct {
         var prepared = try snapshot_source.prepare(.{
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
+            .import_origin = import_origin,
             .path = path,
             .table_name = table_name,
             .group_id = group_id,

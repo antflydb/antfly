@@ -55,9 +55,17 @@ pub const Cluster = struct {
     }
 
     pub fn initScoped(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group, shared_host: ?*Cluster, incarnation: ?[32]u8) !void {
+        return self.initWithBase(id, application, ordered, voters, parent, shared_host, incarnation, null);
+    }
+
+    pub fn initImported(self: *Cluster, id: u64, application: u64, incarnation: [32]u8, base: @import("quepaxa").membership.Anchor) !void {
+        return self.initWithBase(id, application, true, members, null, null, incarnation, base);
+    }
+
+    fn initWithBase(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group, shared_host: ?*Cluster, incarnation: ?[32]u8, snapshot_base: ?@import("quepaxa").membership.Anchor) !void {
         self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id, .shared_host = shared_host };
         for (&self.routers) |*rt| rt.* = .{ .alloc = a, .io = std.testing.io };
-        for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered, .incarnation = incarnation };
+        for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered, .incarnation = incarnation, .snapshot_base = snapshot_base };
         self.http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 }) catch |err| {
             self.dir.cleanup();
             return err;

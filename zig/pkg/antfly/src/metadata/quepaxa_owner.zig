@@ -16,6 +16,8 @@
 //! Durable owner generations are the original committed assignment indexes.
 const std = @import("std");
 
+pub const catalog_key = "quepaxa/catalog-owner-v1";
+
 pub const Owner = struct {
     node: u64,
     generation: u64,
@@ -29,14 +31,20 @@ pub const Owner = struct {
         return bytes;
     }
 
-    pub fn decode(bytes: []const u8, prefix: u64, cfg: anytype) !Owner {
+    pub fn decodePersisted(bytes: []const u8) !Owner {
         if (bytes.len != 24) return error.InvalidJobOwner;
         const holder: Owner = .{
             .node = std.mem.readInt(u64, bytes[0..8], .big),
             .generation = std.mem.readInt(u64, bytes[8..16], .big),
             .previous = std.mem.readInt(u64, bytes[16..24], .big),
         };
-        if (holder.generation <= holder.previous or holder.generation > prefix or
+        if (holder.node == 0 or holder.generation <= holder.previous) return error.InvalidJobOwner;
+        return holder;
+    }
+
+    pub fn decode(bytes: []const u8, prefix: u64, cfg: anytype) !Owner {
+        const holder = try decodePersisted(bytes);
+        if (holder.generation > prefix or
             (holder.isCurrent(cfg) and std.mem.indexOfScalar(u64, &cfg.members, holder.node) == null)) return error.InvalidJobOwner;
         return holder;
     }

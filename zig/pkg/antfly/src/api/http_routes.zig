@@ -195,6 +195,16 @@ test "privacy findings body admission covers cursor and filters without enlargin
     try std.testing.expect(!isPrivacyFindingsPath("/tables/docs/privacy/findings/extra"));
 }
 
+pub fn isPublicRestorePath(path: []const u8) bool {
+    const relative = if (std.mem.startsWith(u8, path, "/db/v1/")) path["/db/v1".len..] else return false;
+    if (std.mem.eql(u8, relative, "/restore") or std.mem.eql(u8, relative, "/restore/jobs")) return true;
+    if (std.mem.startsWith(u8, relative, "/restore/jobs/")) {
+        const job = relative["/restore/jobs/".len..];
+        return job.len != 0 and std.mem.indexOfScalar(u8, job, '/') == null;
+    }
+    return Routes.matchTableRestore(relative) != null;
+}
+
 pub const Routes = struct {
     pub const healthz = "/healthz";
     pub const readyz = "/readyz";

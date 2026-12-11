@@ -113,6 +113,7 @@ pub const WalReplicaProvider = struct {
                 .build_descriptor = buildDescriptor,
                 .free_descriptor = freeDescriptor,
                 .accepts_record = acceptsRecord,
+                .accepts_native_return = acceptsRecord,
             },
         };
     }
@@ -177,6 +178,7 @@ pub const WalReplicaProvider = struct {
         if (try state.storage().lastIndex() > 0) {
             effective_record.bootstrap_mode = .persisted;
             effective_record.snapshot_bootstrap = null;
+            effective_record.native_return_plan = null;
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
@@ -200,9 +202,22 @@ pub const WalReplicaProvider = struct {
 
     fn acceptsRecord(ptr: *anyopaque, record: catalog.ReplicaRecord) bool {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
-        if (self.returnBinding(record.group_id) != null and
-            (record.bootstrap_mode != .persisted or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null)) return false;
-        return self.base_factory.acceptsRecord(record);
+        record.validateNativeReturn() catch return false;
+        const binding = self.returnBinding(record.group_id);
+        var downstream = record;
+        if (record.bootstrap_mode == .native_raft_return) {
+            const approved = binding orelse return false;
+            if (approved.application.format != .native or
+                !std.mem.eql(u8, &record.native_return_plan.?, &approved.authorized) or
+                std.mem.indexOfScalar(u64, approved.plan.target_voters, record.local_node_id) == null)
+                return false;
+            downstream.bootstrap_mode = .persisted;
+            downstream.native_return_plan = null;
+        }
+        if (binding != null and
+            (downstream.bootstrap_mode != .persisted or downstream.snapshot_bootstrap != null or downstream.backup_restore_bootstrap != null))
+            return false;
+        return self.base_factory.acceptsRecord(downstream);
     }
 
     pub fn hasNativeReturn(self: *const WalReplicaProvider, group: u64) bool {
@@ -304,12 +319,13 @@ pub const WalReplicaProvider = struct {
     }
 
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
+        if ((record.bootstrap_mode == .native_raft_return or self.returnBinding(record.group_id) != null) and
+            !acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
         if (self.states.get(record.group_id)) |state| return state;
 
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
         state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
-            if (!acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
             break :blk switch (binding.application.format) {
                 .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
                 .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),

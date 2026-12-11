@@ -371,6 +371,51 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP follower resumes the same slot after apply admission is deferred" {
+    const Sink = struct {
+        index: u64 = 0,
+        failure: ?anyerror = null,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.expectEqual(group_id, group);
+            return self.index;
+        }
+
+        pub fn isApplyRetryable(_: *@This(), err: anyerror) bool {
+            return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            try std.testing.expectEqual(self.index + 1, entry.slot.index);
+            if (self.failure) |err| return err;
+            try std.testing.expectEqualStrings(if (entry.slot.index == 1) "first" else "second", entry.content.bytes());
+            self.index = entry.slot.index;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(511);
+    for ([_][]const u8{ "first", "second" }, 1..) |bytes, index| {
+        try std.testing.expectEqual(@as(u64, index), try cluster.peers[0].submit(index, bytes, rng.random(), 64));
+        try cluster.peers[0].announce(2, index);
+    }
+    const follower = &cluster.peers[2];
+    var sink: Sink = .{};
+    for ([_]anyerror{ error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending }) |err| {
+        sink.failure = err;
+        try std.testing.expectEqual(Group.FollowStatus.unavailable, try follower.followOnce(2, &sink, 8));
+        try std.testing.expectEqual(@as(u64, 0), sink.index);
+    }
+    sink.failure = error.ApplicationRecoveryRequired;
+    try std.testing.expectError(error.ApplicationRecoveryRequired, follower.followOnce(2, &sink, 8));
+    try std.testing.expectEqual(@as(u64, 0), sink.index);
+
+    sink.failure = null;
+    try std.testing.expectEqual(Group.FollowStatus.idle, try follower.followOnce(2, &sink, 8));
+    try std.testing.expectEqual(@as(u64, 2), sink.index);
+}
+
 test "QuePaxa HTTP overlapping register reads and writes admit a linearization with preferred replica down" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -932,6 +977,34 @@ test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old maj
     try checkDisjointHandoff("11111111111111111111111111111111".*);
 }
 
+test "QuePaxa HTTP transfers an imported base over an authenticated successor stream" {
+    const incarnation = "11111111111111111111111111111111".*;
+    const base: @import("quepaxa").membership.Anchor = .{ .index = 701, .hash = @splat(54) };
+    const successor: [3]u64 = .{ 81, 82, 83 };
+    var old: Cluster = undefined;
+    try old.initImported(group_id, 17, incarnation, base);
+    defer old.deinit();
+    var rng = std.Random.DefaultPrng.init(80);
+    const peer = &old.peers[0];
+    try std.testing.expectEqual(base.index + 1, try peer.submit(1, "first new command", rng.random(), 32));
+    try std.testing.expectEqual(base.index + 2, try peer.reconfigure(&successor, rng.random(), 32));
+
+    var fresh: Cluster = undefined;
+    try fresh.initGroups(group_id, 17, true, successor, peer);
+    defer fresh.deinit();
+    for (&fresh.logs) |*log| {
+        try std.testing.expectEqualDeep(base, log.config.snapshot_base.?);
+        try std.testing.expectEqual(base.hash, try log.prefixHash(base.index));
+        try std.testing.expectError(error.SnapshotRequired, log.prefixHash(base.index - 1));
+        try std.testing.expectEqual(try peer.log.prefixHash(base.index + 2), try log.prefixHash(base.index + 2));
+    }
+    try std.testing.expectEqual(base.index + 1, try fresh.peers[0].submit(1, "first new command", rng.random(), 0));
+    try std.testing.expectEqual(base.index + 3, try fresh.peers[0].submit(2, "successor command", rng.random(), 32));
+    fresh.stop(0);
+    try fresh.recover(0);
+    try std.testing.expectEqual(base.index + 3, fresh.logs[0].committed);
+}
+
 fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     var old: Cluster = undefined;
     try old.initScoped(group_id, 17, true, members, null, null, incarnation);
@@ -1012,6 +1085,214 @@ fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &fresh.wal[0], expected));
     try fresh.recover(0);
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+}
+
+test "QuePaxa HTTP successor disk requires an authorized cut and durable replay before enrollment" {
+    var old: Cluster = undefined;
+    try old.initScoped(group_id, 17, true, members, null, null, "11111111111111111111111111111111".*);
+    defer old.deinit();
+    const io = std.testing.io;
+    var rng = std.Random.DefaultPrng.init(981);
+    const proposer = &old.peers[0];
+    const next_members: [3]u64 = .{ 81, 82, 83 };
+    const command = "put:doc:a=durable";
+    try std.testing.expectEqual(1, try proposer.submit(71, command, rng.random(), 32));
+    const Member = antfly.metadata.QuePaxaPlacementGenesis.Member;
+    var predecessor: [3]Member = undefined;
+    var successor: [3]Member = undefined;
+    for (members, next_members, &predecessor, &successor, 0..) |prior_node, next_node, *prior, *next, index| {
+        prior.* = .{ .node_id = prior_node, .store_id = prior_node, .root_incarnation = prior_node, .root_public_key = @splat(@intCast(index + 1)) };
+        next.* = .{ .node_id = next_node, .store_id = next_node, .root_incarnation = next_node, .root_public_key = @splat(@intCast(index + 4)) };
+    }
+    const plan: antfly.metadata.QuePaxaSuccessorPlan = .{
+        .metadata_group = 0x8000000000000001,
+        .metadata_incarnation = proposer.log.config.incarnation.?,
+        .table_id = 70,
+        .group = group_id,
+        .application = proposer.log.config.application,
+        .predecessor_epoch = 1,
+        .predecessor = &predecessor,
+        .successor = &successor,
+    };
+    const plan_digest = try plan.digest();
+    var different_roots = successor;
+    different_roots[0].root_incarnation += 100;
+    var crossed_plan = plan;
+    crossed_plan.successor = &different_roots;
+    const wrong_digest = try crossed_plan.digest();
+    try std.testing.expect(!std.mem.eql(u8, &plan_digest, &wrong_digest));
+    different_roots[0].root_public_key = predecessor[0].root_public_key;
+    try std.testing.expectError(error.InvalidSuccessorPlan, crossed_plan.digest());
+    old.stop(2);
+    const survivor_endpoint = proposer.config.endpoints[1];
+    proposer.config.endpoints[1] = "";
+    try std.testing.expectError(error.SuccessorPlanQuorumUnavailable, proposer.reconfigurePlanned(&next_members, plan_digest, rng.random(), 32));
+    try std.testing.expectEqual(1, proposer.log.committed);
+    proposer.config.endpoints[1] = survivor_endpoint;
+    const cut = try proposer.reconfigurePlanned(&next_members, plan_digest, rng.random(), 32);
+    try std.testing.expectEqual(plan_digest, (try proposer.log.successorPlanDigest(a)).?);
+    try std.testing.expectEqual(cut, try proposer.reconfigurePlanned(&next_members, plan_digest, rng.random(), 0));
+    try std.testing.expectError(error.WrongSuccessor, proposer.reconfigurePlanned(&next_members, wrong_digest, rng.random(), 0));
+    const config: Log.Config = .{
+        .node = next_members[0],
+        .group = group_id,
+        .epoch = 2,
+        .members = next_members,
+        .application = proposer.log.config.application,
+        .incarnation = proposer.log.config.incarnation,
+        .ordered_membership = true,
+        .parent = .{ .index = cut, .hash = try proposer.log.prefixHash(cut) },
+    };
+    var donor = old.source(proposer, config.node);
+    var disk = std.testing.tmpDir(.{});
+    defer disk.cleanup();
+    const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/voter/wal", .{disk.sub_path}, 0);
+    defer a.free(wal_path);
+    const projection = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/projection", .{disk.sub_path});
+    defer a.free(projection);
+    const Root = antfly.quepaxa.Genesis(Log);
+    const Cursor = antfly.quepaxa.CheckpointedApply;
+    const Observe = struct {
+        fn apply(_: *anyopaque, state: @import("raft_engine").runtime.storage_iface.StateMachine, group: u64, entry: @import("raft_engine").core.Entry) !Cursor.Observation {
+            try state.applyReady(group, null, &.{entry}, &.{});
+            return .{};
+        }
+        fn rejection(_: []const u8) anyerror {
+            return error.UnexpectedRejection;
+        }
+    };
+    var context: u8 = 0;
+    const observer: Cursor.Observer = .{ .ptr = &context, .apply = Observe.apply, .rejection = Observe.rejection };
+    var different_cut = config;
+    different_cut.parent.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidConfiguration, Root.open(io, disk.dir, "voter", config, .provision));
+    {
+        var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+        var root = try Root.openSuccessor(io, disk.dir, "voter", config, .provision);
+        defer root.deinit();
+        var wal = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        try std.testing.expectError(error.AuthorizedSuccessorRequired, Log.installSuccessor(a, &wal, &donor, config.node, config.members));
+        try std.testing.expectError(error.WrongPredecessorHistory, Log.installAuthorizedSuccessor(a, &wal, &donor, different_cut));
+        try std.testing.expectError(error.WrongSuccessor, root.installPlannedSuccessorLog(a, &wal, &donor, wrong_digest));
+        try std.testing.expectEqual(0, wal.lastLsn());
+        var log = try root.installPlannedSuccessorLog(a, &wal, &donor, plan_digest);
+        defer log.deinit();
+        {
+            // A retained voter already owns the projection, including applied
+            // outcomes. Carry forward its cursor instead of applying twice.
+            var prior = try Cursor.openWithResults(io, disk.dir, proposer.log, machine.stateMachine(), .create, observer);
+            defer prior.deinit();
+            try disk.dir.createDir(io, "retained-cursor", .default_dir);
+            var target = try disk.dir.openDir(io, "retained-cursor", .{});
+            defer target.close(io);
+            try std.testing.expectError(error.WrongApplicationHistory, prior.seedSuccessor(target, &log, .{}));
+            {
+                try proposer.applyThrough(cut - 1, &prior, 32);
+                try disk.dir.createDir(io, "retained-partial", .default_dir);
+                var partial = try disk.dir.openDir(io, "retained-partial", .{});
+                defer partial.close(io);
+                try prior.seedSuccessorPrefix(partial, &log, .{});
+                var resume_cursor = try Cursor.openWithResults(io, partial, &log, machine.stateMachine(), .recover, observer);
+                defer resume_cursor.deinit();
+                try std.testing.expectEqual(cut - 1, try resume_cursor.appliedIndex(group_id));
+                try resume_cursor.checkResult(group_id, 1, Log.digest(71, command), try log.prefixHash(1));
+                try std.testing.expect(try log.applyOne(a, &resume_cursor));
+                try std.testing.expectEqual(cut, try resume_cursor.appliedIndex(group_id));
+            }
+            try proposer.applyThrough(cut, &prior, 32);
+            try std.testing.expectError(error.DeadlineExceeded, prior.seedSuccessor(target, &log, .{ .deadline_ns = 0 }));
+            try prior.seedSuccessor(target, &log, .{});
+            try prior.seedSuccessor(target, &log, .{});
+            var seeded = try Cursor.openWithResults(io, target, &log, machine.stateMachine(), .recover, observer);
+            defer seeded.deinit();
+            try std.testing.expectEqual(cut, try seeded.appliedIndex(group_id));
+            try seeded.checkResult(group_id, 1, Log.digest(71, command), try log.prefixHash(1));
+        }
+        var checkpoint = try root.openApplication(&log, machine.stateMachine(), observer);
+        defer checkpoint.deinit();
+        try std.testing.expectError(error.InvalidReplicaEnrollment, root.finish(&log, &checkpoint));
+        try std.testing.expect(try log.applyOne(a, &checkpoint));
+    }
+    old.stop(0);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Root.openSuccessor(io, disk.dir, "voter", different_cut, .recover));
+    for (0..2) |restart| {
+        var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+        var root = try Root.openSuccessor(io, disk.dir, "voter", config, .recover);
+        defer root.deinit();
+        try std.testing.expectEqual(restart == 0, root.pending);
+        var wal = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm });
+        defer wal.abandonAfterCrash();
+        var log = try root.openLog(a, &wal);
+        defer log.deinit();
+        try std.testing.expectError(error.WrongSuccessor, log.requirePredecessorPlan(a, wrong_digest));
+        try log.requirePredecessorPlan(a, plan_digest);
+        var checkpoint = try root.openApplication(&log, machine.stateMachine(), observer);
+        defer checkpoint.deinit();
+        try std.testing.expectEqual(if (restart == 0) @as(u64, 1) else cut, try checkpoint.appliedIndex(group_id));
+        while (try log.applyOne(a, &checkpoint)) {}
+        try root.finish(&log, &checkpoint);
+        try std.testing.expectError(error.InvalidReplicaEnrollment, root.finishAt(&log, config.application, cut - 1));
+        try std.testing.expectEqual(@as(?u64, 1), try log.receipt(71, Log.digest(71, command)));
+        try checkpoint.checkResult(group_id, 1, Log.digest(71, command), try log.prefixHash(1));
+        if (restart == 1) {
+            // An active successor donates only the inherited cut. Even a
+            // named receiver cannot fetch entries proposed in its new epoch.
+            const future_slot = try log.slot(cut + 1);
+            try log.catchUp(config.members[1], future_slot, Log.digest(72, ""), 72, "");
+            var router: fixture.Router = .{ .alloc = a, .io = io };
+            defer router.deinit();
+            var serving: Group = .{
+                .alloc = a,
+                .io = io,
+                .log = &log,
+                .transport = router.executor(),
+                .config = proposer.config,
+            };
+            const route = try router.mount(&serving);
+            defer route.unmount() catch unreachable;
+            const receiver = config.members[1];
+            var inherited: Group.HandoffClient = .{
+                .group = group_id,
+                .epoch = config.epoch,
+                .history_epoch = config.epoch - 1,
+                .donor = config.node,
+                .receiver = receiver,
+                .expected_incarnation = config.incarnation,
+                .key = config.inheritedHistoryKey(serving.config.key, receiver),
+                .endpoint = transport.Routes.quepaxa_peer,
+                .transport = router.executor(),
+                .max_bytes = serving.config.max_frame_bytes,
+                .timeout_ms = 1000,
+            };
+            const inherited_history = try inherited.handoffInfo(a);
+            try std.testing.expectEqual(1, inherited_history.epoch);
+            try std.testing.expectEqual(config.parent.?, inherited_history.anchor);
+            const terminal = (try inherited.next(a, cut - 1)) orelse return error.MissingTerminal;
+            defer terminal.content.deinit(a);
+            try std.testing.expect(terminal.disposition == .reconfigure);
+            try std.testing.expectError(error.HandoffUnavailable, inherited.next(a, cut));
+            inherited.receiver = 999;
+            inherited.key = config.inheritedHistoryKey(serving.config.key, inherited.receiver);
+            try std.testing.expectError(error.HandoffUnavailable, inherited.handoffInfo(a));
+
+            const rows = try store.groupState(a, group_id);
+            defer {
+                for (rows) |row| {
+                    a.free(row.key);
+                    a.free(row.value);
+                }
+                a.free(rows);
+            }
+            try std.testing.expectEqual(1, rows.len);
+            try std.testing.expectEqualStrings("durable", rows[0].value);
+        }
+        try std.testing.expect(!root.pending);
+    }
 }
 
 test "QuePaxa HTTP shared listeners isolate groups and serve both epochs during handoff" {

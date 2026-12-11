@@ -1238,40 +1238,6 @@ pub fn runFromIterator(
         }
     }
 
-    if (cli.catalog_profile_path) |path| {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
-        defer alloc.free(raw);
-        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
-        defer profile.deinit();
-        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
-        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
-        const cfg = if (loaded_config) |*loaded| loaded else null;
-        const node = cli.local_node_id orelse 1;
-        const peers = try resolveMetadataClusterPeers(alloc, cli.cluster_json, cfg);
-        defer freeMetadataClusterPeers(alloc, peers);
-        const peer = resolveRaftListener(cli, cfg);
-        const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
-        // HTTP operations can apply arbitrary retained catalog commands on
-        // this pool while waiting for a receipt or catching up a read.
-        var catalog_io = std.Io.Threaded.init(alloc, .{
-            .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
-        });
-        defer catalog_io.deinit();
-        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
-        defer host.deinit();
-        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
-            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
-            .verification_secret = internal_service_verification_secret,
-            .setting_authority_secret = setting_authority_secret,
-            .setting_authority_issuer = setting_authority_issuer,
-        });
-        defer server.deinit(supervisor.deadline());
-        const admin_uri = try server.baseUri(alloc);
-        defer alloc.free(admin_uri);
-        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals);
-    }
-
     var auth_backend: ?LegacyAuthBackend = null;
     defer if (comptime !linked_storage) if (auth_backend) |*backend| backend.close();
     var auth_runtime: ?antfly.storage_backend_erased.NamespaceStore = null;
@@ -1346,6 +1312,77 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
+    const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .sql_deployment = sql_config,
+        .auth_enabled = effective_auth_enabled,
+        .experimental = cli.experimental,
+        .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
+        .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+        .trusted_principal_secret = trusted_principal_secret,
+        .trusted_principal_issuer = trusted_principal_issuer,
+        .setting_authority_secret = setting_authority_secret,
+        .setting_authority_issuer = setting_authority_issuer,
+        .internal_service_secret = internal_service_secret,
+        .internal_service_verification_secret = internal_service_verification_secret,
+        .internal_service_issuer = internal_service_issuer,
+        .internal_service_auth_capability = internal_service_auth.capability(
+            internal_service_rollout_mode,
+            internal_service_verification_secret != null,
+        ),
+        .internal_service_accept_legacy_unauthenticated = internal_service_rollout_mode == .migration,
+        .user_manager = if (user_manager) |*manager| manager else null,
+        .secret_store = if (secret_store_initialized) &secret_store else null,
+        .remote_content = remote_content,
+        .inference_api_key = if (loaded_config) |*cfg| if (cfg.inference.api_key) |value| value else null else null,
+        .extension_package_store_dir = resolved.extension_package_store_dir,
+        .mcp_max_tool_result_bytes = if (loaded_config) |*cfg| cfg.mcp.max_tool_result_bytes else antfly.common.config.default_mcp_max_tool_result_bytes,
+        .pgwire = if (loaded_config) |*cfg| cfg.pgwire else null,
+        .query_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.query.admission.max_concurrent_requests else antfly.common.config.default_query_max_concurrent_requests,
+        .graph_execution_limits = if (loaded_config) |*cfg| cfg.resources.query.request_limits.graph else .{},
+        .write_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.write.admission.max_concurrent_requests else antfly.common.config.default_write_max_concurrent_requests,
+        .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
+        .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
+        .node_config = if (loaded_config) |*cfg| cfg else null,
+    };
+    if (cli.catalog_profile_path) |path| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
+        defer alloc.free(raw);
+        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
+        defer profile.deinit();
+        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
+        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
+        const cfg = if (loaded_config) |*loaded| loaded else null;
+        const node = cli.local_node_id orelse 1;
+        const peers = try resolveMetadataClusterPeers(alloc, cli.cluster_json, cfg);
+        defer freeMetadataClusterPeers(alloc, peers);
+        const peer = resolveRaftListener(cli, cfg);
+        const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
+        // HTTP operations can apply arbitrary retained catalog commands on
+        // this pool while waiting for a receipt or catching up a read.
+        var catalog_io = std.Io.Threaded.init(alloc, .{
+            .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
+        });
+        defer catalog_io.deinit();
+        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        defer host.deinit();
+        host.voter.catalog.allow_online_merge_admissions = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa;
+        const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
+        const restore = try Restore.open(alloc, &host.voter.catalog, resolved.replica_root_dir, api_cfg);
+        defer restore.close();
+        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
+            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
+            .verification_secret = internal_service_verification_secret,
+            .setting_authority_secret = setting_authority_secret,
+            .setting_authority_issuer = setting_authority_issuer,
+            .restore = restore.port(),
+        });
+        defer server.deinit(supervisor.deadline());
+        const admin_uri = try server.baseUri(alloc);
+        defer alloc.free(admin_uri);
+        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
+        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals, shardAllocationReconcilerConfig(cfg));
+    }
+
     var server = try Server.init(alloc, .{
         .online_merge_enabled = cli.online_merge_enabled,
         .local_node_id = local_node_id,
@@ -1361,38 +1398,7 @@ pub fn runFromIterator(
         .admin_bind_port = admin_listener.bind_port,
         .reconciler_config = shardAllocationReconcilerConfig(if (loaded_config) |*cfg| cfg else null),
         .secret_store = if (secret_store_initialized) &secret_store else null,
-        .api_server_cfg = .{
-            .sql_deployment = sql_config,
-            .auth_enabled = effective_auth_enabled,
-            .experimental = cli.experimental,
-            .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
-            .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
-            .trusted_principal_secret = trusted_principal_secret,
-            .trusted_principal_issuer = trusted_principal_issuer,
-            .setting_authority_secret = setting_authority_secret,
-            .setting_authority_issuer = setting_authority_issuer,
-            .internal_service_secret = internal_service_secret,
-            .internal_service_verification_secret = internal_service_verification_secret,
-            .internal_service_issuer = internal_service_issuer,
-            .internal_service_auth_capability = internal_service_auth.capability(
-                internal_service_rollout_mode,
-                internal_service_verification_secret != null,
-            ),
-            .internal_service_accept_legacy_unauthenticated = internal_service_rollout_mode == .migration,
-            .user_manager = if (user_manager) |*manager| manager else null,
-            .secret_store = if (secret_store_initialized) &secret_store else null,
-            .remote_content = remote_content,
-            .inference_api_key = if (loaded_config) |*cfg| if (cfg.inference.api_key) |value| value else null else null,
-            .extension_package_store_dir = resolved.extension_package_store_dir,
-            .mcp_max_tool_result_bytes = if (loaded_config) |*cfg| cfg.mcp.max_tool_result_bytes else antfly.common.config.default_mcp_max_tool_result_bytes,
-            .pgwire = if (loaded_config) |*cfg| cfg.pgwire else null,
-            .query_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.query.admission.max_concurrent_requests else antfly.common.config.default_query_max_concurrent_requests,
-            .graph_execution_limits = if (loaded_config) |*cfg| cfg.resources.query.request_limits.graph else .{},
-            .write_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.write.admission.max_concurrent_requests else antfly.common.config.default_write_max_concurrent_requests,
-            .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
-            .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
-            .node_config = if (loaded_config) |*cfg| cfg else null,
-        },
+        .api_server_cfg = api_cfg,
         .storage_context = storageKernelContextHandle(storage_kernel_context),
     });
     defer server.deinitWithDeadline(supervisor.deadline());
@@ -1526,13 +1532,17 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
     return key;
 }
 
-fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope) !void {
+fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
     var active = false;
     var relation_at_ns: u64 = 0;
     var prefer_relation_gc = false;
     var placement_cursor: ?u64 = null;
     var placement_at_ms: u64 = 0;
     var last_schema_error: ?anyerror = null;
+    var scope_retirement_at_ns: u64 = 0;
+    var last_scope_retirement_error: ?anyerror = null;
+    var workers: std.Io.Group = .init;
+    defer workers.cancel(io);
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
@@ -1543,6 +1553,13 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
                 },
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
+            try workers.concurrent(io, catalog_runtime.Server.runWorkOwnership, .{ server, io });
+            if (server.host.profile.runsSuccessorWorker())
+                try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
+            if (server.host.profile.initial_placement_backend == .quepaxa) {
+                try workers.concurrent(io, catalog_runtime.Server.runSplitReconciliation, .{ server, io, allocation });
+                try workers.concurrent(io, catalog_runtime.Server.runOnlineMergeReconciliation, .{ server, io });
+            }
             try supervisor.publishReady();
             active = true;
         }
@@ -1555,6 +1572,20 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
                 last_schema_error = err;
             }
         };
+        if (now_ns >= scope_retirement_at_ns) {
+            scope_retirement_at_ns = now_ns +| std.time.ns_per_s;
+            if (server.reconcileScopeRetirement()) {
+                last_scope_retirement_error = null;
+            } else |err| {
+                if (err != error.MetadataSnapshotUnavailable and
+                    !@import("schema_validation/coordinator.zig").isDeferred(err) and
+                    (last_scope_retirement_error == null or last_scope_retirement_error.? != err))
+                {
+                    std.log.warn("QuePaxa catalog scope retirement deferred err={s}", .{@errorName(err)});
+                    last_scope_retirement_error = err;
+                }
+            }
+        }
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
             const result = server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns) catch |err| switch (err) {

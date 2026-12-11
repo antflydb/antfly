@@ -23,6 +23,8 @@
 const std = @import("std");
 const platform_time = @import("antfly_platform").time;
 
+pub const GroupWorkToken = @import("../common/group_work.zig").Token;
+
 pub const ApiError = error{
     Canceled,
     DeadlineExceeded,
@@ -185,6 +187,9 @@ pub const RequestContext = struct {
     /// under its command lease. Never parsed from public request JSON or
     /// borrowed from a cached table owner. Native host epochs are per table.
     sql_relation_owner: ?@import("../common/relation_persistence.zig").Owner = null,
+    /// Captured by the restore scheduler before it starts an attempt. Native
+    /// callers turn it into a typed catalog mutation at the boundary.
+    restore_work: ?GroupWorkToken = null,
     /// Process-local body-bound signer for native range activation. Never decoded.
     sql_relation_owner_minter: ?@import("../common/relation_owner_authority.zig").Minter = null,
     /// Borrowed preparation broker; never serialized or invoked by Raft apply.

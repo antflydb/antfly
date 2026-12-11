@@ -46,15 +46,7 @@ pub fn digest(bytes: []const u8) [32]u8 {
     std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
     return result;
 }
-/// Identifies one assignment even when a different engine or restored group
-/// repeats a node ID and term. The destination compares every field.
-pub const WorkToken = extern struct {
-    group: u64,
-    node: u64,
-    generation: u64,
-    incarnation: [32]u8,
-    engine: enum(u64) { raft = 1, quepaxa = 2, _ },
-};
+pub const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 
 /// Borrowed authority for the metadata group's agent job rows. The original
 /// token travels with every publication, including intermediate result chunks.

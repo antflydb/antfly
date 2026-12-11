@@ -130,6 +130,7 @@ pub const SplitTransitionMutation = struct {
         start,
         finalize,
         rollback,
+        cancel,
     };
 
     kind: Kind,

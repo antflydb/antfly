@@ -1312,6 +1312,37 @@ pub const RaftApplyStore = struct {
     pub fn storeReportBasis(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, store_id: u64) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         return self.catalogProjection(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, a, group, .{ .store_report_basis = store_id });
     }
+    pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
+        return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
+    }
+    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64) ![]u8 {
+        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_replacement_candidate = group }, @import("../metadata/quepaxa_successor_plan.zig").max_bytes);
+    }
+    pub fn quepaxaRepairCandidatePageJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
+        const successor = @import("../metadata/quepaxa_successor_plan.zig");
+        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_repair_candidate_page = query }, successor.max_bytes + successor.PlanPage.max_cursor_bytes + 128);
+    }
+    pub fn quepaxaStoreProbePageJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, after: ?[]const u8) ![]u8 {
+        const successor = @import("../metadata/quepaxa_successor_plan.zig");
+        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_store_probe_page = after }, successor.ProbePage.max_wire_bytes);
+    }
+    pub fn pendingQuePaxaSuccessorJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, after: ?[]const u8) ![]u8 {
+        const successor = @import("../metadata/quepaxa_successor_plan.zig");
+        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_pending_successor = after }, successor.max_bytes + successor.PlanPage.max_cursor_bytes + 128);
+    }
+    pub fn getQuePaxaSuccessorPlan(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(@import("../metadata/quepaxa_successor_plan.zig").Plan) {
+        const successor = @import("../metadata/quepaxa_successor_plan.zig");
+        const bytes = try self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_successor_plan = .{ .group = group, .predecessor_epoch = epoch } }, successor.max_bytes);
+        defer a.free(bytes);
+        if (std.mem.eql(u8, bytes, "null")) return null;
+        return try successor.Plan.decode(a, bytes);
+    }
+    pub fn quepaxaSuccessorReadyCut(self: *RaftApplyStore, metadata_group: u64, group: u64, epoch: u64) !?@import("../metadata/quepaxa_successor_plan.zig").ReadyCut {
+        return self.catalogProjection(?@import("../metadata/quepaxa_successor_plan.zig").ReadyCut, self.alloc, metadata_group, .{ .quepaxa_successor_ready_cut = .{ .group = group, .predecessor_epoch = epoch } });
+    }
+    pub fn quepaxaSuccessorActiveCut(self: *RaftApplyStore, metadata_group: u64, group: u64, epoch: u64) !?@import("../metadata/quepaxa_successor_plan.zig").ReadyCut {
+        return self.catalogProjection(?@import("../metadata/quepaxa_successor_plan.zig").ReadyCut, self.alloc, metadata_group, .{ .quepaxa_successor_ready_cut = .{ .group = group, .predecessor_epoch = epoch, .active = true } });
+    }
     pub fn quepaxaReplicaAdmissionJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/initial_placement.zig").AdmissionRequest) ![]u8 {
         return self.rawCatalogProjection(a, group, .{ .quepaxa_replica_admission = request }, @import("../metadata/initial_placement.zig").Admission.max_wire_bytes);
     }

@@ -57,7 +57,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 51 adds idle transaction expiry to the listener configuration.
 // Version 52 adds aggregate pgwire memory limits and listener statistics.
 // Version 53 carries request body buffer allocation failures through HTTP callbacks.
-pub const abi_version: u32 = 53;
+// Version 54 carries captured restore work authority in the API context and configuration.
+pub const abi_version: u32 = 54;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

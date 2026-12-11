@@ -103,7 +103,7 @@ fn isUriUnreserved(ch: u8) bool {
         ch == '-' or ch == '.' or ch == '_' or ch == '~';
 }
 
-fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
+pub fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     for (value) |ch| {
@@ -682,9 +682,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -730,9 +728,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRoutingChangeResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -772,13 +768,24 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRouteResolveResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
         return parsed;
+    }
+
+    fn requireCatalogReadStatus(response: http_common.HttpResponse) !void {
+        return switch (response.status) {
+            200...299 => {},
+            404, 405 => error.UnsupportedOperation,
+            504 => error.CatalogRoutingSnapshotTimeout,
+            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogRoutingUnavailable
+            else
+                error.UnexpectedHttpStatus,
+            else => error.UnexpectedHttpStatus,
+        };
     }
 
     pub fn validateCatalogPublication(
@@ -3231,11 +3238,13 @@ fn consumerTests() type {
 
         test "metadata route authority client forwards the query and decodes a route plan" {
             const Executor = struct {
+                publication_pending: bool = false,
+
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
                 }
 
-                fn execute(_: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_await_route));
                     _ = req.header(routes.routing_remaining_ms_header) orelse return error.TestExpectedDeadline;
@@ -3244,6 +3253,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("docs", parsed.value.query.table_name);
                     try std.testing.expectEqual(metadata_api.CatalogRouteSelector.key, parsed.value.query.selector);
                     try std.testing.expectEqualStrings("row-17", parsed.value.query.key);
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.publication_pending) return .{
+                        .status = 503,
+                        .body = try alloc.dupe(u8, "CatalogPublicationProofPending"),
+                    };
                     return .{
                         .status = 200,
                         .content_type = try alloc.dupe(u8, "application/json"),
@@ -3264,6 +3278,12 @@ fn consumerTests() type {
             defer result.deinit();
             try std.testing.expectEqual(metadata_api.CatalogRouteResolveResult.Disposition.found, result.value.disposition);
             try std.testing.expectEqual(@as(u64, 71), result.value.plan.?.groups[0].group_id);
+            executor.publication_pending = true;
+            try std.testing.expectError(error.CatalogRoutingUnavailable, client.awaitCatalogRoute(
+                "http://127.0.0.1:9000",
+                .{ .query = .{ .table_name = "docs", .selector = .key, .key = "row-17" } },
+                .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s },
+            ));
         }
 
         test "metadata http client uses the reallocation route and maps upgrade gating" {
@@ -5924,6 +5944,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
     const publication = @import("relational_index/publication.zig");
     return switch (input) {
         .restore_coordinator_read, .restore_coordinator_apply => @import("restore_staging.zig").max_encoded_bytes,
+        .restore_worker_apply => |write| if (write.progress_only) 4096 else @import("restore_staging.zig").max_encoded_bytes,
         .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_ack => 4096,
         .backup_cohort_read => @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes,
         .backup_cohort_first => 2 * @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes + 1024,

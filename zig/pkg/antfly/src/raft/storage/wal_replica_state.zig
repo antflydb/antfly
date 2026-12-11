@@ -246,6 +246,7 @@ pub const WalReplicaState = struct {
                 return error.ConflictingHandoff;
             const snapshot_receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
             if (!snapshot_receipt.matchesImage(image.bytes, image.manifest)) return error.ConflictingHandoff;
+            self.cleanupOrphanSnapshotPayloads();
             return;
         }
         const snapshot: raft_engine.core.types.Snapshot = .{
@@ -333,7 +334,16 @@ pub const WalReplicaState = struct {
             if (entry.entry_type != .normal) return error.ConflictingHandoff;
         }
         try application.verifyRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index);
+        self.cleanupOrphanSnapshotPayloads();
         return self;
+    }
+
+    /// A verified return owner may issue readiness only before the new
+    /// history has participated in an election or accepted another entry.
+    pub fn atNativeReturnCut(self: *const WalReplicaState, cut: u64) bool {
+        return cut != 0 and self.durable_snapshot.index == cut and self.completed_applied_index == cut and
+            self.durable_last_index == cut and self.durable_hard_state.commit_index == cut and
+            self.durable_hard_state.current_term == self.durable_snapshot.term and self.durable_hard_state.voted_for == null;
     }
 
     pub const PreparedHandoff = struct {
@@ -363,6 +373,58 @@ pub const WalReplicaState = struct {
     /// hold all source preparations before publishing the first seal. Dropping
     /// an unsealed preparation releases the owner for an ordinary Raft restart.
     pub fn prepareQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
+        if (plan.native != null) return error.WrongHandoffApplication;
+        return prepareHandoff(alloc, base_dir, node, plan, signing_key, application);
+    }
+
+    pub const NativeHandoffSource = struct {
+        binding: handoff.NativeSource,
+        /// Only the named producer needs an offline, native snapshot builder.
+        snapshot: ?@import("../../replication/application.zig").SnapshotBuilder = null,
+    };
+
+    /// Seal a native source using the catalog binding already verified by the
+    /// offline controller. All voters check the same completed Raft prefix.
+    /// The image producer also validates the approved physical payload.
+    pub fn prepareNativeQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, authorization: handoff.Authorization, source: NativeHandoffSource) !PreparedHandoff {
+        const native = plan.native orelse return error.WrongHandoffApplication;
+        const identity = @import("../../replication/quepaxa_table_identity.zig");
+        if (!native.eql(source.binding) or
+            plan.application != try identity.routed(native.metadata_group, native.metadata_incarnation, native.table_id, native.table_name))
+            return error.WrongHandoffApplication;
+        if (!std.mem.eql(u8, &try plan.digest(), &authorization.plan_digest)) return error.UnauthorizedHandoff;
+        const verifier: NativeHandoffVerifier = .{ .node = node, .snapshot = source.snapshot };
+        return prepareHandoff(alloc, base_dir, node, plan, handoff.voterKey(authorization.verification_root, plan.group, node), verifier);
+    }
+
+    const NativeHandoffVerifier = struct {
+        node: u64,
+        snapshot: ?@import("../../replication/application.zig").SnapshotBuilder,
+
+        pub fn verifySourceSnapshot(self: NativeHandoffVerifier, alloc: std.mem.Allocator, plan: handoff.Plan) !void {
+            const native = plan.native orelse return error.WrongHandoffApplication;
+            if (self.node != native.image_source) return;
+            const builder = self.snapshot orelse return error.HandoffSnapshotUnavailable;
+            const source = (try builder.prepareSnapshot(plan.group, plan.index)) orelse return error.HandoffSnapshotUnavailable;
+            defer source.deinit();
+            var image = try source.materialize(alloc);
+            defer image.deinit(alloc);
+            switch (image) {
+                .bytes => |bytes| try plan.verifyNativeImage(.{ .bytes = bytes }),
+                .artifact => |artifact| {
+                    if (artifact.len() > handoff.Plan.max_native_image_bytes or
+                        artifact.applicationManifest().len > handoff.Plan.max_native_image_bytes - artifact.len())
+                        return error.HandoffSnapshotTooLarge;
+                    const bytes = try artifact.readAll(alloc);
+                    defer alloc.free(bytes);
+                    if (bytes.len != artifact.len()) return error.HandoffSnapshotMismatch;
+                    try plan.verifyNativeImage(.{ .bytes = bytes, .manifest = artifact.applicationManifest() });
+                },
+            }
+        }
+    };
+
+    fn prepareHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
         const receipt = try plan.receipt(node, signing_key);
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.group, node);
         defer layout.deinit(alloc);
@@ -445,9 +507,12 @@ pub const WalReplicaState = struct {
     }
 
     fn recoverState(self: *WalReplicaState) !void {
-        return self.recoverStateWithReturnGuard(null);
+        try self.recoverStateWithReturnGuard(null);
+        self.cleanupOrphanSnapshotPayloads();
     }
 
+    // An incomplete return can have a staged payload the WAL does not yet
+    // reference. Callers clean up after accepting the recovered checkpoint.
     fn recoverStateWithReturnGuard(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
         self.return_guard = if (guard) |value| value.* else null;
         try self.load(guard);
@@ -455,7 +520,6 @@ pub const WalReplicaState = struct {
         try self.validateDurableSnapshotPayload();
         self.durable_snapshot = snapshotIdentity(self.store.snapshot_state.metadata);
         self.durable_snapshot_receipt = self.prepared_snapshot_receipt;
-        self.cleanupOrphanSnapshotPayloads();
     }
 
     pub fn retainPublishedSnapshot(self: *WalReplicaState, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {

@@ -212,6 +212,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_backend_adapter;
     _ = @import("backend_conformance_test.zig");
     _ = @import("antfly_local_sources").storage_backend_erased;
+    _ = @import("antfly_local_sources").storage_backend_scan;
     _ = @import("antfly_local_sources").storage_backend_types;
     _ = @import("antfly_local_sources").storage_background_runtime;
     _ = @import("antfly_local_sources").storage_backup_codec;
@@ -260,6 +261,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_column_source;
     _ = @import("antfly_local_sources").storage_db_column_scan_plan;
     _ = @import("antfly_local_sources").storage_db_config;
+    _ = @import("antfly_local_sources").storage_db_core;
     _ = @import("antfly_local_sources").storage_db_db;
     _ = @import("antfly_local_sources").storage_db_commit_integration;
     _ = @import("antfly_local_sources").storage_db_dense_exact;

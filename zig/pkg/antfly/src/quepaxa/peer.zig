@@ -72,7 +72,7 @@ pub fn Peer(comptime Log: type) type {
                 error.UnauthenticatedPeer, error.UnknownVoter => return .{ .status = 403 },
                 error.FrameTooLarge => return .{ .status = 413 },
                 error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
-                error.ParentNotSealed, error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
+                error.ParentNotSealed, error.ParentHistoryRequired, error.SnapshotRequired, error.IncompleteHandoff, error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
                 error.RecoveryRequired => return .{ .status = 503 },
                 else => return err,
             };
@@ -81,8 +81,17 @@ pub fn Peer(comptime Log: type) type {
 
         fn handle(self: *Self, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
             const receiver = Wire.transferReceiver(bytes);
-            const key = if (receiver) |node| self.log.config.handoffKey(self.config.key, node) else self.log.config.peerKey(self.config.key);
-            const req = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
+            var key = if (receiver) |node| self.log.config.handoffKey(self.config.key, node) else self.log.config.peerKey(self.config.key);
+            var inherited = false;
+            const req = Wire.decode(&key, self.config.max_frame_bytes, bytes) catch |err| fallback: {
+                if (err != error.UnauthenticatedPeer) return err;
+                const node = receiver orelse return err;
+                if (std.mem.indexOfScalar(u64, &self.log.config.members, node) == null) return error.UnknownVoter;
+                key = self.log.config.inheritedHistoryKey(self.config.key, node);
+                const frame = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
+                inherited = true;
+                break :fallback frame;
+            };
             if (!req.message.isRequest()) return error.UnexpectedPeerMessage;
             if (req.to != self.log.config.node) return error.WrongRecipient;
             if (receiver == null and std.mem.indexOfScalar(u64, &self.log.config.members, req.from) == null) return error.UnknownVoter;
@@ -92,14 +101,17 @@ pub fn Peer(comptime Log: type) type {
             const message: Wire.Message = blk: {
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
-                if (receiver) |node| try self.log.authorizeHandoff(a, node);
+                if (receiver) |node| {
+                    if (!inherited) try self.log.authorizeHandoff(a, node);
+                }
                 switch (req.message) {
                     .handoff_info => {
-                        const h = try self.log.handoffInfo(a);
-                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation } };
+                        const h = if (inherited) try self.log.inheritedHistory() else try self.log.handoffInfo(a);
+                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation, .snapshot_base = h.snapshot_base } };
                     },
                     .history_lookup => {
-                        if (req.slot.index > self.log.committed) return error.WrongSlot;
+                        const upper = if (inherited) (try self.log.inheritedHistory()).anchor.index else self.log.committed;
+                        if (req.slot.index > upper) return error.WrongSlot;
                         const e = (try self.log.next(a, req.slot.index - 1)).?;
                         owned = e.content;
                         break :blk .{ .history_entry = .{ .epoch = e.slot.configuration, .content = .{ .value = e.value, .request = e.content.request, .bytes = e.content.bytes() } } };
@@ -126,6 +138,10 @@ pub fn Peer(comptime Log: type) type {
                         _ = try self.log.readUpperBound();
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         break :blk .{ .decoder_version = self.config.decoder_version };
+                    },
+                    .successor_plan_probe => {
+                        _ = try self.log.readUpperBound();
+                        break :blk .ack;
                     },
                     .fetch, .lookup, .candidate => {
                         const decided = if (req.message == .fetch) null else try self.log.decision(req.slot);
@@ -266,6 +282,10 @@ pub fn Peer(comptime Log: type) type {
             const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
+            return self.startLocked(prefix, request_id, bytes, control, value);
+        }
+
+        fn startLocked(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool, value: u256) !Start {
             if (control) if (self.log.sealed) |cut| {
                 if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
                 if (prefix) |expected| if (cut - 1 != expected) return error.PrefixChanged;
@@ -453,6 +473,38 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValue(0, bytes, random, step_budget, true);
         }
 
+        /// The caller passes the digest of a committed catalog plan. A
+        /// surviving quorum must understand the plan-bearing terminal record.
+        pub fn reconfigurePlanned(self: *Self, members: []const u64, plan: [32]u8, random: std.Random, step_budget: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try Log.encodePlannedSuccessor(self.alloc, try std.math.add(u64, self.log.config.epoch, 1), members, plan);
+            defer self.alloc.free(bytes);
+            try self.validateProposalSize(bytes.len);
+            {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.sealed) |cut| {
+                    if ((try self.log.decision(try self.log.slot(cut))).? != Log.sealDigest(bytes)) return error.WrongSuccessor;
+                    return cut;
+                }
+            }
+            var capable: usize = 1;
+            for (0..n) |voter| {
+                if (capable > n / 2) break;
+                if (voter == self.log.local) continue;
+                var nonce: [32]u8 = undefined;
+                try self.io.randomSecure(&nonce);
+                var got = self.call(voter, try self.log.slot(1), .{ .successor_plan_probe = nonce }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => continue,
+                };
+                got.response.deinit(self.alloc);
+                capable += 1;
+            }
+            if (capable <= n / 2) return error.SuccessorPlanQuorumUnavailable;
+            return self.submitValue(0, bytes, random, step_budget, true);
+        }
+
         fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
             var steps: usize = 0;
             while (true) {
@@ -481,6 +533,43 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
         }
 
+        pub fn approvedRaftReturnCut(self: *Self, cut: u64, digest: [32]u8) !?u64 {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.log.sealed == null) {
+                if (cut == 0 or self.log.committed != cut - 1) return error.PrefixChanged;
+                return null;
+            }
+            const terminal = try self.log.raftReturn(self.alloc);
+            if (terminal.cut != cut or !std.mem.eql(u8, &terminal.plan_digest, &digest)) return error.WrongSuccessor;
+            return terminal.cut;
+        }
+
+        /// The approved roster, application, incarnation and prefix must
+        /// still match while admitting the terminal decision.
+        pub fn sealApprovedRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, digest: [32]u8, random: std.Random, max_rounds: usize) !u64 {
+            if (!std.mem.eql(u8, &digest, &try plan.digest())) return error.ConflictingHandoff;
+            const bytes = try (Log.RaftReturn{ .cut = plan.cut, .plan_digest = digest }).encode(try std.math.add(u64, plan.source_epoch, 1));
+            try self.validateProposalSize(bytes.len);
+            const value = Log.sealDigest(&bytes);
+            const started = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                const cfg = self.log.config;
+                const incarnation = cfg.incarnation orelse return error.ConflictingHandoff;
+                if (!cfg.ordered_membership or cfg.group != plan.source_group or cfg.epoch != plan.source_epoch or
+                    cfg.application != plan.source_application or !std.mem.eql(u8, &incarnation, &plan.source_incarnation) or
+                    !std.mem.eql(u64, &cfg.members, plan.source_voters))
+                    return error.ConflictingHandoff;
+                const prefix = plan.cut - 1;
+                if ((self.log.sealed == null and self.log.committed != prefix) or
+                    (self.log.sealed != null and self.log.sealed.? != plan.cut)) return error.PrefixChanged;
+                if (!std.mem.eql(u8, &try self.log.prefixHash(prefix), &plan.prefix_hash)) return error.ConflictingHandoff;
+                break :blk try self.startLocked(prefix, 0, &bytes, true, value);
+            };
+            return self.finishAfter(started, value, random, max_rounds);
+        }
+
         pub fn draftRaftReturn(self: *Self, application: anytype, destination: return_export.Destination, limits: return_export.Limits) !return_export.Draft {
             const capture = blk: {
                 try self.mutex.lock(self.io);
@@ -502,6 +591,12 @@ pub fn Peer(comptime Log: type) type {
             return plan.attestImage(self.alloc, self.log, application, snapshot, rows, key);
         }
 
+        pub fn attestApprovedRaftReturnImage(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attestApprovedImage(self.alloc, self.log, application, rows, key);
+        }
+
         pub fn attestRaftReturnWitness(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
@@ -509,13 +604,17 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
-            var proposal = switch (try self.startAfter(prefix, request_id, bytes, control)) {
+            const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
+            return self.finishAfter(try self.startAfter(prefix, request_id, bytes, control), expected, random, max_rounds);
+        }
+
+        fn finishAfter(self: *Self, started: Start, expected: u256, random: std.Random, max_rounds: usize) !u64 {
+            var proposal = switch (started) {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
             for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
                 .decide => |value| {
-                    const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
                     if (value != expected) return error.PrefixChanged;
                     return proposal.slot.index;
                 },
@@ -620,14 +719,31 @@ pub fn Peer(comptime Log: type) type {
         /// The local voter only drains application work, including when all
         /// remote links are down. An undecided vote needs normal quorum repair.
         pub fn followOnce(self: *Self, voter: usize, sink: anytype, budget: usize) !FollowStatus {
+            return self.followUntil(voter, sink, budget, null);
+        }
+
+        pub fn followUntil(self: *Self, voter: usize, sink: anytype, budget: usize, stopped: ?*const std.atomic.Value(bool)) !FollowStatus {
             if (voter >= n) return error.UnknownVoter;
             if (budget == 0) return error.InvalidFollowBudget;
+            const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
             var remaining = budget;
             while (remaining > 0) {
+                if (stopped) |flag| {
+                    if (flag.load(.acquire)) return error.Canceled;
+                }
                 const slot = blk: {
                     try self.mutex.lock(self.io);
                     defer self.mutex.unlock(self.io);
-                    switch (try self.advanceApplicationLocked(sink, self.log.committed, &remaining)) {
+                    // Preserve the pre-seal application image while the
+                    // terminal Raft return remains durable in the WAL.
+                    const target = if (self.log.raftReturnCut()) |cut| cut - 1 else self.log.committed;
+                    const progress = self.advanceApplicationLocked(sink, target, &remaining) catch |err| {
+                        // The sink has kept its durable cursor at the previous
+                        // entry. Retry the same slot when owner admission opens.
+                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) return .unavailable;
+                        return err;
+                    };
+                    switch (progress) {
                         .advanced => continue,
                         .ready => {},
                         .missing, .limit => unreachable,
@@ -666,21 +782,46 @@ pub fn Peer(comptime Log: type) type {
             return self.probe(voter, nonce);
         }
 
+        fn decoderReady(self: *Self, voter: usize, required: u16) !bool {
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            var got = self.call(voter, try self.log.slot(1), .{ .decoder_probe = nonce }) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => return false,
+            };
+            defer got.response.deinit(self.alloc);
+            return got.message.decoder_version >= required;
+        }
+
         /// Capability activation needs the entire protected membership.
         /// Callers still have to commit the activation in this configuration.
         /// An older binary, an unavailable member or a sealed log fails closed.
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
             for (0..n) |voter| {
-                var nonce: [32]u8 = undefined;
-                try self.io.randomSecure(&nonce);
-                var got = self.call(voter, try self.log.slot(1), .{ .decoder_probe = nonce }) catch |err| switch (err) {
-                    error.Canceled, error.OutOfMemory => return err,
-                    else => return error.ApplicationDecoderUnavailable,
-                };
-                defer got.response.deinit(self.alloc);
-                if (got.message.decoder_version < required) return error.ApplicationDecoderUnavailable;
+                if (!try self.decoderReady(voter, required)) return error.ApplicationDecoderUnavailable;
             }
+        }
+
+        /// A capability already activated by all voters can keep operating
+        /// with a majority that still advertises the required decoder.
+        pub fn requireDecoderQuorum(self: *Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            const Event = union(enum) { ready: anyerror!bool };
+            var events: [n]Event = undefined;
+            var selected = std.Io.Select(Event).init(self.io, &events);
+            defer selected.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local)
+                    try selected.concurrent(.ready, decoderReady, .{ self, voter, required });
+            }
+            if (!try self.decoderReady(self.log.local, required)) return error.ApplicationDecoderUnavailable;
+            var ready: usize = 1;
+            for (1..n) |_| {
+                if (ready > n / 2) return;
+                if (try (try selected.await()).ready) ready += 1;
+            }
+            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
         }
 
         fn readQuorum(self: *Self) !u64 {
@@ -834,6 +975,7 @@ pub fn Peer(comptime Log: type) type {
                     // written one destination before failing. Finish any such
                     // local entry before opening a cross-store view.
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
+                    if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
                     const progress = try self.advanceApplicationLocked(sink, target, &entries);
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;

@@ -30,6 +30,8 @@ pub const assignDefaultAggregateMaxRssRecursive = @import("../../../build_suppor
 pub const addRuntimeTestFilters = @import("../../../build_support/antfly/test_support.zig").addRuntimeTestFilters;
 pub const addRuntimeSkipTestFilters = @import("../../../build_support/antfly/test_support.zig").addRuntimeSkipTestFilters;
 pub const configureUnitStorageTestRun = @import("../../../build_support/antfly/test_support.zig").configureUnitStorageTestRun;
+const hot_standby_test_filters = @import("../../../build_support/antfly/test_support.zig").hot_standby_test_filters;
+const hot_standby_protocol_test_filter = @import("../../../build_support/antfly/test_support.zig").hot_standby_protocol_test_filter;
 pub const compileFiltersWithAnchors = @import("../../../build_support/antfly/test_support.zig").compileFiltersWithAnchors;
 pub const addAntflyTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addAntflyTestRunArtifact;
 pub const addFilteredTestRunArtifactWithRuntimeFilters = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifactWithRuntimeFilters;
@@ -739,7 +741,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-graph-resolver-activation-test", "Verify targeted graph index resolver activation and sibling isolation").dependOn(&graph_resolver_activation_run.step);
     const initial_fk_admission_step = b.step("antfly-metadata-initial-fk-admission-test", "Run initial-FK preflight and stale-begin metadata fault regressions");
     initial_fk_admission_step.dependOn(&addFilteredTestRunArtifact(b, initial_fk_admission_tests).step);
-    const hidden_quepaxa_placement_filters = &.{"reserves hidden identity for QuePaxa placement"};
+    const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
     const hidden_quepaxa_placement_tests = b.addTest(.{
         .root_module = initial_fk_admission_tests.root_module,
         .filters = hidden_quepaxa_placement_filters,
@@ -1139,6 +1141,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     ordinary_catalog_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for ([_][]const u8{
         "SQL catalog ordinary scoped evolution observes lost replies without replaying mutations",
+        "SQL catalog ordinary connectionless database creation returns a recoverable receipt",
         "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing",
         "SQL catalog ordinary recovery rejects label substitution and current authorization revocation",
         "SQL catalog ordinary constrained create preserves activation receipts without result allocation after admission",
@@ -1342,12 +1345,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa routed rows survive a linked owner restart", "QuePaxa shard work transfers between voters", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
+        .filters = &.{ "QuePaxa coalesces only the uncustomized system full-text index", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
     quepaxa_mounted_run.addArg("--require-no-skips");
     b.step("quepaxa-mounted-table-test", "Verify routed QuePaxa rows through the compiled table owner").dependOn(&quepaxa_mounted_run.step);
+    const native_return_live = b.addSystemCommand(&.{"python3"});
+    native_return_live.addFileArg(b.path("bench/consensus/native_raft_return_live.py"));
+    native_return_live.addFileArg2(b.graph.path(.install_prefix, "bin/antfly-metadata"), .{ .make_absolute = true });
+    native_return_live.addFileArg2(b.graph.path(.install_prefix, "bin/antfly-data"), .{ .make_absolute = true });
+    native_return_live.addFileArg2(quepaxa_mounted_tests.executable.getEmittedBin(), .{ .make_absolute = true });
+    native_return_live.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+    b.step("quepaxa-native-return-live-test", "Cut over production metadata and start staged Raft data processes").dependOn(&native_return_live.step);
+
     const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run exact artifact publication queue and job lifecycle regressions");
     for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const u8{ "publication queue", "data runtime ordered artifact upload handoff" }) |module, filter| {
         const tests = b.addTest(.{
@@ -2431,9 +2442,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db split modeled ",
         "serverless",
         "raft.",
-        "storage.hot_standby",
         "HBC recall",
-    };
+    } ++ hot_standby_test_filters;
     const lib_unit_default_filters = [_][]const u8{
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
@@ -4882,7 +4892,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const hot_standby_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "storage.hot_standby", "replication.hot_standby" },
+        .filters = &hot_standby_test_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
@@ -9291,6 +9301,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.column_read_cache.",
             "storage.db.column_scan_plan.",
             "storage.db.column_source.",
+            "storage.db.core.",
             "storage.db.db.",
             "storage.db.artifact_graph_completion.",
             "storage.db.artifact_input_test.",
@@ -9409,7 +9420,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.types.",
             "storage.vector_migration_offline.",
         },
-        &.{"storage.hot_standby."},
+        &.{ "storage.hot_standby.", hot_standby_protocol_test_filter },
         &.{
             "storage.lite.",
             "storage.lsm.",
@@ -9419,6 +9430,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
         &.{
             "storage.backend_adapter.",
+            "storage.backend_scan.",
             "storage.transaction_cohort_proof.",
             "storage.document_revision_control.",
             "storage.document_revision_reservation.",
@@ -9618,7 +9630,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // wiring the storage test roots do not (both benchmarks open their DB
     // through the real capi.openLiteHandleWithRuntime seam, same reason as
     // the crash sweep).
-    for ([_][]const u8{ "ordinals/root.zig", "ordinals/operations.zig", "lite/crash_consistency_capi_test.zig", "lite/write_amplification_bench_test.zig", "lite/write_amplification_cpu_bench_test.zig", "local_query_abi.zig", "kernel_owner_abi.zig" }) |source| {
+    for ([_][]const u8{ "ordinals/root.zig", "ordinals/operations.zig", "lite/crash_consistency_capi_test.zig", "lite/write_amplification_bench_test.zig", "lite/write_amplification_cpu_bench_test.zig", "local_query_abi.zig", "kernel_owner_abi.zig", "sim_fixture.zig" }) |source| {
         unit_storage_shard_audit.addArg("--local-dedicated");
         unit_storage_shard_audit.addFileArg2(b.path(b.fmt("pkg/antfly-embedded/src/storage/{s}", .{source})), .{ .make_absolute = true });
     }
@@ -9657,6 +9669,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const storage_runtime_filter_is_default =
         lib_storage_runtime_filters.len == 1 and
         std.mem.eql(u8, lib_storage_runtime_filters[0], "storage.");
+    const engine_runtime_filters: []const []const u8 = if (storage_runtime_filter_is_default)
+        &.{ "storage.", hot_standby_protocol_test_filter }
+    else
+        lib_storage_runtime_filters;
     // Preserve three independent compiler processes while removing four
     // repeated semantic-analysis/code-generation passes through the broad
     // Antfly test root. DB core remains isolated, the engine artifact owns HA
@@ -9733,7 +9749,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     configureUnitStorageTestRun(
         b,
         run_unit_storage_engine_tests,
-        lib_storage_runtime_filters,
+        engine_runtime_filters,
         !storage_runtime_filter_is_default,
         &lib_unit_default_filters,
         &root_test_skip_filters,

@@ -22,8 +22,13 @@ const transport = @import("../raft/transport/mod.zig");
 const resolver = @import("../replication/peer_resolver.zig");
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
+pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoch: u64) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}-quepaxa-epoch-{d}", .{ genesis_path, epoch });
+}
+
 pub const Host = struct {
     pub const Replica = replica.Replica(3);
+    const follower_workers = 4;
 
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -31,20 +36,24 @@ pub const Host = struct {
     router: replica.Router,
     endpoints: resolver.MemoryPeerResolver,
     executor: transport.StdHttpExecutor,
+    followers: Replica.FollowerScheduler,
     mutex: std.Io.Mutex = .init,
     table_host: ?*table.TableHost = null,
-    // Retain classification after draining an assignment. An unavailable
-    // QuePaxa replica must never fall through to a Raft proposal or read.
+    // Retain classification after draining a QuePaxa assignment. Native
+    // Raft return targets also reserve a route before the listener starts.
     groups: std.AutoHashMapUnmanaged(u64, Mount) = .empty,
     next_mount_generation: u64 = 1,
 
     const Mount = struct {
         replica: ?*Replica = null,
         generation: u64 = 0,
+        missing_log_reported: bool = false,
+        retained_merge: ?u64 = null,
     };
 
     pub fn init(a: std.mem.Allocator, io: std.Io, key: [32]u8) !*Host {
         const host = try a.create(Host);
+        errdefer a.destroy(host);
         host.* = .{
             .alloc = a,
             .io = io,
@@ -52,7 +61,10 @@ pub const Host = struct {
             .router = .{ .alloc = a, .io = io },
             .endpoints = .init(a),
             .executor = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true }),
+            .followers = .{ .io = io },
         };
+        errdefer host.executor.deinit();
+        try host.followers.start(follower_workers);
         return host;
     }
 
@@ -87,7 +99,9 @@ pub const Host = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return .raft;
-        return if (entry.replica != null) .{ .mounted = self.table_host.? } else .unavailable;
+        const mounted = entry.replica orelse return .unavailable;
+        if (entry.retained_merge != null or !mounted.mount.publicServing()) return .unavailable;
+        return .{ .mounted = self.table_host.? };
     }
 
     /// Changes on every mount, including a reopen of the same storage root.
@@ -96,6 +110,102 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const mount = self.groups.get(group) orelse return null;
         return if (mount.replica != null) mount.generation else null;
+    }
+
+    pub fn mountedPlacementVersion(self: *Host, group: u64) ?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return null;
+        const mounted = entry.replica orelse return null;
+        return mounted.placement_version;
+    }
+
+    /// Membership from the mounted manifest at the observed catalog placement.
+    /// The report uses only this roster, so ordinary Raft role fields stay empty.
+    pub fn publicVoters(self: *Host, group: u64, placement_version: u64) ?[3]u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return null;
+        const mounted = entry.replica orelse return null;
+        if (entry.retained_merge != null or mounted.placement_version != placement_version or !mounted.mount.publicServing()) return null;
+        return mounted.mount.peer.log.config.members;
+    }
+
+    pub fn splitCutoverReady(self: *Host, group: u64, request: @import("../metadata/quepaxa_split_cutover.zig").Readiness) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return false;
+        const mounted = entry.replica orelse return false;
+        const binding = mounted.mount.binding;
+        const cfg = mounted.mount.peer.log.config;
+        return cfg.node == request.node_id and cfg.epoch == request.epoch and
+            binding.table_id == request.table_id and binding.metadata_group == request.metadata_group and
+            std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation);
+    }
+
+    pub fn hasMergeArtifactOwner(self: *Host, group: u64, table_name: []const u8, table_id: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return false;
+        const mounted = entry.replica orelse return false;
+        return entry.retained_merge == null and mounted.mount.publicServing() and mounted.mount.binding.table_id == table_id and
+            std.mem.eql(u8, mounted.mount.binding.table, table_name);
+    }
+
+    pub fn workRoutingMount(self: *Host, group: u64, request: @import("../replication/shard_work_routing.zig").Request, work: ?table.WorkToken) ?*table.TableHost {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return null;
+        const mounted = entry.replica orelse return null;
+        const binding = mounted.mount.binding;
+        const cfg = mounted.mount.peer.log.config;
+        if (entry.retained_merge != request.retained_merge or
+            (entry.retained_merge == null and !mounted.mount.publicServing()) or
+            mounted.placement_version != request.placement_version or
+            cfg.node != request.node or binding.table_id != request.table_id or
+            binding.metadata_group != request.metadata_group or !std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation))
+            return null;
+        if (work) |token| {
+            if (token.group != group or token.node != cfg.node or token.application != cfg.application or
+                token.configuration != cfg.epoch or !std.meta.eql(@as(?[32]u8, token.incarnation), cfg.incarnation))
+                return null;
+        }
+        return self.table_host;
+    }
+
+    pub fn splitDestination(self: *Host, group: u64, table_name: []const u8) !*table.TableHost {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mounted = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
+        if (mounted.mount.binding.split_binding == null or !std.mem.eql(u8, mounted.mount.binding.table, table_name))
+            return error.TopologyChanged;
+        return self.table_host.?;
+    }
+
+    pub fn mountedSplitReservation(self: *Host, group: u64) ?@import("../metadata/initial_placement.zig").SplitReservation {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mounted = (self.groups.get(group) orelse return null).replica orelse return null;
+        const binding = mounted.mount.binding.split_binding orelse return null;
+        return binding.reservation;
+    }
+
+    /// Caller holds the data server's reconciliation lock for the borrow.
+    pub fn servingReplica(self: *Host, group: u64) ?*Replica {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.get(group) orelse return null;
+        return entry.replica;
+    }
+
+    pub fn peerConfig(self: *Host) @FieldType(Replica.Options, "peer") {
+        return .{
+            .key = self.key,
+            .peer_resolver = self.endpoints.resolver(),
+            .max_frame_bytes = 16 * 1024 * 1024,
+            .request_timeout_ms = 1000,
+            .decoder_version = table.decoder_version,
+        };
     }
 
     pub fn initialChildReplicaId(self: *Host, group: u64, generation: u64) !u64 {
@@ -115,12 +225,35 @@ pub const Host = struct {
         if (!entry.found_existing) entry.value_ptr.* = .{};
     }
 
-    pub fn publish(self: *Host, group: u64, opened: *Replica) void {
+    pub fn reportMissingLog(self: *Host, group: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.groups.getPtr(group).?;
+        if (mount.missing_log_reported) return false;
+        mount.missing_log_reported = true;
+        return true;
+    }
+
+    pub fn retainedMerge(self: *Host, group: u64) ?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return (self.groups.get(group) orelse return null).retained_merge;
+    }
+
+    pub fn retainMerge(self: *Host, group: u64, transition: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.groups.getPtr(group).?;
+        std.debug.assert(entry.replica != null);
+        entry.retained_merge = transition;
+    }
+
+    pub fn publish(self: *Host, group: u64, opened: *Replica, retained_merge: ?u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group).?;
         std.debug.assert(entry.replica == null);
-        entry.* = .{ .replica = opened, .generation = self.next_mount_generation };
+        entry.* = .{ .replica = opened, .generation = self.next_mount_generation, .retained_merge = retained_merge };
         self.next_mount_generation += 1;
     }
 
@@ -147,16 +280,13 @@ pub const Host = struct {
         if (opened) |value| value.deinit();
     }
 
-    /// The reconciliation owner has confirmed persisted Raft placement for
-    /// an authorized return. Drain the previous mount before releasing its
-    /// routing reservation.
-    pub fn releaseReturnedRoute(self: *Host, group: u64) void {
-        self.retire(group);
+    /// Called after the guarded Raft replica has been durably admitted and
+    /// published by the data runtime. The previous mount must have drained.
+    pub fn publishReturnedRoute(self: *Host, group: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.groups.get(group)) |entry| {
-            if (entry.replica == null) _ = self.groups.remove(group);
-        }
+        const entry = self.groups.get(group) orelse return;
+        if (entry.replica == null) _ = self.groups.remove(group);
     }
 
     /// Call after stopping reconciliation and draining the listeners.
@@ -165,6 +295,7 @@ pub const Host = struct {
         while (entries.next()) |entry| {
             if (entry.value_ptr.replica) |mounted| mounted.deinit();
         }
+        self.followers.stop();
         self.groups.deinit(self.alloc);
         if (self.table_host) |host| {
             host.deinit();

@@ -32,6 +32,21 @@ pub fn voterKey(root: [32]u8, group: u64, node: u64) [32]u8 {
     return mac.finalResult();
 }
 
+pub const NativeSource = struct {
+    metadata_group: u64,
+    metadata_incarnation: [32]u8,
+    table_id: u64,
+    table_name: []const u8,
+    image_source: u64,
+
+    pub fn eql(self: NativeSource, other: NativeSource) bool {
+        return self.metadata_group == other.metadata_group and self.table_id == other.table_id and
+            self.image_source == other.image_source and
+            std.mem.eql(u8, &self.metadata_incarnation, &other.metadata_incarnation) and
+            std.mem.eql(u8, self.table_name, other.table_name);
+    }
+};
+
 pub const Plan = struct {
     migration: u128,
     group: u64,
@@ -43,6 +58,9 @@ pub const Plan = struct {
     source_voters: []const u64,
     // QuePaxa uses this order to select the preferred proposer.
     target_voters: []const u64,
+    native: ?NativeSource = null,
+
+    pub const max_native_image_bytes = 32 * 1024 * 1024;
 
     fn validate(self: Plan) !void {
         if (self.migration == 0 or self.group == 0 or self.term == 0 or self.index == 0 or self.index == std.math.maxInt(u64) or self.application == 0)
@@ -58,12 +76,21 @@ pub const Plan = struct {
             if (voter == 0 or std.mem.indexOfScalar(u64, self.target_voters[0..i], voter) != null)
                 return error.InvalidHandoffPlan;
         }
+        if (self.native) |native| {
+            if (native.metadata_group == 0 or !validIncarnation(native.metadata_incarnation) or native.table_id == 0 or
+                native.table_name.len == 0 or native.table_name.len > 4096 or
+                std.mem.indexOfScalar(u64, self.source_voters, native.image_source) == null)
+                return error.InvalidHandoffPlan;
+            for (self.target_voters) |voter| {
+                if (std.mem.indexOfScalar(u64, self.source_voters, voter) != null) return error.InvalidHandoffPlan;
+            }
+        }
     }
 
     pub fn digest(self: Plan) ![32]u8 {
         try self.validate();
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("Antfly Raft to QuePaxa cold handoff v1");
+        hash.update(if (self.native != null) "Antfly Raft to QuePaxa native cold handoff v1" else "Antfly Raft to QuePaxa cold handoff v1");
         var id: [16]u8 = undefined;
         std.mem.writeInt(u128, &id, self.migration, .little);
         hash.update(&id);
@@ -73,6 +100,14 @@ pub const Plan = struct {
             hash.update(&field);
         }
         hash.update(&self.snapshot_sha256);
+        if (self.native) |native| {
+            hashInt(&hash, native.metadata_group);
+            hash.update(&native.metadata_incarnation);
+            hashInt(&hash, native.table_id);
+            hashInt(&hash, @as(u64, @intCast(native.table_name.len)));
+            hash.update(native.table_name);
+            hashInt(&hash, native.image_source);
+        }
         for ([_][]const u64{ self.source_voters, self.target_voters }) |members| {
             hash.update(&.{@intCast(members.len)});
             for (members) |member| {
@@ -86,7 +121,52 @@ pub const Plan = struct {
     pub fn receipt(self: Plan, node: u64, signing_key: [32]u8) !Receipt {
         const hash = try self.digest();
         if (std.mem.indexOfScalar(u64, self.source_voters, node) == null) return error.UnknownSourceVoter;
-        return Receipt.sign(node, hash, signing_key);
+        return self.signSource(node, hash, signing_key);
+    }
+
+    fn signSource(self: Plan, node: u64, hash: [32]u8, key: [32]u8) Receipt {
+        const native = self.native orelse return Receipt.sign(node, hash, key);
+        return Receipt.signInDomain(node, hash, key, if (node == native.image_source)
+            "Antfly Raft verified QuePaxa image seal v1"
+        else
+            "Antfly Raft verified QuePaxa prefix seal v1");
+    }
+
+    /// Binds native payload and provenance before either endpoint consumes it.
+    pub fn verifyNativeImage(self: Plan, image: return_image.Image) !void {
+        if (self.native == null or !@import("native_snapshot_delegate.zig").isNative(image.bytes))
+            return error.WrongHandoffApplication;
+        if (image.bytes.len > max_native_image_bytes or image.manifest.len > max_native_image_bytes - image.bytes.len)
+            return error.HandoffSnapshotTooLarge;
+        if (!std.mem.eql(u8, &try image.digest(), &self.snapshot_sha256)) return error.HandoffSnapshotMismatch;
+    }
+
+    /// Destination preflight. The caller must place the resulting origin at
+    /// the approved Raft index and install the same image before serving.
+    pub fn verifyNativeImport(self: Plan, target: u64, authorization: Authorization, receipts: []const Receipt, image: return_image.Image) ![32]u8 {
+        if (std.mem.indexOfScalar(u64, self.target_voters, target) == null) return error.UnknownTargetVoter;
+        const origin = try self.digest();
+        if (!std.mem.eql(u8, &origin, &authorization.plan_digest)) return error.UnauthorizedHandoff;
+        try self.verifySeals(receipts, authorization.verification_root);
+        try self.verifyNativeImage(image);
+        return origin;
+    }
+
+    /// The authenticated import defines the destination's initial log cut.
+    pub fn nativeLogConfig(self: Plan, comptime Log: type, target: u64, authorization: Authorization, receipts: []const Receipt, image: return_image.Image) !Log.Config {
+        const native = self.native orelse return error.WrongHandoffApplication;
+        if (self.target_voters.len != Log.voter_count) return error.WrongSuccessor;
+        const origin = try self.verifyNativeImport(target, authorization, receipts, image);
+        return .{
+            .node = target,
+            .group = self.group,
+            .epoch = 1,
+            .members = self.target_voters[0..Log.voter_count].*,
+            .application = self.application,
+            .ordered_membership = true,
+            .incarnation = native.metadata_incarnation,
+            .snapshot_base = .{ .index = self.index, .hash = origin },
+        };
     }
 
     /// Every source must be offline and durably sealed, including any old
@@ -99,7 +179,7 @@ pub const Plan = struct {
         for (receipts) |record| {
             const i = std.mem.indexOfScalar(u64, self.source_voters, record.node) orelse return error.UnknownSourceVoter;
             if (seen[i] or !std.mem.eql(u8, &hash, &record.plan)) return error.ConflictingHandoff;
-            const expected = Receipt.sign(record.node, hash, voterKey(verification_root, self.group, record.node));
+            const expected = self.signSource(record.node, hash, voterKey(verification_root, self.group, record.node));
             if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
             seen[i] = true;
         }
@@ -254,13 +334,28 @@ pub const ReturnPlan = struct {
     }
 
     pub fn attestImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: return_image.Image, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+        if (self.image_source) |node| if (node != log.config.node) return error.MissingImageSourceAttestation;
+        const hash = try self.verifyImageDigest(snapshot, rows);
+        return self.attestLocalImage(a, log, application, rows, hash, key, false);
+    }
+
+    /// Verify the locally reproduced image against its approved digest.
+    /// The target separately verifies the bytes it receives against that digest.
+    pub fn attestApprovedImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
         if (self.image_source) |node| {
             if (node != log.config.node) return error.MissingImageSourceAttestation;
         }
-        const hash = try self.verifyImageDigest(snapshot, rows);
+        const hash = try self.digest();
+        if (!std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256)) return error.ConflictingHandoff;
+        return self.attestLocalImage(a, log, application, rows, hash, key, true);
+    }
+
+    fn attestLocalImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, hash: [32]u8, key: [32]u8, comptime allow_verified_record: bool) !Receipt {
         const applied = try self.verifyLocalHistory(a, log, application, rows, hash);
-        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
-        if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
+        if (!allow_verified_record or !try application.hasVerifiedRaftReturnImage(hash)) {
+            const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
+            if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
+        }
         return Receipt.signVerifiedReturn(log.config.node, hash, key);
     }
 

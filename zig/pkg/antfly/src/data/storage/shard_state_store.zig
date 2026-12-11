@@ -21,6 +21,7 @@ const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const range_state = @import("antfly_local_sources").storage_db_range_state;
 const db_types = @import("antfly_local_sources").storage_db_types;
 const merge_state = @import("antfly_local_sources").storage_db_merge_state;
+const merge_rows = @import("merge_row_admission.zig");
 const shard_mod = @import("antfly_local_sources").storage_shard;
 
 pub const AppliedDataKV = struct {
@@ -109,6 +110,7 @@ pub const SplitTransition = struct {
     attempt_epoch: u64,
     new_shard_id: u64,
     split_key: []u8,
+    allow_unprepared: bool = false,
 };
 
 pub const MergeSourceTransition = struct {
@@ -2956,6 +2958,7 @@ pub fn appendOperationEffects(
     }
 
     var merge_copy_allowed = true;
+    var scoped_merge_copy = false;
     var topology_rejected = false;
     for (operations) |op| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
@@ -2994,6 +2997,7 @@ pub fn appendOperationEffects(
             },
             .require_batch_protocol => |minimum| if (minimum == 0 or minimum > data_raft_protocol.batch_protocol_version or raft_batch_protocol_version < minimum) return error.UnsupportedBatchProtocolVersion,
             .merge_page_fence => |encoded| {
+                scoped_merge_copy = true;
                 var parsed = try std.json.parseFromSlice(db_types.BatchRequest, alloc, encoded, .{});
                 defer parsed.deinit();
                 const request = parsed.value;
@@ -3036,6 +3040,7 @@ pub fn appendOperationEffects(
                 }
             },
             .merge_copy_fence => |replication| {
+                scoped_merge_copy = replication != null;
                 if (replication) |context| {
                     if (context.copy_attempt.donor_term != 0 and
                         raft_batch_protocol_version < data_raft_protocol.batch_merge_copy_attempt_protocol_version)
@@ -3068,6 +3073,8 @@ pub fn appendOperationEffects(
                     .started_at = 0,
                     .original_range_end = state.original_range_end,
                 } else null;
+                if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
+                    try merge_rows.requireKey(base, put.key);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, put.key);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, put.key);
                 errdefer alloc.free(state_key);
@@ -3096,6 +3103,8 @@ pub fn appendOperationEffects(
                     .started_at = 0,
                     .original_range_end = state.original_range_end,
                 } else null;
+                if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
+                    try merge_rows.requireKey(base, key_to_delete);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, key_to_delete);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, key_to_delete);
                 errdefer alloc.free(state_key);
@@ -3318,6 +3327,20 @@ pub fn appendOperationEffects(
                         continue;
                     }
                 }
+                const terminal: AppliedSplitTerminal = .{
+                    .transition_id = rollback.transition_id,
+                    .attempt_epoch = rollback.attempt_epoch,
+                    .destination_group_id = rollback.new_shard_id,
+                    .split_key = rollback.split_key,
+                    .outcome = .rolled_back,
+                };
+                if (rollback.allow_unprepared and (split_state == null or split_state.?.phase == .none)) {
+                    if (rollback.transition_id == 0 or rollback.new_shard_id == 0 or rollback.new_shard_id == group_id or rollback.split_key.len == 0)
+                        return error.InvalidSplitState;
+                    try shard_mod.validatePrepareSplit(byte_range, null, rollback.split_key);
+                    try appendSplitTerminal(alloc, group_id, terminal, &split_terminal, writes, deletes);
+                    continue;
+                }
                 if (split_state) |state| try validateSplitIdentity(state, rollback.transition_id, rollback.attempt_epoch, rollback.new_shard_id, rollback.split_key);
                 const shard_split_state: ?shard_mod.SplitState = if (split_state) |state| .{
                     .phase = state.phase,
@@ -3358,20 +3381,7 @@ pub fn appendOperationEffects(
                 removeDeleteByKey(alloc, deletes, acknowledgement_key);
                 try deletes.append(alloc, try alloc.dupe(u8, acknowledgement_key));
                 split_acknowledgement = null;
-                try appendSplitTerminal(
-                    alloc,
-                    group_id,
-                    .{
-                        .transition_id = rollback.transition_id,
-                        .attempt_epoch = rollback.attempt_epoch,
-                        .destination_group_id = rollback.new_shard_id,
-                        .split_key = rollback.split_key,
-                        .outcome = .rolled_back,
-                    },
-                    &split_terminal,
-                    writes,
-                    deletes,
-                );
+                try appendSplitTerminal(alloc, group_id, terminal, &split_terminal, writes, deletes);
                 freeSplitState(alloc, split_state.?);
                 split_state = null;
             },

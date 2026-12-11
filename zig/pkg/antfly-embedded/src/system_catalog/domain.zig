@@ -2471,6 +2471,9 @@ pub const TableStatusTarget = union(enum) {
 
 pub fn httpStatus(err: anyerror) u16 {
     return switch (err) {
+        error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
+        error.ConflictingSuccessorPlan, error.SuccessorPlanNotApplied, error.IncompleteSuccessorReadiness, error.ConflictingSuccessorReadiness, error.SuccessorPlacementChanged => 409,
+        error.SuccessorReadinessNotApplied => 503,
         error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction => 400,
         error.SqlUndefinedProcedure => 404,
         error.CatalogSourceUntracked => 409,

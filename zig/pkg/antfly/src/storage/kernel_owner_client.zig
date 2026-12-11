@@ -2309,6 +2309,12 @@ pub const Snapshot = struct {
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
+    pub fn prepareImport(request: abi.SnapshotPrepareRequest, origin: [32]u8) !Snapshot {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_storage_snapshot_prepare_import(&request, &origin, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
     pub fn prepareRestore(request: abi.RestorePrepareRequest) !RestorePreparation {
         var result: abi.RestorePrepareResult = .{};
         try statusToError(abi.antfly_storage_restore_prepare(&request, &result));

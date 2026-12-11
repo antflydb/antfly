@@ -2668,31 +2668,14 @@ pub fn onlineMergeContext(service: anytype, alloc: std.mem.Allocator, expected: 
     const lease = (try service.getProjectedReconcileLease()) orelse return error.NotLeader;
     if (lease.owner_node_id != service.reconcile_lease.local_node_id or lease.expires_at_ms <= service.reconcile_lease.nowMs()) return error.NotLeader;
     const record = (try store.getMergeTransition(alloc, service.metadata_group_id, expected.scope.fence.transition_id)) orelse return error.OnlineMergeRevisionChanged;
-    const current = record.online orelse return error.OnlineMergeRevisionChanged;
-    try current.validateRecord(record);
-    if (!current.eql(expected)) return error.OnlineMergeRevisionChanged;
     const donor = try store.getRange(alloc, service.metadata_group_id, expected.scope.fence.owner_group_id);
     const receiver = (try store.getRange(alloc, service.metadata_group_id, expected.scope.fence.peer_group_id)) orelse return error.OnlineMergeReceiptMismatch;
-    if (receiver.table_id != expected.scope.receiver_namespace.table_id or
-        metadata_table_manager.rangeDocIdentityShardId(receiver) != expected.scope.receiver_namespace.shard_id or metadata_table_manager.rangeDocIdentityRangeId(receiver) != expected.scope.receiver_namespace.range_id) return error.OnlineMergeReceiptMismatch;
-    if (donor) |range| {
-        if (range.table_id != expected.scope.fence.namespace.table_id or metadata_table_manager.rangeDocIdentityShardId(range) != expected.scope.fence.namespace.shard_id or metadata_table_manager.rangeDocIdentityRangeId(range) != expected.scope.fence.namespace.range_id) return error.OnlineMergeReceiptMismatch;
-    } else if (expected.phase != .release and expected.phase != .complete) return error.OnlineMergeReceiptMismatch;
-    return .{ .record = record, .donor = donor, .receiver = receiver, .lease = lease };
+    const context: @import("online_merge_driver.zig").Context = .{ .record = record, .donor = donor, .receiver = receiver, .authority = .{ .raft = lease } };
+    try @import("online_merge_driver.zig").validateContext(context, expected);
+    return context;
 }
 
-pub const OnlineMergeRoutes = struct {
-    donor_uri: []const u8,
-    receiver_uri: []const u8,
-    donor_replica_uris: []const []const u8,
-
-    pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.donor_uri);
-        alloc.free(self.receiver_uri);
-        for (self.donor_replica_uris) |uri| alloc.free(uri);
-        alloc.free(self.donor_replica_uris);
-    }
-};
+pub const OnlineMergeRoutes = @import("online_merge_driver.zig").Routes;
 
 /// Capture needed routes and artifact-recovery peers from one non-observational
 /// projection. The transition driver holds its own mutex: administrative
@@ -2849,7 +2832,7 @@ pub fn onlineMergeAdmissionContext(service: anytype, alloc: std.mem.Allocator, e
     if (record.online == null and !std.mem.eql(u8, &try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(alloc, record), &try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(alloc, expected))) return error.OnlineMergeRevisionChanged;
     const donor = try store.getRange(alloc, service.metadata_group_id, record.donor_group_id);
     const receiver = (try store.getRange(alloc, service.metadata_group_id, record.receiver_group_id)) orelse return error.OnlineMergeReceiptMismatch;
-    return .{ .record = record, .donor = donor, .receiver = receiver, .lease = lease };
+    return .{ .record = record, .donor = donor, .receiver = receiver, .authority = .{ .raft = lease } };
 }
 
 pub fn admitOnlineMerge(service: anytype, context: @import("online_merge_driver.zig").Context, next: @import("online_merge.zig").State, request: api_operation.RequestContext) !void {
@@ -2859,7 +2842,7 @@ pub fn admitOnlineMerge(service: anytype, context: @import("online_merge_driver.
     const proposal = try service.proposeTransitionCommandWithReceipt(.{ .admit_online_merge = .{
         .expected_record_digest = try metadata_storage.raft_apply_store.onlineMergeAdmissionDigest(arena.allocator(), context.record),
         .next = next,
-        .lease = context.lease,
+        .lease = context.authority.raft,
     } });
     try service.waitForTransitionAppliedWithContext(proposal, request);
     const actual = try currentOnlineMerge(service, next);
@@ -2888,12 +2871,57 @@ pub fn compareAndSetOnlineMerge(service: anytype, previous: @import("online_merg
         .expected = previous,
         .next = next,
         .expected_cancel = expected_cancel,
-        .lease = context.lease,
+        .lease = context.authority.raft,
         .publish_cutover = previous.phase == .cutover and next.phase == .release,
         .cutover_bounds = cutover_bounds,
     } });
     try service.waitForTransitionAppliedWithContext(proposal, request);
     return (try currentOnlineMerge(service, previous)).state.eql(next);
+}
+
+fn onlineMergeCatalog(service: anytype) @import("online_merge_driver.zig").Catalog {
+    const driver = @import("online_merge_driver.zig");
+    const Service = @TypeOf(service.*);
+    const Adapter = struct {
+        fn owner(ptr: *anyopaque) *Service {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn current(ptr: *anyopaque, state: @import("online_merge.zig").State) !@import("online_merge.zig").Driver.Current {
+            return currentOnlineMerge(owner(ptr), state);
+        }
+        fn context(ptr: *anyopaque, alloc: std.mem.Allocator, state: @import("online_merge.zig").State, request: api_operation.RequestContext) !driver.Context {
+            return onlineMergeContext(owner(ptr), alloc, state, request);
+        }
+        fn admission(ptr: *anyopaque, alloc: std.mem.Allocator, record: transition_state.MergeTransitionRecord, request: api_operation.RequestContext) !driver.Context {
+            return onlineMergeAdmissionContext(owner(ptr), alloc, record, request);
+        }
+        fn routes(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, donor: u64, receiver: ?u64, request: api_operation.RequestContext) !driver.Routes {
+            return onlineMergeRoutes(owner(ptr), alloc, donor, receiver, request);
+        }
+        fn admit(ptr: *anyopaque, observed: driver.Context, state: @import("online_merge.zig").State, request: api_operation.RequestContext) !void {
+            return admitOnlineMerge(owner(ptr), observed, state, request);
+        }
+        fn compareAndSet(ptr: *anyopaque, previous: @import("online_merge.zig").State, next: @import("online_merge.zig").State, cancel: bool, bounds: ?metadata_storage.raft_apply_store.OnlineMergeCutoverBounds) !bool {
+            return compareAndSetOnlineMerge(owner(ptr), previous, next, cancel, bounds);
+        }
+        fn io(ptr: *anyopaque) !std.Io {
+            return (try owner(ptr).ensureBackendRuntime()).io() orelse error.BackendIoUnavailable;
+        }
+    };
+    return .{
+        .ptr = service,
+        .vtable = &.{
+            .current = Adapter.current,
+            .context = Adapter.context,
+            .admission = Adapter.admission,
+            .routes = Adapter.routes,
+            .admit = Adapter.admit,
+            .compare_and_set = Adapter.compareAndSet,
+            .io = Adapter.io,
+        },
+        .internal_service_secret = service.internal_service_secret,
+        .internal_service_issuer = service.internal_service_issuer,
+    };
 }
 
 /// Called after the service has its final address and shared HTTP executor.
@@ -2907,7 +2935,7 @@ pub fn installOnlineMergeDriver(service: anytype, executor: @import("antfly_loca
 /// their source fences. Recovery retains the same complete driver; only the
 /// optional ordinary-to-online admission callback is removed.
 pub fn installOnlineMergeDriverWithAdmission(service: anytype, executor: @import("antfly_local_sources").common_http_http_common.RequestExecutor, capabilities: @import("online_merge.zig").Capabilities, allow_new_admissions: bool) !void {
-    var runtime = try @import("online_merge_driver.zig").create(service, executor, capabilities);
+    var runtime = try @import("online_merge_driver.zig").create(service.alloc, onlineMergeCatalog(service), executor, capabilities);
     errdefer runtime.deinit();
     if (!allow_new_admissions) runtime.driver.admit = null;
     service.transition_mutex.lockUncancelable(std.Options.debug_io);
@@ -4027,6 +4055,11 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
 
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
     if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
+    if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
+    if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
@@ -4393,6 +4426,11 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (population) return metadata_topology_protocol.sql_population_version;
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
     if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
+    if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
+    if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
@@ -21833,6 +21871,7 @@ test "metadata service proposes split transitions into the metadata group" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -21968,6 +22007,7 @@ test "metadata service status reflects reconcile lease ownership" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22194,6 +22234,7 @@ test "metadata service can apply reconciliation plan proposals" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22336,6 +22377,7 @@ test "metadata control loop preserves prepared state while renewing its lease" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22710,6 +22752,7 @@ test "metadata service projects committed table and range topology" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22824,6 +22867,7 @@ test "table workflow can drive real metadata service topology and split setup" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -22992,6 +23036,7 @@ test "metadata service projects committed placement intents into local hosted re
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23094,6 +23139,7 @@ test "table workflow can drive placement intents through the real metadata contr
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23203,6 +23249,7 @@ test "metadata service reports store status without losing placement attributes"
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23362,6 +23409,7 @@ test "metadata service batches store status reports" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23481,6 +23529,7 @@ test "metadata service persists coalesces promotes and clears reallocation reque
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23607,6 +23656,7 @@ test "metadata service auto-reports local store backfill status during runRound"
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23724,6 +23774,7 @@ test "metadata service reports automatic store status across shared multi-store 
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23852,6 +23903,7 @@ test "metadata service reports automatic store status across explicit multi-stor
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -23986,6 +24038,7 @@ test "metadata service prefers placement-role-compatible store affinity in share
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24182,6 +24235,7 @@ test "metadata service lifecycle round uses cached backfill markers" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24331,6 +24385,7 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24449,6 +24504,7 @@ test "metadata service lifecycle round backs off empty backfill probes after ini
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -24858,6 +24914,7 @@ test "metadata service status reports repair and rebalance counts" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25117,6 +25174,7 @@ test "metadata service admin snapshot captures projected topology and status" {
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25256,6 +25314,7 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25607,6 +25666,7 @@ test "metadata http service catalog cache is independent from volatile projectio
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -25974,6 +26034,7 @@ test "metadata http service linearizable reads leave elections to the cadence dr
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -26273,6 +26334,7 @@ test "metadata service local replica root reconcile permit hook defers reconcile
                     .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };

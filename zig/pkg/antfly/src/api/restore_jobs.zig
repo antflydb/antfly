@@ -259,6 +259,14 @@ pub const OpenedStore = struct {
     }
 };
 
+pub const ExecutionGuard = struct {
+    ptr: *anyopaque,
+    is_current: *const fn (*anyopaque, u64) bool,
+    /// Backends with destination-side ownership fencing capture the token for
+    /// the scheduled generation before admitting side effects.
+    capture: ?*const fn (*anyopaque, u64) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+};
+
 pub const ReplicatedPersistence = extern struct {
     version: u32 = abi_version,
     _reserved: u32 = 0,

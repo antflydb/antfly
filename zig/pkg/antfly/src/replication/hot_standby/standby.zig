@@ -23,6 +23,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Crc32 = @import("antfly_hash").Crc32;
+const promotion = @import("promotion.zig");
 const replication_log = @import("../../storage/hot_standby/replication_log.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const wal_mod = @import("../../storage/wal_runtime.zig");
@@ -537,13 +538,13 @@ pub const Standby = struct {
         defer self.unlockExclusive();
         if (request.new_timeline_id <= self.identity_state.timeline_id) return error.InvalidTimelineSwitch;
         if (request.new_epoch <= self.identity_state.epoch) return error.InvalidTimelineSwitch;
-        if (!request.fencing_confirmed and !request.force) return error.FencingRequired;
-
-        const required_lsn = request.required_lsn orelse self.progress_state.received_lsn;
-        const data_loss_possible = self.progress_state.received_lsn < required_lsn or
-            self.progress_state.applied_lsn < self.progress_state.received_lsn or
-            self.progress_state.applied_lsn < required_lsn;
-        if (data_loss_possible and !request.force) return error.PromotionRequiresForce;
+        const assessment = promotion.assessProgress(self.progress_state.received_lsn, self.progress_state.applied_lsn, .{
+            .required_lsn = request.required_lsn,
+            .fencing_confirmed = request.fencing_confirmed,
+            .force = request.force,
+        });
+        if (assessment.requires_fencing) return error.FencingRequired;
+        if (assessment.requires_force) return error.PromotionRequiresForce;
 
         const old_identity = self.identity_state;
         const new_identity = Identity{
@@ -554,7 +555,7 @@ pub const Standby = struct {
             .epoch = request.new_epoch,
         };
         const switch_lsn = self.progress_state.received_lsn + 1;
-        const payload = try promotionPayload(self.alloc, old_identity, new_identity, required_lsn, request.force, data_loss_possible);
+        const payload = try promotionPayload(self.alloc, old_identity, new_identity, assessment.required_lsn, request.force, assessment.data_loss_possible);
         defer self.alloc.free(payload);
 
         _ = try self.receive_log.append(self.alloc, .{
@@ -587,7 +588,7 @@ pub const Standby = struct {
             .old_identity = old_identity,
             .new_identity = new_identity,
             .forced = request.force,
-            .data_loss_possible = data_loss_possible,
+            .data_loss_possible = assessment.data_loss_possible,
         };
     }
 
