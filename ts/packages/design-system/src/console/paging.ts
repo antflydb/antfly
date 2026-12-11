@@ -1,14 +1,12 @@
-"use client";
-
 /**
  * The page of a list, as its address asks for it. Every list reads `?page=`
  * through this module, so the same address means the same page on each: a
  * value that is not a page number is not a page, and a page the list does not
  * have is rewritten to one it has. Page links are built with `listHref`.
+ *
+ * These are plain functions, so a server component can call them. The one
+ * part that needs the browser, `PageInRange`, is in `page-in-range.tsx`.
  */
-
-import { useEffect } from "react";
-import { useConsole } from "./provider";
 
 /** The furthest page a list is ever asked for. Past the end, the list goes to its last page. */
 const MAX_PAGE = 1_000_000;
@@ -67,23 +65,4 @@ export function wholeListPage(
   const { page: asked, invalid } = readPage(searchParams);
   const page = Math.min(asked, pageCount);
   return { page, pageCount, outOfRange: invalid || (rowCount > 0 && asked !== page) };
-}
-
-/**
- * Rewrites the address of a list that was asked for a page it does not have,
- * so the address names the page that is shown. It renders nothing.
- */
-export function PageInRange({
-  outOfRange,
-  href,
-}: {
-  outOfRange: boolean;
-  /** The address of the page that is shown. */
-  href: string;
-}): null {
-  const { navigate } = useConsole();
-  useEffect(() => {
-    if (outOfRange) navigate(href, { replace: true });
-  }, [outOfRange, href, navigate]);
-  return null;
 }

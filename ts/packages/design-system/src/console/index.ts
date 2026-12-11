@@ -96,6 +96,7 @@ export {
 } from "./format";
 export { ListPage, type ListPageProps } from "./list-page";
 export { PageError, type PageErrorProps } from "./page-error";
+export { PageInRange } from "./page-in-range";
 export type {
   AllLink,
   CreateAction,
@@ -105,7 +106,6 @@ export type {
 } from "./page-parts";
 export { BackLabel } from "./page-parts";
 export {
-  PageInRange,
   pageBeforeEnd,
   pageCountOf,
   pageParam,

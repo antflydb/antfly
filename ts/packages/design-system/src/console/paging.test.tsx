@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import {
@@ -104,5 +106,20 @@ describe("PageInRange", () => {
     );
     // The address is replaced, so Back does not return to a page the list does not have.
     expect(navigate).toHaveBeenCalledWith("/keys?page=3", { replace: true });
+  });
+});
+
+describe("the paging helpers", () => {
+  const isClientModule = (source: string) => /^\s*["']use client["']/.test(source);
+
+  const read = (file: string) => readFileSync(resolve(__dirname, file), "utf8");
+
+  it("are not a client module, so a server component can call them", () => {
+    const pagingSource = read("paging.ts");
+    const pageInRangeSource = read("page-in-range.tsx");
+    expect(isClientModule(pagingSource)).toBe(false);
+    expect(pagingSource).not.toMatch(/from "react"|from "\.\/provider"/);
+    // The one part that needs the browser is a client module of its own.
+    expect(isClientModule(pageInRangeSource)).toBe(true);
   });
 });
