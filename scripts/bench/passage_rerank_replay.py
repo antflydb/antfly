@@ -35,10 +35,14 @@ OPENING_ARRIVALS_NS = (
 )
 
 
-def device_stats(lines, device):
+def device_stats(lines, device, *, before=False):
     for line in lines:
         fields = line.split()
         if fields and fields[0] == device:
+            # Linux can list the throttled device in a new cgroup before
+            # accounting its first operation. Reject partial counter records.
+            if before and len(fields) == 1:
+                return (0, 0)
             values = dict(x.split("=") for x in fields[1:])
             if not {"rios", "rbytes"} <= values.keys():
                 raise ValueError(f"incomplete I/O counters for {device}")
@@ -48,7 +52,7 @@ def device_stats(lines, device):
 
 def parse_wave(lines, device, ordinal, *, scheduled=False):
     first, second = lines.index("BEFORE"), lines.index("AFTER")
-    prior = device_stats(lines[first + 1 : second], device)
+    prior = device_stats(lines[first + 1 : second], device, before=True)
     after = device_stats(lines[second + 1 :], device)
     # A fresh cgroup may acquire its first device entry during the cold wave.
     if after is None:
