@@ -106,6 +106,8 @@ interface GeneratorSelectorProps {
   defaultLabel?: string;
   defaultDescription?: string;
   customLabel?: string;
+  /** One line under the choice of a provider and a model, saying where it applies. */
+  customDescription?: string;
   allowPersonalConnections?: boolean;
   showTemperature?: boolean;
   temperatureDisabled?: boolean;
@@ -121,6 +123,7 @@ export function GeneratorSelector({
   defaultLabel = "Server default",
   defaultDescription = "Omit the generator override and let the backend choose the configured default.",
   customLabel = "Custom override",
+  customDescription = "Pick a provider and model for this playground only.",
   allowPersonalConnections = false,
   showTemperature = true,
   temperatureDisabled = false,
@@ -263,9 +266,7 @@ export function GeneratorSelector({
             <RadioGroupItem value="custom" id={customId} />
             <FieldContent>
               <FieldTitle>{customLabel}</FieldTitle>
-              <FieldDescription className="text-xs">
-                Pick a provider and model for this playground only.
-              </FieldDescription>
+              <FieldDescription className="text-xs">{customDescription}</FieldDescription>
             </FieldContent>
           </Field>
         </FieldLabel>

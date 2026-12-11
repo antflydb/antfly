@@ -1,0 +1,100 @@
+import { Input, Label } from "@antfly/design-system";
+import { EntryPage, HiddenValueField } from "@antfly/design-system/console";
+import { useEffect, useId, useRef, useState } from "react";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
+import { EntryShell } from "@/components/layout/entry-shell";
+import { getDefaultRoute } from "@/config/products";
+import { useAuth } from "@/hooks/use-auth";
+import { SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
+
+/** The address a person asked for before they were sent to sign in. */
+function useReturnAddress(): string {
+  const state = useLocation().state as {
+    from?: { pathname?: string; search?: string };
+  } | null;
+  const from = state?.from;
+  return from?.pathname ? `${from.pathname}${from.search ?? ""}` : getDefaultRoute();
+}
+
+/** Sign in: the way into an instance that asks for a username and a password. */
+export function SignInPage() {
+  const navigate = useNavigate();
+  const { login, authEnabled, isAuthenticated } = useAuth();
+  const returnTo = useReturnAddress();
+  const usernameId = useId();
+  const usernameRef = useRef<HTMLInputElement>(null);
+
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Whether the server asks for sign-in is not known until it has answered.
+  const checking = authEnabled === null;
+  useEffect(() => {
+    if (!checking) usernameRef.current?.focus();
+  }, [checking]);
+
+  // There is nothing to sign in to when sign-in is off, and no reason to when signed in.
+  if (!pending && (authEnabled === false || isAuthenticated)) {
+    return <Navigate to={returnTo} replace />;
+  }
+
+  const submit = async () => {
+    if (!username.trim() || !password) {
+      setError(SIGN_IN_NEEDS);
+      return;
+    }
+    setError(null);
+    setPending(true);
+    try {
+      await login(username.trim(), password);
+      navigate(returnTo, { replace: true });
+    } catch (cause) {
+      setError(signInErrorMessage(cause));
+      setPending(false);
+    }
+  };
+
+  return (
+    <EntryShell>
+      <EntryPage
+        title="Sign in to Antfly"
+        sentence="Enter the username and the password of your account on this instance."
+        loading={checking}
+        form={{
+          fields: (
+            <>
+              <div className="flex max-w-sm flex-col gap-1.5">
+                <Label htmlFor={usernameId}>Username</Label>
+                <Input
+                  ref={usernameRef}
+                  id={usernameId}
+                  name="username"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                />
+              </div>
+              <HiddenValueField
+                className="max-w-sm"
+                label="Password"
+                showLabel="Show password"
+                autoComplete="current-password"
+                name="password"
+                value={password}
+                onChange={setPassword}
+              />
+            </>
+          ),
+          submit: { label: "Sign in", pending },
+          onSubmit: () => void submit(),
+          error,
+          hint: "Default credentials: admin / admin",
+        }}
+      />
+    </EntryShell>
+  );
+}

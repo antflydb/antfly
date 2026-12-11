@@ -25,6 +25,7 @@ import {
   LOGIN_PATH,
   MODELS_PATH,
   movedAddress,
+  PREFERENCES_PATH,
   RUNTIME_PROFILE_PATH,
   SECRETS_PATH,
   SQL_PATH,
@@ -50,11 +51,12 @@ import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
 import GraphCatalogPage from "./pages/GraphCatalogPage";
 import InferenceGatewayPage from "./pages/InferenceGatewayPage";
 import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
-import { LoginPage } from "./pages/LoginPage";
 import ModelsPage from "./pages/ModelsPage";
+import { PreferencesPage } from "./pages/PreferencesPage";
 import RagPlaygroundPage from "./pages/RagPlaygroundPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
+import { SignInPage } from "./pages/SignInPage";
 import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
 import { AddSecretPage } from "./pages/secrets/AddSecretPage";
 import { SecretPage } from "./pages/secrets/SecretPage";
@@ -153,7 +155,7 @@ function AppContent() {
 
   return (
     <Routes>
-      <Route path={LOGIN_PATH} element={<LoginPage />} />
+      <Route path={LOGIN_PATH} element={<SignInPage />} />
       <Route
         path="/*"
         element={
@@ -229,6 +231,7 @@ function AppContent() {
                     </>
                   )}
 
+                  <Route path={PREFERENCES_PATH} element={<PreferencesPage />} />
                   <Route path="*" element={<UnknownRoute />} />
                 </Routes>
               </AppShell>

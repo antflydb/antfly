@@ -1,16 +1,25 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
-type Density = "compact" | "default" | "comfortable";
+/** How closely rows and controls are packed. Kept in this browser. */
+export type Density = "compact" | "default" | "comfortable";
+
+/** The densities, in the order Preferences lists them, with their names. */
+export const DENSITIES: ReadonlyArray<{ value: Density; label: string }> = [
+  { value: "default", label: "Default" },
+  { value: "compact", label: "Compact" },
+  { value: "comfortable", label: "Comfortable" },
+];
 
 const STORAGE_KEY = "antfarm-data-density";
 const DEFAULT_DENSITY: Density = "default";
-const CYCLE: Density[] = ["default", "compact", "comfortable"];
 
-function getStoredDensity(): Density {
+function readStoredDensity(): Density {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored === "compact" || stored === "default" || stored === "comfortable") return stored;
-  } catch {}
+  } catch {
+    // Storage can be disabled. The default is used.
+  }
   return DEFAULT_DENSITY;
 }
 
@@ -22,25 +31,44 @@ function applyDensity(density: Density) {
   }
 }
 
-export function useDensity() {
-  const [density, setDensityState] = useState<Density>(getStoredDensity);
+// One value for the whole app, so the page that sets it and the shell that applies it agree.
+let current: Density | null = null;
+const listeners = new Set<() => void>();
 
+function getDensity(): Density {
+  current ??= readStoredDensity();
+  return current;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Sets the density, applies it to the page and keeps it in this browser. */
+export function setDensity(density: Density): void {
+  current = density;
+  try {
+    localStorage.setItem(STORAGE_KEY, density);
+  } catch {
+    // Storage can be disabled. The density holds until the page is closed.
+  }
+  applyDensity(density);
+  for (const listener of listeners) listener();
+}
+
+/** The density in use, and the way to change it. */
+export function useDensity(): { density: Density; setDensity: (density: Density) => void } {
+  const density = useSyncExternalStore(subscribe, getDensity);
+  return { density, setDensity };
+}
+
+/** Applies the density this browser keeps. The app calls it once, at its root. */
+export function useApplyDensity(): void {
+  const { density } = useDensity();
   useEffect(() => {
     applyDensity(density);
   }, [density]);
-
-  const setDensity = useCallback((d: Density) => {
-    setDensityState(d);
-    try {
-      localStorage.setItem(STORAGE_KEY, d);
-    } catch {}
-    applyDensity(d);
-  }, []);
-
-  const toggleDensity = useCallback(() => {
-    const next = CYCLE[(CYCLE.indexOf(density) + 1) % CYCLE.length];
-    setDensity(next);
-  }, [density, setDensity]);
-
-  return { density, setDensity, toggleDensity };
 }

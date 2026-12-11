@@ -1,7 +1,6 @@
 import {
   Avatar,
   AvatarFallback,
-  AvatarImage,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -15,29 +14,68 @@ import {
   useSidebar,
 } from "@antfly/design-system";
 import { ChevronsUpDown, LogOut } from "lucide-react";
-import * as React from "react";
-import { useNavigate } from "react-router-dom";
+import type * as React from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import type { Permission } from "@/contexts/auth-context";
 import { useAuth } from "@/hooks/use-auth";
+import { accountNav } from "@/lib/navigation";
 import { LOGIN_PATH } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 function getInitials(name: string): string {
   return name
-    .split(" ")
-    .map((n) => n[0])
+    .split(/[\s._-]+/)
+    .map((part) => part[0] ?? "")
     .join("")
     .toUpperCase()
     .slice(0, 2);
 }
 
+/** What the signed-in person may do, in a few words, under their name. */
+function accessSummary(permissions: Permission[]): string {
+  if (
+    permissions.some(
+      (permission) =>
+        permission.resource === "*" &&
+        permission.resource_type === "*" &&
+        permission.type === "admin"
+    )
+  ) {
+    return "Administrator";
+  }
+  if (permissions.length === 0) return "No permissions";
+  return permissions.length === 1 ? "1 permission" : `${permissions.length} permissions`;
+}
+
+/**
+ * The account menu, in the sidebar footer: Preferences and "Sign out". With
+ * sign-in off or handled outside Antfarm there is no account to sign out of,
+ * and one item is not worth a menu, so the footer holds Preferences alone.
+ */
 export function SidebarUser(): React.JSX.Element | null {
-  const { isMobile, state } = useSidebar();
+  const { isMobile, state, setOpenMobile } = useSidebar();
   const { user, logout, authEnabled } = useAuth();
   const navigate = useNavigate();
-  const [isSigningOut, setIsSigningOut] = React.useState(false);
+  const { pathname } = useLocation();
   const isCollapsed = state === "collapsed";
+  const items = accountNav();
 
-  if (authEnabled === false) return null;
+  if (authEnabled === false) {
+    return (
+      <SidebarMenu>
+        {items.map((item) => (
+          <SidebarMenuItem key={item.id}>
+            <SidebarMenuButton asChild isActive={pathname === item.href} tooltip={item.label}>
+              <Link to={item.href} onClick={() => setOpenMobile(false)}>
+                <item.icon aria-hidden="true" />
+                <span>{item.label}</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        ))}
+      </SidebarMenu>
+    );
+  }
 
   if (!user) {
     return (
@@ -56,18 +94,26 @@ export function SidebarUser(): React.JSX.Element | null {
   }
 
   const initials = getInitials(user.username);
-  const displayName = user.username;
+  const summary = accessSummary(user.permissions ?? []);
 
-  const handleLogout = async () => {
-    setIsSigningOut(true);
-    try {
-      await logout();
-      navigate(LOGIN_PATH);
-    } catch (error) {
-      console.error("Failed to logout:", error);
-      setIsSigningOut(false);
-    }
+  const signOut = () => {
+    logout();
+    navigate(LOGIN_PATH);
   };
+
+  const identity = (
+    <>
+      <Avatar className="h-8 w-8 rounded-md">
+        <AvatarFallback className="rounded-md bg-primary text-primary-foreground text-xs font-bold">
+          {initials}
+        </AvatarFallback>
+      </Avatar>
+      <div className="grid flex-1 text-left text-sm leading-tight">
+        <span className="truncate font-medium">{user.username}</span>
+        <span className="truncate text-xs">{summary}</span>
+      </div>
+    </>
+  );
 
   return (
     <SidebarMenu>
@@ -76,26 +122,18 @@ export function SidebarUser(): React.JSX.Element | null {
           <DropdownMenuTrigger asChild>
             <SidebarMenuButton
               size="lg"
-              aria-label="Open user menu"
+              aria-label={`Account menu for ${user.username}`}
               className={cn(
                 "data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground",
                 isCollapsed &&
                   "group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-0! relative z-50 pointer-events-auto"
               )}
             >
-              <Avatar className="h-8 w-8 rounded-md">
-                <AvatarImage src={undefined} alt={displayName} />
-                <AvatarFallback className="rounded-md bg-primary text-primary-foreground text-xs font-bold">
-                  {initials}
-                </AvatarFallback>
-              </Avatar>
-              <div className="grid flex-1 text-left text-sm leading-tight">
-                <span className="truncate font-medium">{displayName}</span>
-                <span className="truncate text-xs">
-                  {user.permissions?.length || 0} permission(s)
-                </span>
-              </div>
-              <ChevronsUpDown className="ml-auto size-4 opacity-50 peer-hover/menu-button:opacity-100 peer-data-[state=open]/menu-button:opacity-100 transition-opacity" />
+              {identity}
+              <ChevronsUpDown
+                aria-hidden="true"
+                className="ml-auto size-4 opacity-50 peer-hover/menu-button:opacity-100 peer-data-[state=open]/menu-button:opacity-100 transition-opacity"
+              />
             </SidebarMenuButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent
@@ -104,31 +142,27 @@ export function SidebarUser(): React.JSX.Element | null {
             align="end"
             sideOffset={4}
           >
-            {/* Menu header with user info */}
             <DropdownMenuLabel className="p-0 font-normal">
               <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-                <Avatar className="h-8 w-8 rounded-md">
-                  <AvatarImage src={undefined} alt={displayName} />
-                  <AvatarFallback className="rounded-md bg-primary text-primary-foreground text-xs font-bold">
-                    {initials}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="grid flex-1 text-left text-sm leading-tight">
-                  <span className="truncate font-medium">{displayName}</span>
-                  <span className="truncate text-xs">
-                    {user.permissions?.length || 0} permission(s)
-                  </span>
-                </div>
+                {identity}
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onClick={handleLogout}
-              disabled={isSigningOut}
-              className="flex items-center gap-2 text-destructive focus:text-destructive"
-            >
-              <LogOut className="h-4 w-4" />
-              {isSigningOut ? "Signing out..." : "Sign out"}
+            {items.map((item) => (
+              <DropdownMenuItem key={item.id} asChild>
+                <Link
+                  to={item.href}
+                  className="flex items-center gap-2"
+                  onClick={() => setOpenMobile(false)}
+                >
+                  <item.icon aria-hidden="true" className="h-4 w-4" />
+                  {item.label}
+                </Link>
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuItem onSelect={signOut} className="flex items-center gap-2">
+              <LogOut aria-hidden="true" className="h-4 w-4" />
+              Sign out
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

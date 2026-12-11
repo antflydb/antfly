@@ -55,6 +55,10 @@ export const CLUSTER_PATH = "/cluster";
 export const USERS_PATH = "/users";
 export const SECRETS_PATH = "/secrets";
 export const LOGIN_PATH = "/login";
+/** Preferences: what this browser keeps about how Antfarm looks and where it sends requests. */
+export const PREFERENCES_PATH = "/preferences";
+/** The section of Preferences that holds the API addresses. */
+export const PREFERENCES_API_ANCHOR = "api";
 
 /** The model tools, by the last part of their address. */
 export const TOOLS = {

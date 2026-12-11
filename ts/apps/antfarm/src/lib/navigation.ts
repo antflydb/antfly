@@ -28,6 +28,7 @@ import {
   Settings,
   Share2,
   Shield,
+  SlidersHorizontal,
   Table as TableIcon,
   Tag,
   Users,
@@ -43,6 +44,7 @@ import {
   GRAPH_QUERY_PATH,
   GRAPHS_PATH,
   MODELS_PATH,
+  PREFERENCES_PATH,
   parseTableRoute,
   RUNTIME_PROFILE_PATH,
   SECRETS_PATH,
@@ -149,6 +151,16 @@ export function instanceNav(): NavGroup[] {
   }
 
   return groups;
+}
+
+/**
+ * The pages of the account menu, in the sidebar footer. They are about the
+ * person and this browser, so they are in no sidebar group.
+ */
+export function accountNav(): NavItem[] {
+  return [
+    { id: "preferences", label: "Preferences", href: PREFERENCES_PATH, icon: SlidersHorizontal },
+  ];
 }
 
 function tableItem(
@@ -291,6 +303,10 @@ export function navCrumbs(pathname: string): Crumb[] {
     }
   } else if (active) {
     crumbs.push({ label: active.label, href: active.href });
+  } else {
+    // A page of the account menu is named as the menu names it.
+    const account = activeNavItem([{ label: "Account", items: accountNav() }], pathname);
+    if (account) crumbs.push({ label: account.label, href: account.href });
   }
   return crumbs;
 }

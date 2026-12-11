@@ -1,9 +1,10 @@
 import { Button, Skeleton } from "@antfly/design-system";
 import { Settings, Wifi, WifiOff } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { Link } from "react-router-dom";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useConnectedModels } from "@/hooks/use-connections";
+import { PREFERENCES_API_ANCHOR, PREFERENCES_PATH } from "@/lib/routes";
 
 type ConnectionState = "connected" | "disconnected" | "checking";
 
@@ -56,14 +57,12 @@ export function BackendInfoBar() {
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <SettingsDialog
-            trigger={
-              <Button variant="outline" size="sm" className="h-7 text-xs">
-                <Settings className="h-3 w-3 mr-1" />
-                Configure
-              </Button>
-            }
-          />
+          <Button asChild variant="outline" size="sm" className="h-7 text-xs">
+            <Link to={`${PREFERENCES_PATH}#${PREFERENCES_API_ANCHOR}`}>
+              <Settings className="h-3 w-3 mr-1" />
+              Configure
+            </Link>
+          </Button>
           <Button variant="outline" size="sm" onClick={retry} className="h-7 text-xs">
             Retry
           </Button>

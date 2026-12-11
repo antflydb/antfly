@@ -27,13 +27,6 @@ vi.mock("@/components/sidebar-user", () => ({ SidebarUser: () => null }));
 vi.mock("@/components/command-palette-provider", () => ({
   useCommandPalette: () => ({ toggle: vi.fn() }),
 }));
-vi.mock("@/components/playground/DashboardGeneratorControl", () => ({
-  DashboardGeneratorControl: () => null,
-}));
-vi.mock("@/components/SettingsDialog", () => ({ SettingsDialog: () => null }));
-vi.mock("@/hooks/use-density", () => ({
-  useDensity: () => ({ density: "default", toggleDensity: vi.fn() }),
-}));
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", setTheme: vi.fn() }) }));
 
 beforeAll(() => {
@@ -162,6 +155,14 @@ describe("the breadcrumb", () => {
     expect(crumbs()).toEqual(["Secrets"]);
   });
 
+  it("names a page of the account menu, which no sidebar item owns", () => {
+    shell("/preferences", <SettingsPage title="Preferences" />);
+    expect(crumbs()).toEqual(["Preferences"]);
+    expect(
+      document.querySelectorAll('[data-sidebar="menu-button"][aria-current="page"]')
+    ).toHaveLength(0);
+  });
+
   it("names the table and the page inside a table", () => {
     shell("/tables/docs/search");
     expect(crumbs()).toEqual(["Tables", "docs", "Search"]);
@@ -185,5 +186,18 @@ describe("the breadcrumb", () => {
       />
     );
     expect(crumbs()).toEqual(["Secrets", "openai.api_key", "Settings"]);
+  });
+});
+
+describe("the header", () => {
+  it("holds the breadcrumb, the command palette button and the theme control, and nothing else", () => {
+    shell("/secrets");
+    const header = document.querySelector("header") as HTMLElement;
+    expect(
+      within(header)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label") ?? button.textContent)
+    ).toEqual(["Toggle Sidebar", "Open the command palette", "Switch to dark theme"]);
+    expect(within(header).getByRole("navigation", { name: "breadcrumb" })).toBeTruthy();
   });
 });

@@ -22,7 +22,8 @@ test("loads app and shows dashboard or login", async ({ page }) => {
   // Verify additional elements based on which page we're on
   if (await loginTitle.isVisible()) {
     await expect(page.getByLabel("Username")).toBeVisible();
-    await expect(page.getByLabel("Password")).toBeVisible();
+    // "Show password" is labelled too, so the field is asked for by its whole label.
+    await expect(page.getByLabel("Password", { exact: true })).toBeVisible();
   }
 });
 

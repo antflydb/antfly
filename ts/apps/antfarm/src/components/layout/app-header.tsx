@@ -1,12 +1,9 @@
 import { Button, Separator, SidebarTrigger } from "@antfly/design-system";
 import { HeaderBreadcrumb } from "@antfly/design-system/console";
 import { MoonIcon, SunIcon } from "@radix-ui/react-icons";
-import { Monitor, Rows2, Rows3, Rows4, Search } from "lucide-react";
+import { Monitor, Search } from "lucide-react";
 import { useLocation } from "react-router-dom";
 import { useCommandPalette } from "@/components/command-palette-provider";
-import { DashboardGeneratorControl } from "@/components/playground/DashboardGeneratorControl";
-import { SettingsDialog } from "@/components/SettingsDialog";
-import { useDensity } from "@/hooks/use-density";
 import { useTheme } from "@/hooks/use-theme";
 import { navCrumbs } from "@/lib/navigation";
 
@@ -21,9 +18,9 @@ function Breadcrumbs() {
   );
 }
 
+/** The header: the breadcrumb, the command palette button and the theme control. */
 export function AppHeader() {
   const { toggle: toggleCommandPalette } = useCommandPalette();
-  const { density, toggleDensity } = useDensity();
   const { theme, setTheme } = useTheme();
 
   const toggleTheme = () => {
@@ -36,7 +33,6 @@ export function AppHeader() {
       : theme === "light"
         ? "Switch to dark theme"
         : "Switch to system theme";
-  const densityLabel = `Density: ${density}. Change density`;
 
   return (
     <header className="af-app-header sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4">
@@ -57,10 +53,6 @@ export function AppHeader() {
           <span className="hidden md:inline">⌘K</span>
         </Button>
 
-        <DashboardGeneratorControl />
-
-        <SettingsDialog />
-
         <Button
           variant="ghost"
           size="icon"
@@ -74,22 +66,6 @@ export function AppHeader() {
             <MoonIcon className="size-4" />
           ) : (
             <Monitor className="size-4" />
-          )}
-        </Button>
-
-        <Button
-          variant="ghost"
-          size="icon"
-          onClick={toggleDensity}
-          aria-label={densityLabel}
-          title={densityLabel}
-        >
-          {density === "compact" ? (
-            <Rows4 className="size-4" />
-          ) : density === "comfortable" ? (
-            <Rows2 className="size-4" />
-          ) : (
-            <Rows3 className="size-4" />
           )}
         </Button>
       </div>

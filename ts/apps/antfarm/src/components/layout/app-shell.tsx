@@ -3,11 +3,13 @@ import type { ReactNode } from "react";
 import { ConnectionStatusBanner } from "@/components/connection-status-banner";
 import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
+import { useApplyDensity } from "@/hooks/use-density";
 import { useTheme } from "@/hooks/use-theme";
 
 /** The sidebar, the header and the one content column every page inside the console shares. */
 export function AppShell({ children }: { children: ReactNode }) {
   const { theme } = useTheme();
+  useApplyDensity();
   return (
     <SidebarProvider className="af-dashboard">
       <AppSidebar />
