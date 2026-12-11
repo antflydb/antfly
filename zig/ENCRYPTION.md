@@ -3310,13 +3310,27 @@ A cancellation retains that slot until the same voter completes another
 cutover because the local recovery has no separate cancellation receipt.
 The runtime pauses a single-voter leader or a follower with a known leader
 in a cohort of at least three voters. It defers during joint consensus.
-Operator-side creation and publication of the authenticated candidate,
-cancellation completion, quorum readiness checks and fleet-wide
-qualification remain open. The macOS arm64 recovery runner at SHA-256
+Decoder 314 lets a live reservation carry fingerprints of the successor
+file and field wrapping key IDs. After authenticating a checkpoint
+transfer, the receiver compares its cut and sealed manifest with the
+reservation. It resolves both fingerprints in its configured keyrings
+and checks the resulting IDs against the reservation digest. It can then
+publish a rotation candidate from the received projection and primary,
+and cold-verifies an existing candidate on redelivery. A restarted reporter can renew the staging ticket on the
+same enrolled physical root. Ordinary checkpoint recovery still runs if rotation
+preparation is deferred. The operator still needs an entry point to
+choose and request the retained checkpoint. Cancellation completion,
+quorum readiness checks and fleet-wide qualification remain open.
+The macOS arm64 recovery runner at SHA-256
 prefix `80300abb8c88` exercised work delivery to an already acknowledged
 reporter, discovery and verification of a published candidate, rejection
 of a second voter reservation, and rejection of a metadata snapshot
-that omitted the live reservation.
+that omitted the live reservation. The macOS arm64 runner at SHA-256
+prefix `2e9dd0796314` published candidates from checkpoint inputs using
+non-default wrapping keys, verified the existing candidate on redelivery
+and rejected altered manifests, missing keys and mismatched wrapping
+references. It also renewed the staging ticket after registration of a
+new reporter on the same physical root.
 
 Later checkpoint receivers carry forward the selected rotation sequence
 and wrapping digest. The storage owner reads the wrapping IDs from the authenticated local

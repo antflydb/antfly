@@ -60,6 +60,23 @@ pub const Keyring = struct {
         return alloc.dupe(u8, loaded.entry.id);
     }
 
+    pub fn idFingerprint(id: []const u8) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/wrapping-key-id/v1\x00");
+        hash.update(id);
+        return hash.finalResult();
+    }
+
+    pub fn idByFingerprintAlloc(self: *Keyring, alloc: std.mem.Allocator, fingerprint: [32]u8) ![]u8 {
+        var loaded = try self.load(null);
+        defer loaded.deinit(self.alloc);
+        for (loaded.parsed.value.keys) |item| {
+            if (std.crypto.timing_safe.eql([32]u8, idFingerprint(item.id), fingerprint))
+                return alloc.dupe(u8, item.id);
+        }
+        return error.WrappingKeyNotFound;
+    }
+
     pub fn provider(self: *Keyring) record.KeyProvider {
         return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }

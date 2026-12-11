@@ -84,7 +84,7 @@ fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: manage
     try ticket.validate(a);
     if (ticket.reporter != reporter or !std.meta.eql(ticket.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
     const rotation = try ticket.entry.pendingRotation(a, sequence);
-    if (rotation.previous_selected_sequence == null and ticket.entry.installed.?.root.reporter_incarnation != reporter)
+    if (rotation.previous_selected_sequence == null and rotation.wrapping_key_refs == null and ticket.entry.installed.?.root.reporter_incarnation != reporter)
         return error.StoreRootEnrollmentChanged;
     try rotation.requireWrappingKeys(wrapping.file, wrapping.field);
     if (selection.cut.term != rotation.cut_term or selection.cut.index != rotation.cut_index or
@@ -2770,6 +2770,53 @@ pub const Replica = struct {
             .sealed_manifest = sealed_manifest,
             .transfer = transfer,
         }, .ordinary);
+    }
+
+    /// Prepare a rotation directly from an authenticated checkpoint transfer.
+    /// A redelivery verifies the existing candidate instead of rewriting it.
+    pub fn publishReceivedRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, fields: []const u8, input: CohortGenerationInput, manifest_sha256: [32]u8, ticket: *const managed_file.BootstrapTicket, request: managed_file.TicketRequest, catalog: ManagedFileCatalog, context: RequestContext) !?CohortSelection {
+        const state = ticket.file.entry.rotation orelse return null;
+        const intent = state.request;
+        const wrapping = intent.wrapping_key_refs orelse return null;
+        if (state.cancelled or state.cutover != null or intent.cut_term != input.cut.term or intent.cut_index != input.cut.index or
+            !std.crypto.timing_safe.eql([32]u8, intent.manifest_sha256, manifest_sha256))
+            return null;
+        const cohort = try ticket.verifiedCohort(a, request);
+        defer cohort.deinit();
+        const plan = ticket.file.entry.plan;
+        if (plan.group.group_id != input.cut.group or !std.meta.eql(plan.cohort_digest, @as(?[32]u8, input.cut.cohort)) or
+            plan.identity.node_id != node.node_id or plan.identity.store_id != node.store_id)
+            return error.StoreRootEnrollmentChanged;
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &actual, .{});
+        if (!std.crypto.timing_safe.eql([32]u8, actual, manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        const file_keyring = try node.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
+        defer a.free(file_keyring);
+        var disk: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = file_keyring };
+        var field_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = fields };
+        const file_id = try disk.idByFingerprintAlloc(a, wrapping.file);
+        defer a.free(file_id);
+        const field_id = try field_keys.idByFingerprintAlloc(a, wrapping.field);
+        defer a.free(field_id);
+        try intent.requireWrappingKeys(file_id, field_id);
+        const rotation: CohortRotation = .{
+            .ticket = ticket.file,
+            .sequence = intent.sequence,
+            .file_key_id = file_id,
+            .field_key_id = field_id,
+            .catalog = catalog,
+            .context = context,
+        };
+        if (self.publishCohortRotation(a, io, node, secret, input, rotation)) |destination| {
+            a.free(destination);
+        } else |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        }
+        return try self.verifyCohortRotation(a, io, node, secret, .{
+            .cut = input.cut,
+            .manifest_sha256 = manifest_sha256,
+        }, input.hard_state, input.transfer, rotation);
     }
 
     /// Prepare a durable rotation generation with a primary resealed under

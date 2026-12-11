@@ -496,7 +496,9 @@ pub const managed_file_rotation_selection_version: u16 = 311;
 pub const managed_file_successive_rotation_version: u16 = 312;
 /// Mounted storage owners discover and service authorized rotation work.
 pub const managed_file_live_rotation_version: u16 = 313;
-pub const current_version: u16 = managed_file_live_rotation_version;
+/// A recipient can resolve explicit successor wrapping IDs from an authorized checkpoint reservation.
+pub const managed_file_received_rotation_version: u16 = 314;
+pub const current_version: u16 = managed_file_received_rotation_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

@@ -12961,10 +12961,10 @@ pub const DataServer = struct {
             .snapshot_registry = self.snapshot_key_registry,
             .storage_context = self.storageKernelContextHandle(),
         };
-        try prepareManagedCheckpoint(ranges, node, transport, keys, &self.background_jobs_shutdown);
+        try prepareManagedCheckpoint(ranges, node, transport, keys, &self.background_jobs_shutdown, .{ .ptr = self, .call = callManagedFileCatalog });
     }
 
-    pub fn prepareManagedCheckpoint(ranges: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, transport: *antfly.raft.transport.HttpSnapshotTransport, keys: ManagedRangeKeys, shutdown: ?*const std.atomic.Value(bool)) !void {
+    pub fn prepareManagedCheckpoint(ranges: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, transport: *antfly.raft.transport.HttpSnapshotTransport, keys: ManagedRangeKeys, shutdown: ?*const std.atomic.Value(bool), rotation_catalog: ?@import("managed_replica.zig").ManagedFileCatalog) !void {
         const credentials = transport.cfg.managed_peer_authority orelse return;
         const recipient = ranges.takeRecipientCheckpoint() orelse return;
         defer ranges.releaseRecipientCheckpoint(recipient);
@@ -13006,22 +13006,54 @@ pub const DataServer = struct {
             .vtable = &.{ .receive_snapshot = CohortReceiveStage.receive },
         }, shutdown);
         const staged = received.staged orelse return error.InvalidSnapshotRetention;
+        try credentials.verifyGrant(ranges.alloc, received.transfer, received.proof.slice(), .recipient);
         const hard_state = try ranges.recipientHardState(recipient);
-        const selection = try replica.publishReceivedCohortGeneration(ranges.alloc, io, node, plan, keys.operator_secret, .{
+        const input: @import("managed_replica.zig").Replica.CohortGenerationInput = .{
             .projection_path = projection_path,
             .primary_path = primary_path,
             .cut = cut,
             .hard_state = hard_state,
             .sealed_manifest = staged.sealed_manifest,
             .transfer = keyring,
-        }, offer.manifest_sha256);
-        try credentials.verifyGrant(ranges.alloc, received.transfer, received.proof.slice(), .recipient);
+        };
+        if (rotation_catalog) |catalog| {
+            stageReceivedRotation(ranges, recipient, node, keys, input, catalog, shutdown) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => {},
+                else => std.log.warn("managed rotation candidate deferred group={d} err={s}", .{ group, @errorName(err) }),
+            };
+        }
+        const selection = try replica.publishReceivedCohortGeneration(ranges.alloc, io, node, plan, keys.operator_secret, input, offer.manifest_sha256);
         try ranges.retainPreparedCheckpoint(recipient, .{
             .source = recipient.incoming,
             .selection = selection,
             .captured_hard_state = hard_state,
             .proof = received.proof,
         });
+    }
+
+    fn stageReceivedRotation(ranges: *ManagedRaftRanges, recipient: ManagedRaftRanges.Recipient, node: @import("managed_replica.zig").Node, keys: ManagedRangeKeys, input: @import("managed_replica.zig").Replica.CohortGenerationInput, catalog: @import("managed_replica.zig").ManagedFileCatalog, shutdown: ?*const std.atomic.Value(bool)) !void {
+        const wire = @import("../metadata/managed_table_file.zig");
+        const a = ranges.alloc;
+        const plan = recipient.mount.plan;
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+            .cancellation = if (shutdown) |flag| .fromAtomic(flag) else .none,
+        };
+        try context.ensureActive();
+        const request = try node.managedRaftBootstrapRequest(a, ranges.io, .{
+            .metadata_group_id = plan.group.metadata_group_id,
+            .metadata_incarnation = plan.group.metadata_incarnation,
+        }, plan.group.group_id, recipient.mount.reporter);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_raft_bootstrap_ticket = request });
+        defer a.free(bytes);
+        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
+        defer ticket.deinit();
+        if (!std.meta.eql(ticket.value.file.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
+        var staging = context;
+        staging.deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_min;
+        _ = try recipient.mount.host.replica.publishReceivedRotation(a, ranges.io, node, keys.operator_secret, keys.field_keyring_path, input, recipient.incoming.offer.manifest_sha256, &ticket.value, request, catalog, staging);
     }
 
     fn runManagedCheckpointActivation(self: *DataServer) !void {

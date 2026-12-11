@@ -531,6 +531,23 @@ fn validKeyId(id: []const u8) bool {
     return true;
 }
 
+pub const RotationWrappingKeyRefs = struct {
+    file: [32]u8,
+    field: [32]u8,
+
+    pub fn init(file: []const u8, field: []const u8) !RotationWrappingKeyRefs {
+        const Keyring = local.common_secret_keyring.Keyring;
+        try local.common_secret_contract.validateName(file);
+        try local.common_secret_contract.validateName(field);
+        return .{ .file = Keyring.idFingerprint(file), .field = Keyring.idFingerprint(field) };
+    }
+
+    fn validate(self: RotationWrappingKeyRefs) !void {
+        if (std.mem.allEqual(u8, &self.file, 0) or std.mem.allEqual(u8, &self.field, 0))
+            return error.StoreRootEnrollmentChanged;
+    }
+};
+
 /// Authorize one exact retained checkpoint and set of successor wrappers
 /// for this installed replica. The reservation does not select a new primary.
 pub const Rotation = struct {
@@ -544,12 +561,14 @@ pub const Rotation = struct {
     confirm_selection: bool = false,
     previous_selected_sequence: ?u64 = null,
     live: bool = false,
+    wrapping_key_refs: ?RotationWrappingKeyRefs = null,
 
     pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover) or
             (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection) or
             (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null) or
-            (std.mem.eql(u8, field, "live") and !self.live);
+            (std.mem.eql(u8, field, "live") and !self.live) or
+            (std.mem.eql(u8, field, "wrapping_key_refs") and self.wrapping_key_refs == null);
     }
 
     pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -557,6 +576,10 @@ pub const Rotation = struct {
     }
 
     fn validate(self: Rotation, plan: Plan) !void {
+        if (self.wrapping_key_refs) |wrapping| {
+            if (!self.live) return error.StoreRootEnrollmentChanged;
+            try wrapping.validate();
+        }
         if (self.previous_selected_sequence) |previous| {
             if (!self.confirm_selection or previous == 0 or previous >= self.sequence) return error.StoreRootEnrollmentChanged;
         }
@@ -572,6 +595,12 @@ pub const Rotation = struct {
     pub fn requireWrappingKeys(self: Rotation, file_key_id: []const u8, field_key_id: []const u8) !void {
         const digest = try wrappingDigest(file_key_id, field_key_id);
         if (!std.crypto.timing_safe.eql([32]u8, digest, self.wrapping_sha256)) return error.Forbidden;
+        if (self.wrapping_key_refs) |expected| {
+            const actual = try RotationWrappingKeyRefs.init(file_key_id, field_key_id);
+            if (!std.crypto.timing_safe.eql([32]u8, actual.file, expected.file) or
+                !std.crypto.timing_safe.eql([32]u8, actual.field, expected.field))
+                return error.Forbidden;
+        }
     }
 };
 
@@ -693,6 +722,7 @@ pub const Command = union(enum) {
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         if (self.rotationState()) |state| {
+            if (state.request.wrapping_key_refs != null) return protocol.managed_file_received_rotation_version;
             if (state.request.live) return protocol.managed_file_live_rotation_version;
         }
         return switch (self) {
@@ -890,6 +920,8 @@ pub const Entry = struct {
     pub fn rotationProtocolVersion(self: Entry) ?u16 {
         const state = self.rotation orelse return null;
         const protocol = @import("topology_protocol.zig");
+        if (state.request.wrapping_key_refs != null or (self.previous_selection != null and self.previous_selection.?.request.wrapping_key_refs != null))
+            return protocol.managed_file_received_rotation_version;
         if (state.request.live or (self.previous_selection != null and self.previous_selection.?.request.live))
             return protocol.managed_file_live_rotation_version;
         if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;

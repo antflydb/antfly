@@ -28890,7 +28890,7 @@ pub const RaftApplyStore = struct {
                 _ = try self.storeRootPqKeyTxn(txn, group, enrolled);
                 rotation_pq_key_id = enrolled.pq_key_id;
             } else if (decision == .pending) {
-                if (decision.pending.previous_selected_sequence == null) {
+                if (decision.pending.previous_selected_sequence == null and decision.pending.wrapping_key_refs == null) {
                     const report = try managedFileReportTxn(a, txn, entry.plan, store);
                     const current: managed_file.Placement = .{
                         .identity = request.identity,
@@ -97123,7 +97123,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             const receiver_mount = mounted_ranges[2].mounts.get(second_group).?;
             const old_epoch = receiver_mount.owner_epoch;
             const original_host = receiver_mount.host;
-            try DataRuntime.DataServer.prepareManagedCheckpoint(&mounted_ranges[2], native_nodes[2], &snapshot_client, recipient_keys, null);
+            try DataRuntime.DataServer.prepareManagedCheckpoint(&mounted_ranges[2], native_nodes[2], &snapshot_client, recipient_keys, null, null);
             try std.testing.expect(receiver_mount.prepared_checkpoint != null);
             try std.testing.expectEqual(original_host, receiver_mount.host);
             try std.testing.expect((try native_nodes[2].readCohortSelection(a, io, tickets[2].file.entry.plan)) == null);
@@ -98453,6 +98453,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     next.rotation.resume_cutover = true;
     next.rotation.confirm_selection = true;
     next.rotation.live = true;
+    next.rotation.wrapping_key_refs = try .init(fixture.file_key_id, fixture.field_key_id);
     next.rotation.cut_term = fixture.input.cut.term;
     next.rotation.cut_index = fixture.input.cut.index;
     next.rotation.manifest_sha256 = fixture.manifest_sha256;
@@ -98465,6 +98466,17 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         .membership_fingerprint = @splat(7),
     }, .{});
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = live_activation });
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = authorize }));
+    const received_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_file_received_rotation_version,
+        .incarnation = plan.group.metadata_incarnation,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = received_activation });
+    var missing_wrapping = authorize;
+    missing_wrapping.authorize_rotation.rotation.wrapping_key_refs.?.file = @splat(0);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = missing_wrapping }));
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, authorize, .{}) });
 
     const authority: replica.Authority = .{ .metadata_group_id = group, .metadata_incarnation = plan.group.metadata_incarnation };
@@ -98501,20 +98513,19 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     var stage = fixture.input;
     stage.hard_state = fixture.recipient.wal.durable_hard_state;
     try std.testing.expectEqual(null, try replica.Replica.verifyPublishedRotation(a, io, fixture.node, mounted_boot, mounted_request, voters, fixture.keys.operator_secret, fixture.keys.field_keyring_path, fixture.keys.grant_secret, stage.hard_state));
-    const rotation: replica.Replica.CohortRotation = .{
-        .ticket = fixture.ticket.file,
-        .sequence = next.rotation.sequence,
-        .file_key_id = fixture.file_key_id,
-        .field_key_id = fixture.field_key_id,
-        .catalog = catalog,
-        .context = .{},
-    };
-    const destination = try fixture.recipient.publishCohortRotation(a, io, fixture.node, fixture.keys.operator_secret, stage, rotation);
-    defer a.free(destination);
-    const selection = try fixture.recipient.verifyCohortRotation(a, io, fixture.node, fixture.keys.operator_secret, .{
-        .cut = stage.cut,
-        .manifest_sha256 = fixture.manifest_sha256,
-    }, stage.hard_state, stage.transfer, rotation);
+    var wrong_wrapping = mounted_boot;
+    wrong_wrapping.file.entry.rotation.?.request.wrapping_key_refs = try .init("test", "field");
+    try std.testing.expectError(error.Forbidden, fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, fixture.manifest_sha256, &wrong_wrapping, mounted_request, catalog, .{}));
+    wrong_wrapping.file.entry.rotation.?.request.wrapping_key_refs = try .init("unconfigured", fixture.field_key_id);
+    try std.testing.expectError(error.WrappingKeyNotFound, fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, fixture.manifest_sha256, &wrong_wrapping, mounted_request, catalog, .{}));
+    var unmatched_digest = fixture.manifest_sha256;
+    unmatched_digest[0] ^= 1;
+    try std.testing.expectEqual(null, try fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, unmatched_digest, &mounted_boot, mounted_request, catalog, .{}));
+    var damaged = stage;
+    damaged.sealed_manifest = stage.sealed_manifest[1..];
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, damaged, fixture.manifest_sha256, &mounted_boot, mounted_request, catalog, .{}));
+    const selection = (try fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, fixture.manifest_sha256, &mounted_boot, mounted_request, catalog, .{})).?;
+    try std.testing.expectEqual(selection, (try fixture.recipient.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, fixture.manifest_sha256, &mounted_boot, mounted_request, catalog, .{})).?);
     const staged = try replica.Replica.verifyPublishedRotation(a, io, fixture.node, mounted_boot, mounted_request, voters, fixture.keys.operator_secret, fixture.keys.field_keyring_path, fixture.keys.grant_secret, stage.hard_state);
     try std.testing.expectEqual(selection, staged.?);
     var layout = try raft_storage_mod.ReplicaPathLayout.initForLocalNode(a, fixture.node.replica_root_dir, plan.group.group_id, fixture.node.node_id);
@@ -98541,6 +98552,10 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         .metadata_group_id = group,
         .metadata_incarnation = plan.group.metadata_incarnation,
     }, plan.group.group_id, header.reporter_incarnation);
+    const resumed_stage_request = try fixture.node.managedFileRotationRequest(a, io, authority, plan.group.group_id, header.reporter_incarnation, next.rotation.sequence);
+    const resumed_stage_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_stage_request);
+    const resumed_stage = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_stage_bytes, .{});
+    try std.testing.expectEqual(next.rotation, try resumed_stage.entry.pendingRotation(a, next.rotation.sequence));
     const bootstrap_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
     const boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_bytes, .{});
     const keys = fixture.keys;
@@ -98599,6 +98614,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     successor.rotation.previous_selected_sequence = next.rotation.sequence;
     successor.rotation.predecessor_sha256 = try old_floor.selectionDigest(a);
     successor.rotation.wrapping_sha256 = try managed_file.Rotation.wrappingDigest("test", "field");
+    successor.rotation.wrapping_key_refs = try .init("test", "field");
     var wrong_predecessor = successor;
     wrong_predecessor.rotation.predecessor_sha256[0] ^= 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = wrong_predecessor } }));
@@ -98622,20 +98638,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 64, snapshot));
 
     stage.hard_state = reopened.wal.durable_hard_state;
-    const publish_successor: replica.Replica.CohortRotation = .{
-        .ticket = pending_boot.file,
-        .sequence = successor.rotation.sequence,
-        .file_key_id = "test",
-        .field_key_id = "field",
-        .catalog = catalog,
-        .context = .{},
-    };
-    const primary = try reopened.publishCohortRotation(a, io, fixture.node, keys.operator_secret, stage, publish_successor);
-    defer a.free(primary);
-    const successor_selection = try reopened.verifyCohortRotation(a, io, fixture.node, keys.operator_secret, .{
-        .cut = stage.cut,
-        .manifest_sha256 = fixture.manifest_sha256,
-    }, stage.hard_state, stage.transfer, publish_successor);
+    const successor_selection = (try reopened.publishReceivedRotation(a, io, fixture.node, keys.operator_secret, keys.field_keyring_path, stage, fixture.manifest_sha256, &pending_boot, request, catalog, .{})).?;
     try fixture.node.fenceCohortRotation(a, io, plan, successor_selection, stage.hard_state);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
     try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
