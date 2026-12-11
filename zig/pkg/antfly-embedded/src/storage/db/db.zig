@@ -135469,7 +135469,34 @@ test "passage replacement times final acknowledgement through autonomous dense c
     };
     var active = try DB.open(a, active_dir.path(), options);
     defer active.close();
-    var replacement = try DB.open(a, replacement_dir.path(), options);
+    const frozen_shard = platform.env.getenv("ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD");
+    var replacement_options = options;
+    if (frozen_shard) |path| {
+        const io = std.testing.io;
+        var src = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer src.close(io);
+        try src.access(io, "source-vectors", .{});
+        const resolved = try src.realPathFileAlloc(io, ".", a);
+        defer a.free(resolved);
+        const scratch = replacement_dir.path();
+        if (std.mem.startsWith(u8, scratch, resolved) and
+            (scratch.len == resolved.len or resolved.len == 1 or scratch[resolved.len] == std.fs.path.sep))
+            return error.SourceContainsBenchmarkScratch;
+        try std.Io.Dir.cwd().createDirPath(io, replacement_dir.path());
+        var dst = try std.Io.Dir.cwd().openDir(io, replacement_dir.path(), .{});
+        defer dst.close(io);
+        var walker = try src.walk(a);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| switch (entry.kind) {
+            .directory => try dst.createDirPath(io, entry.path),
+            .file => try src.copyFile(entry.path, dst, entry.path, io, .{}),
+            else => return error.UnsupportedFrozenShardEntry,
+        };
+        replacement_options.prefer_existing_identity_namespace = true;
+        replacement_options.table_storage = null;
+    }
+    const replacement_text_index = if (frozen_shard != null) "full_text_index_v0" else "text";
+    var replacement = try DB.open(a, replacement_dir.path(), replacement_options);
     var replacement_open = true;
     defer if (replacement_open) replacement.close();
     const dimensions = 768;
@@ -135505,11 +135532,37 @@ test "passage replacement times final acknowledgement through autonomous dense c
             const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, .tenant = @as([]const u8, if (id <= 1024 or id % 2 == 0) "archive" else "other"), ._embeddings = .{ .vec = &values } }, .{});
             return .{ .key = key, .value = value };
         }
-        fn lookup(db: *DB, key: []const u8, targeted: bool, vector: []const f32) !bool {
+        fn projectedString(doc: std.json.Value, name: []const u8) ![]const u8 {
+            if (doc != .object) return error.InvalidProjectedDocument;
+            const value = doc.object.get(name) orelse return error.MissingProjectedField;
+            if (value != .string) return error.InvalidProjectedField;
+            return value.string;
+        }
+        const ProjectionReceipt = struct {
+            const Hit = struct { id: []const u8, page: []const u8 };
+            alloc: Allocator,
+            hits: []Hit = &.{},
+
+            fn verify(self: @This(), db: *DB) !void {
+                try std.testing.expect(self.hits.len != 0);
+                for (self.hits) |hit| {
+                    const bytes = try db.get(db.alloc, hit.id) orelse return error.MissingPrimaryDocument;
+                    defer db.alloc.free(bytes);
+                    const doc = try std.json.parseFromSlice(std.json.Value, db.alloc, bytes, .{});
+                    defer doc.deinit();
+                    const page = try projectedString(doc.value, "page");
+                    const tenant = try projectedString(doc.value, "tenant");
+                    if (!std.mem.eql(u8, hit.page, page)) return error.PrimaryProjectionMismatch;
+                    if (!std.mem.eql(u8, "archive", tenant)) return error.PrimaryTenantMismatch;
+                }
+            }
+        };
+
+        fn lookup(db: *DB, text_index: []const u8, key: []const u8, targeted: bool, vector: []const f32, receipt: ?*ProjectionReceipt) !bool {
             const width: u32 = if (targeted) 1 else 100;
             var result = try db.search(db.alloc, .{
                 .index_name = "vec",
-                .primary_text_index_name = "text",
+                .primary_text_index_name = text_index,
                 .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
                 .limit = width,
                 .dense = .{ .vector = vector, .k = width },
@@ -135518,15 +135571,22 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 .include_all_fields = false,
             });
             defer result.deinit();
-            for (result.hits) |hit| {
+            const matched = result.hits.len != 0 and std.mem.eql(u8, key, result.hits[0].id);
+            if (matched) if (receipt) |r| {
+                r.hits = try r.alloc.alloc(ProjectionReceipt.Hit, result.hits.len);
+            };
+            for (result.hits, 0..) |hit, rank| {
                 const json = try std.json.parseFromSlice(std.json.Value, db.alloc, hit.stored_data orelse return error.MissingPageProjection, .{});
                 defer json.deinit();
-                const page = json.value.object.get("page") orelse return error.MissingPageProjection;
-                const tenant = json.value.object.get("tenant") orelse return error.MissingTenantProjection;
-                try std.testing.expectEqualStrings(hit.id, page.string);
-                try std.testing.expectEqualStrings("archive", tenant.string);
+                const page = try projectedString(json.value, "page");
+                const tenant = try projectedString(json.value, "tenant");
+                try std.testing.expectEqualStrings("archive", tenant);
+                if (std.mem.eql(u8, hit.id, key)) try std.testing.expectEqualStrings(key, page);
+                if (matched) if (receipt) |r| {
+                    r.hits[rank] = .{ .id = try r.alloc.dupe(u8, hit.id), .page = try r.alloc.dupe(u8, page) };
+                };
             }
-            return result.hits.len != 0 and std.mem.eql(u8, key, result.hits[0].id);
+            return matched;
         }
     };
     const marker_vector = Fixture.vectorFor(0, true);
@@ -135535,8 +135595,10 @@ test "passage replacement times final acknowledgement through autonomous dense c
     // Exercise routing fan-out separately from the size of the payload files.
     // Keep the active index and the ordinary replacement control unchanged.
     const compact_tree = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_COMPACT_TREE");
+    if (frozen_shard != null and (compact_tree or readEnvUsize("ANTFLY_BENCH_REPLACEMENT_SEED_ROWS", 0) != 0)) return error.FrozenShardAlreadyPopulated;
     if (compact_tree) std.debug.print("passage_replacement_tree branching_factor=8 leaf_size=16\n", .{});
     for ([_]*DB{ &active, &replacement }) |db| {
+        if (db == &replacement and frozen_shard != null) continue;
         try db.setSchemaJson(a,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
@@ -135549,6 +135611,10 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active, &marker_vector);
         try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
     }
+    // A valid hit ID with an incorrect projected page must fail this oracle.
+    var wrong_hit = [_]Fixture.ProjectionReceipt.Hit{.{ .id = "row-0", .page = "wrong-page" }};
+    const wrong_projection = Fixture.ProjectionReceipt{ .alloc = a, .hits = &wrong_hit };
+    try std.testing.expectError(error.PrimaryProjectionMismatch, wrong_projection.verify(&active));
     const Reader = struct {
         db: *DB,
         vector: []const f32,
@@ -135559,7 +135625,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         fn run(self: *@This()) void {
             defer self.ready.set(std.testing.io);
             while (!self.stop.load(.acquire)) {
-                const match = Fixture.lookup(self.db, "row-0", true, self.vector) catch |err| {
+                const match = Fixture.lookup(self.db, "text", "row-0", true, self.vector, null) catch |err| {
                     self.err = err;
                     return;
                 };
@@ -135583,7 +135649,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         try replacement.batch(.{ .writes = seed_batch[0..count], .sync_level = .full_index });
         seed_start += count;
     }
-    try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true, &marker_vector));
+    try std.testing.expect(!try Fixture.lookup(&replacement, replacement_text_index, "row-1024", true, &marker_vector, null));
     const bench_io = @import("../benchmark_device_io.zig");
     const cold = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN");
     if (cold) {
@@ -135608,7 +135674,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         }
         try std.testing.expect(pages > 0);
         const opened = monotonicTimeNs();
-        replacement = try DB.open(a, replacement_dir.path(), options);
+        replacement = try DB.open(a, replacement_dir.path(), replacement_options);
         replacement_open = true;
         std.debug.print("passage_reopen evicted_pages={d} open_ns={d}\n", .{ pages, monotonicTimeNs() - opened });
     }
@@ -135654,6 +135720,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
         if (accumulate) try std.testing.expect(applied_at_ack < target);
         const Probe = struct {
             db: *DB,
+            text_index: []const u8,
+            projection: ?*Fixture.ProjectionReceipt = null,
             ack_ns: u64,
             vector: []const f32,
             target_sequence: u64,
@@ -135663,9 +135731,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
 
             fn observe(self: *@This()) !bool {
                 return switch (self.kind) {
-                    .targeted_read => try Fixture.lookup(self.db, "row-1024", true, self.vector),
+                    .targeted_read => try Fixture.lookup(self.db, self.text_index, "row-1024", true, self.vector, null),
                     .applied_sequence => (self.db.executor.appliedSequence("vec") orelse 0) >= self.target_sequence,
-                    .broad_read => try Fixture.lookup(self.db, "row-1024", false, self.vector),
+                    .broad_read => try Fixture.lookup(self.db, self.text_index, "row-1024", false, self.vector, self.projection),
                 };
             }
 
@@ -135683,10 +135751,13 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 }
             }
         };
+        var projection_arena = std.heap.ArenaAllocator.init(a);
+        defer projection_arena.deinit();
+        var projection: Fixture.ProjectionReceipt = .{ .alloc = projection_arena.allocator() };
         var probes = [_]Probe{
-            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .targeted_read },
-            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .applied_sequence },
-            .{ .db = &replacement, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .broad_read },
+            .{ .db = &replacement, .text_index = replacement_text_index, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .targeted_read },
+            .{ .db = &replacement, .text_index = replacement_text_index, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .applied_sequence },
+            .{ .db = &replacement, .text_index = replacement_text_index, .ack_ns = ack, .vector = &marker_vector, .target_sequence = target, .kind = .broad_read, .projection = &projection },
         };
         var threads: [probes.len]std.Thread = undefined;
         var spawned: usize = 0;
@@ -135701,7 +135772,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
-        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} frozen_shard={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, frozen_shard != null, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         if (device_before) |first| {
             const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
             std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
@@ -135712,6 +135783,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
             } else if (min_replay_reads != 0) return error.MissingBenchmarkDevice;
         }
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
+        // The exact IDs and projected pages from the timed result are checked
+        // against primary documents after closing the device measurement.
+        try projection.verify(&replacement);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
             if (caught_up.? > 10 * std.time.ns_per_s) return error.ReplacementCatchUpExceededTenSeconds;
