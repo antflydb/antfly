@@ -57743,12 +57743,12 @@ test "Whisper HTTP pipelines inherit narrowed output policy and preserve typed f
     const cache = whisper_prompt_mod.PromptCache{ .allocator = a, .automatic_ids = &ids, .language_tokens = &languages, .transcribe_id = 50359, .no_timestamps_id = 50363 };
     var whisper = Node.TranscriberRuntime{ .node = &node, .allocator = a, .prompt_cache = &cache, .manifest = .{ .allocator = a, .model_type = .transcriber, .inputs = &inputs, .capabilities = &capabilities } };
     var pipeline = try whisper.pipeline(null, 1024, .{}, false, .full);
-    try std.testing.expectEqual(@as(?usize, 32), pipeline.output_token_budget.remaining);
+    try std.testing.expectEqual(@as(?usize, 32), pipeline.whisper.output_token_budget.remaining);
     const document_pipeline = try whisper.pipeline(null, 1024, .{ .audio_output_token_limit = 7 }, false, .full);
-    try std.testing.expectEqual(@as(?usize, 7), document_pipeline.output_token_budget.remaining);
+    try std.testing.expectEqual(@as(?usize, 7), document_pipeline.whisper.output_token_budget.remaining);
     const larger_document = try whisper.pipeline(null, 1024, .{ .audio_output_token_limit = 100 }, false, .full);
-    try std.testing.expectEqual(@as(?usize, 32), larger_document.output_token_budget.remaining);
-    pipeline.output_token_budget.remaining = 0;
+    try std.testing.expectEqual(@as(?usize, 32), larger_document.whisper.output_token_budget.remaining);
+    pipeline.whisper.output_token_budget.remaining = 0;
     try std.testing.expectError(error.InferenceOutputTokensExceeded, pipeline.transcribePcmConditioned(&.{0.1}, 16000, &.{}));
     var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
     defer request.deinit();
