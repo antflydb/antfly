@@ -701,12 +701,49 @@ const SEPARATOR_NAMES: Record<string, string> = {
   " ": "word",
 };
 
+/** The most characters of typed text the address holds. */
+export const TEXT_ADDRESS_LIMIT = 2000;
+const TEXT_DRAFT_KEY = "antfarm.chunking.text";
+
+/**
+ * Text longer than the address holds is kept whole in this browser, and the
+ * address holds its start and its length. Reading the address takes the kept
+ * text when it is the same text.
+ */
+function keepTextDraft(text: string): void {
+  try {
+    if (text.length > TEXT_ADDRESS_LIMIT) localStorage.setItem(TEXT_DRAFT_KEY, text);
+  } catch {
+    // A browser that keeps nothing still has the start of the text in the address.
+  }
+}
+
+/** The typed text of an address, and whether it is the whole text. */
+function addressText(params: URLSearchParams): { text: string; whole: boolean } {
+  const text = params.get("text") ?? "";
+  const length = Number(params.get("text-length"));
+  if (!params.has("text-length") || !Number.isFinite(length)) return { text, whole: true };
+  try {
+    const kept = localStorage.getItem(TEXT_DRAFT_KEY);
+    if (kept && kept.length === length && kept.startsWith(text)) return { text: kept, whole: true };
+  } catch {
+    // Fall through to the start of the text.
+  }
+  return { text, whole: false };
+}
+
 /** The address of a request, with the documents picked once they were chunked. */
 export function chunkingParams(form: ChunkingForm, chunked = false): URLSearchParams {
   const params = new URLSearchParams();
   if (form.source === "text") {
     params.set("source", "text");
-    params.set("text", form.text);
+    if (form.text.length > TEXT_ADDRESS_LIMIT) {
+      keepTextDraft(form.text);
+      params.set("text", form.text.slice(0, TEXT_ADDRESS_LIMIT));
+      params.set("text-length", `${form.text.length}`);
+    } else {
+      params.set("text", form.text);
+    }
   } else {
     const key = form.key.trim();
     if (key) params.set("key", key);
@@ -734,7 +771,7 @@ export function chunkingParams(form: ChunkingForm, chunked = false): URLSearchPa
 
 export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
   const source: ChunkingSource = params.get("source") === "text" ? "text" : "documents";
-  const text = params.get("text") ?? "";
+  const { text } = addressText(params);
   const query = params.get("q") ?? "";
   const key = params.get("key") ?? "";
   if (source === "text" ? !text : !query && !key) return null;
@@ -760,9 +797,14 @@ export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
   };
 }
 
-/** True when the address holds documents that were chunked, or text, which is chunked at once. */
+/**
+ * True when the address holds documents that were chunked, or text, which is
+ * chunked at once. Text of which this browser holds only the start is loaded
+ * into the form and waits for the person to run it.
+ */
 export function chunkedIn(params: URLSearchParams): boolean {
-  return params.get("step") === CHUNK_STEP || params.get("source") === "text";
+  if (params.get("source") === "text") return addressText(params).whole;
+  return params.get("step") === CHUNK_STEP;
 }
 
 export function chunkingExplorerPath(table: string, form?: ChunkingForm, chunked = false): string {

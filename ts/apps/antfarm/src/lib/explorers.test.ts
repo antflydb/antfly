@@ -32,6 +32,7 @@ import {
   rerankingSearch,
   rerankingStep,
   searchOrderRows,
+  TEXT_ADDRESS_LIMIT,
   textChunks,
   textRequest,
   textSize,
@@ -168,6 +169,21 @@ describe("the chunking explorer's request", () => {
     expect(chunkerSettings({ ...defaultChunkingForm(), target: "10" }).needs).toContain(
       "from 50 to 2000"
     );
+  });
+
+  it("keeps long typed text whole in this browser and its start in the address", () => {
+    localStorage.clear();
+    const long = "word ".repeat(TEXT_ADDRESS_LIMIT);
+    const form = { ...defaultChunkingForm(), source: "text" as const, text: long };
+    const params = chunkingParams(form);
+    expect(params.get("text")).toHaveLength(TEXT_ADDRESS_LIMIT);
+    expect(params.get("text-length")).toBe(`${long.length}`);
+    expect(readChunkingForm(params)?.text).toBe(long);
+    expect(chunkedIn(params)).toBe(true);
+    // Another browser holds only the start: it is loaded and waits for a run.
+    localStorage.clear();
+    expect(readChunkingForm(params)?.text).toBe(long.slice(0, TEXT_ADDRESS_LIMIT));
+    expect(chunkedIn(params)).toBe(false);
   });
 
   it("goes to the address and back, with the documents picked once they were chunked", () => {
