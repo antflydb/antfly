@@ -2794,6 +2794,8 @@ pub const IndexManager = struct {
         raw_batch_reads: u64 = 0,
         raw_scalar_reads: u64 = 0,
         source_batch_reads: source_payload_mod.DenseReadStats = .{},
+        matrix_location_ns: u64 = 0,
+        matrix_payload_ns: u64 = 0,
         matrix_generation_attempts: u64 = 0,
         matrix_generation_rejections: u64 = 0,
         matrix_generation_vectors: u64 = 0,
@@ -2822,13 +2824,14 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
-                std.log.info("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d}", .{
+                std.log.info("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d}", .{
                     self.context.index_name,        self.matrix_generation_attempts, self.matrix_generation_rejections,
                     self.matrix_generation_vectors, self.matrix_fallback_vectors,    batch.batches,
                     batch.vectors,                  batch.bytes,                     batch.lock_wait_ns,
                     batch.locked_ns,                batch.scratch_fallbacks,         batch.primary_lookup_ns,
                     batch.payload_consume_ns,       batch.positional_batches,        batch.positional_bytes,
-                    batch.lease_fallbacks,          self.matrix_captured_vectors,
+                    batch.lease_fallbacks,          self.matrix_captured_vectors,    self.matrix_location_ns,
+                    self.matrix_payload_ns,
                 });
             }
             if (getenv("ANTFLY_DEBUG_DENSE_VECTOR_LOAD_SESSION") != null and self.raw_cache_hits + self.raw_cache_misses + self.vector_cache_hits + self.vector_cache_misses >= 128) {
@@ -34581,9 +34584,11 @@ pub const IndexManager = struct {
             var remaining_count: usize = 0;
             const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
             var wave: [64]LocatedRead = undefined;
+            const timed = load_session != null and benchMetricsEnabled();
             var offset: usize = 0;
             while (offset < key_count) {
                 const end = @min(key_count, offset + wave.len);
+                const location_start = if (timed) platform_time.monotonicNs() else 0;
                 var wave_count: usize = 0;
                 for (artifact_reads[offset..end]) |artifact_read| {
                     const found = generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, generation.opened.store.covered_source_sequence, null) catch null;
@@ -34598,6 +34603,8 @@ pub const IndexManager = struct {
                 // The reference shard and the physical payload can be in
                 // different files. Resolve a bounded wave before paging in
                 // exact vectors, retaining the original matrix destination.
+                const payload_start = if (timed) platform_time.monotonicNs() else 0;
+                if (timed) load_session.?.matrix_location_ns += payload_start -| location_start;
                 generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
                 for (wave[0..wave_count]) |read| {
                     const artifact_read = read.artifact;
@@ -34623,6 +34630,7 @@ pub const IndexManager = struct {
                     // has no error exits while the ownership wave_count is being rebuilt.
                     manager.alloc.free(artifact_read.key);
                 }
+                if (timed) load_session.?.matrix_payload_ns += platform_time.monotonicNs() -| payload_start;
                 offset = end;
             }
             if (load_session) |session| session.matrix_generation_vectors += key_count - remaining_count;
@@ -55712,7 +55720,7 @@ test "dense repair primary matrix projects bounded source-only waves without der
     }
 }
 
-test "dense split matrix reads inline primary vectors across five qualification-sized leaf splits" {
+test "replay matrix reads exact native base across five qualification-sized leaf splits" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -55720,14 +55728,20 @@ test "dense split matrix reads inline primary vectors across five qualification-
     defer alloc.free(path);
     var store = try docstore_mod.DocStore.open(alloc, path, .{});
     defer store.close();
-    var manager = try IndexManager.init(alloc, path);
+    var native = try lsm_backend_mod.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .vector_block_storage = native.storage() });
     defer manager.deinit();
     manager.primary_store = &store;
-    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\"}" }});
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}" }});
     const entry = manager.denseIndex("v").?;
 
-    const count = 856;
-    const zeros: [766][2]u8 = @splat(",0".*);
+    const count = 834;
+    const vectors = try alloc.alloc([768]f32, count);
+    defer alloc.free(vectors);
+    var records: [count]vector_block_store_mod.BatchRecord = undefined;
+    var initialized: usize = 0;
+    defer for (records[0..initialized]) |record| alloc.free(record.key);
     var names: [count][16]u8 = undefined;
     var metadata: [count]?[]const u8 = undefined;
     var ids: [count]u64 = undefined;
@@ -55738,12 +55752,40 @@ test "dense split matrix reads inline primary vectors across five qualification-
         metadata[i] = name;
         ids[i] = member + 1;
         positions[i] = count - 1 - i;
-        const key = try internal_keys.documentKeyAlloc(alloc, name);
-        defer alloc.free(key);
-        var buf: [2048]u8 = undefined;
-        const row = try std.fmt.bufPrint(&buf, "{{\"embedding\":[{d}{s},1]}}", .{ member, std.mem.asBytes(&zeros) });
-        try store.put(key, row);
+        vectors[i] = @splat(0);
+        vectors[i][0] = @floatFromInt(member);
+        vectors[i][767] = 1;
+        records[i] = .{
+            .kind = .upsert,
+            .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, name, "v"),
+            .source_sequence = 1,
+            .revision = 1,
+            .vector = &vectors[i],
+        };
+        initialized += 1;
     }
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, native.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
+        try writer.appendBatch(1, &records, 1, .{});
+    }
+    {
+        var builder = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+        defer builder.deinit();
+        try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(16, 64 * 1024));
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, native.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = count + 1, .metadata = "seed", .vector = &vectors[0] }}, .{ .skip_vector_store = true, .assume_absent_ids = true });
+    _ = try entry.index.publishExperimentalPostingCheckpoint(1);
+    entry.index.experimental_posting_wal_authoritative.store(true, .release);
+    try entry.index.enableNativePostingMutationStore();
+    entry.index.enableExperimentalExactVectorCapture(true);
+    try entry.index.beginExperimentalPostingMutationCapture();
+    defer entry.index.cancelExperimentalPostingMutationCapture();
     const Transform = struct {
         fn copy(_: *hbc_mod.HBCIndex, input: []const f32, output: []f32) []const f32 {
             @memcpy(output, input);
@@ -55762,7 +55804,7 @@ test "dense split matrix reads inline primary vectors across five qualification-
     var offset: usize = 0;
     var slowest_ns: u64 = 0;
     const start_ns = platform_time.monotonicNs();
-    for ([_]usize{ 172, 171, 171, 171, 171 }) |members| {
+    for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
         const end = offset + members;
         const leaf_start_ns = platform_time.monotonicNs();
         try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, Transform.copy, true);
@@ -55778,7 +55820,11 @@ test "dense split matrix reads inline primary vectors across five qualification-
         try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
         try std.testing.expectEqual(@as(f32, 1), row[767]);
     }
-    try std.testing.expectEqual(@as(u64, 15), session.raw_batch_reads);
+    try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
+    try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
+    try std.testing.expectEqual(@as(u64, count), session.matrix_generation_vectors);
+    try std.testing.expectEqual(@as(u64, 0), session.matrix_fallback_vectors);
+    try std.testing.expectEqual(@as(u64, 0), session.raw_batch_reads);
     try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
 }
 
