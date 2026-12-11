@@ -22,6 +22,13 @@ const content_type = "application/octet-stream";
 const max_token_bytes = 4096;
 const max_config_bytes = 16 * 1024;
 
+pub fn signingRequiredFromEnvironment(environment: *const std.process.Environ.Map) !bool {
+    const value = environment.get("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING") orelse return false;
+    if (std.mem.eql(u8, value, "1")) return true;
+    if (std.mem.eql(u8, value, "0")) return false;
+    return error.InvalidBackupSignerConfiguration;
+}
+
 pub const Configuration = struct {
     const Document = struct {
         version: u32,
@@ -193,11 +200,19 @@ test "backup signer endpoint rejects redirection, malformed credentials and inva
     try std.testing.expectEqualSlices(u8, "123", &bytes);
 }
 
-test "backup signer configuration rejects a relative host configuration path" {
+test "backup signer configuration validates the launch requirement and configuration path" {
     const a = std.testing.allocator;
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
     try std.testing.expect((try Configuration.loadFromEnvironment(a, std.testing.io, &environment)) == null);
+    try std.testing.expect(!try signingRequiredFromEnvironment(&environment));
+    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1");
+    try std.testing.expect(try signingRequiredFromEnvironment(&environment));
+    try std.testing.expect((try Configuration.loadFromEnvironment(a, std.testing.io, &environment)) == null);
+    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "0");
+    try std.testing.expect(!try signingRequiredFromEnvironment(&environment));
+    try environment.put("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "invalid");
+    try std.testing.expectError(error.InvalidBackupSignerConfiguration, signingRequiredFromEnvironment(&environment));
     try environment.put("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", "relative.json");
     try std.testing.expectError(error.InvalidBackupSignerConfiguration, Configuration.loadFromEnvironment(a, std.testing.io, &environment));
 }

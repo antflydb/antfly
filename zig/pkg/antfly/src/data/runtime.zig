@@ -45621,7 +45621,8 @@ pub fn runFromIterator(
     }
 
     antfly.common.listener_security.warnIfUnauthenticated("data", cli.bind_host orelse "127.0.0.1", cli.bind_port orelse 0, effective_auth_enabled);
-    var native_backup_signers = try @import("../storage/native_backup_signers.zig").Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
+    const backup_signing = @import("../storage/native_backup_signers.zig");
+    var native_backup_signers = try backup_signing.Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_backup_signers) |*signers| signers.deinit();
     var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_restore_verifier) |*verifier| verifier.deinit();
@@ -45650,6 +45651,7 @@ pub fn runFromIterator(
         } else null,
         .api_server_cfg = .{
             .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
+            .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
             .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,

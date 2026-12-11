@@ -674,6 +674,13 @@ This host configuration is supplied independently of the repository.
 It selects the verifier policy and a separate endpoint and bearer
 credential file for each signer.
 
+Set `ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING=1` in the trusted
+launch policy on every metadata and data backup coordinator. Keep this
+setting separate from the signer configuration. If the signer configuration
+is omitted at startup, the server can still serve other requests, but a
+native backup returns `503` before collecting shard data or publishing
+a ref. Use the same launch policy when replacing a coordinator.
+
 ```json
 {
   "version": 1,
