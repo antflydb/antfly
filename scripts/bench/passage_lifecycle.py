@@ -19,11 +19,13 @@ import hashlib
 import json
 import math
 import random
+import re
 import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.client import HTTPException
 from urllib.error import HTTPError
 
 
@@ -84,6 +86,24 @@ def write_bounded_plan(path, batches):
         )
 
 
+def reported_error_tokens(message):
+    # The public receipt may leave the machine. Keep only recognized server
+    # diagnostics, never document contents, raw error bodies or headers.
+    if isinstance(message, dict):
+        message = json.dumps([message.get(k) for k in ("error", "errors", "message")])
+    if not isinstance(message, str):
+        return []
+    return sorted(
+        set(
+            re.findall(
+                r"\b(?:StorageReadTemporarilyUnavailable|ResourceBudgetExceeded|DeadlineExceeded|"
+                r"StorageDescriptorPressure|storage_descriptor_pressure)\b",
+                message,
+            )
+        )
+    )
+
+
 def observe(query, expected, *, targeted):
     """query returns (outer HTTP status, inner Antfly query response)."""
     result = dict(
@@ -101,6 +121,7 @@ def observe(query, expected, *, targeted):
         result["http_status"] = http
         result["query_status"] = reply["status"]
         if http != 200 or reply["status"] != 200:
+            result["reported_error_tokens"] = reported_error_tokens(reply)
             result["match"] = False
             result["duration_s"] = time.monotonic() - begin
             return result
@@ -124,7 +145,17 @@ def observe(query, expected, *, targeted):
             result["projection_match"] = source.get("page") == expected["page"]
     except Exception as exc:
         if isinstance(exc, HTTPError):
-            exc.close()
+            try:
+                body = exc.read(8192).decode("utf-8", errors="replace")
+                try:
+                    message = json.loads(body)
+                except ValueError:
+                    message = body
+                result["reported_error_tokens"] = reported_error_tokens(message)
+            except (HTTPException, OSError):
+                result["reported_error_tokens"] = []
+            finally:
+                exc.close()
         result["error_type"] = type(exc).__name__
         result["http_status"] = getattr(
             exc, "status", getattr(exc, "code", result["http_status"])
