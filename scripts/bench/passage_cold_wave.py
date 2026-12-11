@@ -413,6 +413,24 @@ def compare(
     )
 
 
+def check_opening_wave(plan, oracle, width):
+    """Require the original public opening schedule for the eight-caller tail."""
+    if width != 8 or oracle is None or plan is None:
+        raise ValueError(
+            "opening-tail check requires eight Zig callers and a source oracle"
+        )
+    opening = plan[:8]
+    offsets = [q.get("arrival_offset_ns") for q in opening]
+    if (
+        [q["ordinal"] for q in opening] != list(range(8))
+        or any(type(offset) is not int for offset in offsets)
+        or offsets != sorted(offsets)
+        or offsets[0] != 0
+        or offsets[-1] <= 0
+    ):
+        raise ValueError("expected frozen opening ordinals 0–7 and staggered arrivals")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("control", "candidate"):
@@ -441,24 +459,44 @@ if __name__ == "__main__":
         type=float,
         help="minimum duration inside a dispatched HTTP request or Zig DB search in each successful cold control",
     )
+    parser.add_argument(
+        "--qualification-opening",
+        action="store_true",
+        help="check the staggered eight-caller Zig opening with primary eviction, public profiling mix and a repeated 40 s control tail",
+    )
     args = parser.parse_args()
     if bool(args.zig_plan) != bool(args.zig_input_receipt):
         parser.error("--zig-plan and --zig-input-receipt must be supplied together")
     paths = [p.resolve() for p in args.control + args.candidate]
     if len(set(paths)) != len(paths):
         parser.error("a receipt may be counted only once")
+    oracle = json.loads(args.oracle.read_text()) if args.oracle else None
+    plan = (
+        load_db_plan(args.zig_plan, args.zig_input_receipt) if args.zig_plan else None
+    )
+    if args.qualification_opening:
+        check_opening_wave(plan, oracle, args.width)
+        args.require_control_tail_s = max(40, args.require_control_tail_s or 0)
     result = compare(
         args.control,
         args.candidate,
-        json.loads(args.oracle.read_text()) if args.oracle else None,
+        oracle,
         args.width,
         control_tail_s=args.require_control_tail_s,
         check_warm=args.check_warm or args.zig_plan is not None,
-        db_plan=load_db_plan(args.zig_plan, args.zig_input_receipt)
-        if args.zig_plan
-        else None,
+        db_plan=plan,
     )
+    if args.qualification_opening:
+        result["opening_workload_matched"] = all(
+            wave["primary_pages_evicted_by_fixture"]
+            and wave["profiled_ordinals"] == [0]
+            and wave["caller_timings"][0]["profile"] is not None
+            for group in ("control", "candidate")
+            for wave in result[group]["waves"]
+        )
     print(json.dumps(result, indent=2))
+    if result.get("opening_workload_matched") is False:
+        raise SystemExit(1)
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
         raise SystemExit(1)
     if (
