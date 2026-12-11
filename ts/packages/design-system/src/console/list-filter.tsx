@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { FormField } from "./form-parts";
 import { useConsole } from "./provider";
 
 export interface ListFilterProps {
@@ -46,8 +46,7 @@ export function ListFilter({
 
   return (
     <div className={className} data-slot="list-filter">
-      <Field className="w-64 max-w-full gap-1.5">
-        <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <FormField label={label} htmlFor={id} className="w-64 max-w-full">
         <Input
           id={id}
           type="search"
@@ -61,7 +60,7 @@ export function ListFilter({
             navigate(hrefFor(next), { replace: true });
           }}
         />
-      </Field>
+      </FormField>
     </div>
   );
 }
