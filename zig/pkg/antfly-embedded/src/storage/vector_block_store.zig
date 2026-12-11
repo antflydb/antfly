@@ -57,10 +57,7 @@ fn scorePrecisionForEncoding(encoding: Encoding) vector_manifest.ScorePrecision 
 }
 
 const current_name = "CURRENT";
-// A maximally admitted 1024-shard, 64-delta manifest is roughly 2.7 MiB
-// before scoped coverage certificates. Keep the local recovery read bounded
-// while permitting every layout accepted by vector_block_manifest.validate.
-const max_manifest_bytes: usize = 4 * 1024 * 1024;
+const max_manifest_bytes = protected_wal.max_vector_manifest_bytes;
 const max_wal_bytes: usize = 512 * 1024 * 1024;
 const wal_checkpoint_bytes: usize = 64 * 1024 * 1024;
 // Ordinary WAL checkpoints should not recursively carry a multi-GiB

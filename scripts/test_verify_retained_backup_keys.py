@@ -510,6 +510,86 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert "run_cipher_counts" not in result
 
 
+@pytest.mark.parametrize("kind", ["exact_vector", "hbc_posting"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_index_control_requires_authenticated_extent_inventory(
+    tmp_path, monkeypatch, capsys, kind, valid
+):
+    control = tmp_path / "CURRENT"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (control, envelope, keyring):
+        path.write_bytes(b"retained")
+    index = {"index_name": "profiles"} if kind == "hbc_posting" else {}
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "control",
+                        "path": control.name,
+                        "format": "directory_index_control",
+                        "owner": "primary",
+                        "envelope": envelope.name,
+                        "sha256": "aa" * 32,
+                        "envelope_sha256": "bb" * 32,
+                        "kind": kind,
+                        **index,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        expected = [
+            "storage",
+            "verify-directory-index-control",
+            control,
+            envelope,
+            "primary",
+            str(keyring),
+            kind,
+        ]
+        if index:
+            expected.extend(("--index-name", index["index_name"]))
+        assert command[1:] == expected
+        report = dict(
+            format="directory_index_control",
+            kind=kind,
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            sha256="aa" * 32,
+            envelope_sha256="bb" * 32,
+            control_cipher="aes256-gcm",
+            active_extent={"generation": 4, "committed_bytes": 0},
+            sealed_extents=[{"generation": 3 if valid else 4, "committed_bytes": 20}],
+            **index,
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert retention.main(
+        [
+            str(inventory),
+            "--directory-keyring",
+            str(keyring),
+            "--retiring-archive-cipher",
+            "aes256-gcm",
+        ]
+    ) == (1 if valid else 2)
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if valid:
+        assert result["status"] == "uses_retiring_archive_cipher"
+        assert result["active_extent"] == {"generation": 4, "committed_bytes": 0}
+        assert result["sealed_extents"] == [{"generation": 3, "committed_bytes": 20}]
+    else:
+        assert result["reason"] == "invalid_identity"
+
+
 @pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [

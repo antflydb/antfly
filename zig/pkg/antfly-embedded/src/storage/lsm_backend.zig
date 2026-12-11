@@ -12316,6 +12316,44 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
                 try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_records").?.integer);
                 try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+
+                const vectorindex = @import("antfly_vectorindex");
+                const control_wire = if (is_posting) block: {
+                    var control: vectorindex.posting_wal.Checkpoint = .{ .segment_generation = 1, .segment_checksum = 0, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .sealed_wal_count = 1 };
+                    control.sealed_wals[0] = .{ .generation = generation, .committed_bytes = first.len + second.len };
+                    var key = frames.postingControlScope(&scope);
+                    defer key.deinit();
+                    break :block try frames.sealControl(a, &key, &control.encode(), frames.posting_manifest_magic);
+                } else block: {
+                    var control: vectorindex.vector_block_manifest.Manifest = .{ .base_generation = 1, .latest_generation = 1, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .shard_count = 1, .segments = &.{}, .score_precision = .authoritative_float32 };
+                    control.sealed_wals.count = 1;
+                    control.sealed_wals.items[0] = .{ .generation = generation, .committed_bytes = first.len + second.len };
+                    const plain = try control.encodeAlloc(a);
+                    defer a.free(plain);
+                    break :block try frames.sealManifest(a, &parent, plain);
+                };
+                defer a.free(control_wire);
+                const control_file = @tagName(kind) ++ ".current";
+                try tmp.dir.writeFile(io, .{ .sub_path = control_file, .data = control_wire });
+                const control_path = try tmp.dir.realPathFileAlloc(io, control_file, a);
+                defer a.free(control_path);
+                const control_request: backups.DirectoryIndexControl = .{ .path = control_path, .envelope = envelope, .owner = managed.owner, .keyring = ring_path, .kind = kind, .index_name = request.index_name };
+                const control_report = try backups.verifyDirectoryIndexControl(a, io, control_request, 4096);
+                defer a.free(control_report);
+                const metadata = try std.json.parseFromSlice(std.json.Value, a, control_report, .{});
+                defer metadata.deinit();
+                const active = metadata.value.object.get("active_extent").?.object;
+                try std.testing.expectEqual(@as(i64, generation + 1), active.get("generation").?.integer);
+                try std.testing.expectEqual(@as(i64, second.len), active.get("committed_bytes").?.integer);
+                const sealed = metadata.value.object.get("sealed_extents").?.array.items;
+                try std.testing.expectEqual(@as(usize, 1), sealed.len);
+                try std.testing.expectEqual(@as(i64, generation), sealed[0].object.get("generation").?.integer);
+                try std.testing.expectEqual(@as(i64, first.len + second.len), sealed[0].object.get("committed_bytes").?.integer);
+                try std.testing.expectEqualStrings(if (is_posting) "aes256-gcm" else "xchacha20-poly1305", metadata.value.object.get("control_cipher").?.string);
+                control_wire[control_wire.len - 1] ^= 1;
+                try tmp.dir.writeFile(io, .{ .sub_path = control_file, .data = control_wire });
+                try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexControl(a, io, control_request, 4096));
+
                 request.generation += 1;
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexWal(a, io, request, 4096));
                 request.generation = generation;

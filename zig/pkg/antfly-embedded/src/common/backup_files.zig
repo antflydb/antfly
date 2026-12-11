@@ -232,6 +232,85 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
     }, .{ .emit_null_optional_fields = false });
 }
 
+pub const DirectoryIndexControl = struct {
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: DirectoryIndexWal.Kind,
+    index_name: ?[]const u8 = null,
+};
+
+pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: DirectoryIndexControl, max_input: u64) ![]u8 {
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const frames = @import("../storage/protected_vector_wal.zig");
+    const vectorindex = @import("antfly_vectorindex");
+    const posting = vectorindex.posting_wal.Checkpoint;
+    const limit = switch (request.kind) {
+        .exact_vector => frames.max_vector_manifest_bytes,
+        .hbc_posting => posting.encoded_len,
+    };
+    if (artifact.file_stat.size > limit + frames.manifest_overhead) return error.BackupInputLimitExceeded;
+    const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+    defer alloc.free(wire);
+    defer std.crypto.secureZero(u8, wire);
+    if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const Extent = struct { generation: u64, committed_bytes: u64 };
+    var active: Extent = undefined;
+    var sealed: [@max(posting.max_sealed_wals, vectorindex.vector_block_manifest.wal_extents.max_extents)]Extent = undefined;
+    var sealed_count: usize = 0;
+    const suite = switch (request.kind) {
+        .exact_vector => block: {
+            if (request.index_name != null) return error.InvalidArgument;
+            if (!artifact.protection.index_format.includes(.vector_wal)) return error.LsmDirectoryIndexProtectionRequired;
+            const verified = try frames.inspectManifest(&artifact.protection, wire);
+            var decoded = try vectorindex.vector_block_manifest.decodeAlloc(alloc, verified.payload);
+            defer decoded.deinit(alloc);
+            const manifest = &decoded.manifest;
+            active = .{ .generation = manifest.wal_generation, .committed_bytes = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes() };
+            for (manifest.sealed_wals.slice()) |extent| {
+                sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
+                sealed_count += 1;
+            }
+            break :block verified.suite;
+        },
+        .hbc_posting => block: {
+            const name = request.index_name orelse return error.InvalidArgument;
+            if (name.len == 0) return error.InvalidArgument;
+            var owner = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            defer owner.deinit();
+            var scope = frames.postingControlScope(&owner);
+            defer scope.deinit();
+            const verified = try frames.inspectControl(&scope, wire, frames.posting_manifest_magic);
+            const control = try posting.decode(verified.payload);
+            if (control.wal_generation == 0) return error.InvalidPostingCheckpoint;
+            active = .{ .generation = control.wal_generation, .committed_bytes = control.wal_committed_bytes - control.sealedWalBytes() };
+            for (control.sealed_wals[0..control.sealed_wal_count]) |extent| {
+                sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
+                sealed_count += 1;
+            }
+            break :block verified.suite;
+        },
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_control",
+        .kind = request.kind,
+        .index_name = request.index_name,
+        .control_cipher = suite.name(),
+        .active_extent = active,
+        .sealed_extents = sealed[0..sealed_count],
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+    }, .{ .emit_null_optional_fields = false });
+}
+
 pub const DirectoryManifestArtifact = struct {
     pub const Kind = enum { journal, checkpoint };
     path: []const u8,

@@ -23,6 +23,9 @@ const vector_wal = @import("antfly_vectorindex").vector_block_wal;
 const Allocator = std.mem.Allocator;
 pub const frame_magic = "AFVE";
 pub const posting_frame_magic = "AFPE";
+// A maximally admitted 1024-shard, 64-delta manifest is roughly 2.7 MiB
+// before scoped coverage certificates.
+pub const max_vector_manifest_bytes: usize = 4 * 1024 * 1024;
 const chunk_bytes = 64 * 1024;
 const buffer_bytes = chunk_bytes + cipher.overhead;
 
@@ -194,10 +197,19 @@ pub fn replaceScoped(a: Allocator, storage: storage_io.Storage, path: []const u8
 
 pub const manifest_overhead = cipher.overhead;
 const manifest_magic = "AFVM";
+pub const posting_manifest_magic = "AFPM";
 const manifest_position = cipher.Position{ .lane = .main, .segment = 0, .offset = 0 };
 
+pub fn postingControlScope(owner: *const cipher.Protection) cipher.Protection {
+    return owner.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+}
+
+fn vectorManifestScope(parent: *const cipher.Protection) cipher.Protection {
+    return parent.deriveIndex("vector-blocks", "antfly/directory/vector-manifest/v1");
+}
+
 pub fn sealManifest(a: Allocator, parent: *const cipher.Protection, bytes: []const u8) ![]u8 {
-    var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-manifest/v1");
+    var scope = vectorManifestScope(parent);
     defer scope.deinit();
     return sealControl(a, &scope, bytes, manifest_magic);
 }
@@ -214,14 +226,26 @@ pub fn sealControl(a: Allocator, scope: *const cipher.Protection, bytes: []const
 }
 
 pub fn openManifest(parent: *const cipher.Protection, bytes: []u8) ![]u8 {
-    var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-manifest/v1");
+    return (try inspectManifest(parent, bytes)).payload;
+}
+
+pub fn inspectManifest(parent: *const cipher.Protection, bytes: []u8) !VerifiedControl {
+    var scope = vectorManifestScope(parent);
     defer scope.deinit();
-    return openControl(&scope, bytes, manifest_magic);
+    return inspectControl(&scope, bytes, manifest_magic);
 }
 
 pub fn openControl(scope: *const cipher.Protection, bytes: []u8, comptime magic: *const [4]u8) ![]u8 {
+    return (try inspectControl(scope, bytes, magic)).payload;
+}
+
+pub const VerifiedControl = struct { payload: []u8, suite: cipher.Suite };
+
+pub fn inspectControl(scope: *const cipher.Protection, bytes: []u8, comptime magic: *const [4]u8) !VerifiedControl {
     if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidVectorBlockManifest;
-    const frame = (try cipher.open(scope, manifest_position, bytes)) orelse return error.InvalidVectorBlockManifest;
+    var header = (try cipher.openHeader(scope, manifest_position, bytes)) orelse return error.InvalidVectorBlockManifest;
+    defer header.deinit();
+    const frame = (try header.openBody(bytes)) orelse return error.InvalidVectorBlockManifest;
     if (frame.sequence != 0 or frame.size != bytes.len) return error.InvalidVectorBlockManifest;
-    return frame.payload;
+    return .{ .payload = frame.payload, .suite = header.suite() };
 }

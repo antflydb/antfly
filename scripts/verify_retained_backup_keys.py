@@ -87,6 +87,7 @@ def inventory(raw):
             "directory_index_checkpoint",
             "directory_wal_segment",
             "directory_index_wal",
+            "directory_index_control",
             "directory_manifest_artifact",
             "directory_index_artifact",
             "managed_afe",
@@ -117,6 +118,7 @@ def inventory(raw):
             ),
             "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
             "directory_index_wal": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_control": ("owner", "envelope", "envelope_sha256"),
             "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
             "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
             "native_repository": ("policy", "signature_set")
@@ -135,11 +137,12 @@ def inventory(raw):
             raise ValueError(
                 f"invalid WAL segment identity or envelope digest at index {i}"
             )
-        if fmt == "directory_index_wal":
+        if fmt in ("directory_index_wal", "directory_index_control"):
             if (
                 copy.get("kind") not in ("exact_vector", "hbc_posting")
                 or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
-                or any(
+                or fmt == "directory_index_wal"
+                and any(
                     type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
                     for field in ("generation", "committed_bytes")
                 )
@@ -768,13 +771,26 @@ def verify_directory_checkpoint(
     }
 
 
+def valid_wal_extent(extent, minimum_bytes):
+    return (
+        isinstance(extent, dict)
+        and type(extent.get("generation")) is int
+        and 0 < extent["generation"] < 2**64
+        and type(extent.get("committed_bytes")) is int
+        and minimum_bytes <= extent["committed_bytes"] < 2**64
+    )
+
+
 def verify_directory_artifact(
     copy, args, source, keyring, profile_generation, verified_sources
 ):
     is_index_wal = copy["format"] == "directory_index_wal"
+    is_index_control = copy["format"] == "directory_index_control"
     is_wal = copy["format"] == "directory_wal_segment" or is_index_wal
     is_index = copy["format"] == "directory_index_artifact"
-    if is_index_wal:
+    if is_index_control:
+        command_name, position_fields = "verify-directory-index-control", ("kind",)
+    elif is_index_wal:
         command_name, position_fields = (
             "verify-directory-index-wal",
             ("kind", "generation", "committed_bytes"),
@@ -800,7 +816,8 @@ def verify_directory_artifact(
     identity_fields = position_fields
     if lsm_scope is not None:
         identity_fields += ("lsm_scope",) if is_index else ("lsm_scope", "index_name")
-    if is_index_wal and "index_name" in copy:
+    named_index_log = (is_index_wal or is_index_control) and "index_name" in copy
+    if named_index_log:
         identity_fields += ("index_name",)
     try:
         observed = [recovery_generation(Path(keyring))]
@@ -831,7 +848,7 @@ def verify_directory_artifact(
             command.extend(("--lsm-scope", lsm_scope))
             if not is_index:
                 command.extend(("--index-name", copy["index_name"]))
-        if is_index_wal and "index_name" in copy:
+        if named_index_log:
             command.extend(("--index-name", copy["index_name"]))
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
@@ -852,7 +869,10 @@ def verify_directory_artifact(
             or not isinstance(object_id, str)
             or not re.fullmatch("[0-9a-f]{32}", object_id)
             or report.get("lsm_scope") != lsm_scope
-            or (is_index_wal and report.get("index_name") != copy.get("index_name"))
+            or (
+                (is_index_wal or is_index_control)
+                and report.get("index_name") != copy.get("index_name")
+            )
             or any(
                 type(report[field]) is not type(copy[field])
                 or report[field] != copy[field]
@@ -860,7 +880,30 @@ def verify_directory_artifact(
             )
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
-        if is_index:
+        if is_index_control:
+            suite = report["control_cipher"]
+            if suite not in WAL_CIPHERS.values():
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            active = report["active_extent"]
+            sealed = report["sealed_extents"]
+            if (
+                not valid_wal_extent(active, 0)
+                or not isinstance(sealed, list)
+                or not all(valid_wal_extent(extent, 1) for extent in sealed)
+            ):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            generations = [extent["generation"] for extent in sealed]
+            if list(sorted(set(generations))) != generations or (
+                generations and generations[-1] >= active["generation"]
+            ):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            counts = {suite: 1}
+            details = {
+                "control_cipher": suite,
+                "active_extent": active,
+                "sealed_extents": sealed,
+            }
+        elif is_index:
             suite = report["index_cipher"]
             if suite not in RUN_CIPHERS.values():
                 return {"status": "unverified", "reason": "archive_cipher_unverified"}
@@ -879,6 +922,7 @@ def verify_directory_artifact(
             or report["size_bytes"] != initial.st_size
             or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
             or (is_index_wal and not initial.st_size)
+            or (is_index_control and not initial.st_size)
             or (is_index and not initial.st_size)
             or (
                 not is_wal
@@ -943,6 +987,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "directory_index_checkpoint": args.directory_keyring,
             "directory_wal_segment": args.directory_keyring,
             "directory_index_wal": args.directory_keyring,
+            "directory_index_control": args.directory_keyring,
             "directory_manifest_artifact": args.directory_keyring,
             "directory_index_artifact": args.directory_keyring,
             "afe": args.archive_keyring,
@@ -958,6 +1003,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if fmt in (
         "directory_wal_segment",
         "directory_index_wal",
+        "directory_index_control",
         "directory_manifest_artifact",
         "directory_index_artifact",
     ):
@@ -1255,6 +1301,9 @@ def main(argv=None):
             "segment",
             "generation",
             "committed_bytes",
+            "control_cipher",
+            "active_extent",
+            "sealed_extents",
             "kind",
             "manifest_id",
             "sequence",

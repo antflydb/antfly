@@ -284,6 +284,14 @@ than the checkpoint as long as their ciphertext is still present on the
 copy. Segment evidence covers the physical log files named in the
 inventory.
 
+For an encrypted exact-vector or native HBC `CURRENT` file, run
+`antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting>`.
+Supply `--index-name N` for HBC. Record the control itself as a
+`directory_index_control` inventory entry with `kind`, `owner`,
+`envelope`, both reported digests and, for HBC, `index_name`. The
+verifier reports the control cipher and the authenticated generation and
+committed byte count for each sealed extent and the active extent.
+
 For a nonempty exact-vector or native HBC posting WAL extent, run
 `antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> <generation> <committed-bytes>`.
 Add `--index-name N` for an HBC posting extent. Use the physical WAL

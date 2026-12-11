@@ -743,9 +743,9 @@ pub const Store = struct {
             alloc.free(current);
         }
         const plain = if (store.wal_protection) |*owner| stored: {
-            var key = owner.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            var key = frames.postingControlScope(owner);
             defer key.deinit();
-            break :stored try frames.openControl(&key, current, "AFPM");
+            break :stored try frames.openControl(&key, current, frames.posting_manifest_magic);
         } else current;
         const checkpoint = try posting_wal.Checkpoint.decode(plain);
         store.checkpoint = checkpoint;
@@ -850,18 +850,18 @@ pub const Store = struct {
     pub fn encodeCheckpoint(self: *const Store, alloc: Allocator, checkpoint: posting_wal.Checkpoint) ![]u8 {
         const plain = checkpoint.encode();
         if (self.wal_protection) |*scope| {
-            var key = scope.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            var key = frames.postingControlScope(scope);
             defer key.deinit();
-            return frames.sealControl(alloc, &key, &plain, "AFPM");
+            return frames.sealControl(alloc, &key, &plain, frames.posting_manifest_magic);
         }
         return alloc.dupe(u8, &plain);
     }
 
     fn publishCurrent(self: *Store, path: []const u8, plain: []const u8) !void {
         if (self.wal_protection) |*scope| {
-            var key = scope.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            var key = frames.postingControlScope(scope);
             defer key.deinit();
-            const encoded = try frames.sealControl(self.alloc, &key, plain, "AFPM");
+            const encoded = try frames.sealControl(self.alloc, &key, plain, frames.posting_manifest_magic);
             defer self.alloc.free(encoded);
             return generation_publication.publishControlFile(self.alloc, self.storage, path, encoded);
         }
@@ -3088,7 +3088,7 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     try std.testing.expect(cut_bytes < active.len and std.mem.indexOf(u8, active, marker) == null);
     const current = try store.encodeCheckpoint(a, checkpoint);
     defer a.free(current);
-    try std.testing.expect(std.mem.startsWith(u8, current, "AFPM"));
+    try std.testing.expect(std.mem.startsWith(u8, current, frames.posting_manifest_magic));
     var cut = try tmp.dir.createDirPathOpen(io, "cut", .{});
     defer cut.close(io);
     const cut_root = try cut.realPathFileAlloc(io, ".", a);
