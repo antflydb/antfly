@@ -138,8 +138,12 @@ and retained signature set. Supply `--manifest-openssl-library`,
 manifest by digest and verifies both signatures. It authenticates the
 catalog and every named shard object using the repository's immutable
 blob paths. The per-copy `wrappers` array lists the key ID and stream ID
-for each object. This checks archive wrappers. Use an actual restore to
-qualify the table data and any field keys inside the archive.
+for each object. The report records the verifier policy generation and the
+number of objects checked. Each retained manifest and signature set is
+verified independently. When they reference the same unchanged blob, the
+audit can reuse its verification under the same unchanged keyring. This
+checks archive wrappers. Use an actual restore to qualify the table data
+and any field keys inside the archive.
 
 ```sh
 python3 scripts/verify_retained_backup_keys.py retention.json \

@@ -32,6 +32,8 @@ def native_inventory(tmp_path, monkeypatch):
     (root / "blobs" / "sha256").mkdir(parents=True)
     (tmp_path / "active-policy").write_text("{}")
     (tmp_path / "manifest.sigset").write_bytes(b"signed")
+    (tmp_path / "catalog").write_text("{}")
+    (tmp_path / "shards").write_text("{}")
     objects, blobs, reports = [], [], {}
     for logical_path, role, key in (
         ("catalog.afe", "catalog", "catalog-recovery"),
@@ -117,11 +119,25 @@ def native_inventory(tmp_path, monkeypatch):
                 if report["wrapping_key_id"] == "catalog-recovery"
                 else "shards"
             )
-            assert command[command.index("--keyring") + 1] == expected
+            assert command[command.index("--keyring") + 1] == tmp_path / expected
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
     return inventory, reports, calls, native_scan
+
+
+def native_audit_args(inventory, retiring):
+    return [
+        str(inventory),
+        "--retiring-key",
+        retiring,
+        "--archive-keyring",
+        str(inventory.parent / "shards"),
+        "--native-catalog-keyring",
+        str(inventory.parent / "catalog"),
+        "--manifest-openssl-library",
+        "/lib/libcrypto.so.3",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -132,22 +148,7 @@ def test_native_backup_audit_checks_signed_manifest_and_every_afe(
     native_inventory, capsys, retiring, exit_code
 ):
     inventory, _, calls, _ = native_inventory
-    assert (
-        retention.main(
-            [
-                str(inventory),
-                "--retiring-key",
-                retiring,
-                "--archive-keyring",
-                "shards",
-                "--native-catalog-keyring",
-                "catalog",
-                "--manifest-openssl-library",
-                "/lib/libcrypto.so.3",
-            ]
-        )
-        == exit_code
-    )
+    assert retention.main(native_audit_args(inventory, retiring)) == exit_code
     copy = json.loads(capsys.readouterr().out)["copies"][0]
     assert [command[3] for command in calls] == ["verify-manifest", "verify", "verify"]
     assert [(item["path"], item["wrapping_key_id"]) for item in copy["wrappers"]] == [
@@ -155,6 +156,10 @@ def test_native_backup_audit_checks_signed_manifest_and_every_afe(
         ("shard-4.afe", "archive-recovery"),
     ]
     assert copy["manifest_sha256"] == copy["expected_sha256"]
+    assert copy["manifest_policy_generation"] == 1
+    assert copy["scope"] == "archive_wrapping_keys"
+    assert copy["verified_object_count"] == 2
+    assert [item["role"] for item in copy["wrappers"]] == ["catalog", "encrypted_shard"]
 
 
 @pytest.mark.parametrize("failure", ["signature", "digest", "replacement"])
@@ -180,26 +185,43 @@ def test_native_backup_audit_rejects_incomplete_or_changed_evidence(
         return result
 
     monkeypatch.setattr(retention.subprocess, "run", intervene)
-    assert (
-        retention.main(
-            [
-                str(inventory),
-                "--retiring-key",
-                "archive-recovery",
-                "--archive-keyring",
-                "shards",
-                "--native-catalog-keyring",
-                "catalog",
-                "--manifest-openssl-library",
-                "/lib/libcrypto.so.3",
-            ]
-        )
-        == 2
-    )
+    assert retention.main(native_audit_args(inventory, "archive-recovery")) == 2
     copy = json.loads(capsys.readouterr().out)["copies"][0]
     assert copy["status"] == "unverified"
     assert "wrappers" not in copy
     assert len(calls) == (0 if failure == "signature" else 3)
+
+
+@pytest.mark.parametrize("replace_keyring", [False, True])
+def test_native_reuses_only_unchanged_archive_and_keyring_verification(
+    native_inventory, monkeypatch, capsys, replace_keyring
+):
+    inventory, _, calls, native_scan = native_inventory
+    contents = json.loads(inventory.read_text())
+    contents["copies"].append({**contents["copies"][0], "ref": "daily:2"})
+    inventory.write_text(json.dumps(contents))
+
+    def rotate_recovery_keyring(command, **kwargs):
+        result = native_scan(command, **kwargs)
+        if replace_keyring and len(calls) == 4:
+            (inventory.parent / "shards").write_text('{"rotated":true}')
+        return result
+
+    monkeypatch.setattr(retention.subprocess, "run", rotate_recovery_keyring)
+    assert retention.main(native_audit_args(inventory, "archive-recovery")) == (
+        2 if replace_keyring else 1
+    )
+    copies = json.loads(capsys.readouterr().out)["copies"]
+    if replace_keyring:
+        assert [entry["status"] for entry in copies] == ["unverified", "unverified"]
+    else:
+        assert [entry["status"] for entry in copies] == ["requires_key", "requires_key"]
+    assert [command[3] for command in calls] == [
+        "verify-manifest",
+        "verify",
+        "verify",
+        "verify-manifest",
+    ]
 
 
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])

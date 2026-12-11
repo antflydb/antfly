@@ -144,7 +144,7 @@ def native_objects(manifest):
     return manifest["objects"]
 
 
-def verify_native_repository(copy, args, root, verified_sources):
+def verify_native_repository(copy, args, root, verified_sources, blob_reports):
     if not (
         args.archive_keyring
         and args.native_catalog_keyring
@@ -155,14 +155,19 @@ def verify_native_repository(copy, args, root, verified_sources):
     manifest_path = root / "manifests" / expected
     policy_path = args.inventory.parent / copy["policy"]
     signature_path = args.inventory.parent / copy["signature_set"]
+    keyrings = {
+        "catalog": Path(args.native_catalog_keyring),
+        "encrypted_shard": Path(args.archive_keyring),
+    }
     deadline = time.monotonic() + args.timeout
-    sources = []
     try:
-        for path in (manifest_path, policy_path, signature_path):
+        initial_sources = {}
+        for path in (manifest_path, policy_path, signature_path, *keyrings.values()):
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 return {"status": "unverified", "reason": "invalid_source_type"}
-            sources.append((path, file_generation(info)))
+            initial_sources[path] = file_generation(info)
+        sources = list(initial_sources.items())
         with manifest_path.open("rb") as reader:
             encoded = reader.read(MAX_REPOSITORY_MANIFEST_BYTES + 1)
         if len(encoded) > MAX_REPOSITORY_MANIFEST_BYTES:
@@ -194,6 +199,10 @@ def verify_native_repository(copy, args, root, verified_sources):
             or verified["backup_id"] != manifest["backup_id"]
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
+        policy_generation = verified["policy_generation"]
+        if type(policy_generation) is not int or policy_generation <= 0:
+            return {"status": "unverified", "reason": "invalid_identity"}
+        new_reports = {}
         wrappers = []
         for obj in native_objects(manifest):
             digest = obj["content_sha256"]
@@ -205,24 +214,27 @@ def verify_native_repository(copy, args, root, verified_sources):
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             if info.st_size != obj["logical_size_bytes"]:
                 return {"status": "unverified", "reason": "digest_mismatch"}
-            sources.append((path, file_generation(info)))
-            keyring = (
-                args.native_catalog_keyring
-                if obj["role"] == "catalog"
-                else args.archive_keyring
-            )
-            command = [
-                args.antfly,
-                "--no-agent",
-                "backup",
-                "verify",
-                "--input",
-                path,
-                "--keyring",
-                keyring,
-            ]
-            append_limits(command, args)
-            archive = native_report(command, deadline - time.monotonic())
+            observed = file_generation(info)
+            sources.append((path, observed))
+            keyring = keyrings[obj["role"]]
+            # A fresh signature check is required for each retained policy. An
+            # unchanged blob verified with the same recovery keyring can reuse
+            # its authenticated wrapper report.
+            cache_key = (path, observed, keyring, initial_sources[keyring])
+            archive = blob_reports.get(cache_key)
+            if archive is None:
+                command = [
+                    args.antfly,
+                    "--no-agent",
+                    "backup",
+                    "verify",
+                    "--input",
+                    path,
+                    "--keyring",
+                    keyring,
+                ]
+                append_limits(command, args)
+                archive = native_report(command, deadline - time.monotonic())
             if (
                 archive["format"] != "afe"
                 or archive["sha256"] != digest
@@ -236,32 +248,44 @@ def verify_native_repository(copy, args, root, verified_sources):
                 or not re.fullmatch("[0-9a-f]{32}", stream)
             ):
                 return {"status": "unverified", "reason": "invalid_identity"}
+            new_reports[cache_key] = archive
             wrappers.append(
                 {
                     "path": obj["logical_path"],
+                    "role": obj["role"],
                     "wrapping_key_id": key,
                     "stream_id": stream,
                 }
             )
         if not current_generations(sources):
             return {"status": "unverified", "reason": "source_changed"}
+        if time.monotonic() >= deadline:
+            return {"status": "unverified", "reason": "verification_timeout"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = sources
+    blob_reports.update(new_reports)
     return {
         "status": "requires_key"
         if any(item["wrapping_key_id"] in args.retiring_keys for item in wrappers)
         else "verified_other_key",
+        "scope": "archive_wrapping_keys",
         "manifest_sha256": expected,
+        "manifest_policy_generation": policy_generation,
+        "verified_object_count": len(wrappers),
         "wrappers": wrappers,
     }
 
 
-def verify(copy, args, verified_sources):
+def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
     if fmt == "native_repository":
-        return verify_native_repository(copy, args, source_path, verified_sources)
+        if blob_reports is None:
+            blob_reports = {}
+        return verify_native_repository(
+            copy, args, source_path, verified_sources, blob_reports
+        )
     command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -398,12 +422,13 @@ def main(argv=None):
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
     verified_sources = {}
+    blob_reports = {}
     results = [
         {
             "ref": c["ref"],
             "format": c["format"],
             "expected_sha256": c["sha256"],
-            **verify(c, args, verified_sources),
+            **verify(c, args, verified_sources, blob_reports),
         }
         for c in copies
     ]
@@ -418,7 +443,15 @@ def main(argv=None):
         except OSError:
             pass
         result.update(status="unverified", reason="source_changed")
-        for field in ("wrapping_key_id", "object_id", "manifest_sha256", "wrappers"):
+        for field in (
+            "wrapping_key_id",
+            "object_id",
+            "scope",
+            "manifest_sha256",
+            "manifest_policy_generation",
+            "verified_object_count",
+            "wrappers",
+        ):
             result.pop(field, None)
 
     statuses = {r["status"] for r in results}
