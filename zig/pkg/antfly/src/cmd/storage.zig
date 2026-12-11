@@ -100,7 +100,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             if (verify_index) {
                 const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
                 const selector = iterator.next() orelse return error.InvalidArguments;
-                const shard = if (artifact_kind == .exact_vector_block)
+                const shard = if (artifact_kind.usesShard())
                     std.fmt.parseInt(u32, selector, 10) catch return error.InvalidArguments
                 else
                     null;
@@ -375,8 +375,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> <generation> <committed-bytes> [--index-name N] [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> [--index-name N] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});

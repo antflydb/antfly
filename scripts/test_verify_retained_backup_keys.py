@@ -510,7 +510,7 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert "run_cipher_counts" not in result
 
 
-@pytest.mark.parametrize("kind", ["exact_vector", "hbc_posting"])
+@pytest.mark.parametrize("kind", ["exact_vector", "source_vector", "hbc_posting"])
 @pytest.mark.parametrize(
     ("mode", "failure"),
     [
@@ -673,7 +673,7 @@ def test_index_control_requires_authenticated_extent_inventory(
         ("wrong_position", 2, "unverified"),
     ],
 )
-@pytest.mark.parametrize("kind", [None, "exact_vector", "hbc_posting"])
+@pytest.mark.parametrize("kind", [None, "exact_vector", "source_vector", "hbc_posting"])
 def test_directory_wal_retirement_requires_exact_envelope_and_segment(
     tmp_path, monkeypatch, capsys, mode, exit_code, status, kind
 ):
@@ -864,8 +864,10 @@ def test_directory_manifest_audit_covers_both_formats(
         ("text_segment", "chacha20-poly1305", True, 1),
         ("leann_graph", "aes256-gcm", True, 0),
         ("exact_vector_block", "chacha20-poly1305", True, 1),
+        ("source_vector_block", "chacha20-poly1305", True, 1),
         ("hbc_posting_segment", "aes256-gcm", True, 0),
         ("exact_vector_block", "aes256-gcm", False, 2),
+        ("source_vector_block", "aes256-gcm", False, 2),
         ("text_segment", "aes256-gcm", False, 2),
     ],
 )
@@ -878,7 +880,7 @@ def test_directory_index_audit_requires_the_format_specific_scope(
     for path in (artifact, envelope, keyring):
         path.write_bytes(b"retained")
     inventory = tmp_path / "inventory.json"
-    vector = kind == "exact_vector_block"
+    vector = kind in ("exact_vector_block", "source_vector_block")
     identity = 0 if kind == "leann_graph" else 4
     selector = "shard" if vector else "index_name"
     expected_selector = 7 if vector else "profiles"

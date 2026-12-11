@@ -47,6 +47,7 @@ INDEX_ARTIFACT_KINDS = (
     "text_segment",
     "leann_graph",
     "exact_vector_block",
+    "source_vector_block",
     "hbc_posting_segment",
     "lsm_run",
 )
@@ -146,7 +147,7 @@ def inventory(raw):
             )
         if fmt in ("directory_index_wal", "directory_index_control"):
             if (
-                copy.get("kind") not in ("exact_vector", "hbc_posting")
+                copy.get("kind") not in ("exact_vector", "source_vector", "hbc_posting")
                 or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
                 or fmt == "directory_index_wal"
                 and any(
@@ -160,7 +161,10 @@ def inventory(raw):
                         or not copy["index_name"]
                     )
                 )
-                or (copy["kind"] == "exact_vector" and "index_name" in copy)
+                or (
+                    copy["kind"] in ("exact_vector", "source_vector")
+                    and "index_name" in copy
+                )
             ):
                 raise ValueError(
                     f"invalid index WAL identity or envelope digest at index {i}"
@@ -186,7 +190,7 @@ def inventory(raw):
                 raise ValueError(
                     f"invalid index artifact identity or envelope digest at index {i}"
                 )
-            if copy["kind"] == "exact_vector_block":
+            if copy["kind"] in ("exact_vector_block", "source_vector_block"):
                 if (
                     "index_name" in copy
                     or type(copy.get("shard")) is not int
@@ -816,7 +820,11 @@ def verify_directory_artifact(
             ("lane", "segment"),
         )
     elif is_index:
-        selector = "shard" if copy["kind"] == "exact_vector_block" else "index_name"
+        selector = (
+            "shard"
+            if copy["kind"] in ("exact_vector_block", "source_vector_block")
+            else "index_name"
+        )
         command_name, position_fields = (
             "verify-directory-index-artifact",
             ("kind", "artifact_id", selector),

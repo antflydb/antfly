@@ -284,16 +284,16 @@ than the checkpoint as long as their ciphertext is still present on the
 copy. Segment evidence covers the physical log files named in the
 inventory.
 
-For an encrypted exact-vector or native HBC `CURRENT` file, run
-`antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting>`.
+For an encrypted exact-vector, source-vector or native HBC `CURRENT` file, run
+`antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting>`.
 Supply `--index-name N` for HBC. Record the control itself as a
 `directory_index_control` inventory entry with `kind`, `owner`,
 `envelope`, both reported digests and, for HBC, `index_name`. The
 verifier reports the control cipher and the authenticated generation and
 committed byte count for each sealed extent and the active extent.
 
-For a nonempty exact-vector or native HBC posting WAL extent, run
-`antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> <generation> <committed-bytes>`.
+For a nonempty exact-vector, source-vector or native HBC posting WAL extent, run
+`antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes>`.
 Add `--index-name N` for an HBC posting extent. Use the physical WAL
 generation and committed plaintext byte count reported by the retained
 control verifier. Record a
@@ -320,12 +320,13 @@ digests and its enrolled `owner`, `envelope` path, `kind`, numeric
 `manifest_id` and numeric `sequence`. Include historical files that
 remain on the retained copy after a rollover.
 
-For a retained full-text segment, LEANN graph, exact-vector block or HBC
-posting segment, run `antfly storage verify-directory-index-artifact` with
+For a retained full-text segment, LEANN graph, exact-vector block,
+source-vector block or HBC posting segment, run
+`antfly storage verify-directory-index-artifact` with
 the artifact path, `directory.key`, owner, keyring, kind, artifact ID and
 index name or shard. Use the kind `text_segment`, `leann_graph`,
-`exact_vector_block` or `hbc_posting_segment`, respectively. Use the
-segment ID for full-text, the generation ID for vector blocks and HBC
+`exact_vector_block`, `source_vector_block` or `hbc_posting_segment`,
+respectively. Use the segment ID for full-text, the generation ID for vector blocks and HBC
 postings, and zero for a standalone LEANN graph or one for a replicated
 LEANN graph. The verifier uses the writer's key derivation and
 authenticates every page. Store its two digests in a

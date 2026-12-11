@@ -183,7 +183,7 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
 }
 
 pub const DirectoryIndexWal = struct {
-    pub const Kind = enum { exact_vector, hbc_posting };
+    pub const Kind = enum { exact_vector, source_vector, hbc_posting };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -194,16 +194,25 @@ pub const DirectoryIndexWal = struct {
     index_name: ?[]const u8 = null,
 };
 
+fn retainedVectorOwner(parent: *const directory_wal.Protection, kind: DirectoryIndexWal.Kind, index_name: ?[]const u8) !directory_wal.Protection {
+    if (index_name != null) return error.InvalidArgument;
+    return switch (kind) {
+        .exact_vector => if (parent.index_format.includes(.vector_wal)) parent.* else error.LsmDirectoryIndexProtectionRequired,
+        .source_vector => parent.deriveSourceVectors() orelse error.LsmDirectoryIndexProtectionRequired,
+        .hbc_posting => unreachable,
+    };
+}
+
 pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryIndexWal, max_input: u64) ![]u8 {
     if (request.generation == 0 or request.committed_bytes == 0) return error.InvalidArgument;
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
     const frames = @import("../storage/protected_vector_wal.zig");
     const verified = switch (request.kind) {
-        .exact_vector => block: {
-            if (request.index_name != null) return error.InvalidArgument;
-            if (!artifact.protection.index_format.includes(.vector_wal)) return error.LsmDirectoryIndexProtectionRequired;
-            var scope = frames.vectorScope(&artifact.protection);
+        .exact_vector, .source_vector => block: {
+            var owner = try retainedVectorOwner(&artifact.protection, request.kind, request.index_name);
+            defer owner.deinit();
+            var scope = frames.vectorScope(&owner);
             defer scope.deinit();
             break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.frame_magic);
         },
@@ -248,7 +257,7 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     const vectorindex = @import("antfly_vectorindex");
     const posting = vectorindex.posting_wal.Checkpoint;
     const limit = switch (request.kind) {
-        .exact_vector => frames.max_vector_manifest_bytes,
+        .exact_vector, .source_vector => frames.max_vector_manifest_bytes,
         .hbc_posting => posting.encoded_len,
     };
     if (artifact.file_stat.size > limit + frames.manifest_overhead) return error.BackupInputLimitExceeded;
@@ -263,10 +272,10 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
     var sealed: [@max(posting.max_sealed_wals, vectorindex.vector_block_manifest.wal_extents.max_extents)]Extent = undefined;
     var sealed_count: usize = 0;
     const suite = switch (request.kind) {
-        .exact_vector => block: {
-            if (request.index_name != null) return error.InvalidArgument;
-            if (!artifact.protection.index_format.includes(.vector_wal)) return error.LsmDirectoryIndexProtectionRequired;
-            const verified = try frames.inspectManifest(&artifact.protection, wire);
+        .exact_vector, .source_vector => block: {
+            var owner = try retainedVectorOwner(&artifact.protection, request.kind, request.index_name);
+            defer owner.deinit();
+            const verified = try frames.inspectManifest(&owner, wire);
             var decoded = try vectorindex.vector_block_manifest.decodeAlloc(alloc, verified.payload);
             defer decoded.deinit(alloc);
             const manifest = &decoded.manifest;
@@ -367,7 +376,18 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
 }
 
 pub const DirectoryIndexArtifact = struct {
-    pub const Kind = enum { text_segment, leann_graph, exact_vector_block, hbc_posting_segment, lsm_run };
+    pub const Kind = enum {
+        text_segment,
+        leann_graph,
+        exact_vector_block,
+        source_vector_block,
+        hbc_posting_segment,
+        lsm_run,
+
+        pub fn usesShard(self: Kind) bool {
+            return self == .exact_vector_block or self == .source_vector_block;
+        }
+    };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -391,14 +411,17 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         .text_segment => .text,
         .leann_graph => .leann,
         .exact_vector_block => .vector_blocks,
+        .source_vector_block => .source_vectors,
         .hbc_posting_segment => .posting_segments,
         .lsm_run => unreachable,
     };
     if (!parent.index_format.includes(expected_format)) return error.LsmDirectoryIndexProtectionRequired;
-    if (request.kind == .exact_vector_block) {
+    if (request.kind.usesShard()) {
         const shard = request.shard orelse return error.InvalidArgument;
         if (request.index_name != null) return error.InvalidArgument;
-        var scope = @import("../storage/protected_vector_block.zig").shardScope(parent, shard);
+        var source = if (request.kind == .source_vector_block) parent.deriveSourceVectors() else null;
+        defer if (source) |*owner| owner.deinit();
+        var scope = @import("../storage/protected_vector_block.zig").shardScope(if (source) |*owner| owner else parent, shard);
         defer scope.deinit();
         return scope.runs.?;
     }
@@ -416,7 +439,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
-        .exact_vector_block, .lsm_run => unreachable,
+        .exact_vector_block, .source_vector_block, .lsm_run => unreachable,
     };
 }
 

@@ -12017,7 +12017,7 @@ fn implementationTests() type {
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-owner" };
             var material = try keys.Material.create(io);
             defer material.deinit();
-            material.index_format = .posting_segments;
+            material.index_format = .source_vectors;
             material.required_wal_cipher = .aes256_gcm;
             const wrapped = try material.wrap(a, io, managed);
             defer a.free(wrapped);
@@ -12040,6 +12040,7 @@ fn implementationTests() type {
                 .{ .kind = .text_segment, .name = "text.segment", .id = 17 },
                 .{ .kind = .leann_graph, .name = "leann.store", .id = 0 },
                 .{ .kind = .exact_vector_block, .name = "vector.afvb", .id = 20 },
+                .{ .kind = .source_vector_block, .name = "source-vector.afvb", .id = 21 },
                 .{ .kind = .hbc_posting_segment, .name = "posting.afps", .id = 51 },
             };
             for (cases) |case| {
@@ -12066,8 +12067,10 @@ fn implementationTests() type {
                         try store.apply(&[_]Item{item}, &.{});
                         try store.sync();
                     },
-                    .exact_vector_block => {
-                        var sink = try vectors.Sink.init(a, storage, path, &owner, case.id, 5, .normal);
+                    .exact_vector_block, .source_vector_block => {
+                        var source = if (case.kind == .source_vector_block) owner.deriveSourceVectors() else null;
+                        defer if (source) |*key| key.deinit();
+                        var sink = try vectors.Sink.init(a, storage, path, if (source) |*key| key else &owner, case.id, 5, .normal);
                         defer sink.deinit();
                         try sink.appendSlice(&payload);
                         try sink.finish();
@@ -12086,14 +12089,19 @@ fn implementationTests() type {
                     .keyring = ring_path,
                     .kind = case.kind,
                     .artifact_id = case.id,
-                    .index_name = if (case.kind == .exact_vector_block) null else "profiles",
-                    .shard = if (case.kind == .exact_vector_block) 5 else null,
+                    .index_name = if (case.kind.usesShard()) null else "profiles",
+                    .shard = if (case.kind.usesShard()) 5 else null,
                 };
                 const report = try backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024);
                 defer a.free(report);
                 const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("index_cipher").?.string);
+                if (case.kind == .source_vector_block) {
+                    var wrong = request;
+                    wrong.kind = .exact_vector_block;
+                    try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, wrong, 64 * 1024));
+                }
                 if (request.shard != null) request.shard = 6 else request.index_name = "another-index";
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexArtifact(a, io, request, 64 * 1024));
             }
@@ -12275,7 +12283,7 @@ fn implementationTests() type {
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-wal" };
             var material = try keys.Material.create(io);
             defer material.deinit();
-            material.index_format = .posting_wal;
+            material.index_format = .source_vectors;
             const wrapped = try material.wrap(a, io, managed);
             defer a.free(wrapped);
             try tmp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
@@ -12291,13 +12299,15 @@ fn implementationTests() type {
             const first = "historical payload";
             const second = "AES payload";
             const generation = 7;
-            inline for ([_]backups.DirectoryIndexWal.Kind{ .exact_vector, .hbc_posting }) |kind| {
+            inline for ([_]backups.DirectoryIndexWal.Kind{ .exact_vector, .source_vector, .hbc_posting }) |kind| {
                 const is_posting = kind == .hbc_posting;
                 const magic = if (is_posting) frames.posting_frame_magic else frames.frame_magic;
                 const filename = @tagName(kind) ++ ".log";
                 const path = try std.fs.path.join(a, &.{ root, filename });
                 defer a.free(path);
-                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner().? else frames.vectorScope(&parent);
+                var vector_parent = if (kind == .source_vector) parent.deriveSourceVectors().? else parent;
+                defer vector_parent.deinit();
+                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner().? else frames.vectorScope(&vector_parent);
                 defer scope.deinit();
                 var appended = false;
                 try frames.appendScoped(a, storage, path, &scope, generation, 0, first, true, &appended, magic);
@@ -12330,7 +12340,7 @@ fn implementationTests() type {
                     control.sealed_wals.items[0] = .{ .generation = generation, .committed_bytes = first.len + second.len };
                     const plain = try control.encodeAlloc(a);
                     defer a.free(plain);
-                    break :block try frames.sealManifest(a, &parent, plain);
+                    break :block try frames.sealManifest(a, &vector_parent, plain);
                 };
                 defer a.free(control_wire);
                 const control_file = @tagName(kind) ++ ".current";
@@ -12350,6 +12360,14 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(i64, generation), sealed[0].object.get("generation").?.integer);
                 try std.testing.expectEqual(@as(i64, first.len + second.len), sealed[0].object.get("committed_bytes").?.integer);
                 try std.testing.expectEqualStrings(if (is_posting) "aes256-gcm" else "xchacha20-poly1305", metadata.value.object.get("control_cipher").?.string);
+                if (kind == .source_vector) {
+                    var exact_control = control_request;
+                    exact_control.kind = .exact_vector;
+                    try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexControl(a, io, exact_control, 4096));
+                    var exact_wal = request;
+                    exact_wal.kind = .exact_vector;
+                    try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexWal(a, io, exact_wal, 4096));
+                }
                 control_wire[control_wire.len - 1] ^= 1;
                 try tmp.dir.writeFile(io, .{ .sub_path = control_file, .data = control_wire });
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexControl(a, io, control_request, 4096));

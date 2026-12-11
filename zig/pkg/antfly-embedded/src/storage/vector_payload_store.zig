@@ -1487,12 +1487,7 @@ pub const Store = struct {
     }
 
     fn openWithPolicy(alloc: Allocator, storage: lsm.Storage, root: []const u8, read_only: bool, encoding: vector_block.Encoding, policy: OpenPolicy) !Store {
-        var scope: ?lsm.WalProtection = if (policy.directory_parent) |parent| scoped: {
-            if (!parent.index_format.includes(.source_vectors)) break :scoped null;
-            var key = parent.deriveIndex("source-vectors", "antfly/directory/source-vector-store/v1");
-            key.index_format = parent.index_format;
-            break :scoped key;
-        } else null;
+        var scope = if (policy.directory_parent) |parent| parent.deriveSourceVectors() else null;
         defer if (scope) |*key| key.deinit();
         const owner = if (scope) |*key| key else null;
         const sizing = try SegmentSizing.fromEnvironment();

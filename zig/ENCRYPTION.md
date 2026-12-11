@@ -1682,7 +1682,7 @@ retained WAL segments and sealed checkpoints for the full-text catalog
 and update store, sparse indexes, and the HBC compatibility LSM. The
 sealed checkpoint audit binds the parent envelope, index identity,
 manifest and all authenticated run ciphertext to the inventory digest.
-The native HBC posting and exact-vector WAL verifier authenticates every
+The native HBC posting, exact-vector and source-vector WAL verifier authenticates every
 frame in a retained extent at its logical offset. It reports cipher
 counts and requires the physical extent to end at the recorded commit
 length, including when formats coexist after a change of writer cipher.
@@ -1691,6 +1691,10 @@ evidence, including the control cipher and the authenticated lengths and
 generations used to verify each extent. Retirement checks reconcile this
 inventory against the verified WAL files linked to the control and reject
 missing, duplicate or mismatched committed extents.
+Source-vector `CURRENT` files, WAL extents and immutable shard blocks
+use the source payload store's derived key. Retirement checks bind
+their evidence to that store even when the parent envelope and shard
+number also appear in an exact-vector inventory entry.
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

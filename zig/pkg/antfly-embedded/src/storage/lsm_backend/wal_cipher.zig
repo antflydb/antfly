@@ -131,6 +131,13 @@ pub const Protection = struct {
         return derived;
     }
 
+    pub fn deriveSourceVectors(self: *const Protection) ?Protection {
+        if (!self.index_format.includes(.source_vectors)) return null;
+        var derived = self.deriveIndex("source-vectors", "antfly/directory/source-vector-store/v1");
+        derived.index_format = self.index_format;
+        return derived;
+    }
+
     pub fn runMarker(self: *const Protection) [64]u8 {
         if (self.index_format == .paged_vector_metadata) return self.directoryMarker("antfly/directory/required-mode/v14", "managed-directory-through-paged-vector-metadata");
         if (self.index_format == .paged_postings) return self.directoryMarker("antfly/directory/required-mode/v13", "managed-directory-through-paged-postings");
