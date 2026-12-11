@@ -3168,7 +3168,7 @@ pub const AntflyApiHandler = struct {
         const result = callback(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
             return textResponse(ctx, switch (err) {
                 error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
-                error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain => 503,
+                error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain, error.TopologyChanged => 503,
                 else => system_catalog.httpStatus(err),
             }, @errorName(err));
         };
@@ -18383,6 +18383,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     const Fake = struct {
         calls: usize = 0,
         cancels: usize = 0,
+        recovering: bool = false,
 
         fn cancel(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationCancellation, context: operation_contract.RequestContext) !wire.Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18398,6 +18399,7 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
             if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
             try std.testing.expectEqualStrings("disk-next", input.file_key_id);
             try std.testing.expectEqualStrings("fields-next", input.field_key_id);
+            if (self.recovering) return error.TopologyChanged;
             self.calls += 1;
             return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
         }
@@ -18442,6 +18444,12 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     defer accepted.deinit();
     try std.testing.expectEqual(@as(u16, 202), accepted.status.code);
     try std.testing.expect(std.mem.indexOf(u8, accepted.body.?, "rotation_authorized") != null);
+    fake.recovering = true;
+    var retryable = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer retryable.deinit();
+    try std.testing.expectEqual(@as(u16, 503), retryable.status.code);
+    try std.testing.expectEqualStrings("TopologyChanged", retryable.body.?);
+    fake.recovering = false;
     var completed = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
     defer completed.deinit();
     try std.testing.expectEqual(@as(u16, 200), completed.status.code);
