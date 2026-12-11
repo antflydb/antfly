@@ -314,9 +314,10 @@ tracked separately in [the time-series feature request](https://github.com/antfl
 
 ## Explore in Antfarm
 
-Open a table's **Time series** section. Choose the timestamp, measurement, grouping
-fields, range, and interval; inspect charts or bucket data and copy SQL/JSON.
-Refresh polling is opt-in, cancels obsolete requests, and uses a fixed selected
+Open a table's **Time series** page (`/tables/{table}/time-series`). Choose the
+timestamp, measurement, grouping fields, range, and interval; inspect charts or
+bucket data and copy the request as SQL or JSON. **Refresh every 10 seconds** is
+opt-in, cancels obsolete requests, and uses a fixed selected
 range. It is not a live subscription or an automatically advancing window.
 
 Numeric histogram timestamps must be renderable as UTC years 0000 through 9999.

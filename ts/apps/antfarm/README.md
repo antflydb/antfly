@@ -1,46 +1,35 @@
 # Antfarm
 
-Antfarm is the Antfly dashboard: a React + Vite app served by the `antfly`
-binary at `http://localhost:8080` in standalone mode, and deployable separately
-for hosted environments. It provides playgrounds for search, RAG, chat,
-knowledge graphs, embeddings, reranking, chunking, extraction, OCR,
-transcription, and evals, plus table, index, and connection management.
+Antfarm is the web console that ships with Antfly. A standalone server serves it at the
+root of its public port, `http://localhost:8080` by default. It has pages for tables,
+documents, indexes, search, Ask, evals, graphs, SQL, models and the model tools,
+connections, the cluster, users and secrets.
 
-See [ANTFARM.md](ANTFARM.md) for the information architecture and product
-direction.
-
-## Runtime profiles
-
-Models & Instances includes a device card and a selectable model radar profile.
-Choose the runtime connection, then use **Set up device** to enter its name,
-chip, CPU cores, memory, and bandwidth. Hardware details are user-configured;
-the browser does not identify the inference host automatically.
-
-Use **Record measurements** for a model's quantization, evaluation score,
-decode/prefill throughput, peak memory, tested context, and measurement source.
-Unknown values remain empty. **Values & chart scales** explains the radar's
-fixed scales; memory headroom uses configured RAM and is not a serving admission
-check. Profiles stay in browser storage, isolated by endpoint and connection.
-Changing hardware clears that connection's model measurements.
+- [ANTFARM.md](ANTFARM.md): how the console is built, its data layer, the runtime
+  configuration, development against a server, and how the bundle the server embeds is
+  produced and checked.
+- [PAGES.md](PAGES.md): every route, its page type, and what is on each page.
+- [AGENTS.md](AGENTS.md): conventions for changing pages, and the code to copy from.
 
 ## Development
 
-From the `ts/` workspace root:
+From `ts/`:
 
 ```bash
 pnpm install
-pnpm --filter antfarm dev         # Vite dev server
-pnpm --filter antfarm build       # sync command index, typecheck, build
-pnpm --filter antfarm test        # vitest unit project
+ANTFARM_API_PROXY_TARGET=http://127.0.0.1:8080 pnpm --filter antfarm dev
+pnpm --filter antfarm lint
 pnpm --filter antfarm typecheck
+pnpm --filter antfarm test
+pnpm --filter antfarm build
 ```
 
-The command palette index is generated from the page sources. Run
-`pnpm --filter antfarm generate` after adding or renaming a page; `build` and
-`typecheck` fail if the checked-in index is stale.
+The dev server is at `http://localhost:5173` and sends API requests to the server
+`ANTFARM_API_PROXY_TARGET` names.
 
 ## Build into the server
 
-The repo-level `make generate` target builds the production assets into
-`zig/pkg/antfly/antfarm`, which the Zig server embeds. Run it after changing
-antfarm and commit the result; `make build` uses the committed copy.
+The server embeds the committed build in `zig/pkg/antfly/antfarm`. After changing
+Antfarm or a package it depends on, rebuild it from `ts/` and copy `apps/antfarm/dist`
+there, as [ANTFARM.md](ANTFARM.md) describes, and commit the result. `make generate`
+does the same, and CI fails when the two differ.

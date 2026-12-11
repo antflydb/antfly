@@ -1,286 +1,153 @@
-# Antfarm Experience Design
+# Antfarm
 
-This note describes a simpler information architecture for Antfarm. The goal is
-to make the dashboard feel like a focused data retrieval workspace instead of a
-collection of unrelated management pages and playgrounds.
+Antfarm is the web console that ships with Antfly. The `antfly` binary serves it at the
+root of its public port, so a standalone server on the default port has its console at
+`http://localhost:8080`. It is a React app built with Vite and TypeScript.
 
-## Product Direction
+## Pages
 
-Antfarm should be organized around the user's data and retrieval workflow:
+Every page is one of the page types in the design system's `DESIGN.md`: List, Create,
+Detail, Settings, Workbench, List of records, and Entry. Each type is a template in
+`@antfly/design-system/console` (`ListPage`, `CreatePage`, `DetailPage`, `SettingsPage`,
+`WorkbenchPage`, `RecordsPage`, `EntryShell`), and a page fills its template with what it
+shows. `PAGES.md` lists every route, its page type, and what is on each page.
 
-1. What data do I have?
-2. How do I add or shape that data?
-3. How do I search, ask questions, and evaluate quality?
-4. What models and runtime capabilities support those flows?
-5. How do I operate and administer the deployment?
+The pages fall in four groups, which are also the groups of the sidebar:
 
-The current implementation exposes many low-level capabilities directly in the
-sidebar. That makes the app powerful, but it asks users to understand internal
-product boundaries before they can choose a task. The new design should keep the
-same functionality available while moving advanced or diagnostic tools closer to
-the workflows that need them.
+- **Tables.** The tables list, Create table, and every page under `/tables/{table}`: the
+  table's overview and settings, documents and artifacts, indexes, privacy, Search and
+  the search component, Ask and the answer pipeline, time series, the graph index, eval
+  sets and Evaluate, and the embedding, reranking and chunking explorers.
+- **Instance data.** Graphs, Graph query and SQL.
+- **Models.** Models, Runtime profile, Connections, the inference gateway, and the model
+  tools under `/tools` (Chunk text, Extract, Rerank, Knowledge graph, Embed, Read image,
+  Transcribe).
+- **Instance.** Cluster, Users and Secrets.
 
-## Top-Level Navigation
+Sign in (`/login`) and Preferences (`/preferences`) stand apart from the sidebar.
 
-Use a short, stable sidebar:
+The sidebar is scoped to the instance, or to one table on every page under it. Its groups
+and items are in `src/lib/navigation.ts`, which the sidebar, the breadcrumb and the
+command palette all read. Every address is spelled in `src/lib/routes.ts`, with the
+addresses that lead elsewhere.
 
-```text
-Tables
-Retrieval
-Ingest
-Models
-Cluster
-Admin
+A page keeps what it shows in its address: filters, sort, page, the chosen view, and a
+workbench's whole request. Loading or sharing the address shows the same page.
+
+## Data
+
+Each noun has a data module, `src/lib/{noun}.ts`, with its types, addresses, requests and
+the sentences its pages show, and a hooks file, `src/hooks/use-{noun}.ts`, with its
+TanStack Query hooks. Pages call hooks and never call `fetch`.
+
+Requests to the data API go through `@antfly/sdk`, or through `apiRequest` in
+`src/lib/api-request.ts` where the SDK has no method. Models run at the inference address,
+through `apiRequest`. A refusal carries its HTTP status, and each noun chooses the
+sentence it shows by that status. Query defaults are in `src/lib/query-client.ts`.
+
+Some things are kept in the browser rather than on the server: eval sets, runtime
+profiles, preferences, and the record of a graph write before it is sent.
+
+`AGENTS.md` names the noun to copy from for each kind of page and request.
+
+## Runtime configuration
+
+The page that loads the console can set `window.__ANTFARM_CONFIG__` before the bundle
+runs. Every field is optional, and a standalone server sets none of them.
+
+| Field | Meaning | Without it |
+|---|---|---|
+| `basePath` | The path the console is served under | The root |
+| `apiUrl` | The data API's address | `/db/v1` on the same origin |
+| `inferenceApiUrl` | The inference API's address | `/ai/v1` on the same origin |
+| `authMode` | `local`: Antfarm signs people in when the server asks for it, and has the Users and Secrets pages. `external`: the page that loads the console signs people in, requests carry its same-origin credentials, and those pages are left out | `local` |
+| `sourceDiagnostics` | Search reports the access status of the table's sources | Off |
+| `instanceName`, `cloudInstanceUrl` | The instance's name, shown at the top of the sidebar, and a "Back to Antfly Cloud" link to its page there, when both are set | "Antfarm", and no link |
+
+The type is `AntfarmRuntimeConfig` in `src/runtime-config.ts`.
+
+A build can also hold only part of the console. `VITE_PRODUCTS` at build time is a
+comma-separated list of `antfly` (the data pages) and `inference` (the model pages), and
+holds both when unset. `.env.example` shows it.
+
+## Development
+
+Commands run from `ts/`, through the pinned toolchain or with the same Node and pnpm
+versions:
+
+```bash
+pnpm install
+pnpm --filter antfarm dev
 ```
 
-`Admin` should only be visible to users with administrative permissions. Raw
-inference tools should not compete with data retrieval tasks in the primary data
-workspace.
+The Vite dev server is at `http://localhost:5173`. It sends `/db`, `/ai`, `/api`,
+`/auth`, `/ml` and `/healthz` to a running Antfly server, `http://127.0.0.1:8080` unless
+`ANTFARM_API_PROXY_TARGET` names another:
 
-## Tables
-
-Tables are the home base of the application.
-
-The tables list should show:
-
-- Table name and description
-- Health or migration status
-- Document/data count when available
-- Index count and coverage summary
-- Storage usage
-- Primary action: open the table
-
-Opening a table should land on a useful overview rather than a narrow technical
-section. A table page can use local tabs:
-
-```text
-Overview | Schema | Indexes | Data
+```bash
+ANTFARM_API_PROXY_TARGET=http://127.0.0.1:18080 pnpm --filter antfarm dev
 ```
 
-The overview should answer:
+Start a server for it with `antfly standalone`. A server started with `--auth true` makes
+the console ask for a sign-in.
 
-- Is this table usable?
-- Does it have data?
-- Does it have indexes?
-- What can I do next?
+Checks:
 
-Primary table actions should be:
-
-- Upload data
-- Create index
-- Search
-- Ask
-
-Schema, indexes, upload, and manual document creation should be table-local
-controls. They should not need permanent global sidebar entries.
-
-## Retrieval
-
-Retrieval is the umbrella for working with indexed data. It should collect the
-current search, chat/RAG, graph, and eval surfaces under one mental model.
-
-Use either a single `Retrieval` page with tabs or a sidebar item that expands to:
-
-```text
-Search
-Ask
-Evaluate
-Graph
+```bash
+pnpm --filter antfarm lint        # Biome, then the design-system check
+pnpm --filter antfarm typecheck   # the command index, then tsc
+pnpm --filter antfarm test        # Vitest unit tests
+pnpm --filter antfarm build       # the command index, tsc, then vite build into dist/
 ```
 
-`Search` and `Ask` should feel like two modes of the same retrieval system, not
-separate products.
+End-to-end tests are Playwright, in `tests/`, with the API mocked. They run against a
+served bundle:
 
-Search should focus on:
-
-- Query input
-- Ranked results
-- Filters and facets
-- Scores and result inspection
-- Query JSON as an advanced escape hatch
-
-Ask should focus on:
-
-- Chat or question answering over the selected table
-- Citations
-- Retrieval trace or reasoning trace
-- Generation model and retrieval strategy as settings
-
-Evaluate should remain in the product for now. Evals are the bridge between
-"retrieval works" and "retrieval can be trusted." Place it under Retrieval as
-`Evaluate`, below Search and Ask. If the flow is still experimental or requires
-setup, make that clear in the page and keep advanced configuration collapsed.
-
-Graph should appear when the selected table has graph-capable schema or graph
-indexes. If no graph capability exists, the page should explain what is missing
-and offer the next setup action.
-
-Chunking, embedding, and reranking should not be primary destinations in the data
-workspace. They should appear as settings, traces, or diagnostics inside Search,
-Ask, and Evaluate.
-
-Examples:
-
-- Search can expose reranker selection as an advanced option.
-- Ask can expose retrieval strategy, top-k, and generation model.
-- Evaluate can compare retrieval configurations.
-- Traces can show chunking, embedding, and reranking behavior when relevant.
-
-## Ingest
-
-Ingest should cover getting data into Antfly:
-
-```text
-Upload
-Manual Entry
-Artifacts
-Reprocess
+```bash
+pnpm --filter antfarm build
+cd apps/antfarm
+pnpm preview &
+BASE_URL=http://localhost:4173 pnpm exec playwright test --project=chromium
 ```
 
-`Document Builder` is likely too technical as a primary label. If it remains,
-prefer `Manual Entry` in user-facing navigation and keep the implementation name
-internal.
+`ANTFARM_PLAYWRIGHT_USE_SYSTEM_CHROME=1` uses the installed Chrome in place of
+Playwright's own browser.
 
-Component Builder should not be a primary navigation item for now. It is more of
-a developer/demo/export feature than a core database workflow. If retained, make
-it a secondary action inside Search, such as `Build search UI`.
+## The design-system check
 
-## Models
+`pnpm --filter antfarm lint:design-system` runs `ts/scripts/lint-design-system.mjs`
+with `design-system-lint.config.mjs`. It fails a raw control where a design-system
+component exists, a field built by hand, an inline color or pixel size, a color written
+in code, and a clicked `div`. An exception is a comment on the line before that names
+the rule and gives a reason:
 
-Models should describe the runtime and model capabilities that power the rest of
-the product. This area can include raw model tools, but they should be presented
-as a lab or utility surface rather than as peer workflows to data retrieval.
-
-Suggested structure:
-
-```text
-Runtime
-Model Directory
-Tools
+```tsx
+// design-system: allow <rule> because <reason>
 ```
 
-Tools can include:
+`PRIMITIVES.md` in the design system maps each need to the component that meets it.
 
-- Chunk text
-- Extract entities or structured data
-- Read images
-- Transcribe audio
-- Rewrite text
-- Embed text
-- Rerank text
+## The bundle in the server
 
-The distinction should be clear:
+The server embeds the built console from `zig/pkg/antfly/antfarm`, which is committed.
+After a change to Antfarm, or to a package it depends on, build it and copy it there:
 
-- Retrieval is for working with indexed table data.
-- Models is for checking and experimenting with model capabilities directly.
-
-## Cluster
-
-Cluster should stay operational and focused:
-
-- Health
-- Nodes and shards
-- Storage
-- Backups
-- Maintenance
-
-This area should not contain product exploration flows.
-
-## Admin
-
-Admin should be permission-gated and contain:
-
-- Users
-- Secrets
-- API or runtime configuration
-
-Theme, density, and other personal display preferences should live in settings
-rather than occupying persistent header space.
-
-## Header
-
-The global header should be quieter.
-
-Keep:
-
-- Command palette trigger
-- Page-specific primary actions when needed
-
-Move into settings:
-
-- Theme
-- Density
-- API endpoint configuration
-
-Show generator or model controls only on pages where generation is part of the
-current workflow.
-
-## Command Palette
-
-The command palette should become the universal escape hatch for navigation and
-task discovery. It should include all primary and secondary destinations with
-user-language synonyms.
-
-Useful commands include:
-
-- Create table
-- Upload data
-- Create index
-- Search table
-- Ask questions
-- Run eval
-- View retrieval trace
-- Manage models
-- Add secret
-- Manage users
-- Check cluster health
-- Transcribe audio
-- Read image
-- Extract structured data
-
-Labels in the command palette should match the sidebar and page titles. It
-should not introduce a third taxonomy.
-
-## Empty And First-Run States
-
-First-run should be guided as a short path:
-
-```text
-Create table -> Add data -> Create index -> Search or ask
+```bash
+cd ts
+node scripts/run-pinned-toolchain.mjs pnpm --filter antfarm... build
+rm -rf ../zig/pkg/antfly/antfarm/*
+cp -r apps/antfarm/dist/* ../zig/pkg/antfly/antfarm/
 ```
 
-Empty states should explain the next action that unlocks the page. For example:
+`make generate` at the repository root does the same as its last step. CI builds the
+bundle with the pinned toolchain on Linux and fails when
+`diff -qr apps/antfarm/dist ../zig/pkg/antfly/antfarm` finds a difference
+(`scripts/ci/check.sh`). The build uses esbuild's minifier and one JavaScript and one CSS
+file, so the bytes depend only on the sources and the toolchain.
 
-- No tables: create a table.
-- Empty table: upload data or add a document manually.
-- No retrieval index: create a full-text or vector index.
-- No eval sets: create or import an eval set from successful questions.
-- No graph capability: add graph schema or graph index.
+## The command palette
 
-Avoid generic messages like "configure settings above" when the page can point
-to a specific next step.
-
-## Migration Strategy
-
-This can be implemented incrementally without deleting existing pages.
-
-1. Rename and regroup sidebar items around `Tables`, `Retrieval`, `Ingest`,
-   `Models`, `Cluster`, and `Admin`.
-2. Add a table overview page and move schema, indexes, upload, and manual entry
-   into table-local tabs.
-3. Create a Retrieval surface that groups Search, Ask, Evaluate, and Graph.
-4. Remove Component Builder from primary navigation and expose it as a secondary
-   Search action if needed.
-5. Move raw inference playgrounds under Models or Tools.
-6. Align the command palette with the new labels and include every destination.
-7. Tighten first-run and empty states around the setup path.
-
-The resulting mental model should be:
-
-```text
-Tables: what data do I have?
-Ingest: how do I add data?
-Retrieval: how do I search, ask, and evaluate it?
-Models: what AI/runtime capabilities power it?
-Cluster/Admin: how do I operate it?
-```
+⌘K, or Ctrl+K, opens the palette. It lists the sidebar's items, "Create table" and
+"Toggle theme", and filters them by name. A phrase no name contains is matched by meaning
+to the closest entries, with embeddings kept in `src/data/`. `src/data/README.md` says
+how they are made.

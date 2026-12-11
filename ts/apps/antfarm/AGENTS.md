@@ -1,16 +1,16 @@
 # Antfarm: agent notes
 
-Antfarm is the console that ships with Antfly. Commands are in `README.md`, the
-information architecture is in `ANTFARM.md`, and workspace conventions are in
-`ts/AGENTS.md`.
+Antfarm is the console that ships with Antfly. Commands are in `README.md`; how the
+console is built, run against a server, configured at runtime and embedded in the server
+is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 
 ## Console pages
 
 - Read `../../packages/design-system/DESIGN.md` before building or changing a page. It
   is the grammar for Antfly's consoles: the seven page types and the rules for actions,
   confirmations, permissions, errors, empty and loading states, tables and wording.
-- `PAGES.md` is the page plan: every route, its page type, what is on it, and the build
-  order.
+- `PAGES.md` lists every route, its page type, and what is on it. A change to a page
+  changes its entry there.
 - A page that needs something the grammar does not allow is a reason to change
   `DESIGN.md` first. Raise it with the person who asked. Do not make an exception on the
   page.
@@ -23,8 +23,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 
 ## Routes and navigation
 
-- Every address is spelled in `src/lib/routes.ts`, which also holds where each old
-  address leads. Pages, links and tests take addresses from it.
+- Every address is spelled in `src/lib/routes.ts`, which also holds the addresses that
+  lead to another page. Pages, links and tests take addresses from it.
 - Under a table, every page publishes the table's crumb and its own through its
   template (`parents`), and the navigation names "Tables" before them.
 - The sidebar's groups and items are in `src/lib/navigation.ts`, with the pages of the
@@ -139,5 +139,8 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
 - End-to-end tests are Playwright, in `tests/`, with the API mocked by `page.route`. CI
   runs them in Chromium against `pnpm preview` of the built bundle:
   `BASE_URL=http://localhost:4173 pnpm exec playwright test --project=chromium`.
+- The command palette's matches by meaning come from `src/data/`. Changing a sidebar
+  item changes its definition there, and `src/data/README.md` says how to compute the
+  embeddings again.
 - A test that needs a signed-in person signs in through the form and then moves through
   the console by its links. Loading a page again ends the session.
