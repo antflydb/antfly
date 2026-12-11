@@ -383,7 +383,7 @@ def qualify(
             before_write_target=before_write_target,
         )
     skipped = overlapping = sequence_samples = 0
-    replacement_errors = dict(targeted=0, broad=0, status=0)
+    replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
     scheduled_events = []
     ack_s = ack - probes.start
     with probes.path.open() as events:

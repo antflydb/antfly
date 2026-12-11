@@ -325,7 +325,10 @@ class ProbeTest(unittest.TestCase):
         from itertools import chain, repeat
 
         def status(n):
-            return dict(dense_replay_applied_sequence=n, dense_replay_target_sequence=n)
+            return {
+                "dense_replay_applied_sequence": n,
+                "dense_replay_target_sequence": n,
+            }
 
         with TemporaryDirectory() as td:
             result = qualify(
@@ -337,7 +340,7 @@ class ProbeTest(unittest.TestCase):
                     side_effect=[
                         response(),
                         response(),
-                        (200, dict(status=503)),
+                        (200, {"status": 503}),
                         response(row),
                     ]
                 ),
@@ -349,7 +352,7 @@ class ProbeTest(unittest.TestCase):
                 timeout=1,
             )
         self.assertEqual(
-            result["replacement_errors"], dict(targeted=1, broad=1, status=1)
+            result["replacement_errors"], {"targeted": 1, "broad": 1, "status": 1}
         )
         for milestone in (
             "first_targeted_hit_s",
