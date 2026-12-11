@@ -100,7 +100,11 @@ test("a person who has not signed in is sent to Sign in, and returns to the page
   await expect(page.locator('[data-sidebar="sidebar"]')).toHaveCount(0);
   await expect(content(page).getByLabel("Username")).toBeFocused();
   await expect(content(page).getByRole("button")).toHaveCount(1);
-  await expect(content(page).getByText("Default credentials: admin / admin")).toBeVisible();
+  await expect(
+    content(page).getByText(
+      "On a new server the first account is admin, with the password set in ANTFLY_BOOTSTRAP_ADMIN_PASSWORD."
+    )
+  ).toBeVisible();
   // Before sign-in the only question asked of the server is whether it wants sign-in.
   expect(new Set(api.refused)).toEqual(new Set(["/db/v1/status"]));
 

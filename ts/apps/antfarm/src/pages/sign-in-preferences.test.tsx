@@ -155,7 +155,11 @@ describe("Sign in", () => {
     expect(password.getAttribute("type")).toBe("text");
     // The form's submit is the page's only button.
     expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Sign in"]);
-    expect(screen.getByText("Default credentials: admin / admin")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "On a new server the first account is admin, with the password set in ANTFLY_BOOTSTRAP_ADMIN_PASSWORD."
+      )
+    ).toBeTruthy();
   });
 
   it("puts the caret in the username when the page opens", () => {

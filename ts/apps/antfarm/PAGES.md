@@ -686,7 +686,9 @@ person who has signed in, the address passes on to the first page.
 - **Sentence:** "Enter the username and the password of your account on this instance."
 - **Form:** Username; Password, hidden until "Show password" is checked.
 - **Button:** "Sign in".
-- **Hint,** under the button, exactly: "Default credentials: admin / admin".
+- **Hint,** under the button: "On a new server the first account is admin, with the
+  password set in ANTFLY_BOOTSTRAP_ADMIN_PASSWORD." A server with sign-in on has no
+  default password. It starts for the first time only when that variable is set.
 - A failed sign-in is an alert above the form, and the form stays as it was filled in.
 
 ### Preferences (`/preferences`, Settings)

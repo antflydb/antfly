@@ -4,7 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { getDefaultRoute } from "@/config/products";
 import { useAuth } from "@/hooks/use-auth";
-import { SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
+import { SIGN_IN_HINT, SIGN_IN_NEEDS, signInErrorMessage } from "@/lib/sign-in";
 
 /** The address a person asked for before they were sent to sign in. */
 function useReturnAddress(): string {
@@ -102,7 +102,7 @@ export function SignInPage() {
           submit: { label: "Sign in", pending },
           onSubmit: () => void submit(),
           error,
-          hint: "Default credentials: admin / admin",
+          hint: SIGN_IN_HINT,
         }}
       />
     </EntryShell>

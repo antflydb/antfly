@@ -82,3 +82,11 @@ export function signInErrorMessage(error: unknown): string {
       return "Signing in failed. Try again in a moment.";
   }
 }
+
+/**
+ * Where the first account comes from, under the form. A server with sign-in on
+ * has no password of its own choosing: it starts for the first time only when
+ * `ANTFLY_BOOTSTRAP_ADMIN_PASSWORD` is set, and gives that password to `admin`.
+ */
+export const SIGN_IN_HINT =
+  "On a new server the first account is admin, with the password set in ANTFLY_BOOTSTRAP_ADMIN_PASSWORD.";
