@@ -120,7 +120,10 @@ def benchmark(args, root):
         outstanding = expected_hashes.copy()
         scan_file = root / "verify-scan.json"
         start = ""
-        page_size = 32
+        # Each scan opens the file in a new process. Keep the decoded response
+        # bounded while amortizing that work over more small documents.
+        estimated_row_bytes = 4 * ((args.value_bytes + 2) // 3) + 128
+        page_size = max(1, min(512, (4 * 1024 * 1024) // estimated_row_bytes))
         while True:
             scan_file.write_text(
                 json.dumps(

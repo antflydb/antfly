@@ -56,17 +56,21 @@ Compilation ran on the same host, and peak RSS includes the entire CLI.
 | AFB | 44,925,658 | 7.81 s | 61.70 s | 3.35 s | 601.9 MiB | 822.2 MiB | 105.2 MiB |
 | AFE with AES-256-GCM | 44,929,633 | 7.54 s | 67.16 s | 7.15 s | 487.3 MiB | 508.7 MiB | 104.1 MiB |
 
-A later macOS arm64 Debug package run used 256 documents with 16 KiB of
-seeded random bytes per document, independent AES-256-GCM keys for the
-source and restored Lite files, and an unavailable scratch path for AFE.
-Three alternating trials checked every restored value outside the timing.
-Each timed inspection counted all 256 documents. Other builds ran on the
-same host. [Benchmark command](BACKUPS.md#encrypted-afb-exports)
+A later macOS arm64 Debug package run used 16 KiB of seeded random bytes
+per document, independent AES-256-GCM keys for the source and restored
+Lite files, and an unavailable scratch path for AFE. At each size, three
+alternating trials checked every restored value outside the timing. Each
+timed inspection counted every document. Other builds ran on the same
+host. At 1,024 documents, restore times ranged from 44.66 to 71.76 seconds
+for AFB and from 34.94 to 92.41 seconds for AFE.
+[Benchmark command](BACKUPS.md#encrypted-afb-exports)
 
-| Portable archive | Bytes | Median export | Median restore | Median inspect | Highest restore RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| AFB | 5,642,205 | 1.06 s | 8.71 s | 0.58 s | 345.7 MiB |
-| AFE with AES-256-GCM | 5,643,000 | 1.01 s | 8.96 s | 1.14 s | 348.3 MiB |
+| Documents | Portable archive | Bytes | Median export | Median restore | Median inspect | Highest restore RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 256 | AFB | 5,642,205 | 1.06 s | 8.71 s | 0.58 s | 345.7 MiB |
+| 256 | AFE with AES-256-GCM | 5,643,000 | 1.01 s | 8.96 s | 1.14 s | 348.3 MiB |
+| 1,024 | AFB | 22,554,472 | 7.60 s | 58.61 s | 3.43 s | 552.5 MiB |
+| 1,024 | AFE with AES-256-GCM | 22,556,627 | 3.93 s | 50.37 s | 5.95 s | 595.2 MiB |
 
 Two paired macOS arm64 Debug trials restored the same 44,929,641-byte
 AES-256-GCM archive to new encrypted Lite files. Both builds verified all
