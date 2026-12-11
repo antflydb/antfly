@@ -43833,7 +43833,7 @@ fn enrichmentConfigLessThan(_: void, lhs: types.EnrichmentConfig, rhs: types.Enr
     return std.mem.lessThan(u8, lhs.name, rhs.name);
 }
 
-fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *const index_manager_mod.IndexManager) !u64 {
+fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *index_manager_mod.IndexManager) !u64 {
     const configs = try index_manager.listEnrichmentsPublic(alloc);
     defer types.freeEnrichmentConfigs(alloc, configs);
     std.mem.sort(types.EnrichmentConfig, configs, {}, enrichmentConfigLessThan);

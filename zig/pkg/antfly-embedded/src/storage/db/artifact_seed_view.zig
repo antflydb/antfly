@@ -64,14 +64,12 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         // Stored phrases carry a dense index (`speaker_index`, or `speaker`
         // in seeded units); an already-labelled `speaker` passes through.
         const speaker = item.object.get("speaker_index") orelse item.object.get("speaker");
-        if (speaker) |value| switch (value) {
-            .integer => |index| try span.put(a, "speaker", .{ .string = try speakerLabel(a, index) }),
-            .string => try span.put(a, "speaker", value),
-            else => {},
-        };
-        if (item.object.get("speakers")) |value| if (value == .integer and value.integer != 0) {
+        if (speaker) |value| {
+            if (value == .string) try span.put(a, "speaker", value) else if (jsonInteger(value)) |index| if (index >= 0) try span.put(a, "speaker", .{ .string = try speakerLabel(a, @intCast(index)) });
+        }
+        if (item.object.get("speakers")) |value| if (jsonInteger(value)) |mask| if (mask != 0) {
             var labels = std.json.Array.init(a);
-            var bits: u64 = @intCast(value.integer & 0xff);
+            var bits: u64 = @intCast(mask & 0xff);
             while (bits != 0) : (bits &= bits - 1) try labels.append(.{ .string = try speakerLabel(a, @ctz(bits)) });
             try span.put(a, "speakers", .{ .array = labels });
         };
@@ -80,7 +78,18 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
     return .{ .array = out };
 }
 
-fn speakerLabel(a: Allocator, index: i64) ![]const u8 {
+/// Rows parse with `parse_numbers = false`, so stored integers arrive as
+/// number strings.
+fn jsonInteger(value: std.json.Value) ?i64 {
+    return switch (value) {
+        .integer => |integer| integer,
+        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch null,
+        else => null,
+    };
+}
+
+/// Unsigned: a signed integer with a width formats with a `+` sign.
+fn speakerLabel(a: Allocator, index: u64) ![]const u8 {
     return std.fmt.allocPrint(a, "SPEAKER_{d:0>2}", .{index});
 }
 
