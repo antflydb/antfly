@@ -1557,6 +1557,14 @@ under the new suite serves the recovered data with both signers offline.
 The packaged drill restores to a new destination with its own key and
 retains the original generation for a separate historical recovery.
 
+The predecessor macOS arm64 package with SHA-256 prefix `20d6d198278e`
+opened its metadata API with a version 1 policy. When launched with the
+same signer keys and a version 2 AES policy, it exited with
+`InvalidBackupAttestationPolicy` before opening the API, even with the
+old XChaCha20 write setting present. This covers predecessors that
+already validate the required policy file. Repository permissions must
+also fence writers that can launch without that file.
+
 The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
 CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
 that would use the withdrawn suite and verified the new and migrated
