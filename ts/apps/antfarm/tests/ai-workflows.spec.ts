@@ -24,7 +24,7 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 }
 
 const routes = [
-  ["/tools/chunk", "Chunking Playground"],
+  ["/tools/chunk", "Chunk text"],
   ["/tools/extract", "Extract"],
   ["/tools/rerank", "Rerank"],
   ["/tools/knowledge-graph", "Knowledge graph"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph|Transcribe audio|Read images|Chunk text)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))
@@ -385,8 +385,8 @@ test.describe("AI workflow routes", () => {
       await page.goto(
         "/tools/chunk?model=mock-semantic-chunker-second&connection=local-inference&table=docs&index=semantic"
       );
-      await expect(page.getByRole("heading", { name: "Chunking Playground" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Chunk", exact: true })).toBeDisabled();
+      await expect(page.getByRole("heading", { name: "Chunk text", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Chunk text", exact: true })).toBeDisabled();
       expect(new URL(page.url()).searchParams.get("model")).toBe("mock-semantic-chunker-second");
     } finally {
       release();

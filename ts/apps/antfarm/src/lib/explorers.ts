@@ -638,8 +638,14 @@ export function findRequest(form: ChunkingForm): {
   };
 }
 
+/** The fields of a form that describe a chunker. */
+export type ChunkerFields = Pick<
+  ChunkingForm,
+  "model" | "target" | "overlap" | "separator" | "maxChunks" | "threshold"
+>;
+
 /** The chunker the form describes. */
-export function chunkerSettings(form: ChunkingForm): {
+export function chunkerSettings(form: ChunkerFields): {
   settings: ChunkerSettings | null;
   needs: string | null;
 } {

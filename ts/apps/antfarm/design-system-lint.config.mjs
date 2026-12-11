@@ -6,7 +6,6 @@ export default {
   // page leaves this list when it is rebuilt, with the components only it uses,
   // and the list ends empty. The check prints it on every run.
   legacy: [
-    "src/pages/ChunkingPlaygroundPage.tsx",
     "src/pages/EmbeddingPlaygroundPage.tsx",
     "src/components/playground/BackendInfoBar.tsx",
     "src/components/playground/NoModelsGuide.tsx",

@@ -123,9 +123,21 @@ export function ModelField({
 }
 
 /** The models the catalog suggests downloading, each with its command and copy. */
-function SuggestedModels({ type, capability }: { type: ModelType; capability?: string }) {
+function SuggestedModels({
+  type,
+  capability,
+  exclude = [],
+}: {
+  type: ModelType;
+  capability?: string;
+  exclude?: string[];
+}) {
   const { models } = useModels();
-  const suggestions = suggestedModels(models, type, capability);
+  const suggestions = suggestedModels(
+    models.filter((model) => !exclude.includes(model.name)),
+    type,
+    capability
+  );
   if (suggestions.length === 0) return null;
   return (
     <ul aria-label="Suggested models" className="flex flex-col gap-3">
@@ -165,6 +177,7 @@ export function noModelNotice({
   type,
   capability,
   without,
+  exclude,
 }: {
   /** The kind of model, lower case: "reranking". */
   kind: string;
@@ -172,6 +185,8 @@ export function noModelNotice({
   capability?: string;
   /** What still works without a model, as one sentence. */
   without?: string;
+  /** Models of the type never to suggest: the fixed token size chunker, which the tool offers itself. */
+  exclude?: string[];
 }): {
   sentence: string;
   action: { label: string; href: string };
@@ -182,6 +197,6 @@ export function noModelNotice({
     sentence: noModelSentence(kind, without),
     action: { label: "Browse models", href: MODELS_PATH },
     keepsRequest: true,
-    details: <SuggestedModels type={type} capability={capability} />,
+    details: <SuggestedModels type={type} capability={capability} exclude={exclude} />,
   };
 }

@@ -45,7 +45,6 @@ import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
 import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
 import { AnswerPipelinePage } from "./pages/ask/AnswerPipelinePage";
 import { AskPage } from "./pages/ask/AskPage";
-import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
 import { ClusterNodesPage } from "./pages/cluster/ClusterNodesPage";
 import { ClusterPage } from "./pages/cluster/ClusterPage";
 import { ClusterRangesPage } from "./pages/cluster/ClusterRangesPage";
@@ -94,6 +93,7 @@ import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
+import { ChunkToolPage } from "./pages/tools/ChunkToolPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
 import { GatewayToolPage } from "./pages/tools/GatewayToolPage";
 import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
@@ -329,7 +329,7 @@ function AppContent() {
                         element={<RuntimeProfileSettingsPage />}
                       />
                       <Route path={GATEWAY_PATH} element={<GatewayToolPage />} />
-                      <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
+                      <Route path={TOOLS.chunk} element={<ChunkToolPage />} />
                       <Route path={TOOLS.extract} element={<ExtractToolPage />} />
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
                       <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
