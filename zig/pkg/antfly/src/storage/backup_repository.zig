@@ -2416,20 +2416,37 @@ test "repository publishes resolves and materializes one complete deduplicated s
     const extended = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 700)).?;
     defer extended.deinit();
     try std.testing.expectEqual(@as(i128, 800), extended.value.expires_at_unix_ns);
-    try std.testing.expectError(error.InvalidBackupLease, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 801, 900));
-    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
-    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
-    try std.testing.expect((try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 30)) == null);
-    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 30, 800));
-
     const ref_on_disk = try std.fs.path.join(alloc, &.{ repository_root, ref_path });
     defer alloc.free(ref_on_disk);
+    const ref_removed_epoch = filesystem.beginRootMutation();
     try std.Io.Dir.cwd().deleteFile(io, ref_on_disk);
+    filesystem.finishRootMutation(ref_removed_epoch);
     try std.testing.expectError(error.FileNotFound, resolveSnapshot(alloc, backend, "daily"));
+    const candidates: []const GarbageCandidate = &.{
+        .{ .kind = .manifest, .sha256 = session.manifest_sha256 },
+        .{ .kind = .seal, .sha256 = session.manifest_sha256 },
+        .{ .kind = .blob, .sha256 = &digest },
+    };
+    var lease_only_marks = try buildReachability(alloc, backend, &.{}, &.{extended.value}, 700, ref_removed_epoch);
+    defer lease_only_marks.deinit(alloc);
+    const initial_delete_calls = filesystem.delete_calls;
+    try std.testing.expectEqual(@as(usize, 0), try sweepUnreachable(alloc, backend, &lease_only_marks, candidates, 700));
+    try std.testing.expectEqual(initial_delete_calls, filesystem.delete_calls);
     const pinned = try resolvePinnedManifest(alloc, backend, "daily", session.manifest_sha256);
     defer pinned.deinit();
     try std.testing.expectEqualDeep(resolved.manifest.value, pinned.value);
     try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, backend, "unrelated", session.manifest_sha256));
+
+    try std.testing.expectError(error.InvalidBackupLease, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 801, 900));
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try std.testing.expect((try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 701)) == null);
+    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 701, 800));
+    const released_epoch = try backend.read_stable_epoch(backend.context);
+    var released_marks = try buildReachability(alloc, backend, &.{}, &.{}, 701, released_epoch);
+    defer released_marks.deinit(alloc);
+    _ = try sweepUnreachable(alloc, backend, &released_marks, candidates, 701);
+    try std.testing.expectEqual(initial_delete_calls + candidates.len, filesystem.delete_calls);
 }
 
 test "repository epoch fences GC and active publication leases retain candidates" {

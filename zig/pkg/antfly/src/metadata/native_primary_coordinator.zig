@@ -84,21 +84,20 @@ pub fn collectMountedRange(a: std.mem.Allocator, context: Context, transport: tr
 
 /// Challenge every endpoint in the retirement cut. Metadata must verify the
 /// returned envelope against the current enrollment before it is used.
-pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").Retirement.Route, nonce: [32]u8) !wire.RetirementSupport {
-    const route = scope.point;
-    if (route.endpoints.len == 0 or route.endpoints.len > wire.max_receipts)
+pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").FenceScope, nonce: [32]u8) !wire.RetirementSupport {
+    if (scope.endpoints.len == 0 or scope.endpoints.len > wire.max_receipts)
         return error.InvalidNativePrimaryReadiness;
-    const receipts = try a.alloc(wire.Receipt, route.endpoints.len);
+    const receipts = try a.alloc(wire.Receipt, scope.endpoints.len);
     errdefer a.free(receipts);
     var position: ?wire.MountPosition = null;
-    for (route.endpoints, receipts) |endpoint, *receipt| {
+    for (scope.endpoints, receipts) |endpoint, *receipt| {
         try context.ensureActive();
         const observed = try transport.attestNativeRetirementSupport(a, context, endpoint.api_url orelse return error.StoreRootEnrollmentChanged, .{
             .placement = .{
-                .data_group = route.group_id,
+                .data_group = scope.group_id,
                 .node_id = endpoint.target.node_id,
                 .store_id = endpoint.target.store_id,
-                .plan = route.plan,
+                .plan = scope.plan,
             },
             .intent = scope.intent,
             .nonce = nonce,
@@ -110,8 +109,8 @@ pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transpor
         receipt.* = observed.proof;
     }
     return .{
-        .data_group = route.group_id,
-        .plan = route.plan,
+        .data_group = scope.group_id,
+        .plan = scope.plan,
         .binding = .{ .intent = scope.intent, .mount = .{ .nonce = nonce, .position = position.? } },
         .receipts = receipts,
     };
@@ -119,26 +118,25 @@ pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transpor
 
 /// A fence qualifies only when every current voter confirms that exact log
 /// entry and its local durable projection. The proof survives leader changes.
-pub fn collectRetirementApplied(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").Retirement.Route, binding: wire.RetirementAppliedBinding) !wire.RetirementApplied {
-    const route = scope.point;
-    if (route.endpoints.len == 0 or route.endpoints.len > wire.max_receipts)
+pub fn collectRetirementApplied(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").FenceScope, binding: wire.RetirementAppliedBinding) !wire.RetirementApplied {
+    if (scope.endpoints.len == 0 or scope.endpoints.len > wire.max_receipts)
         return error.InvalidNativePrimaryReadiness;
     if (!std.crypto.timing_safe.eql([32]u8, scope.intent, binding.fence.intent))
         return error.CatalogGenerationChanged;
-    const receipts = try a.alloc(wire.Receipt, route.endpoints.len);
+    const receipts = try a.alloc(wire.Receipt, scope.endpoints.len);
     errdefer a.free(receipts);
-    for (route.endpoints, receipts) |endpoint, *receipt| {
+    for (scope.endpoints, receipts) |endpoint, *receipt| {
         try context.ensureActive();
         receipt.* = try transport.attestNativeRetirementApplied(a, context, endpoint.api_url orelse return error.StoreRootEnrollmentChanged, .{
             .placement = .{
-                .data_group = route.group_id,
+                .data_group = scope.group_id,
                 .node_id = endpoint.target.node_id,
                 .store_id = endpoint.target.store_id,
-                .plan = route.plan,
+                .plan = scope.plan,
             },
             .binding = binding,
         });
         if (receipt.node_id != endpoint.target.node_id) return error.StoreRootEnrollmentChanged;
     }
-    return .{ .data_group = route.group_id, .plan = route.plan, .binding = binding, .receipts = receipts };
+    return .{ .data_group = scope.group_id, .plan = scope.plan, .binding = binding, .receipts = receipts };
 }

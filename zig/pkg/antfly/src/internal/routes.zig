@@ -23,6 +23,7 @@ pub const native_primary_retirement_support = base ++ "/native-primary/retiremen
 pub const native_primary_retirement_fence = base ++ "/native-primary/retirement-fence-v1";
 pub const native_primary_retirement_applied = base ++ "/native-primary/retirement-applied-v1";
 pub const native_primary_retirement_drain = base ++ "/native-primary/retirement-drain-v2";
+pub const native_primary_canceled_restore_drain = base ++ "/native-primary/canceled-restore-drain-v1";
 pub const native_primary_point_read = base ++ "/native-primary/point-read-v1";
 pub const native_primary_point_write = base ++ "/native-primary/point-write-v1";
 pub const native_primary_restore_replay = base ++ "/native-primary/restore-replay-v1";

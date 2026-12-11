@@ -3084,6 +3084,20 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.publishNativePrimaryRoutes(svc, alloc, context, table_id);
             return error.UnsupportedOperation;
         },
+        .advance_native_canceled_restore_range => |data_group| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.advanceNativeCanceledRestoreRange(svc, alloc, context, data_group);
+            return error.UnsupportedOperation;
+        },
+        .confirm_native_canceled_restore_drained_voter => |proof| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.confirmNativeCanceledRestoreDrainedVoter(svc, alloc, context, proof);
+            return error.UnsupportedOperation;
+        },
         .confirm_native_restore_range => |evidence| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);
@@ -3165,6 +3179,18 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryRetirementRouteJson(alloc, svc.metadata_group_id, data_group);
         },
+        .native_primary_canceled_restore_range => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativeCanceledRestoreRangeJson(alloc, svc.metadata_group_id, data_group);
+        },
+        .native_primary_canceled_restore_mount => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativeCanceledRestoreMountCutJson(alloc, svc.metadata_group_id, data_group);
+        },
         .native_primary_point_route => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);
@@ -3213,11 +3239,23 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.prepareNativePrimaryCreate(svc, alloc, context, request);
             return error.UnsupportedOperation;
         },
+        .native_primary_writer_resume_cut => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryWriterResumeCutJson(alloc, svc.metadata_group_id, data_group);
+        },
         .native_primary_writer_cut => |data_group| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryWriterCutJson(alloc, svc.metadata_group_id, data_group);
+        },
+        .native_primary_canceled_restore_reclaim_cut => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativeCanceledRestoreReclaimCutJson(alloc, svc.metadata_group_id, request);
         },
         .native_primary_reclaim_cut => |request| blk: {
             try context.ensureActive();

@@ -1876,6 +1876,20 @@ test "opaque schema owner acknowledgement owns bounded diagnostics without chang
 }
 
 test "compiled native primary preparation verifies its encrypted binding on reopen" {
+    // Exercise the linked Raft apply path on a worker stack, as the data
+    // runtime does. macOS gives the standalone test runner an 8 MiB main stack.
+    const Worker = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = exerciseNativePrimaryReopen();
+        }
+    };
+    var result: anyerror!void = error.TestUnexpectedResult;
+    const worker = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{&result});
+    worker.join();
+    try result;
+}
+
+fn exerciseNativePrimaryReopen() !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1973,6 +1987,105 @@ test "compiled native primary preparation verifies its encrypted binding on reop
         const altered = try batch_api.encodeBatchRequest(a, .{ .writes = &.{.{ .key = doc_key, .value = "{\"v\":\"changed\"}" }} });
         defer a.free(altered);
         try std.testing.expectError(error.ConflictingOrderedApplyReceipt, applyCommittedOwnerEntry(&writer, "encrypted-docs", altered, 4, 11));
+    }
+
+    const restore_path = try std.fs.path.join(a, &.{ root, "restored-primary" });
+    defer a.free(restore_path);
+    var reopen: abi.NativePrimaryResumeRequest = .{ .writer = open, .restore_plan_digest = undefined };
+    reopen.writer.primary.path = .fromSlice(restore_path);
+    reopen.writer.primary.create = 1;
+    try client.statusToError(abi.antfly_native_primary_prepare(&reopen.writer.primary));
+    reopen.writer.primary.create = 0;
+
+    const replay_api = @import("../api/native_restore_replay.zig");
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const replay: replay_api.Request = .{
+        .expected = .{
+            .request = .{ .source = .{ .table_id = 27, .manifest_sha256 = @splat(0x15) }, .table_id = 3, .ordinal = 0 },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .reservation = @splat(0x31),
+            .transition_generation = 0,
+            .group_id = 19,
+            .range_id = 5,
+            .plan = @splat(0x28),
+        },
+        .rows = &.{},
+        .archive = .{
+            .source_group_id = 41,
+            .source_range_id = 42,
+            .ciphertext_sha256 = @splat(0x73),
+            .row_count = 0,
+            .version_floor = 1,
+            .logical_digest = @import("../api/native_restore_transcript.zig").empty,
+            .start = .{},
+            .next = .{},
+            .complete = true,
+        },
+    };
+    try replay.validate();
+    var schema = try @import("antfly_local_sources").api_local_tables.parseValidatedTableSchema(a, "{}");
+    defer schema.deinit(a);
+    const scope = replay.archive.?.scope(replay.expected, try birth.restoreSchemaDigest(a, schema));
+    reopen.restore_plan_digest = scope.plan_digest;
+    {
+        var raw: ?*anyopaque = null;
+        var rejected = reopen;
+        rejected.writer.primary.version -= 1;
+        rejected.restore_plan_digest = @splat(0);
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_native_primary_resume(&rejected, &raw));
+        try std.testing.expect(raw == null);
+        rejected.writer.primary.version = abi.abi_version;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_native_primary_resume(&rejected, &raw));
+        try std.testing.expect(raw == null);
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        const begin = try batch_api.encodeBatchRequest(a, .{ .restore_staging = .{ .begin = scope } });
+        defer a.free(begin);
+        var result = try applyCommittedOwnerEntry(&writer, "encrypted-docs", begin, 1, 1);
+        defer result.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var raw: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.Status.restore_staging_scope_changed, abi.antfly_native_primary_open(&reopen.writer, &raw));
+        try std.testing.expect(raw == null);
+        var stale = reopen;
+        stale.restore_plan_digest[0] ^= 1;
+        try std.testing.expectEqual(abi.Status.restore_staging_scope_changed, abi.antfly_native_primary_resume(&stale, &raw));
+        try std.testing.expect(raw == null);
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        var checkpoint: abi.OwnedBytes = .{};
+        defer abi.antfly_storage_owner_buffer_destroy(&checkpoint);
+        try client.statusToError(abi.antfly_storage_owner_hidden_restore_json(writer.handle, &.{
+            .operation = .read_native_progress,
+            .table_name = .fromSlice("encrypted-docs"),
+            .table_id = 3,
+            .scope = scope.digest(),
+        }, &checkpoint));
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const completion = try replay.admitPage(arena.allocator(), checkpoint.slice(), scope, &.{}, .{ .term = 2, .index = 2 });
+        try std.testing.expect(completion == .batch);
+        const payload = try batch_api.encodeBatchRequest(arena.allocator(), completion.batch);
+        var applied = try applyCommittedOwnerEntry(&writer, "encrypted-docs", payload, 2, 2);
+        defer applied.deinit();
+        // The private owner can apply normal Raft entries after import
+        // completion. Public routing still requires metadata publication.
+        var inserted = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 2, 3);
+        defer inserted.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var raw: ?*anyopaque = null;
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        var row = try writer.lookupJson("encrypted-docs", "{\"key\":\"b-sensitive-primary-key\"}");
+        defer row.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, row.bytes(), "secret-ordered-primary-record") != null);
     }
 
     const envelope = "primary/change_journal/directory.key";

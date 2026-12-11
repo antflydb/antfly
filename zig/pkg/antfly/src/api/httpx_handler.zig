@@ -2041,6 +2041,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_drain, retirement_drain_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain))
         else
             try server.post(internal_routes.native_primary_retirement_drain, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain));
+        const canceled_drain_limit = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_canceled_restore_drain, canceled_drain_limit, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain))
+        else
+            try server.post(internal_routes.native_primary_canceled_restore_drain, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain));
         const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
@@ -5022,6 +5027,31 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary drain request");
+        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativeCanceledRestoreDrain(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const Request = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest;
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_canceled_restore_drain orelse return textResponse(ctx, 503, "native restore drain unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore drain request required");
+        if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native restore drain request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore drain request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore drain request");
         const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),

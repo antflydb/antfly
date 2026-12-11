@@ -165,6 +165,7 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFileReadOperation, "antfly_managed_file_read_operation");
     exportInternal(&storage_kernel_exports.nativePrimaryPrepare, "antfly_native_primary_prepare");
     exportInternal(&storage_kernel_exports.nativePrimaryOpen, "antfly_native_primary_open");
+    exportInternal(&storage_kernel_exports.nativePrimaryResume, "antfly_native_primary_resume");
     exportInternal(&storage_kernel_exports.nativePrimaryBackupPin, "antfly_native_primary_backup_pin");
     exportInternal(&storage_kernel_exports.nativePrimaryBackupWriteAfe, "antfly_native_primary_backup_write_afe");
     exportInternal(&storage_kernel_exports.nativePrimaryBackupRelease, "antfly_native_primary_backup_release");

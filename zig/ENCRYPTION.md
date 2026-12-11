@@ -3703,13 +3703,43 @@ longer must retain those generations separately. Remote repository restores
 use the same immutable generation binding and rely on the operator's object
 retention policy. Their recovery credentials continue to use `restore.read`.
 
+New data voters request a scoped writer cut for cold restore recovery.
+The legacy writer cut keeps its existing wire shape for older voters.
+A new voter can use the legacy cut for ordinary owners when an older
+metadata endpoint lacks the scoped request. A persisted restore
+checkpoint waits for metadata that can bind its exact admitted plan.
+
 With metadata decoder 302 activated, cancellation records the exact
 unpublished reservation and destination key policy in metadata Raft.
 The record survives job expiry and metadata snapshot recovery. It
-closes preparation and mounting for that reservation. The follow-on
-owner fence, voter drain and file reclamation still need integration.
-Cross-range batches, policy-aware mutations, search and typed
-relational serving also remain open.
+closes ordinary preparation, mounting, replay and publication for that
+reservation.
+
+The cleanup design queues only ranges that still need voter
+acknowledgments. An admitted range needs an ordered Raft fence.
+Each reserved voter signs its closure with its enrolled store root and
+ML-DSA-87 key. A prepared range that never reached admission can record
+closure without a fence. Reclaiming its local encrypted directory
+requires an empty consensus log and apply projection. The local sweep
+checks the exact physical root and moves the verified directory out of
+the mount path before deleting it. Keep the destination wrapping key
+available on each assigned voter until its replica directory has been
+reclaimed. An unavailable key defers verification of a directory still
+in the mount path. An interrupted deletion after the authenticated
+rename can resume after restart without the wrapping key.
+
+Once every range has its acknowledgments, metadata releases the name and
+records a distinct successor table identity and a higher transition
+generation. A retry under that name can use fresh Raft groups while the
+old reservation and its reclamation evidence remain available. A
+packaged six-process test completed cold voter recovery, released the
+source lease after a durable restore, and exercised cancellation with
+one data voter offline across a metadata leader restart. After the
+offline voter returned, it acknowledged closure and a same-name retry
+restored the document into a new table identity. The test cancelled
+before range admission. Packaged cancellation after admission,
+cross-range batches, policy-aware mutations, search and typed
+relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

@@ -1557,6 +1557,37 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             assert path.is_dir(), path
             assert_no_cleartext(path, [private_value.encode()])
 
+        restore_group = int(route["range"]["group_id"])
+        legacy_writer = wait_until(
+            lambda: cluster.catalog_read({"native_primary_writer_cut": restore_group}),
+            timeout_s=30,
+        )
+        assert legacy_writer is not None, cluster.debug_logs()
+        assert "restore_plan_digest" not in legacy_writer
+        assert legacy_writer["admitted_plan"] == route["range"]["plan"]
+        scoped_writer = wait_until(
+            lambda: cluster.catalog_read(
+                {"native_primary_writer_resume_cut": restore_group}
+            ),
+            timeout_s=30,
+        )
+        assert scoped_writer is not None, cluster.debug_logs()
+        expected_resume_plan = hashlib.sha256(
+            b"antfly/native-restore-range-plan/v1"
+            + bytes(route["reservation"])
+            + bytes(route["range"]["plan"])
+        ).digest()
+        assert bytes(scoped_writer["restore_plan_digest"]) == expected_resume_plan
+        for field in (
+            "authority",
+            "epoch",
+            "table",
+            "range",
+            "placements",
+            "admitted_plan",
+        ):
+            assert scoped_writer[field] == legacy_writer[field]
+
         cluster.cold_restart_data_voters()
 
         def durable_after_restart(owner):
@@ -1837,6 +1868,24 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         assert (
             json.loads(cancelled_lease.read_bytes())["manifest_sha256"] == source_digest
         )
+        # First-generation, one-shard group for this fixture's fixed name.
+        # Wait for a real reservation while its destination key is absent.
+        cancelled_group = 3129397454700222007
+        old_reservation = wait_until(
+            lambda: cluster.catalog_read(
+                {"native_primary_preparation_cut": cancelled_group}
+            ),
+            timeout_s=45,
+        )
+        assert old_reservation is not None, cluster.debug_logs()
+        assert old_reservation["table"]["name"] == cancelled_name
+        assert old_reservation.get("admitted_plan") is None
+        original_destination_id = int(old_reservation["table"]["table_id"])
+        offline_cancel_voter = 2
+        offline_cancel_store = 4 + offline_cancel_voter
+        cluster.data_procs[offline_cancel_voter].kill()
+        cluster.data_procs[offline_cancel_voter].wait(timeout=10)
+
         cancellation = wait_until(
             lambda: request_restore_job(pending_id, cancel=True), timeout_s=40
         )
@@ -1866,6 +1915,84 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             table.removesuffix(name) + cancelled_name + "/documents/account"
         )
         assert session.get(cancelled_document, timeout=10).status_code == 404
+
+        def unresolved_cancelled_owners():
+            scope = cluster.catalog_read(
+                {"native_primary_canceled_restore_range": cancelled_group}
+            )
+            if scope is None:
+                return None
+            return [int(store) for store in scope["pending_store_ids"]]
+
+        # Keep one voter offline across a metadata leader restart. The
+        # surviving leader must recover the retained cleanup obligation.
+        pending_stores = wait_until(unresolved_cancelled_owners, timeout_s=40)
+        assert pending_stores is not None and offline_cancel_store in pending_stores, (
+            cluster.debug_logs()
+        )
+        leader_before_cleanup = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert leader_before_cleanup is not None, cluster.debug_logs()
+        restart_index = leader_before_cleanup - 1
+        cluster.metadata_procs[restart_index].kill()
+        cluster.metadata_procs[restart_index].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=restart_index)
+        resumed_pending = wait_until(unresolved_cancelled_owners, timeout_s=45)
+        assert (
+            resumed_pending is not None and offline_cancel_store in resumed_pending
+        ), cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=False, index=offline_cancel_voter)
+
+        def cancelled_owners_drained():
+            scope = cluster.catalog_read(
+                {"native_primary_canceled_restore_range": cancelled_group}
+            )
+            if scope is None or scope["pending_store_ids"]:
+                return None
+            return scope
+
+        drained = wait_until(cancelled_owners_drained, timeout_s=65)
+        assert drained is not None, cluster.debug_logs()
+        assert int(drained["cancellation"]["table_id"]) == original_destination_id
+        assert drained["admitted_plan"] is None
+        replacement_job = wait_until(
+            lambda: admit_public_restore(
+                cancelled_name, cancelled_request, "retry-cancelled-document-restore"
+            ),
+            timeout_s=40,
+        )
+        assert replacement_job is not None, cluster.debug_logs()
+        assert replacement_job["job_id"] != pending_id
+
+        def observe_replacement():
+            job = request_restore_job(replacement_job["job_id"])
+            if job is None:
+                return None
+            assert job["phase"] not in ("failed", "cancelled"), (
+                job,
+                cluster.debug_logs(),
+            )
+            return job if job["phase"] == "succeeded" else None
+
+        assert wait_until(observe_replacement, timeout_s=100), cluster.debug_logs()
+        replacement_route = wait_until(
+            lambda: cluster.catalog_read(
+                {
+                    "native_primary_point_route": {
+                        "table": cancelled_name,
+                        "key_hex": "account".encode().hex(),
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert replacement_route is not None, cluster.debug_logs()
+        assert int(replacement_route["group_id"]) != int(cancelled_group)
+        assert (
+            int(replacement_route["publication"]["table_id"]) != original_destination_id
+        )
+        replacement_row = session.get(cancelled_document, timeout=10)
+        replacement_row.raise_for_status()
+        assert replacement_row.json() == {"secret": private_value}
 
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,

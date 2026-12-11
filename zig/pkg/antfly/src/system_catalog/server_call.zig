@@ -247,9 +247,13 @@ pub const Call = union(enum) {
     managed_cohort_attestation_scope: @import("../metadata/managed_table_file.zig").TicketRequest,
     native_primary_preparation_cut: u64,
     native_primary_writer_cut: u64,
+    native_primary_writer_resume_cut: u64,
     native_primary_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
+    native_primary_canceled_restore_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
     prepare_native_primary_mounts: u64,
     publish_native_primary_routes: u64,
+    advance_native_canceled_restore_range: u64,
+    confirm_native_canceled_restore_drained_voter: @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainProof,
     confirm_native_restore_range: @import("../metadata/native_primary_birth.zig").RestoreRangeCompletion,
     publish_native_restore_table: @import("../metadata/native_primary_birth.zig").RestorePublicationRequest,
     observe_native_restore_publication: @import("../metadata/native_primary_birth.zig").RestorePublicationLookup,
@@ -260,6 +264,8 @@ pub const Call = union(enum) {
     native_primary_drop_target: []const u8,
     begin_native_primary_retirement: @import("../metadata/native_primary_birth.zig").Publication,
     native_primary_retirement_route: u64,
+    native_primary_canceled_restore_range: u64,
+    native_primary_canceled_restore_mount: u64,
     native_primary_drain_scope: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest,
     verify_native_primary_retirement_support: @import("../metadata/native_primary_readiness.zig").RetirementSupport,
     fence_native_primary_range: u64,
@@ -467,7 +473,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
@@ -553,7 +559,7 @@ pub const Call = union(enum) {
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
-            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .managed_table_file => |command| command == .acknowledge,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
@@ -565,15 +571,15 @@ pub const Call = union(enum) {
     pub fn isMutation(self: @This()) bool {
         if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
-        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .confirm_native_restore_range or self == .publish_native_restore_table) return true;
+        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .advance_native_canceled_restore_range or self == .confirm_native_canceled_restore_drained_voter or self == .confirm_native_restore_range or self == .publish_native_restore_table) return true;
         if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt or self == .native_primary_restore_route or self == .observe_native_restore_publication) return false;
         if (self == .sql_publication_capture_work or self == .sql_graph_preparation_read or self == .sql_graph_preparation_outcome or self == .sql_extension_snapshot or self == .sql_extension_outcome) return false;
         if (self == .sql_publication_advance or self == .sql_publication_collection_ack or self == .sql_publication_slot_control or self == .sql_graph_preparation_admit) return true;
         // The owner narrows visibility and requires a body-bound read grant;
         // capturing a cohort never mutates the catalog or its topology.
         if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .native_primary_drop_target or self == .native_primary_reclaim_cut) return false;
-        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_point_route or self == .native_primary_backup_route or self == .native_primary_backup_plan or self == .native_primary_retirement_route or self == .native_primary_drain_scope or self == .verify_native_primary_retirement_support) return false;
+        if (self == .native_primary_drop_target or self == .native_primary_reclaim_cut or self == .native_primary_canceled_restore_reclaim_cut or self == .native_primary_canceled_restore_range or self == .native_primary_canceled_restore_mount) return false;
+        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_writer_resume_cut or self == .native_primary_point_route or self == .native_primary_backup_route or self == .native_primary_backup_plan or self == .native_primary_retirement_route or self == .native_primary_drain_scope or self == .verify_native_primary_retirement_support) return false;
         if (self == .query_population_job) return self.query_population_job.isMutation();
         if (self == .query_population_prepare) return false;
         return self == .managed_table_file or self == .reserve_managed_table or self == .admit_managed_replica_cohort or self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or

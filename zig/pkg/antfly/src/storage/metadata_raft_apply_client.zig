@@ -1512,6 +1512,11 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativeCanceledRestoreDrainedControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_canceled_restore_drained_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn nativePrimaryDrainScopeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_scope = request });
     }
@@ -1537,6 +1542,18 @@ pub const RaftApplyStore = struct {
 
     pub fn nativePrimaryRetirementRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_retirement_route = data_group });
+    }
+
+    pub fn nextCanceledRestoreWork(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, after: ?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkCursor) !?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkItem {
+        return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkItem, a, group, .{ .native_primary_canceled_restore_work = after });
+    }
+
+    pub fn nativeCanceledRestoreRangeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_range = data_group });
+    }
+
+    pub fn nativeCanceledRestoreMountCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_mount = data_group });
     }
 
     pub fn nativePrimaryPointRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").PointRouteRequest) ![]u8 {
@@ -1587,12 +1604,20 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_restore_plan = request });
     }
 
+    pub fn nativePrimaryWriterResumeCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_resume_cut = data_group });
+    }
+
     pub fn nativePrimaryWriterCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_cut = data_group });
     }
 
     pub fn nativePrimaryReclaimCut(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest) !?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut {
         return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut, a, group, .{ .native_primary_reclaim_cut = request });
+    }
+
+    pub fn nativeCanceledRestoreReclaimCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_reclaim_cut = request });
     }
 
     pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {

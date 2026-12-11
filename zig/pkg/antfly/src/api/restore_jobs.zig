@@ -190,6 +190,12 @@ pub const JobState = struct {
     created_at_ms: u64,
     updated_at_ms: u64,
     expires_at_ms: u64,
+
+    pub fn terminalNativeBackupLease(self: JobState) ?NativeBackupBinding {
+        if (!isTerminal(self.phase)) return null;
+        const pin = self.native_backup orelse return null;
+        return if (pin.retention_owner != null) pin else null;
+    }
 };
 
 /// The original selection remains in table_names for idempotency. The worker
@@ -6077,6 +6083,7 @@ test "native encrypted restore jobs retain immutable archive and target policy a
     try std.testing.expectEqual(completed_at, durable_result.value.updated_at_ms);
     try std.testing.expectEqual(completed_at + restore_job_retention_ms, durable_result.value.expires_at_ms);
     try std.testing.expectEqual(pin, durable_result.value.native_backup.?);
+    try std.testing.expectEqual(pin, durable_result.value.terminalNativeBackupLease().?);
     try std.testing.expect(containsTableIndex(durable_result.value.published_table_ranges.?, 0));
     try std.testing.expect(containsTableIndex(durable_result.value.completed_table_ranges.?, 0));
     try std.testing.expectError(error.RestoreJobFenced, completeNativeBackupAlloc(a, accepted, completed_at));
@@ -6087,6 +6094,13 @@ test "native encrypted restore jobs retain immutable archive and target policy a
     defer recovered_job.deinit();
     try std.testing.expectEqual(Phase.queued, recovered_job.value.phase);
     try std.testing.expectEqual(pin, recovered_job.value.native_backup.?);
+    const late_failure = try store.fail(a, attempt.value, "superseded encrypted restore attempt");
+    defer a.free(late_failure);
+    const still_active = try std.json.parseFromSlice(JobState, a, late_failure, .{});
+    defer still_active.deinit();
+    try std.testing.expectEqual(Phase.queued, still_active.value.phase);
+    try std.testing.expectEqual(pin, still_active.value.native_backup.?);
+    try std.testing.expect(still_active.value.terminalNativeBackupLease() == null);
     try immutable_inputs.validateReference(a, running, accepted);
     try std.testing.expectError(error.CorruptRestoreJobStore, immutable_inputs.validateReference(a, "{}", accepted));
     var different_pin = recovered_job.value;

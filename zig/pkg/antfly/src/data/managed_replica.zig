@@ -1338,11 +1338,16 @@ pub const Replica = struct {
         const path = try std.fs.path.join(a, &.{ layout.root_dir, NativePrimary.leaf });
         defer a.free(path);
         var handle: ?*anyopaque = null;
-        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_open(&.{
+        const request: kernel_abi.NativePrimaryOpenRequest = .{
             .primary = nativePrimaryRequest(node, mapped.storage, path, keys.keyring_path, native, false),
             .table_name = .fromSlice(table),
             .lsm_root_generation = mapped.storage.record.metadata_version,
-        }, &handle));
+        };
+        const status = if (cut.restore_plan_digest) |restore_plan|
+            kernel_abi.antfly_native_primary_resume(&.{ .writer = request, .restore_plan_digest = restore_plan }, &handle)
+        else
+            kernel_abi.antfly_native_primary_open(&request, &handle);
+        try kernel_errors.statusToError(status);
         const owner = handle orelse return error.StorageKernelFailure;
         errdefer kernel_abi.antfly_storage_owner_close(owner);
         if (replica.wal.store.conf_state.voters.len == 0 and
@@ -1670,12 +1675,29 @@ pub const Replica = struct {
             .data_group = group,
             .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
         });
+        try reclaimNativeDirectory(a, io, node, group, cut.record.fence.intent, .{ .released = cut });
+    }
+
+    pub fn reclaimCanceledNative(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, cut: native_birth.CanceledRestoreRange.ReclaimCut) !void {
+        const root = try local.storage_db_root_identity.load(a, io, node.replica_root_dir);
+        const group = cut.request.data_group;
+        try cut.validate(authority, .{
+            .data_group = group,
+            .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
+        });
+        try reclaimNativeDirectory(a, io, node, group, cut.intent, .{ .canceled = cut });
+    }
+
+    fn reclaimNativeDirectory(a: std.mem.Allocator, io: std.Io, node: Node, group: u64, intent: [32]u8, cut: union(enum) {
+        released: native_birth.Retirement.ReclaimCut,
+        canceled: native_birth.CanceledRestoreRange.ReclaimCut,
+    }) !void {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
         defer layout.deinit(a);
         const parent = std.fs.path.dirname(layout.root_dir).?;
         const live = std.fs.path.basename(layout.root_dir);
         var retired_buf: [160]u8 = undefined;
-        const retired = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-{s}", .{ live, &std.fmt.bytesToHex(cut.record.fence.intent, .lower) });
+        const retired = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-{s}", .{ live, &std.fmt.bytesToHex(intent, .lower) });
 
         var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -1686,7 +1708,10 @@ pub const Replica = struct {
         if (try hasPath(io, parent, live, .directory)) {
             if (staged or !try hasPath(io, layout.root_dir, NativePrimary.leaf, .directory))
                 return error.InvalidReplicaState;
-            try verifyReclaimableNative(a, io, node, layout, cut);
+            switch (cut) {
+                .released => |released| try verifyReclaimableNative(a, io, node, layout, released),
+                .canceled => |canceled| try verifyReclaimableCanceledNative(a, io, node, canceled),
+            }
             try dir.renamePreserve(live, dir, retired, io);
         }
         try fs_paths.syncDirPortable(io, parent);
@@ -1727,6 +1752,41 @@ pub const Replica = struct {
         if (!std.meta.eql(receipt, NativeRetirement{ .term = cut.record.fence.term, .index = cut.record.fence.index, .intent = cut.record.fence.intent }) or
             opened.wal.durableCompletedAppliedIndex() < receipt.index)
             return error.CatalogGenerationChanged;
+    }
+
+    fn verifyReclaimableCanceledNative(a: std.mem.Allocator, io: std.Io, node: Node, cut: native_birth.CanceledRestoreRange.ReclaimCut) !void {
+        const group = cut.request.data_group;
+        const version = cut.cancellation.transition_generation + 1;
+        const placement: StoragePlacement = .{
+            .authority = cut.cancellation.authority,
+            .metadata_epoch = version,
+            .store_id = node.store_id,
+            .root_incarnation = cut.request.target.root_incarnation,
+            .record = .{ .group_id = group, .replica_id = cut.replica_id, .local_node_id = node.node_id, .metadata_version = version, .bootstrap_mode = .empty },
+            .serving_state = .retiring,
+            .namespace = .{ .table_id = cut.cancellation.table_id, .shard_id = group, .range_id = cut.range_id },
+            .policy_id = .{ .bytes = cut.cancellation.destination_policy_id },
+        };
+        var opened = try openBoundPlacement(a, io, node, placement, null, .{
+            .range = .{ .start = cut.start_key, .end = cut.end_key orelse "" },
+            .schema_json = cut.schema_json,
+            .require_existing = true,
+        });
+        defer opened.deinit();
+        if (cut.fence) |fence| {
+            const receipt = (try opened.recoverNativeRetirement(a, group, fence.plan)) orelse return error.StorageOwnerAdmissionPending;
+            if (!std.meta.eql(receipt, NativeRetirement{ .term = fence.fence.term, .index = fence.fence.index, .intent = fence.fence.intent }) or
+                opened.wal.durableCompletedAppliedIndex() < receipt.index)
+                return error.CatalogGenerationChanged;
+            return;
+        }
+        const store = &opened.wal.store;
+        const conf = store.conf_state;
+        if (try store.storage().lastIndex() != 0 or store.compactedIndex() != 0 or !store.hard_state.eql(.{}) or
+            conf.voters.len != 0 or conf.learners.len != 0 or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or conf.auto_leave or
+            opened.wal.durable_snapshot.index != 0 or opened.wal.durableCompletedAppliedIndex() != 0 or
+            try opened.projection.latestBatch(group) != null)
+            return error.InvalidReplicaState;
     }
 
     pub fn encodeNativeRetirementProposal(self: *const Replica, a: std.mem.Allocator, intent: NativeRetirement.Intent) ![]u8 {
@@ -1819,7 +1879,10 @@ pub const Replica = struct {
         if (progress.value.rows != archive.row_count or !std.crypto.timing_safe.eql([32]u8, progress.value.logical_digest, archive.logical_digest))
             return error.CatalogGenerationChanged;
         const position = try @import("../api/native_restore_replay.zig").completionCursorReceipt(progress.value.cursor, archive.next);
-        if (self.wal.durableCompletedAppliedIndex() < position.index or try self.wal.store.storage().term(position.index) != position.term)
+        if (try self.wal.store.storage().term(position.index) != position.term) return error.ReadUnavailable;
+        // A follower can apply the final page through a commit-only Ready.
+        // Flush its local applied watermark before signing the completion.
+        if (!try self.wal.ensureDurablyAppliedThrough(self.wal.durable_hard_state.current_term, position.index))
             return error.ReadUnavailable;
         return .{
             .reservation = route.reservation,

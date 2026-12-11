@@ -152,6 +152,7 @@ pub const Handle = struct {
     storage_owner_transaction_recovery: ?*anyopaque = null,
     storage_owner_runtime_hooks: ?*anyopaque = null,
     storage_owner_native_primary_keys: ?*anyopaque = null,
+    storage_owner_native_restore_plan: ?[32]u8 = null,
     server_cleanup: ?*const fn (*Handle) void = null,
     server_context_release: ?*const fn (*anyopaque) void = null,
     /// Retained independently of storage/catalog generations. Foreground,

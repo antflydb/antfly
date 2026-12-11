@@ -1792,6 +1792,7 @@ pub const ApiHttpServerConfig = struct {
     native_primary_prepare: ?@import("../metadata/native_primary_readiness.zig").PreparePort = null,
     native_primary_mount: ?@import("../metadata/native_primary_readiness.zig").MountPort = null,
     native_primary_retirement_drain: ?@import("../metadata/native_primary_birth.zig").Retirement.DrainPort = null,
+    native_primary_canceled_restore_drain: ?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainPort = null,
     native_primary_retirement_applied: ?@import("../metadata/native_primary_readiness.zig").RetirementAppliedPort = null,
     native_primary_retirement_fence: ?@import("../metadata/native_primary_readiness.zig").RetirementFencePort = null,
     native_primary_retirement_support: ?@import("../metadata/native_primary_readiness.zig").RetirementSupportPort = null,
@@ -31204,13 +31205,15 @@ pub const ApiHttpServer = struct {
     fn handleRestoreExecutionFailure(self: *ApiHttpServer, state: restore_jobs.JobState, err: anyerror) !void {
         if (restoreJobErrorIsRetryable(err)) {
             const retried = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(err), restoreRetryDelayNs(err, state.job_id, state.attempt_id));
-            self.alloc.free(retried);
+            defer self.alloc.free(retried);
+            if (state.native_backup != null) self.releaseTerminalNativeRestoreRetention(retried);
             self.wakeRequeuedRestoreJobs();
             return;
         }
         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
         const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
-        self.alloc.free(failed);
+        defer self.alloc.free(failed);
+        if (state.native_backup != null) self.releaseTerminalNativeRestoreRetention(failed);
     }
 
     fn observeStoredNativeBackupRestore(self: *ApiHttpServer, table_name: []const u8, job_id: u64, pin: restore_jobs.NativeBackupBinding) !?@import("../metadata/native_primary_birth.zig").Publication {
@@ -31247,9 +31250,14 @@ pub const ApiHttpServer = struct {
         });
     }
 
-    fn releaseStoredNativeRestoreRetention(self: *ApiHttpServer, state: restore_jobs.JobState) void {
-        const pin = state.native_backup orelse return;
-        const owner = pin.retention_owner orelse return;
+    fn releaseTerminalNativeRestoreRetention(self: *ApiHttpServer, durable_record: []const u8) void {
+        // A superseded attempt can receive the newer job record from fail().
+        // Lease ownership belongs to the job until durable terminalization.
+        const parsed = std.json.parseFromSlice(restore_jobs.JobState, self.alloc, durable_record, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        const state = parsed.value;
+        const pin = state.terminalNativeBackupLease() orelse return;
+        const owner = pin.retention_owner.?;
         var location = self.openStoredNativeBackupLocation(state) catch |err| {
             std.log.warn("encrypted restore lease release deferred job_id={d} class={s}", .{ state.job_id, @errorName(err) });
             return;
@@ -31316,7 +31324,10 @@ pub const ApiHttpServer = struct {
             attempt_id_out,
         )) orelse return;
         defer self.alloc.free(begin.encoded);
-        if (begin.attempt_id == 0) return;
+        if (begin.attempt_id == 0) {
+            self.releaseTerminalNativeRestoreRetention(begin.encoded);
+            return;
+        }
         std.debug.assert(attempt_id_out.* == begin.attempt_id);
         // From here onward the exact running attempt is durable. Errors before
         // this boundary still belong to the queued predecessor and must never
@@ -31331,7 +31342,8 @@ pub const ApiHttpServer = struct {
             return error.CorruptRestoreJobStore;
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and state.scope != .cluster and state.source_kind != .cluster_cohort) {
             const failed = try self.restore_job_store.fail(self.alloc, state, "hot-standby restore requires a dependency-complete native cluster cohort");
-            self.alloc.free(failed);
+            defer self.alloc.free(failed);
+            if (state.native_backup != null) self.releaseTerminalNativeRestoreRetention(failed);
             return;
         }
         if (state.native_backup) |pin| {
@@ -31346,14 +31358,13 @@ pub const ApiHttpServer = struct {
                     else => err,
                 };
                 try self.handleRestoreExecutionFailure(state, failure);
-                if (!restoreJobErrorIsRetryable(failure)) self.releaseStoredNativeRestoreRetention(state);
                 return;
             };
             const completed = (try self.restore_job_store.loadRecord(self.alloc, state.job_id)) orelse return error.RestoreJobFenced;
             defer self.alloc.free(completed);
             if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, completed))
                 return error.RestoreJobFenced;
-            self.releaseStoredNativeRestoreRetention(state);
+            self.releaseTerminalNativeRestoreRetention(completed);
             return;
         }
         if (state.staging_attempt_id != 0) {
@@ -31642,10 +31653,7 @@ pub const ApiHttpServer = struct {
             }) orelse
                 return try contextualJsonErrorResponse(self.alloc, 404, "not found");
             self.signalRestoreRetryWakeup();
-            if (std.json.parseFromSlice(restore_jobs.JobState, self.alloc, cancelled, .{ .ignore_unknown_fields = true })) |state| {
-                defer state.deinit();
-                if (restore_jobs.isTerminal(state.value.phase)) self.releaseStoredNativeRestoreRetention(state.value);
-            } else |_| {}
+            self.releaseTerminalNativeRestoreRetention(cancelled);
             break :blk cancelled;
         } else (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return try contextualJsonErrorResponse(self.alloc, 404, "not found");
         defer self.alloc.free(encoded);
@@ -32166,6 +32174,7 @@ const RestoreJobWork = struct {
                 if (!self.waitForRetry(retry_delay_ms)) return false;
                 continue;
             };
+            if (outcome == .cancelled) self.releaseTerminalRetention();
             return outcome == .retry_queued;
         }
         return false;
@@ -32173,7 +32182,7 @@ const RestoreJobWork = struct {
 
     fn failExactAttempt(self: *RestoreJobWork, cause: anyerror, retry_delay_ms: *u64) void {
         while (self.authorityCurrent()) {
-            _ = self.server.restore_job_store.failRunningAttempt(
+            const failed = self.server.restore_job_store.failRunningAttempt(
                 self.server.alloc,
                 self.job_id,
                 self.attempt_id,
@@ -32187,8 +32196,18 @@ const RestoreJobWork = struct {
                 if (!self.waitForRetry(retry_delay_ms)) return;
                 continue;
             };
+            if (failed) self.releaseTerminalRetention();
             return;
         }
+    }
+
+    fn releaseTerminalRetention(self: *RestoreJobWork) void {
+        const encoded = (self.server.restore_job_store.loadRecord(self.server.alloc, self.job_id) catch |err| {
+            std.log.warn("terminal restore lease lookup deferred job_id={d} class={s}", .{ self.job_id, @errorName(err) });
+            return;
+        }) orelse return;
+        defer self.server.alloc.free(encoded);
+        self.server.releaseTerminalNativeRestoreRetention(encoded);
     }
 
     fn waitForRetry(self: *RestoreJobWork, retry_delay_ms: *u64) bool {
