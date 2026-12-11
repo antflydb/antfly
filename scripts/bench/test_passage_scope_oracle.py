@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from passage_scope_oracle import VECTOR, build
+from passage_scope_oracle import VECTOR, build, captured_plan
 
 
 class ScopeOracleTest(unittest.TestCase):
@@ -62,6 +62,25 @@ class ScopeOracleTest(unittest.TestCase):
                     json.dumps(expected, separators=(",", ":")).encode()
                 ).hexdigest(),
             )
+            receipt = Path(tmp) / "capture.log"
+            manifest = [dict(ordinal=0, vector=v, candidates=2)]
+            receipt.write_text(
+                "passage_shortlist ordinal=0 ids=[1,0]\n1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+            )
+            self.assertEqual(
+                build(
+                    captured_plan(manifest, receipt),
+                    [question],
+                    docs,
+                    [path],
+                    None,
+                    k=2,
+                ),
+                build(plan, [question], docs, [path], packed, k=2),
+            )
+            receipt.write_text(receipt.read_text().replace("[1,0]", "[0,0]"))
+            with self.assertRaisesRegex(ValueError, "incomplete shortlist"):
+                captured_plan(manifest, receipt)
             with self.assertRaisesRegex(ValueError, "outside source scope"):
                 build(plan, [dict(question, tenant="audit")], docs, [path], packed, k=2)
             with self.assertRaisesRegex(ValueError, "source vector mismatch"):

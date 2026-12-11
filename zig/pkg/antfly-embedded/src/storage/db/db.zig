@@ -161477,15 +161477,19 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     // Evict only clean files belonging to this fixture. Database open may
     // subsequently warm metadata; other processes keep their page caches.
+    const evict_primary = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY");
+    if (evict_primary and (frozen == null or builtin.os.tag != .linux)) return error.RequiresFrozenLinuxFixture;
     if (builtin.os.tag == .linux) {
         var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
         defer dir.close(std.testing.io);
         var walker = try dir.walk(a);
         defer walker.deinit();
         var evicted_pages: usize = 0;
+        var primary_pages: usize = 0;
         while (try walker.next(std.testing.io)) |entry| {
             if (entry.kind != .file) continue;
-            if (frozen != null and !std.mem.endsWith(u8, entry.path, ".afps") and
+            const primary = std.mem.endsWith(u8, entry.path, ".tbl") or std.mem.endsWith(u8, entry.path, ".seg");
+            if (frozen != null and !(evict_primary and primary) and !std.mem.endsWith(u8, entry.path, ".afps") and
                 !std.mem.endsWith(u8, entry.path, ".afvb") and !std.mem.endsWith(u8, entry.path, ".afvw")) continue;
             const file = try dir.openFile(std.testing.io, entry.path, .{});
             defer file.close(std.testing.io);
@@ -161494,7 +161498,13 @@ test "filtered passage page projects top 100 with bounded source reads" {
             if (size == 0) continue;
             const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
             defer std.posix.munmap(map);
-            evicted_pages += try @import("../benchmark_device_io.zig").evictMappedFile(a, file, map);
+            const pages = try @import("../benchmark_device_io.zig").evictMappedFile(a, file, map);
+            evicted_pages += pages;
+            if (primary) primary_pages += pages;
+        }
+        if (evict_primary) {
+            if (primary_pages == 0) return error.MissingPrimaryStorePages;
+            std.debug.print("passage_primary_eviction pages={d}\n", .{primary_pages});
         }
         if (evicted_pages == 0) return error.EmptyColdFixture;
         std.debug.print("passage_page_eviction pages={d}\n", .{evicted_pages});
@@ -161518,6 +161528,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads, last.bytes - first.bytes });
     }
     const Wave = struct {
+        capture_shortlist: bool,
         release_ns: u64 = 0,
         width: usize,
         admission: ?std.Io.Semaphore,
@@ -161568,6 +161579,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
             if (r.wave.arrived.fetchAdd(1, .acq_rel) + 1 == r.wave.width)
                 r.wave.ready.set(std.testing.io);
             r.wave.start.waitUncancelable(std.testing.io);
+            if (r.wave.capture_shortlist) hbc_mod.test_rerank_capture_ordinal = r.frozen_query.?.ordinal;
+            defer hbc_mod.test_rerank_capture_ordinal = null;
             r.check() catch |err| {
                 r.err = err;
             };
@@ -161661,8 +161674,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const limit = if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_INFLIGHT")) |v| try std.fmt.parseInt(usize, v, 10) else width;
     if (limit == 0 or limit > width) return error.InvalidPassageInflight;
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
+    const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
+    if (capture and plan == null) return error.RequiresFrozenServingManifest;
     for (0..waves) |repetition| {
-        var wave: Wave = .{ .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
+        var wave: Wave = .{ .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
         var threads: [8]std.Thread = undefined;
         var spawned: usize = 0;
