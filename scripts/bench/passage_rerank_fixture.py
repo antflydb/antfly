@@ -29,10 +29,66 @@ VECTOR = struct.Struct("<768f")
 POSTING_ROWS = 128
 
 
-def generate(path, seed, *, packed_copy=False):
+# Membership of the eight opening shortlists, aggregated without document IDs.
+OPENING_MEMBERSHIP = (
+    ((0,), 373),
+    ((0, 2), 148),
+    ((1,), 373),
+    ((1, 5), 148),
+    ((2,), 724),
+    ((3,), 789),
+    ((4,), 503),
+    ((5,), 724),
+    ((6,), 789),
+    ((7,), 449),
+)
+
+
+def opening_queries(rng, rows):
+    shuffled = rows.copy()
+    rng.shuffle(shuffled)
+    vectors = [[rng.uniform(-1, 1) for _ in range(768)] for _ in range(2)]
+    queries = [
+        {"ordinal": i, "vector": vectors[int(i >= 2)], "rows": []} for i in range(8)
+    ]
+    cursor = 0
+    for ordinals, count in OPENING_MEMBERSHIP:
+        members = shuffled[cursor : cursor + count]
+        for ordinal in ordinals:
+            queries[ordinal]["rows"].extend(members)
+        cursor += count
+    assert cursor == len(rows)
+    for query in queries:
+        rng.shuffle(query["rows"])
+    return queries
+
+
+def mixed_queries(rng, rows):
+    cursor = 0
+    queries = []
+    for ordinal, count in enumerate(COUNTS):
+        # Distribute the 459 cross-query repeats over the last seven readers.
+        repeats = 0 if ordinal == 0 else 65 + (ordinal <= 4)
+        selected = rng.sample(range(cursor), repeats)
+        selected.extend(range(cursor, cursor + count - repeats))
+        cursor += count - repeats
+        rng.shuffle(selected)
+        queries.append(
+            {
+                "ordinal": ordinal,
+                "vector": [rng.uniform(-1, 1) for _ in range(768)],
+                "rows": [rows[i] for i in selected],
+            }
+        )
+    assert cursor == UNIQUE
+    return queries
+
+
+def generate(path, seed, *, packed_copy=False, wave="mixed"):
     rng = random.Random(seed)
     path.mkdir(parents=True, exist_ok=False)
-    positions = list(range(UNIQUE))
+    unique = sum(n for _, n in OPENING_MEMBERSHIP) if wave == "opening" else UNIQUE
+    positions = list(range(unique))
     rng.shuffle(positions)
     native = path / "vectors.f32"
     packed = path / "packed.f32" if packed_copy else native
@@ -75,23 +131,9 @@ def generate(path, seed, *, packed_copy=False):
                 }
             )
         )
-    cursor = 0
-    queries = []
-    for ordinal, count in enumerate(COUNTS):
-        # Distribute the 459 cross-query repeats over the last seven readers.
-        repeats = 0 if ordinal == 0 else 65 + (ordinal <= 4)
-        selected = rng.sample(range(cursor), repeats)
-        selected.extend(range(cursor, cursor + count - repeats))
-        cursor += count - repeats
-        rng.shuffle(selected)
-        queries.append(
-            {
-                "ordinal": ordinal,
-                "vector": [rng.uniform(-1, 1) for _ in range(768)],
-                "rows": [rows[i] for i in selected],
-            }
-        )
-    assert cursor == UNIQUE
+    queries = (
+        opening_queries(rng, rows) if wave == "opening" else mixed_queries(rng, rows)
+    )
     paths = [str(packed.resolve()), str(native.resolve())]
     for name, sample in (
         ("broad", queries),
@@ -111,5 +153,6 @@ if __name__ == "__main__":
         action="store_true",
         help="also write densely packed identical vectors for certified rerank analysis",
     )
+    parser.add_argument("--wave", choices=("mixed", "opening"), default="mixed")
     args = parser.parse_args()
-    generate(args.output, args.seed, packed_copy=args.packed_copy)
+    generate(args.output, args.seed, packed_copy=args.packed_copy, wave=args.wave)
