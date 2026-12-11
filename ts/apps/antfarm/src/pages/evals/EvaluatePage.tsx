@@ -1,9 +1,14 @@
 import {
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
+  toast,
 } from "@antfly/design-system";
 import {
   CodeValue,
@@ -16,6 +21,7 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import type { GeneratorConfig } from "@antfly/sdk";
+import { ChevronRight } from "lucide-react";
 import { type ReactNode, useId, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { getChatRequestGenerator } from "@/components/playground/chat-generator";
@@ -24,13 +30,15 @@ import {
   GENERATOR_DEFAULT_CONFIG,
   GeneratorSelector,
 } from "@/components/playground/GeneratorSelector";
-import { useEvaluation } from "@/hooks/use-eval-sets";
+import { useCreateEvalSet, useEvalSets, useEvaluation } from "@/hooks/use-eval-sets";
 import { useGeneratorPreference } from "@/hooks/use-generator-preference";
 import { useIndexes } from "@/hooks/use-indexes";
 import {
   askAddressParams,
   askErrorMessage,
+  askFailureData,
   askIndexes,
+  generatorName,
   PLANNED_RETRIEVAL_LABEL,
   readAskGenerator,
   readAskIndex,
@@ -42,15 +50,22 @@ import {
   EVALUATION_KEPT,
   EVALUATION_STOPPED,
   EVALUATION_VIEWS,
+  type EvalItem,
   type EvalSet,
   type EvaluationRow,
+  evalItemsPath,
+  evalSetErrorMessage,
+  evaluatePath,
   evaluationErrorMessage,
   evaluationJson,
+  evaluationRequests,
+  evaluationResponses,
   evaluationStatus,
   evaluationSummary,
   formatEvaluationTime,
   formatScore,
   readEvaluationView,
+  SAMPLE_EVAL_SET,
 } from "@/lib/eval-sets";
 import type { SearchIndex } from "@/lib/search";
 import { evalSetPageCrumbs, useEvalSetPage } from "./use-eval-page";
@@ -84,49 +99,101 @@ function Wrapped({ text }: { text: string }) {
   return <span className="line-clamp-2 max-w-md min-w-40 whitespace-normal">{text}</span>;
 }
 
-/** What each item was asked, what was expected, what the model answered and what the judge said. */
-function Answers({ rows }: { rows: EvaluationRow[] }) {
+/** The value of one label of an item that was evaluated. */
+function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <ol className="flex flex-col">
-      {rows.map((row) => (
-        <li
-          key={row.itemId}
-          className="flex flex-col gap-2 border-b border-border py-4 last:border-0"
-        >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <h3 className="min-w-0 text-sm font-medium text-foreground">{row.question}</h3>
-            <StatusLabel {...evaluationStatus(row.outcome)} />
-            {row.outcome === "error" ? null : (
-              <span className="text-sm text-muted-foreground">{formatScore(row.score)}</span>
-            )}
-          </div>
-          <dl className="flex flex-col gap-2 text-sm">
-            <div>
-              <dt className="text-xs text-muted-foreground">Expected answer</dt>
-              <dd className="whitespace-pre-wrap break-words">{row.expectedAnswer}</dd>
-            </div>
-            {row.answer ? (
-              <div>
-                <dt className="text-xs text-muted-foreground">Answer</dt>
-                <dd className="whitespace-pre-wrap break-words">{row.answer}</dd>
-              </div>
-            ) : null}
-            {row.error ? (
-              <div>
-                <dt className="text-xs text-muted-foreground">Error</dt>
-                <dd>{row.error}</dd>
-              </div>
-            ) : row.reasoning ? (
-              <div>
-                <dt className="text-xs text-muted-foreground">Judge's reasoning</dt>
-                <dd className="whitespace-pre-wrap break-words">{row.reasoning}</dd>
-              </div>
-            ) : null}
-          </dl>
-        </li>
-      ))}
-    </ol>
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 whitespace-pre-wrap break-words">{children}</dd>
+    </div>
   );
+}
+
+/**
+ * One item that was evaluated: its status, question, score and time on a
+ * line that opens to the question, the expected answer, the answer and what
+ * the judge said, or the error and what the server said.
+ */
+function ResultRow({ row }: { row: EvaluationRow }) {
+  return (
+    <Collapsible className="flex min-w-0 flex-col" data-slot="evaluation-result">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          className="group h-auto min-h-10 w-full min-w-0 justify-start gap-3 whitespace-normal px-2 py-2 text-left font-normal"
+        >
+          <ChevronRight
+            aria-hidden="true"
+            className="shrink-0 transition-transform group-data-[state=open]:rotate-90"
+          />
+          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+            <StatusLabel {...evaluationStatus(row.outcome)} />
+            <span className="min-w-0 flex-1 break-words text-sm text-foreground">
+              {row.question}
+            </span>
+            {row.outcome === "error" ? null : (
+              <span className="text-sm tabular-nums text-muted-foreground">
+                {formatScore(row.score)}
+              </span>
+            )}
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {formatEvaluationTime(row.durationMs)}
+            </span>
+          </span>
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="min-w-0 pt-1 pb-3 pl-9">
+        <dl className="flex flex-col gap-2 text-sm">
+          <Field label="Question">{row.question}</Field>
+          <Field label="Expected answer">{row.expectedAnswer}</Field>
+          {row.answer ? <Field label="Answer">{row.answer}</Field> : null}
+          {row.error ? <Field label="Error">{row.error}</Field> : null}
+          {row.reasoning ? <Field label="Judge's reasoning">{row.reasoning}</Field> : null}
+        </dl>
+        {row.serverMessage ? (
+          <div className="pt-2">
+            <CodeValue value={row.serverMessage} label="Server message" />
+          </div>
+        ) : null}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/** The items of the set, as the request shows them beside its fields. */
+const ITEMS_SHOWN = 10;
+
+function SetItems({ items }: { items: EvalItem[] }) {
+  if (items.length === 0) {
+    return <p className="text-sm text-muted-foreground">This eval set has no items yet.</p>;
+  }
+  const shown = items.slice(0, ITEMS_SHOWN);
+  const more = items.length - shown.length;
+  return (
+    <div className="flex flex-col gap-2">
+      <ol className="flex flex-col divide-y divide-border">
+        {shown.map((item) => (
+          <li key={item.id} className="flex min-w-0 flex-col gap-0.5 py-2 text-sm">
+            <span className="break-words text-foreground">{item.question}</span>
+            <span className="line-clamp-2 break-words text-xs text-muted-foreground">
+              {item.referenceAnswer}
+            </span>
+          </li>
+        ))}
+      </ol>
+      {more > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {more === 1 ? "1 more item." : `${more} more items.`}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function generatorLabel(generator: GeneratorConfig | null): string {
+  if (!generator) return "Server default";
+  return generatorName(generator) ?? generator.provider;
 }
 
 function Evaluate({
@@ -139,11 +206,14 @@ function Evaluate({
   indexes: SearchIndex[];
 }) {
   const [params] = useSearchParams();
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const navigate = useNavigate();
+  const setId = useId();
   const indexId = useId();
   const indexHelpId = useId();
   const view = readEvaluationView(params);
+  const { sets } = useEvalSets();
+  const createEvalSet = useCreateEvalSet();
 
   // The index and the models chosen on the page are kept in the address.
   const [index, setIndex] = useState(() => readAskIndex(params, indexes));
@@ -176,7 +246,7 @@ function Evaluate({
       preventScrollReset: true,
     });
   };
-  // A result is always of the options on the page: changing one takes it away.
+  // The result stays when an option changes. The next run uses the options on the page.
   const change = (patch: {
     index?: string;
     answerModel?: GeneratorConfig | null;
@@ -186,7 +256,6 @@ function Evaluate({
     setIndex(next.index);
     setAnswerModel(next.answerModel);
     setJudgeModel(next.judgeModel);
-    evaluation.clear();
     write(next);
   };
 
@@ -195,33 +264,94 @@ function Evaluate({
   const preferred = dashboardGenerator?.provider === "chatgpt" ? null : dashboardGenerator;
   const generator = getChatRequestGenerator(answerModel ?? preferred ?? null);
   const judge = getChatRequestGenerator(judgeModel ?? DEFAULT_JUDGE) ?? DEFAULT_JUDGE;
+  const options = { index, generator, judge };
+
+  // What the result on the page was run with: its requests and its answer model.
+  const [ran, setRan] = useState<{ requests: string; model: string } | null>(null);
+  const run = () => {
+    setRan({
+      requests: evaluationRequests(table, set.items, options),
+      model: generatorLabel(generator),
+    });
+    void evaluation.run(set.items, options);
+  };
 
   const { rows, isRunning } = evaluation;
   const summary = useMemo(() => evaluationSummary(rows), [rows]);
   const needs = set.items.length === 0 ? "Add an item to this eval set." : null;
   const viewHref = (chosen: string) => {
     const next = new URLSearchParams(params);
-    if (chosen === "table") next.delete("view");
+    if (chosen === "results") next.delete("view");
     else next.set("view", chosen);
     const query = next.toString();
     return query ? `${pathname}?${query}` : pathname;
   };
+
+  // Another set is opened at its own address, with the same index and models.
+  const openSet = (name: string) => navigate(`${evaluatePath(table, name)}${search}`);
+  const loadSample = async () => {
+    if (!sets.some((entry) => entry.name === SAMPLE_EVAL_SET.name)) {
+      try {
+        await createEvalSet.mutateAsync(SAMPLE_EVAL_SET);
+      } catch (cause) {
+        toast.error(evalSetErrorMessage(cause));
+        return;
+      }
+    }
+    openSet(SAMPLE_EVAL_SET.name);
+  };
+
+  const reset = () => {
+    evaluation.clear();
+    setRan(null);
+    change({ index: indexes[0]?.name ?? "", answerModel: null, judgeModel: null });
+  };
+
+  // The Raw view shows the requests the form holds, and with the result they
+  // were sent for, what came back.
+  const formRequests = set.items.length > 0 ? evaluationRequests(table, set.items, options) : null;
+  const shownRan = ran && (rows.length > 0 || isRunning || evaluation.stopped) ? ran : null;
+  const raw =
+    shownRan && (isRunning || shownRan.requests === formRequests)
+      ? { request: shownRan.requests, response: evaluationResponses(rows) }
+      : { request: formRequests, response: null };
+
+  const failure = evaluation.error && !isRunning ? evaluation.error : null;
+  const serverMessage = failure ? askFailureData(failure) : null;
+  const hasResult = rows.length > 0 || isRunning || evaluation.stopped;
 
   return (
     <WorkbenchPage
       title="Evaluate"
       description={EVALUATE_DESCRIPTION}
       parents={evalSetPageCrumbs(table, set.name)}
+      samples={[{ name: SAMPLE_EVAL_SET.name, onSelect: () => void loadSample() }]}
+      reset={{ label: "Reset request", onSelect: reset }}
       run={{ label: RUN, running: isRunning, needs }}
-      onRun={() => void evaluation.run(set.items, { index, generator, judge })}
+      onRun={run}
       onCancel={evaluation.cancel}
     >
-      <WorkbenchRequest>
-        <p className="text-sm text-muted-foreground">
-          {set.items.length === 1
-            ? `The 1 question of ${set.name} is asked.`
-            : `The ${set.items.length} questions of ${set.name} are asked, one after another.`}
-        </p>
+      <WorkbenchRequest
+        against={{
+          title: "Items",
+          edit: { label: "Edit items", href: evalItemsPath(table, set.name) },
+          children: <SetItems items={set.items} />,
+        }}
+      >
+        <FormField label="Eval set" htmlFor={setId}>
+          <Select value={set.name} onValueChange={openSet}>
+            <SelectTrigger id={setId} className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {sets.map((entry) => (
+                <SelectItem key={entry.name} value={entry.name}>
+                  {`${entry.name} (${entry.items.length === 1 ? "1 item" : `${entry.items.length} items`})`}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </FormField>
         <FormField label="Index" htmlFor={indexId}>
           <Select
             value={index || PLANNED}
@@ -282,35 +412,50 @@ function Evaluate({
         </Group>
       </WorkbenchRequest>
       <WorkbenchResult
+        title="Evaluation"
         before={EVALUATE_BEFORE}
         summary={`${summary.passed} of ${summary.total} passed. ${EVALUATION_KEPT}`}
+        ran={{
+          count: {
+            label: "Questions",
+            value: `${rows.length} of ${evaluation.total}`,
+          },
+          model: shownRan?.model,
+          time: formatEvaluationTime(summary.durationMs),
+          more: [
+            { label: "Passed", status: { kind: "ok", label: String(summary.passed) } },
+            { label: "Failed", status: { kind: "error", label: String(summary.failed) } },
+            { label: "Errors", status: { kind: "warn", label: String(summary.errors) } },
+          ],
+        }}
         error={
-          evaluation.error && !isRunning
+          failure
             ? {
                 title: "Unable to run this evaluation",
-                message: evaluationErrorMessage(evaluation.error),
+                message: evaluationErrorMessage(failure),
+                data: serverMessage ? { label: "Server message", value: serverMessage } : undefined,
               }
             : null
         }
         partial
         views={{ value: view, options: [...EVALUATION_VIEWS], hrefFor: viewHref }}
+        raw={raw}
+        copy={
+          rows.length > 0
+            ? { label: "Copy results", value: evaluationJson({ set: set.name, table }, rows) }
+            : undefined
+        }
       >
-        {rows.length > 0 || isRunning || evaluation.stopped ? (
+        {hasResult ? (
           <div className="flex flex-col gap-4">
             <p className="text-sm text-muted-foreground" role={isRunning ? undefined : "status"}>
               {isRunning
                 ? `Asking question ${Math.min(rows.length + 1, evaluation.total)} of ${evaluation.total}.`
                 : evaluation.stopped
                   ? EVALUATION_STOPPED
-                  : `${rows.length} of ${evaluation.total} questions asked.`}
+                  : `Average score ${formatScore(summary.averageScore)}.`}
             </p>
-            {rows.length === 0 ? null : view === "json" ? (
-              <CodeValue
-                value={evaluationJson({ set: set.name, table }, rows)}
-                label="Evaluation as JSON"
-                copyName="JSON"
-              />
-            ) : (
+            {rows.length === 0 ? null : view === "table" ? (
               <>
                 <RecordsTable
                   label="Summary"
@@ -325,42 +470,46 @@ function Evaluate({
                     { header: "Duration", cell: (row) => formatEvaluationTime(row.durationMs) },
                   ]}
                 />
-                {view === "answers" ? (
-                  <Answers rows={rows} />
-                ) : (
-                  <RecordsTable<EvaluationRow>
-                    label="Evaluated questions"
-                    rows={rows}
-                    rowKey={(row) => row.itemId}
-                    columns={[
-                      { header: "Question", cell: (row) => <Wrapped text={row.question} /> },
-                      {
-                        header: "Score",
-                        align: "end",
-                        cell: (row) => (row.outcome === "error" ? null : formatScore(row.score)),
-                      },
-                      {
-                        header: "Result",
-                        cell: (row) => (
-                          <div className="flex flex-col gap-0.5">
-                            <StatusLabel {...evaluationStatus(row.outcome)} />
-                            {row.error ? (
-                              <span className="max-w-xs whitespace-normal text-xs text-muted-foreground">
-                                {row.error}
-                              </span>
-                            ) : null}
-                          </div>
-                        ),
-                      },
-                      {
-                        header: "Duration",
-                        align: "end",
-                        cell: (row) => formatEvaluationTime(row.durationMs),
-                      },
-                    ]}
-                  />
-                )}
+                <RecordsTable<EvaluationRow>
+                  label="Evaluated questions"
+                  rows={rows}
+                  rowKey={(row) => row.itemId}
+                  columns={[
+                    { header: "Question", cell: (row) => <Wrapped text={row.question} /> },
+                    {
+                      header: "Score",
+                      align: "end",
+                      cell: (row) => (row.outcome === "error" ? null : formatScore(row.score)),
+                    },
+                    {
+                      header: "Result",
+                      cell: (row) => (
+                        <div className="flex flex-col gap-0.5">
+                          <StatusLabel {...evaluationStatus(row.outcome)} />
+                          {row.error ? (
+                            <span className="max-w-xs whitespace-normal text-xs text-muted-foreground">
+                              {row.error}
+                            </span>
+                          ) : null}
+                        </div>
+                      ),
+                    },
+                    {
+                      header: "Duration",
+                      align: "end",
+                      cell: (row) => formatEvaluationTime(row.durationMs),
+                    },
+                  ]}
+                />
               </>
+            ) : (
+              <ol aria-label="Evaluated questions" className="flex flex-col divide-y divide-border">
+                {rows.map((row) => (
+                  <li key={row.itemId} className="py-1">
+                    <ResultRow row={row} />
+                  </li>
+                ))}
+              </ol>
             )}
           </div>
         ) : undefined}

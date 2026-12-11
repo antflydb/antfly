@@ -82,7 +82,22 @@ test("an eval set is created, filled, evaluated, exported and deleted", async ({
   await content(page).getByRole("link", { name: "Run evaluation" }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/evals\/Capitals\/run$/);
   await expect(breadcrumb(page)).toHaveText(/Eval sets.*Capitals.*Evaluate/);
+  // The set's items are shown beside the request.
+  await expect(
+    content(page).getByRole("region", { name: "Items" }).getByText("What is the capital of Peru?")
+  ).toBeVisible();
   await content(page).getByRole("button", { name: "Run evaluation" }).click();
+
+  // The first view lists each result, which opens to the answer and what the judge said.
+  const results = content(page).getByRole("list", { name: "Evaluated questions" });
+  await expect(results.getByRole("listitem")).toHaveCount(2);
+  await results.getByRole("button", { name: /What is the capital of Peru\?/ }).click();
+  await expect(content(page).getByText("It differs.")).toBeVisible();
+  await expect(content(page).getByText("Answer 2")).toBeVisible();
+  await expect(content(page).getByRole("button", { name: "Copy results" })).toBeVisible();
+
+  await content(page).getByRole("radio", { name: "Table", exact: true }).click();
+  await expect(page).toHaveURL(/view=table$/);
   const rows = content(page).getByRole("table", { name: "Evaluated questions" });
   await expect(rows.getByRole("row")).toHaveCount(3);
   await expect(rows.getByRole("row").nth(1)).toContainText("Passed");
@@ -96,12 +111,9 @@ test("an eval set is created, filled, evaluated, exported and deleted", async ({
     steps: { eval: { ground_truth: { expectations: "Paris." } } },
   });
 
-  await content(page).getByRole("radio", { name: "Answers", exact: true }).click();
-  await expect(page).toHaveURL(/view=answers$/);
-  await expect(content(page).getByText("It differs.")).toBeVisible();
-  await expect(content(page).getByText("Answer 2")).toBeVisible();
-  await content(page).getByRole("radio", { name: "JSON", exact: true }).click();
-  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
+  await content(page).getByRole("radio", { name: "Raw", exact: true }).click();
+  await expect(page).toHaveURL(/view=raw$/);
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("It differs.");
 
   // The same set is listed under another table: sets belong to the browser.
   await page.goto("/tables/archive/evals");
@@ -158,13 +170,18 @@ test("an evaluation shows a refused question as an error row and can be run agai
   await page.getByRole("menuitem", { name: "Add sample eval set" }).click();
   await content(page).getByRole("link", { name: "Run evaluation" }).click();
   await content(page).getByRole("button", { name: "Run evaluation" }).press("Enter");
-  const rows = content(page).getByRole("table", { name: "Evaluated questions" });
-  await expect(rows.getByRole("row")).toHaveCount(4);
-  await expect(rows.getByRole("row").nth(1)).toContainText("Error");
-  await expect(rows.getByRole("row").nth(1)).toContainText("did not accept this request");
-  await expect(content(page).getByText("steps.generation")).toHaveCount(0);
+  const results = content(page).getByRole("list", { name: "Evaluated questions" });
+  await expect(results.getByRole("listitem")).toHaveCount(3);
+  const first = results.getByRole("listitem").first();
+  await expect(first).toContainText("Error");
+  // The row opens to the page's sentence and what the server said.
+  await first.getByRole("button").click();
+  await expect(first).toContainText("did not accept this request");
+  await expect(first.getByRole("group", { name: "Server message" })).toContainText(
+    "steps.generation requires a generator"
+  );
 
   api.state.refuse = false;
   await content(page).getByRole("button", { name: "Run evaluation" }).click();
-  await expect(rows.getByRole("row").nth(1)).toContainText("Passed");
+  await expect(results.getByRole("listitem").first()).toContainText("Passed");
 });

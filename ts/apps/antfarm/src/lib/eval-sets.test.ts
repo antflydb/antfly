@@ -229,7 +229,7 @@ describe("an evaluation", () => {
     expect(evaluationRow(ITEM, { generation: "An answer" } as never, 10).outcome).toBe("error");
   });
 
-  it("gives a failed request a sentence, never the server's text", () => {
+  it("gives a failed request a sentence, with the server's text apart as data", () => {
     const row = failedEvaluationRow(
       ITEM,
       new ApiRequestError("HTTP 400", 400, { error: "steps.generation requires a generator" }),
@@ -238,6 +238,7 @@ describe("an evaluation", () => {
     expect(row.outcome).toBe("error");
     expect(row.error).toContain("did not accept this request");
     expect(row.error).not.toContain("steps.generation");
+    expect(row.serverMessage).toContain("steps.generation requires a generator");
   });
 
   it("stops at a failure every item would meet", () => {
@@ -271,9 +272,10 @@ describe("an evaluation", () => {
   });
 
   it("reads its view from the address", () => {
-    expect(readEvaluationView(new URLSearchParams(""))).toBe("table");
-    expect(readEvaluationView(new URLSearchParams("view=answers"))).toBe("answers");
-    expect(readEvaluationView(new URLSearchParams("view=nope"))).toBe("table");
+    expect(readEvaluationView(new URLSearchParams(""))).toBe("results");
+    expect(readEvaluationView(new URLSearchParams("view=table"))).toBe("table");
+    expect(readEvaluationView(new URLSearchParams("view=raw"))).toBe("raw");
+    expect(readEvaluationView(new URLSearchParams("view=nope"))).toBe("results");
   });
 });
 

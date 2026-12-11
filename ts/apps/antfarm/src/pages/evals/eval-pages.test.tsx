@@ -28,7 +28,20 @@ vi.mock("@/components/playground/GeneratorSelector", () => ({
   GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4o-mini" },
   formatGeneratorSummary: (config: { provider: string; model: string }) =>
     `${config.provider}/${config.model}`,
-  GeneratorSelector: ({ defaultLabel }: { defaultLabel: string }) => <p>{defaultLabel}</p>,
+  GeneratorSelector: ({
+    defaultLabel,
+    onChange,
+  }: {
+    defaultLabel: string;
+    onChange: (value: unknown) => void;
+  }) => (
+    <div>
+      <p>{defaultLabel}</p>
+      <button type="button" onClick={() => onChange({ provider: "ollama", model: "llama3" })}>
+        {`Choose llama3 for ${defaultLabel}`}
+      </button>
+    </div>
+  ),
 }));
 
 beforeAll(() => {
@@ -275,7 +288,7 @@ describe("Evaluate", () => {
   it("asks every question of the set, and shows each row and the summary", async () => {
     const { asked } = server();
     createEvalSet("Capitals", SAMPLE_EVAL_SET.items);
-    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run");
+    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run?view=table");
     const run = await screen.findByRole("button", { name: "Run evaluation" });
     expect(screen.getByText(/Run the evaluation to see/)).toBeTruthy();
     expect(asked).toHaveLength(0);
@@ -293,18 +306,85 @@ describe("Evaluate", () => {
     const summary = within(screen.getByRole("table", { name: "Summary" })).getAllByRole("row")[1];
     expect(summary?.textContent).toMatch(/^3300100%/);
     await waitFor(() => expect(screen.getAllByText(/3 of 3 passed/).length).toBeGreaterThan(0));
+    // The result bar counts the questions and each outcome as a status.
+    const facts = screen
+      .getByRole("region", { name: "Evaluation" })
+      .querySelector("dl") as HTMLElement;
+    expect(within(facts).getByText("3 of 3")).toBeTruthy();
+    expect(within(facts).getByText("Passed")).toBeTruthy();
+    expect(within(facts).getByText("Server default")).toBeTruthy();
   });
 
-  it("shows the answers and the judge's reasoning in the Answers view, and JSON in the JSON view", async () => {
+  it("opens each result to its question, expected answer, answer and the judge's reasoning", async () => {
     server();
     createEvalSet("Capitals", [SAMPLE_EVAL_SET.items[0] as never]);
-    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run?view=answers");
+    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run");
     fireEvent.click(await screen.findByRole("button", { name: "Run evaluation" }));
-    expect(await screen.findByText("Matches.")).toBeTruthy();
-    expect(screen.getByText("Paris.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("radio", { name: "JSON" }));
-    await waitFor(() => expect(address()).toContain("view=json"));
-    expect(await screen.findByRole("button", { name: "Copy JSON" })).toBeTruthy();
+    const results = await screen.findByRole("list", { name: "Evaluated questions" });
+    expect(await screen.findByText("Average score 100%.")).toBeTruthy();
+    const row = within(results).getByRole("button", { name: /What is the capital of France\?/ });
+    expect(row.textContent).toContain("Passed");
+    expect(row.textContent).toContain("100%");
+    fireEvent.click(row);
+    expect(within(results).getByText("Expected answer")).toBeTruthy();
+    expect(within(results).getByText("Paris is the capital of France.")).toBeTruthy();
+    expect(within(results).getByText("Paris.")).toBeTruthy();
+    expect(within(results).getByText("Matches.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy results" })).toBeTruthy();
+
+    // Raw holds the request of each item and what came back for it.
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() => expect(address()).toContain("view=raw"));
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain(
+      '"query": "What is the capital of France?"'
+    );
+    expect(screen.getByRole("group", { name: "Response" }).textContent).toContain(
+      '"generation": "Paris."'
+    );
+  });
+
+  it("shows the set's items beside the request, and opens another set or the sample", async () => {
+    server();
+    createEvalSet("Capitals", SAMPLE_EVAL_SET.items);
+    createEvalSet("Rivers", [{ question: "Longest river?", referenceAnswer: "The Nile." }]);
+    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run?index=full_text_index_v0");
+    await screen.findByRole("button", { name: "Run evaluation" });
+    const items = screen.getByRole("region", { name: "Items" });
+    expect(within(items).getByText("What is the capital of France?")).toBeTruthy();
+    expect(within(items).getByRole("link", { name: "Edit items" }).getAttribute("href")).toBe(
+      "/tables/docs/evals/Capitals/items"
+    );
+
+    fireEvent.click(screen.getByLabelText("Eval set"));
+    fireEvent.click(await screen.findByRole("option", { name: "Rivers (1 item)" }));
+    await waitFor(() =>
+      expect(address()).toBe("/tables/docs/evals/Rivers/run?index=full_text_index_v0")
+    );
+    expect(await screen.findByText("Longest river?")).toBeTruthy();
+
+    // The sample is created when this browser does not have it, and opened.
+    fireEvent.click(screen.getByRole("button", { name: "Load sample" }));
+    await waitFor(() =>
+      expect(address()).toBe("/tables/docs/evals/Sample%20eval%20set/run?index=full_text_index_v0")
+    );
+    expect(readEvalSets().map((set) => set.name)).toContain("Sample eval set");
+    expect(await screen.findByText("Who designed the Eiffel Tower?")).toBeTruthy();
+  });
+
+  it("keeps the result when an option changes, and Reset request takes it away", async () => {
+    server();
+    createEvalSet("Capitals", [SAMPLE_EVAL_SET.items[0] as never]);
+    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run");
+    fireEvent.click(await screen.findByRole("button", { name: "Run evaluation" }));
+    expect(await screen.findByText("Average score 100%.")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose llama3 for The default generator" })
+    );
+    await waitFor(() => expect(address()).toContain("provider=ollama&model=llama3"));
+    expect(screen.getByText("Average score 100%.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reset request" }));
+    await waitFor(() => expect(screen.queryByText("Average score 100%.")).toBeNull());
+    expect(screen.getByText(/Run the evaluation to see/)).toBeTruthy();
   });
 
   it("gives an item whose request was refused an error row, and goes on", async () => {
@@ -324,7 +404,7 @@ describe("Evaluate", () => {
           };
     });
     createEvalSet("Capitals", SAMPLE_EVAL_SET.items.slice(0, 2));
-    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run");
+    renderConsole(ROUTES, "/tables/docs/evals/Capitals/run?view=table");
     fireEvent.click(await screen.findByRole("button", { name: "Run evaluation" }));
     const rows = await screen.findByRole("table", { name: "Evaluated questions" });
     await waitFor(() => expect(within(rows).getAllByRole("row")).toHaveLength(3));
@@ -333,8 +413,14 @@ describe("Evaluate", () => {
     expect(within(rows).getAllByRole("row")[1]?.textContent).toContain(
       "did not accept this request"
     );
-    expect(screen.queryByText(/steps\.generation/)).toBeNull();
     expect(within(rows).getAllByRole("row")[2]?.textContent).toContain("Failed");
+    // The row opens to what the server said, as data.
+    fireEvent.click(screen.getByRole("radio", { name: "Results" }));
+    const results = await screen.findByRole("list", { name: "Evaluated questions" });
+    fireEvent.click(within(results).getAllByRole("button")[0] as HTMLElement);
+    expect(within(results).getByRole("group", { name: "Server message" }).textContent).toContain(
+      "steps.generation requires a generator"
+    );
   });
 
   it("stops at a session that ended, with the error in place of the result", async () => {
@@ -382,8 +468,8 @@ describe("Evaluate", () => {
     expect(await screen.findByText("Asking question 2 of 3.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
     expect(await screen.findByText("Stopped. The items that finished are shown.")).toBeTruthy();
-    const rows = screen.getByRole("table", { name: "Evaluated questions" });
-    expect(within(rows).getAllByRole("row")).toHaveLength(2);
+    const rows = screen.getByRole("list", { name: "Evaluated questions" });
+    expect(within(rows).getAllByRole("listitem")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Run evaluation" })).toBeTruthy();
   });
 

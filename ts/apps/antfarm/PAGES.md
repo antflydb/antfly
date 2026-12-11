@@ -689,8 +689,12 @@ found", with the way back to Eval sets.
 
 ### Evaluate (`T/evals/{set}/run`, Workbench)
 
-- **Request:** Index (a vector index of the table, or none, and then the model plans
-  full-text searches), Answer model, Judge model. The eval set is in the address.
+- **Request:** Eval set (a select of this browser's sets, each with its number of items;
+  choosing one opens its Evaluate page with the same index and models), Index (a vector
+  index of the table, or none, and then the model plans full-text searches), Answer
+  model, Judge model. After the fields, the set's items: each question with its expected
+  answer, the first ten and how many more, under "Items" with "Edit items", which opens
+  the set's items.
 - **Answer model:** the default generator of Preferences, or one chosen on the page. With
   neither, the request names no generator and the server's own default answers.
 - **Judge model:** the default judge, or one chosen on the page.
@@ -700,18 +704,28 @@ found", with the way back to Eval sets.
   the page (`provider` and `model`, `judge-provider` and `judge-model`) and the view
   (`view`). An evaluation is never run from the address.
 - **Result:** the questions are asked one after another, and each row is shown as its
-  item finishes. Views: Table (the summary as one row: Total, Passed, Failed, Errors,
-  Average score, Duration; then one row per item: Question, Score, Result, Duration),
-  Answers (each question with the expected answer, the answer and the judge's
-  reasoning), JSON (the same, as data).
-- A question the server refuses is a row with the result "Error" and one sentence. A
-  failure every question would meet (no answer from the server, a session that ended)
-  stops the evaluation and is shown in place of the result.
-- Changing the index or a model takes the result away, so a result is always of the
-  options on the page. A result is kept only while the page is open.
+  item finishes. Views: Results (the average score, then one line per item with its
+  status, question, score and time, which opens to the question, the expected answer,
+  the answer, the judge's reasoning, and for an error its sentence and what the server
+  said as data), Table (the summary as one row: Total, Passed, Failed, Errors, Average
+  score, Duration; then one row per item: Question, Score, Result, Duration), and Raw
+  (the request of each item the form holds, and with the result they were sent for,
+  what came back for each).
+- **Result bar:** the questions asked of the total, the answer model the result was run
+  with, the time, and Passed, Failed and Errors as statuses with their counts, then
+  "Copy results" (the evaluation as JSON).
+- **Header:** "Load sample" opens the sample eval set, and adds it to this browser when
+  it is not there. "Reset request" takes the result away and puts the index and the
+  models back.
+- A question the server refuses is a row with the result "Error", one sentence, and
+  what the server said. A failure every question would meet (no answer from the server,
+  a session that ended) stops the evaluation and is shown in place of the result, with
+  what the server said as data.
+- The result stays when the index or a model changes, and the next run uses the options
+  on the page. A result is kept only while the page is open.
 - **Choices:** runs: on the button / steps: one run / layout: beside, with the set's items
-  after the request and "Edit items" / first view: Table / views: Table, Answers, JSON,
-  Raw / comparing: none / samples: none.
+  after the request and "Edit items" / first view: Results (text) / views: Results,
+  Table, Raw / comparing: none / samples: one.
 
 ### Embedding explorer (`T/explore/embeddings`, Workbench)
 

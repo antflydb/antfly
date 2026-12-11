@@ -16,6 +16,7 @@ import {
   type RetrievalAgentResult,
 } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
+import { askFailureData } from "@/lib/ask";
 import { tablePagePath } from "@/lib/routes";
 import type { TablesApi } from "@/lib/tables";
 
@@ -366,6 +367,10 @@ export interface EvaluationRow {
   reasoning: string;
   /** For an item that ended in an error: the sentence that says why. */
   error: string | null;
+  /** For a request that was refused or failed: what the server said, as data. */
+  serverMessage: string | null;
+  /** The response as it arrived, or null when none did. */
+  response: RetrievalAgentResult | null;
   durationMs: number;
 }
 
@@ -390,6 +395,8 @@ export function evaluationRow(
     outcome: !judged ? "error" : correctness?.pass ? "passed" : "failed",
     reasoning,
     error: judged ? null : "The judge could not score this answer.",
+    serverMessage: null,
+    response: result ?? null,
     durationMs,
   };
 }
@@ -409,6 +416,8 @@ export function failedEvaluationRow(
     outcome: "error",
     reasoning: "",
     error: evaluationErrorMessage(error),
+    serverMessage: askFailureData(error),
+    response: null,
     durationMs,
   };
 }
@@ -506,15 +515,41 @@ export function evaluationJson(
 }
 
 export const EVALUATION_VIEWS = [
+  { value: "results", label: "Results" },
   { value: "table", label: "Table" },
-  { value: "answers", label: "Answers" },
-  { value: "json", label: "JSON" },
 ] as const;
-export type EvaluationView = (typeof EVALUATION_VIEWS)[number]["value"];
+/** The views of an evaluation, with the Raw view the template adds. */
+export type EvaluationView = (typeof EVALUATION_VIEWS)[number]["value"] | "raw";
 
+/** The view the address names. The first view, Results, is named by none. */
 export function readEvaluationView(params: URLSearchParams): EvaluationView {
   const named = params.get("view");
-  return EVALUATION_VIEWS.find((view) => view.value === named)?.value ?? "table";
+  return named === "table" || named === "raw" ? named : "results";
+}
+
+/** The requests an evaluation sends, one for each item, as the Raw view shows them. */
+export function evaluationRequests(
+  table: string,
+  items: EvalItem[],
+  options: EvaluationOptions
+): string {
+  return JSON.stringify(
+    items.map((item) => evaluationRequest(table, item, options)),
+    null,
+    2
+  );
+}
+
+/** What came back for each item, in order, as the Raw view shows it. */
+export function evaluationResponses(rows: EvaluationRow[]): string | null {
+  if (rows.length === 0) return null;
+  return JSON.stringify(
+    rows.map(
+      (row) => row.response ?? (row.serverMessage ? { server_message: row.serverMessage } : null)
+    ),
+    null,
+    2
+  );
 }
 
 // Sentences.
