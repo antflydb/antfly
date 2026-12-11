@@ -17897,7 +17897,7 @@ test "native restore manifest requirement survives snapshot recovery and fences 
         }
 
         fn encode(arena_alloc: std.mem.Allocator, id: u64, backup: restore_inputs.NativeBackupBinding, phase: []const u8) ![]const u8 {
-            return std.json.Stringify.valueAlloc(arena_alloc, .{ .format_version = backup.formatVersion(), .job_id = id, .scope = "table", .source_kind = "native_encrypted_table", .phase = phase, .native_backup = backup }, .{});
+            return std.json.Stringify.valueAlloc(arena_alloc, .{ .format_version = backup.formatVersion(), .job_id = id, .scope = "table", .table_name = "restored", .source_kind = "native_encrypted_table", .phase = phase, .native_backup = backup }, .{});
         }
     };
     const legacy_job = try jobs.key(a, 1);
