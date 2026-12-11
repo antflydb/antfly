@@ -197,6 +197,7 @@ pub const SearchProfile = struct {
     runtime_txn_ns: u64 = 0,
     admission_wait_ns: u64 = 0,
     scan_admission_wait_ns: u64 = 0,
+    scan_bandwidth_queue_ns: u64 = 0,
     rerank_admission_wait_ns: u64 = 0,
     admission_estimated_scan_bytes: u64 = 0,
     admission_selected_scan_bytes: u64 = 0,

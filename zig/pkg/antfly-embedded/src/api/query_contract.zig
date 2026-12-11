@@ -500,6 +500,7 @@ pub const QueryResponseMeta = struct {
         hbc_runtime_txn_ns: u64 = 0,
         hbc_admission_wait_ns: u64 = 0,
         hbc_scan_admission_wait_ns: u64 = 0,
+        hbc_scan_bandwidth_queue_ns: u64 = 0,
         hbc_rerank_admission_wait_ns: u64 = 0,
         hbc_admission_estimated_scan_bytes: u64 = 0,
         hbc_admission_selected_scan_bytes: u64 = 0,

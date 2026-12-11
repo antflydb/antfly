@@ -18998,6 +18998,7 @@ pub const HBCIndex = struct {
         estimated_scan_bytes: u64 = 0,
         selected_scan_bytes: u64 = 0,
         scan_credit_bytes: u64 = 0,
+        scan_bandwidth_queue_ns: u64 = 0,
         peak_reserved_scan_bytes: u64 = 0,
         scan_reservations: u64 = 0,
         fallback_scan_leaves: u64 = 0,
@@ -19281,6 +19282,7 @@ pub const HBCIndex = struct {
             null;
         if (self.resource_manager) |manager| {
             lease.bandwidth = try manager.acquireDenseSearchBandwidth(bytes, cancellation, self.runtimeIo());
+            lease.scan_bandwidth_queue_ns +|= lease.bandwidth.queue_ns;
         }
         lease.scan_credit_bytes = bytes;
         lease.peak_reserved_scan_bytes = @max(lease.peak_reserved_scan_bytes, lease.bandwidth.bytes);
@@ -19332,6 +19334,7 @@ pub const HBCIndex = struct {
         _ = self;
         profile.admission_estimated_scan_bytes = lease.estimated_scan_bytes;
         profile.admission_selected_scan_bytes = lease.selected_scan_bytes;
+        profile.scan_bandwidth_queue_ns = lease.scan_bandwidth_queue_ns;
         profile.admission_peak_reserved_bytes = lease.peak_reserved_scan_bytes;
         profile.admission_reservations = lease.scan_reservations;
         profile.admission_fallback_leaves = lease.fallback_scan_leaves;
