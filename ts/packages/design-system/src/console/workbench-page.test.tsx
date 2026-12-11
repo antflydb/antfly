@@ -520,7 +520,12 @@ describe("WorkbenchPage", () => {
       const onRun = vi.fn();
       const opened = vi.fn();
       render(
-        <WorkbenchPage title="Search" run={{ label: "Run search" }} onRun={onRun} onCancel={vi.fn()}>
+        <WorkbenchPage
+          title="Search"
+          run={{ label: "Run search" }}
+          onRun={onRun}
+          onCancel={vi.fn()}
+        >
           <WorkbenchRequest>
             {/* A select trigger opens on Enter unless the key was taken. */}
             <button
@@ -595,6 +600,17 @@ describe("WorkbenchPage", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
     // The request is still there to change before the retry.
     expect(screen.getByRole("textbox", { name: "Query" })).toBeVisible();
+  });
+
+  it("retries the step that failed when the page names it, and the run otherwise", () => {
+    const onRun = vi.fn();
+    const rerank = vi.fn();
+    render(
+      page({ onRun }, { error: { title: "Unable to rerank these results", onRetry: rerank } })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(rerank).toHaveBeenCalledTimes(1);
+    expect(onRun).not.toHaveBeenCalled();
   });
 
   it("shows the server's message for a refused request as data under the alert, when given", () => {

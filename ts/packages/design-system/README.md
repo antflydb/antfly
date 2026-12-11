@@ -591,6 +591,9 @@ The frame's own parts:
 - **`run.status`** is one line beside the run button saying what running does with the
   request as it is filled in now ("This runs a semantic search."). What is needed, or why
   the person may not run, takes its place.
+- **`error.onRetry`** names what the retry runs when the step that failed is not the
+  run, such as "Rerank results" after "Search documents". Without it the retry runs the
+  request.
 - **`missing.keepsRequest`** shows the sentence and its fixing action above a working
   request, for a workbench that can still be partly used. Without it they take the place
   of the request and the result.

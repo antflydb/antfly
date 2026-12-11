@@ -281,6 +281,11 @@ export interface WorkbenchResultProps {
      * retry, since asking again could apply the request twice.
      */
     unconfirmed?: boolean;
+    /**
+     * Runs again the step that failed, when that is not the run: "Rerank
+     * results" after "Search documents". Without it the retry runs the request.
+     */
+    onRetry?: () => void;
   } | null;
   /**
    * The shape of the result, shown while the request runs and there is no
@@ -717,7 +722,7 @@ export function WorkbenchResult({
       title={error.title}
       message={error.message}
       data={error.data}
-      onRetry={onRetry}
+      onRetry={error.onRetry ?? onRetry}
       noRetry={error.unconfirmed}
     />
   ) : null;
