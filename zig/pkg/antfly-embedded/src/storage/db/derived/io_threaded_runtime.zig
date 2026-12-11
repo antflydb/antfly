@@ -469,7 +469,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         var close_backoff = catch_up_policy.RecoverableRetryBackoff{};
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            if (closeWorkerCatchUpState(self, worker, worker.applied_sequence, true)) |_| break else |err| {
+            if (closeWorkerCatchUpState(self, worker, null, true)) |_| break else |err| {
                 if (attempt + 1 < shutdown_final_persist_max_attempts and isRecoverableCatchUpError(worker, err)) {
                     _ = catch_up_policy.recordRecoverableRetry(&self.recoverable_retry_counters, self.backlog.resource_manager, &close_backoff, err);
                     continue;
@@ -606,7 +606,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
                 io.sleep(.fromMilliseconds(1), .awake) catch {};
             }
         }
-        _ = closeWorkerCatchUpState(self, worker, worker.applied_sequence, true) catch |err| {
+        _ = closeWorkerCatchUpState(self, worker, null, true) catch |err| {
             self.recordError(io, worker, "pause_close_session", err);
             return err;
         };
@@ -643,7 +643,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         self.mutex.unlock(io);
 
         if (worker.future) |*future| _ = future.await(io);
-        _ = closeWorkerCatchUpState(self, worker, worker.applied_sequence, true) catch |err| {
+        _ = closeWorkerCatchUpState(self, worker, null, true) catch |err| {
             std.log.warn("derived worker final catch-up close failed worker={s}: {s}", .{ worker.name, @errorName(err) });
         };
         self.alloc.free(worker.name);
@@ -1184,7 +1184,7 @@ fn workerMain(worker: *Worker) void {
     const io = runtime.ioContext();
     var close_success = true;
     defer if (!close_success or workerIsStopping(runtime, worker, io)) {
-        _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, close_success) catch |err| {
+        _ = closeWorkerCatchUpState(runtime, worker, null, close_success) catch |err| {
             runtime.recordError(io, worker, "close_session", err);
         };
     };
@@ -1260,7 +1260,7 @@ fn workerMain(worker: *Worker) void {
                 worker.next_delay_ms = @max(1, remaining / std.time.ns_per_ms);
                 return;
             }
-            _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, true) catch |err| {
+            _ = closeWorkerCatchUpState(runtime, worker, null, true) catch |err| {
                 close_success = false;
                 runtime.recordError(io, worker, "idle_close", err);
                 return;
@@ -1286,7 +1286,7 @@ fn workerMain(worker: *Worker) void {
         // the pre-wait tail and every newly arrived record forces another
         // publication cycle.
         waitForReplayWindow(runtime, worker, from_sequence, io);
-        ensureWorkerCatchUpState(runtime, worker, from_sequence) catch |err| {
+        const window = prepareWorkerReplayWindow(runtime, worker) catch |err| {
             runtime.mutex.lockUncancelable(io);
             worker.catch_up_active = false;
             runtime.cond.broadcast(io);
@@ -1294,7 +1294,7 @@ fn workerMain(worker: *Worker) void {
             if (workerIsStopping(runtime, worker, io)) return;
             if (isRecoverableCatchUpError(worker, err)) {
                 if (scheduleRecoverableCatchUpRetry(worker, err)) {
-                    _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, false) catch |close_err| {
+                    _ = closeWorkerCatchUpState(runtime, worker, null, false) catch |close_err| {
                         close_success = false;
                         runtime.recordError(io, worker, "recoverable_begin_catch_up_close", close_err);
                         return;
@@ -1309,7 +1309,7 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "begin_catch_up_session", err);
             return;
         };
-        var stats = catchUpWorker(runtime, worker) catch |err| {
+        var stats = catchUpWorker(runtime, worker, window) catch |err| {
             runtime.mutex.lockUncancelable(io);
             worker.catch_up_active = false;
             runtime.cond.broadcast(io);
@@ -1317,7 +1317,7 @@ fn workerMain(worker: *Worker) void {
             if (workerIsStopping(runtime, worker, io)) return;
             if (isRecoverableCatchUpError(worker, err)) {
                 if (scheduleRecoverableCatchUpRetry(worker, err)) {
-                    _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, false) catch |close_err| {
+                    _ = closeWorkerCatchUpState(runtime, worker, null, false) catch |close_err| {
                         close_success = false;
                         runtime.recordError(io, worker, "recoverable_catch_up_close", close_err);
                         return;
@@ -1332,10 +1332,10 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "catch_up", err);
             return;
         };
-        if (stats.last_sequence == 0 and target_sequence > from_sequence) {
+        if (stats.last_sequence == 0 and window.target > window.applied) {
             if (worker.replay_cursor != null) {
                 if (worker.replay_cursor.?.canFollowTail()) {
-                    const target_visible = runtime.replay_source.isSequenceVisible(target_sequence) catch |err| {
+                    const target_visible = runtime.replay_source.isSequenceVisible(window.target) catch |err| {
                         runtime.mutex.lockUncancelable(io);
                         worker.catch_up_active = false;
                         runtime.cond.broadcast(io);
@@ -1354,7 +1354,7 @@ fn workerMain(worker: *Worker) void {
                     }
                 }
                 closeWorkerReplayCursor(runtime, worker);
-                ensureWorkerCatchUpState(runtime, worker, from_sequence) catch |err| {
+                ensureWorkerCatchUpState(runtime, worker, window.applied) catch |err| {
                     runtime.mutex.lockUncancelable(io);
                     worker.catch_up_active = false;
                     runtime.cond.broadcast(io);
@@ -1362,7 +1362,7 @@ fn workerMain(worker: *Worker) void {
                     if (workerIsStopping(runtime, worker, io)) return;
                     if (isRecoverableCatchUpError(worker, err)) {
                         if (scheduleRecoverableCatchUpRetry(worker, err)) {
-                            _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, false) catch |close_err| {
+                            _ = closeWorkerCatchUpState(runtime, worker, null, false) catch |close_err| {
                                 close_success = false;
                                 runtime.recordError(io, worker, "recoverable_refresh_replay_cursor_close", close_err);
                                 return;
@@ -1377,7 +1377,7 @@ fn workerMain(worker: *Worker) void {
                     runtime.recordError(io, worker, "refresh_replay_cursor", err);
                     return;
                 };
-                stats = catchUpWorker(runtime, worker) catch |err| {
+                stats = catchUpWorker(runtime, worker, window) catch |err| {
                     runtime.mutex.lockUncancelable(io);
                     worker.catch_up_active = false;
                     runtime.cond.broadcast(io);
@@ -1385,7 +1385,7 @@ fn workerMain(worker: *Worker) void {
                     if (workerIsStopping(runtime, worker, io)) return;
                     if (isRecoverableCatchUpError(worker, err)) {
                         if (scheduleRecoverableCatchUpRetry(worker, err)) {
-                            _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, false) catch |close_err| {
+                            _ = closeWorkerCatchUpState(runtime, worker, null, false) catch |close_err| {
                                 close_success = false;
                                 runtime.recordError(io, worker, "recoverable_refreshed_catch_up_close", close_err);
                                 return;
@@ -1410,22 +1410,22 @@ fn workerMain(worker: *Worker) void {
             closeWorkerReplayCursor(runtime, worker);
         }
 
-        const target_advance_allowed = if (stats.shouldTryTargetAdvance(from_sequence, target_sequence))
-            canAdvanceToTarget(runtime, worker, from_sequence, target_sequence, stats.targetAdvanceFromSequence(from_sequence, target_sequence)) catch |err| {
+        const target_advance_allowed = if (stats.shouldTryTargetAdvance(window.applied, window.target))
+            canAdvanceToTarget(runtime, worker, window.applied, window.target, stats.targetAdvanceFromSequence(window.applied, window.target)) catch |err| {
                 close_success = false;
                 runtime.recordError(io, worker, "target_advance", err);
                 return;
             }
         else
             false;
-        const caught_up_sequence = if (stats.appliedSequenceAdvance(from_sequence)) |sequence|
+        const caught_up_sequence = if (stats.appliedSequenceAdvance(window.applied)) |sequence|
             sequence
         else if (target_advance_allowed)
-            target_sequence
+            window.target
         else
-            from_sequence;
-        if (caught_up_sequence == from_sequence and stats.shouldTryTargetAdvance(from_sequence, target_sequence)) {
-            _ = closeWorkerCatchUpState(runtime, worker, worker.applied_sequence, false) catch |err| {
+            window.applied;
+        if (caught_up_sequence == window.applied and stats.shouldTryTargetAdvance(window.applied, window.target)) {
+            _ = closeWorkerCatchUpState(runtime, worker, null, false) catch |err| {
                 close_success = false;
                 runtime.recordError(io, worker, "coverage_gap_close", err);
                 return;
@@ -1435,7 +1435,7 @@ fn workerMain(worker: *Worker) void {
         }
 
         var persisted = false;
-        if (caught_up_sequence > from_sequence) {
+        if (caught_up_sequence > window.applied) {
             const finish_result = closeWorkerCatchUpState(runtime, worker, caught_up_sequence, true) catch |err| {
                 if (isRecoverablePublishError(worker, err)) {
                     if (scheduleRecoverableCatchUpRetry(worker, err)) continue;
@@ -1450,7 +1450,7 @@ fn workerMain(worker: *Worker) void {
             persisted = finish_result.applied_sequence_persisted;
         }
 
-        if (caught_up_sequence > from_sequence and !persisted) {
+        if (caught_up_sequence > window.applied and !persisted) {
             persisted = runtime.persist_fn(runtime.ctx, worker.name, caught_up_sequence, forcePersistAppliedSequence(worker)) catch |err| {
                 if (isRecoverablePersistError(err)) {
                     if (scheduleRecoverableCatchUpRetry(worker, err)) continue;
@@ -1664,11 +1664,12 @@ fn closeWorkerReplayCursor(runtime: *DerivedRuntime, worker: *Worker) void {
 fn closeWorkerCatchUpState(
     runtime: *DerivedRuntime,
     worker: *Worker,
-    applied_sequence: u64,
+    completed_sequence: ?u64,
     success: bool,
 ) !CatchUpFinishResult {
     const io = runtime.ioContext();
     runtime.mutex.lockUncancelable(io);
+    const applied_sequence = completed_sequence orelse worker.applied_sequence;
     var replay_cursor = worker.replay_cursor;
     const catch_up_open = worker.catch_up_open;
     const token = worker.catch_up_token;
@@ -1850,25 +1851,29 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
     }
 }
 
-fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker) !derived_worker.CatchUpStats {
+const WorkerReplayWindow = struct { applied: u64, target: u64, max_windows: usize };
+
+fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerReplayWindow {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
-    const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
-    // Foreground writers can advance both watermarks during replay. Bind the
-    // cursor and window limit to one observation, then release the mutex
-    // before opening the cursor or invoking any storage callbacks.
-    const window = blk: {
+    // Capture may admit foreground writes. Freeze the dispatch fence before
+    // opening either the source session or its matching cursor.
+    const window: WorkerReplayWindow = blk: {
         const io = runtime.ioContext();
         runtime.mutex.lockUncancelable(io);
         defer runtime.mutex.unlock(io);
         break :blk .{
             .applied = worker.applied_sequence,
             .target = worker.target_sequence,
-            .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) @as(usize, 0) else policy.max_windows_per_publish,
+            .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) 0 else policy.max_windows_per_publish,
         };
     };
-    if (worker.replay_cursor == null) {
-        try ensureWorkerCatchUpState(runtime, worker, window.applied);
-    }
+    try ensureWorkerCatchUpState(runtime, worker, window.applied);
+    return window;
+}
+
+fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
+    const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
+    const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
     const ApplySession = struct {
         runtime: *DerivedRuntime,
         worker: *Worker,
@@ -2113,12 +2118,10 @@ test "io threaded replay keeps the target sampled before source capture" {
     runtime.force_catch_up_sequence = 2; // Allow both records in a dispatch if the target fence is lost.
     capture.require_capture_worker = &worker;
     defer _ = closeWorkerCatchUpState(&runtime, &worker, 0, false) catch {};
-    const first = try catchUpWorker(&runtime, &worker);
-    try std.testing.expectEqual(@as(u64, 1), first.last_sequence);
-    _ = try closeWorkerCatchUpState(&runtime, &worker, first.last_sequence, true);
-    worker.applied_sequence = first.last_sequence;
-    const second = try catchUpWorker(&runtime, &worker);
-    try std.testing.expectEqual(@as(u64, 2), second.last_sequence);
+    _ = workerStep(&worker);
+    try std.testing.expectEqual(@as(u64, 1), worker.applied_sequence);
+    _ = workerStep(&worker);
+    try std.testing.expectEqual(@as(u64, 2), worker.applied_sequence);
 }
 
 test "io threaded deferred source capture excludes preparation and preserves failure ownership" {
@@ -2149,7 +2152,7 @@ test "io threaded deferred source capture excludes preparation and preserves fai
         try ensureWorkerCatchUpState(&runtime, &worker, 0);
         try std.testing.expect(worker.replay_cursor != null);
         try std.testing.expectEqual(!enabled, worker.catch_up_open);
-        const stats = try catchUpWorker(&runtime, &worker);
+        const stats = try catchUpWorker(&runtime, &worker, try prepareWorkerReplayWindow(&runtime, &worker));
         try std.testing.expectEqual(@as(u64, 1), stats.last_sequence);
         try std.testing.expectEqual(@as(u64, 1), capture.begin_calls.load(.monotonic));
         try std.testing.expectEqual(@as(u64, 1), capture.apply_calls.load(.monotonic));
@@ -2165,7 +2168,7 @@ test "io threaded deferred source capture excludes preparation and preserves fai
 
         // An empty cursor does not need a mutation lease in the deferred path.
         try ensureWorkerCatchUpState(&runtime, &worker, 1);
-        const empty = try catchUpWorker(&runtime, &worker);
+        const empty = try catchUpWorker(&runtime, &worker, try prepareWorkerReplayWindow(&runtime, &worker));
         try std.testing.expectEqual(@as(u64, 0), empty.last_sequence);
         try std.testing.expectEqual(!enabled, worker.catch_up_open);
         _ = try closeWorkerCatchUpState(&runtime, &worker, 1, true);
@@ -2173,14 +2176,14 @@ test "io threaded deferred source capture excludes preparation and preserves fai
         if (enabled) {
             capture.fail_next_begin = true;
             try ensureWorkerCatchUpState(&runtime, &worker, 0);
-            try std.testing.expectError(error.ResourceBudgetExceeded, catchUpWorker(&runtime, &worker));
+            try std.testing.expectError(error.ResourceBudgetExceeded, catchUpWorker(&runtime, &worker, try prepareWorkerReplayWindow(&runtime, &worker)));
             try std.testing.expect(!worker.catch_up_open and worker.catch_up_token.isNone());
             try std.testing.expectEqual(@as(u64, 1), capture.apply_calls.load(.monotonic));
             _ = try closeWorkerCatchUpState(&runtime, &worker, 0, false);
             try std.testing.expect(worker.replay_cursor == null);
             // Retry starts from the persisted boundary, not the consumed cursor.
             try ensureWorkerCatchUpState(&runtime, &worker, 0);
-            _ = try catchUpWorker(&runtime, &worker);
+            _ = try catchUpWorker(&runtime, &worker, try prepareWorkerReplayWindow(&runtime, &worker));
             try std.testing.expect(worker.catch_up_token.value > first_token.value);
             _ = try closeWorkerCatchUpState(&runtime, &worker, 1, true);
         }
@@ -2588,7 +2591,7 @@ test "io threaded wait observes failed worker-owned catch-up close" {
     runtime.mutex.unlock(io);
     capture.fail_next_publish.store(true, .release);
 
-    try std.testing.expectError(error.NotFound, closeWorkerCatchUpState(&runtime, worker, worker.applied_sequence, true));
+    try std.testing.expectError(error.NotFound, closeWorkerCatchUpState(&runtime, worker, null, true));
     {
         runtime.mutex.lockUncancelable(io);
         defer runtime.mutex.unlock(io);

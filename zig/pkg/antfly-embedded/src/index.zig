@@ -557,8 +557,8 @@ fn initializeTypedDocValuesFieldCoverage(
     // scan is included in the initial count, while one that starts afterward
     // observes initialized=true and updates the published membership.
     if (validation) |active| try active.checkActive();
-    if (validation != null) {
-        if (!shared.tryLockDeletionShared()) return error.StorageReadTemporarilyUnavailable;
+    if (validation) |active| {
+        try active.acquireWith(shared, SegmentShared.tryLockDeletionShared);
     } else {
         shared.lockDeletionShared();
     }
@@ -5578,6 +5578,17 @@ test "typed doc values coverage admission honors cancellation deadline and conte
         .cancellation = CancellationToken.fromAtomic(&canceled),
     }));
     try std.testing.expect(!cached.initialized.load(.acquire));
+
+    {
+        segment.shared.lockDeletionExclusive();
+        defer segment.shared.unlockDeletionExclusive();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", .{}));
+        try std.testing.expectError(error.Timeout, segment.typedDocValuesCoverageWithValidation("rank", .{
+            .join_initialization = true,
+            .execution_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_ms,
+        }));
+        try std.testing.expect(!cached.initialized.load(.acquire));
+    }
 
     try std.testing.expect(cached.initialization_mutex.tryLock());
     defer cached.unlockInitialization();

@@ -27,8 +27,12 @@ pub const CoverageValidation = struct {
     worker_stop: ?*const std.atomic.Value(bool) = null,
 
     pub fn acquireProof(self: @This(), mutex: anytype) !void {
+        return self.acquireWith(mutex, @TypeOf(mutex.*).tryLock);
+    }
+
+    pub fn acquireWith(self: @This(), lock: anytype, comptime try_lock: anytype) !void {
         try self.checkActive();
-        if (mutex.tryLock()) return;
+        if (try_lock(lock)) return;
         if (!self.join_initialization) return error.StorageReadTemporarilyUnavailable;
         var delay: u64 = 50 * std.time.ns_per_us;
         while (true) {
@@ -36,7 +40,7 @@ pub const CoverageValidation = struct {
             const remaining = if (self.execution_deadline_ns) |end| end -| platform_time.monotonicNs() else delay;
             platform_time.sleepNs(@min(delay, remaining));
             try self.checkActive();
-            if (mutex.tryLock()) return;
+            if (try_lock(lock)) return;
             delay = @min(delay * 2, 2 * std.time.ns_per_ms);
         }
     }

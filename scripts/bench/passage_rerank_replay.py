@@ -28,14 +28,22 @@ def device_stats(lines, device):
         fields = line.split()
         if fields and fields[0] == device:
             values = dict(x.split("=") for x in fields[1:])
-            return tuple(int(values.get(k, 0)) for k in ("rios", "rbytes"))
-    return 0, 0
+            if not {"rios", "rbytes"} <= values.keys():
+                raise ValueError(f"incomplete I/O counters for {device}")
+            return int(values["rios"]), int(values["rbytes"])
+    return None
 
 
 def parse_wave(lines, device, ordinal):
     first, second = lines.index("BEFORE"), lines.index("AFTER")
     prior = device_stats(lines[first + 1 : second], device)
     after = device_stats(lines[second + 1 :], device)
+    # A fresh cgroup may acquire its first device entry during the cold wave.
+    if after is None:
+        raise ValueError(f"missing post-wave I/O counters for {device}")
+    prior = prior or (0, 0)
+    if any(end < start for start, end in zip(prior, after)):
+        raise ValueError(f"I/O counters decreased for {device}")
     queries = [
         dict(p.split("=") for p in line.split()[1:])
         for line in lines
