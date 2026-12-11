@@ -30,7 +30,9 @@
     "src/fonts",
     "DESIGN.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "PRIMITIVES.md",
+    "primitives.json"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -106,7 +108,7 @@
     "build:styles": "tailwindcss -i ./src/styles.css -o ./dist/index.css",
     "build:css-assets": "mkdir -p dist/tokens/fonts && cp -R src/tokens/* dist/tokens/ && cp -R src/fonts/aeonik dist/tokens/fonts/ && cp src/theme.css dist/theme.css && cp src/base.css dist/base.css && cp src/charts.css dist/charts.css && cp src/dashboard.css dist/dashboard.css",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --maxWorkers=2",
+    "test": "vitest run --maxWorkers=2 && node --test ../../scripts/lint-design-system.test.mjs",
     "test:watch": "vitest",
     "dev": "pnpm run build:styles --watch",
     "clean": "rm -rf dist",
