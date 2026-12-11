@@ -49878,15 +49878,16 @@ pub const DB = struct {
         return self.core.denseIndex(index_name);
     }
 
-    fn snapshotDenseRequestEligible(req: types.SearchRequest) bool {
-        if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return false;
-        if (req.include_stored or (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query))) return false;
+    fn snapshotDenseRequestBlocker(req: types.SearchRequest) ?[]const u8 {
+        if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return "document_authority_mode";
+        if (req.include_stored) return "include_stored";
+        if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
         // Default-deny future request fields. This first snapshot path handles
         // document-member score pages with explicit ID constraints; hydration, grouping and
         // composed queries keep their existing synchronization.
         var remaining = req;
         const defaults: types.SearchRequest = .{};
-        inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
+        inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "public_query_started_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
             @field(remaining, field) = @field(defaults, field);
         }
         // Empty slices from a decoded wire envelope need not share the
@@ -49900,7 +49901,10 @@ pub const DB = struct {
                 else => {},
             }
         }
-        return std.meta.eql(remaining, defaults);
+        inline for (comptime std.meta.fieldNames(types.SearchRequest)) |name| {
+            if (!std.meta.eql(@field(remaining, name), @field(defaults, name))) return name;
+        }
+        return null;
     }
 
     const DenseSnapshotExecutor = struct {
@@ -49984,14 +49988,8 @@ pub const DB = struct {
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
         if (!manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
-        if (!snapshotDenseRequestEligible(req)) {
-            if (benchQueryProfileEnabled()) {
-                const defaults: types.SearchRequest = .{};
-                inline for (comptime std.meta.fieldNames(types.SearchRequest)) |reflected_name| {
-                    if (!std.meta.eql(@field(req, reflected_name), @field(defaults, reflected_name)))
-                        std.log.info("antfly_bench_db_snapshot nondefault_field={s}", .{reflected_name});
-                }
-            }
+        if (snapshotDenseRequestBlocker(req)) |field| {
+            if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
             return declineDenseSnapshot("request");
         }
         const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
@@ -121959,6 +121957,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
             target_sequence: u64,
             kind: enum { targeted_read, applied_sequence, broad_read },
             first_ns: ?u64 = null,
+            attempts: usize = 0,
+            first_dispatch_ns: u64 = 0,
+            first_service_ns: u64 = 0,
+            longest_service_ns: u64 = 0,
+            last_miss_ns: ?u64 = null,
             err: ?anyerror = null,
 
             fn observe(self: *@This()) !bool {
@@ -121971,14 +121974,22 @@ test "passage replacement times final acknowledgement through autonomous dense c
 
             fn run(self: *@This()) void {
                 while (monotonicTimeNs() - self.ack_ns < 90 * std.time.ns_per_s) {
+                    const dispatch = monotonicTimeNs();
+                    self.attempts += 1;
+                    if (self.attempts == 1) self.first_dispatch_ns = dispatch - self.ack_ns;
                     const matched = self.observe() catch |err| {
                         self.err = err;
                         return;
                     };
+                    const end = monotonicTimeNs();
+                    const service = end - dispatch;
+                    if (self.attempts == 1) self.first_service_ns = service;
+                    self.longest_service_ns = @max(self.longest_service_ns, service);
                     if (matched) {
-                        self.first_ns = monotonicTimeNs() - self.ack_ns;
+                        self.first_ns = end - self.ack_ns;
                         return;
                     }
+                    self.last_miss_ns = end - self.ack_ns;
                     sleepNs(10 * std.time.ns_per_ms);
                 }
             }
@@ -122001,6 +122012,11 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
         }
         for (probes) |probe| if (probe.err) |err| return err;
+        for (probes) |probe| {
+            std.debug.print("passage_freshness_probe kind={s} attempts={d} first_dispatch_ns={d} first_service_ns={d} max_service_ns={d} last_miss_ns={?d} first_match_ns={?d}\n", .{
+                @tagName(probe.kind), probe.attempts, probe.first_dispatch_ns, probe.first_service_ns, probe.longest_service_ns, probe.last_miss_ns, probe.first_ns,
+            });
+        }
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
@@ -146884,25 +146900,27 @@ test "db identity summary restored before reopened query admission" {
 
 test "query snapshot eligibility declines residual and future request features" {
     const req: types.SearchRequest = .{ .dense = .{ .vector = &.{ 1, 2 }, .k = 1 }, .include_stored = false };
-    try std.testing.expect(DB.snapshotDenseRequestEligible(req));
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(req) == null);
     var empty_fields = [_][]const u8{"unused"};
     var empty_prefix = [_]u8{'x'};
     var decoded = req;
     decoded.fields = empty_fields[0..0];
     decoded.filter_prefix = empty_prefix[0..0];
-    try std.testing.expect(DB.snapshotDenseRequestEligible(decoded));
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
     var changed = req;
     changed.include_stored = true;
-    try std.testing.expect(!DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
     changed = req;
+    changed.public_query_started_ns = 12345;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
     changed.filter_prefix = "tenant:";
-    try std.testing.expect(!DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expectEqualStrings("filter_prefix", DB.snapshotDenseRequestBlocker(changed).?);
     changed = req;
     changed.filter_doc_ids = &.{"doc:a"};
-    try std.testing.expect(DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
     changed = req;
     changed.filter_query_json = "{\"match_all\":{}}";
-    try std.testing.expect(DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
 }
 
 test "db prepared posting refresh rejects index replacement and releases capture ownership" {

@@ -1188,3 +1188,15 @@ other owner leases during the interval. Those observations do not establish
 who held a lease or whether it blocked the normal worker. For attribution,
 time the interval from the last acknowledgement to entry into the final
 apply callback separately from callback execution and probe completion.
+
+The public trace separates two simultaneous replacement queries. One held
+shared apply access for 6.345 s while searching. Scheduled source GC waited
+6.344 s for exclusive access and held it for about 54 µs. The second
+query spent 5.753 s waiting for DB access and 123 µs executing after
+admission. The GC wait overlapped the broad search. Attribution of the
+remaining time to worker scheduling needs a separate measurement.
+
+The standalone fixture emits one `passage_freshness_probe` receipt per
+probe with its first dispatch offset after acknowledgement, attempt count,
+first and maximum service time, last completed miss and first completed
+match. These distinguish a slow request from repeated quick misses.
