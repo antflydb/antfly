@@ -1553,3 +1553,15 @@ I/O. With `ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS=15000`, the synthetic run
 correctly failed `ReplayDeviceReadSignatureMissing` despite reaching broad
 rank one at 193 ms. Use the data disk's cgroup device number (253:16 on this
 VM). Its mounted partition (253:17) produced no usable counter.
+
+For the three eligible peer-I/O trials, the serving and recovery cgroups
+together issued 12,322, 8,880 and 10,683 reads during their 41.148, 29.603
+and 35.607 s cold waves. That is 299.45–300.03 reads/s at the configured
+300-IOPS cap. Between the two primed repetitions, serving added 181 reads
+and recovery added 1,622. Their combined increase of 1,803 operations at
+300/s accounts for the six-second difference in wave duration. Even the
+smaller primed wave charged 6,339 reads to serving alone. At the measured
+steady rate, those reads take about 21.1 s with the entire device budget;
+five seconds allows about 1,500 operations across both cgroups. This
+quantifies the fixed-rate fixture. It does not establish a device limit for
+uncapped deployment or the critical path of an individual request.
