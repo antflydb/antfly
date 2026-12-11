@@ -81,8 +81,8 @@ test "Gemma4 CUDA host PLE declarations compile" {
     _ = @import("backends/admitted_allocator.zig");
     _ = @import("ops/cuda/host_retirement.zig");
     _ = @import("ops/cuda/buffer.zig");
-    _ = @import("ops/cuda/ple_host.zig");
-    if (build_options.enable_cuda) _ = @import("ops/cuda/ple_host_test.zig");
+    _ = @import("ops/cuda/families/gemma4/ple_host.zig");
+    if (build_options.enable_cuda) _ = @import("ops/cuda/families/gemma4/ple_host_test.zig");
 }
 
 test "generation deadline declarations compile" {
@@ -158,6 +158,7 @@ pub const decision_api = @import("antfly_decisions");
 pub const native_classify = @import("native_classify.zig");
 pub const native_rerank = @import("native_rerank.zig");
 pub const native_transcribe = @import("native_transcribe.zig");
+pub const native_parakeet = @import("native_parakeet.zig");
 pub const whisper_prompt = @import("pipelines/whisper_prompt.zig");
 pub const native_read = @import("native_read.zig");
 pub const scraping = @import("antfly_scraping");
@@ -368,6 +369,11 @@ test {
     _ = native_classify;
     _ = native_rerank;
     _ = native_transcribe;
+    _ = native_parakeet;
+    _ = @import("models/parakeet.zig");
+    _ = @import("architectures/parakeet.zig");
+    _ = @import("pipelines/parakeet_features.zig");
+    _ = @import("web/weight_pool.zig");
     _ = whisper_prompt;
     _ = native_read;
     _ = @import("metal_generated_quant_stats.zig");
@@ -395,7 +401,7 @@ test {
         _ = cuda_ffn_diff;
         _ = cuda_nvrtc;
         _ = native_compute.cuda;
-        _ = @import("ops/cuda/a4b_prepared_pack.zig");
+        _ = @import("ops/cuda/families/gemma4/a4b_prepared_pack.zig");
         _ = @import("ops/cuda/kernels.zig");
         _ = @import("ops/cuda/encoder_multimodal.zig");
         // Keep focused boundary-kernel tests discoverable without relying on

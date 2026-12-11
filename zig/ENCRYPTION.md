@@ -812,6 +812,16 @@ key, re-encrypt retained data with a fresh key. Copies already captured
 with the old wrap remain exposed. Qualify both cases and include
 immutable copies and their retention windows in the retirement record.
 
+For backups distributed outside the original repository, include the
+archive identifier, recipient key identifier, confidentiality deadline
+and last confirmed copy status in the inventory. The retirement drill
+must account for each copy as verified replacement, confirmed
+destruction or possible exposure until its confidentiality deadline.
+Require the recovery policy to reject a withdrawn envelope for current
+recovery even if its original signatures still verify. Exercise this
+with a valid older envelope for the same archive and a trusted policy
+provisioned independently of the replacement archive.
+
 Use stateless signers for the offline manifest profile. A replicated or
 restored signer can reuse the signing state required by LMS or XMSS
 unless that state is protected independently of the database lifecycle.
@@ -1607,7 +1617,7 @@ Embedded context-asset publications bind the exact stored bytes to their
 lineage manifest with a SHA-256 digest in the same commit. The storage
 owner can read the payload and its verified manifest from one snapshot.
 Replicated context-asset publications write the same binding after their
-data Raft group activates batch protocol 80. The activation checks every
+data Raft group activates batch protocol 98. The activation checks every
 applying member. The publication entry carries the selected semantics, so
 older log entries replay with their original manifest format. The
 standby mutation format also carries the selection. Upgrade standby
@@ -1650,9 +1660,9 @@ audiences, legacy manifests without row commitments, unqualified query
 membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
-Format 4 intents require data Raft protocol 95. Standby formats 54 and 55
+Format 4 intents require data Raft protocol 113. Standby formats 54 and 55
 carry committed effects and intent batches, respectively. The replicated
-producer uses the row evidence only after the owner activates protocol 95
+producer uses the row evidence only after the owner activates protocol 113
 and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
@@ -1674,7 +1684,7 @@ The graph case checked direct inputs. [Context source authorization tests](e2e/a
 Cohort portable backups can carry output-bound artifact lineage as
 passive records. This requires AFB reader 12. Managed restore processes
 those records in bounded pages after artifact, audience and primary row
-import. It requires data Raft protocol 96 and standby journal reader 57.
+import. It requires data Raft protocol 114 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds eligible stored source declarations by
@@ -1687,7 +1697,7 @@ fresh execution to establish subscriptions and freshness. For an exhaustive
 live filter query, the owner also checks the archived member count and
 membership digest, then matches the archived predicate identity against
 the restored dependent row and derives the destination predicate identity.
-The query lineage page requires data Raft protocol 97 and standby journal
+The query lineage page requires data Raft protocol 115 and standby journal
 reader 59. Unmapped records and independent restores retain the existing
 audience checks. The sealed-cohort owner test restored both members
 of a bound query and replayed each ordered journal page twice on a
@@ -1710,7 +1720,7 @@ Query completeness, ranking and graph membership have separate
 authorization requirements.
 
 Replicated source-row capture requires durable data Raft protocol
-94 on the publication owner and standby journal reader 53 on its
+112 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
 rendered execution identity and the output digest. The accepted
 publication consumes that intent in the same transaction as the
@@ -1752,23 +1762,23 @@ the lineage of individual candidates before scoring. Selected physical
 index incarnations are checked by the executor where they are recorded.
 
 Embedded publications and replicated publications after data Raft
-protocol 81 retain one historical audience entry per context artifact
+protocol 99 retain one historical audience entry per context artifact
 and source table. The owner writes the entry with the accepted output
 and its lineage. The entries include sources that returned no rows and
 survive manifest pruning. A range split carries the source audience to
 each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
-standby readers before enabling protocol 81 on writers.
+standby readers before enabling protocol 99 on writers.
 
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
 table and requires reader version 10 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
-its data Raft group activates protocol 82. Standby readers need mutation
+its data Raft group activates protocol 100. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported
 memberships conservatively if the merge rolls back. New merge admissions
 and pages carrying audience records from the retained tail require data
-Raft protocol 83 and standby mutation format 31. The donor records new
+Raft protocol 101 and standby mutation format 31. The donor records new
 memberships in the same transaction as publication. Repeated publications
 with the same artifact and source table require no additional audience
 record. Upgrades preserve the negotiated format of merges already in
@@ -1790,7 +1800,7 @@ producers named by the archived and destination catalogs. It retains an
 unresolved entry when historical access records are absent, including
 when the destination omits a producer still named in the archive.
 The unresolved entry survives later publications. Coordinate metadata
-protocol 282, data Raft protocol 86 and standby mutation format 35
+protocol 282, data Raft protocol 104 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open for producers absent from both
 catalogs and for partial histories that span the introduction of
@@ -1837,7 +1847,7 @@ before sending the grants to search owners. Each participating shard must
 support the audience read. Search owners must acknowledge the authorized
 scope before sending results.
 Specialized distributed graph and statistics paths that cannot carry the
-grant reject scoped requests. Qualifying pre-81 and portable restore
+grant reject scoped requests. Qualifying pre-99 and portable restore
 coverage remain open. Persisting the exact transitive source audience
 and its field grants with each downstream publication remains open.
 The storage owner records inherited source table identities in a
@@ -1845,7 +1855,7 @@ version 2 manifest bound to the output and writes the corresponding
 audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
 identity. Distributed writers negotiate this format through data Raft
-protocol 87 and the standby reader check described below.
+protocol 105 and the standby reader check described below.
 The storage owner exposes a private read for that capture. It returns
 the generated values and source identities from one read transaction.
 The response marks the capture incomplete when publication evidence
@@ -1861,7 +1871,7 @@ the pending intent whenever it carries an inherited audience. If a
 capture cannot prove its audience, the publication records an unresolved
 identity. Older readers keep their existing fingerprint and manifest
 format until the new capture is enabled.
-Inherited-audience intents require data Raft protocol 87. Standby
+Inherited-audience intents require data Raft protocol 105. Standby
 mutation format 36 identifies the intent command. The primary journals
 the selected effects of a Raft plan carrying an inherited audience as
 standby format 37, in the transaction that commits the plan and its Raft
@@ -1870,7 +1880,7 @@ receipt, then advances its replay cursor in the same transaction.
 Formats 38 and 39 identify a successful publication or upload
 finalization that consumed an inherited intent. A standby receiving
 one of these records requires the matching intent and publication
-inputs before advancing its replay cursor. Data Raft protocol 88 and
+inputs before advancing its replay cursor. Data Raft protocol 106 and
 standby format 40 support journaled uploads. The begin record binds
 that choice into the manifest root, and recovery retains the choice
 when it submits finalization or abandonment. A standby refuses a
@@ -1920,14 +1930,14 @@ Format 46 records an abort before the source seals its upload. It binds
 the upload incarnation to the external decision owner and decision
 version. The standby resolves the transaction, removes the unclaimed
 upload, and advances the Raft receipt and replay cursor in one batch,
-including when its seed predates BEGIN. Data Raft protocol 89 carries
+including when its seed predates BEGIN. Data Raft protocol 107 carries
 this scoped abort command. Metadata protocol 283 binds the journal
 choice into the prepared transaction manifest so coordinator recovery
 uses the same policy. Format 47 records an authority prepare vote with
 its routed namespace and exact transaction identity. A separately routed
 standby can recreate the authority’s BEGIN from the journal. A co-located
 authority checks the upload and binding from the source seal. The vote
-and replay cursor commit together. Data Raft protocol 90 carries the
+and replay cursor commit together. Data Raft protocol 108 carries the
 prepare command. Format 48 binds commit activation to a digest of the
 prepared authority vote and, for a co-located source, to its seal. On
 replay the standby checks these bindings before installing the read
@@ -1936,17 +1946,17 @@ for separately routed authorities. Commit retains the accepted vote
 for source verification and releases the read barrier in the writer
 that advances the standby cursor. An abort before the vote can recreate
 the terminal fence on a standby seeded before BEGIN. Data Raft protocol
-91 carries the scoped authority resolution command. Format 50 binds
+109 carries the scoped authority resolution command. Format 50 binds
 receipt release to the retained authority vote or the exact source
 upload. The standby can collect that transaction metadata after the
-coordinator acknowledges it. Data Raft protocol 92 carries the release
-command. Journal format 51 and Data Raft protocol 93 bind the graph
+coordinator acknowledges it. Data Raft protocol 110 carries the release
+command. Journal format 51 and Data Raft protocol 111 bind the graph
 format into the upload manifest when it is created. Recovery can
 identify a staged graph from the manifest before replaying its
 coordinator. With `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1`, a fresh graph upload
 checks the source and bound authority groups before it chooses this format.
-The source requires Data Raft protocol 93 and standby reader 51. A separate
-authority requires Data Raft protocol 92 and standby reader 50. A shared
+The source requires Data Raft protocol 111 and standby reader 51. A separate
+authority requires Data Raft protocol 110 and standby reader 50. A shared
 group uses the source requirement. The metadata leader must report durable
 protocol 283 or later for the metadata group and incarnation in the route.
 The ordered writes enforce their protocol floors again. An older decoder
@@ -1980,11 +1990,11 @@ storage regression exercises recovery after a failed delivery and
 repeat delivery of the same record.
 [Graph standby tests](pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
 
-Once data Raft protocol 87 is durable on the publication owner, the
+Once data Raft protocol 105 is durable on the publication owner, the
 resolver selects the qualified input reader once per resolution. It
 uses that reader for every generated input in the resolution. An
 unavailable capability check or qualified read fails the attempt. The
-write path can negotiate protocol 87 from protocol 81 when every Data
+write path can negotiate protocol 105 from protocol 99 when every Data
 Raft member and attached standby supports it. Inherited-audience
 intents still check standby support at proposal time.
 The packaged cluster test verifies that a second producer records the
@@ -4101,6 +4111,14 @@ ranges overlapped, at 14,135–28,516 rows/s with the earlier build and
 12,700–27,172 rows/s with the new build.
 
 ## Delivery and acceptance
+
+Upgrades from upstream preserve data Raft protocol 80 for split
+finalization acknowledgments. Context and artifact gates in the
+integrated branch begin at protocol 98. Builds of the earlier encryption
+draft assigned different meanings to protocol 80 and advertised versions
+through 97. For a cluster already running those draft gates, use a
+verified backup and restore into a fresh group. Retaining its existing
+Raft history requires a separate migration.
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
 2. **Portable backups.** Copy an encrypted backup outside its original storage account. Restore it with the authorized recovery key. Repeat with a missing key, a wrong key, modified chunks and a truncated archive. Each failure must leave the target unpublished.

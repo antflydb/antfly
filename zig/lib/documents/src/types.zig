@@ -188,7 +188,7 @@ pub const AudioMetadata = struct {
 pub const ReaderAttribution = struct {
     model: []const u8,
     revision: []const u8,
-    revision_source: enum { configured },
+    revision_source: enum { configured, verified_installation },
 };
 
 pub const ReaderEvidence = struct {

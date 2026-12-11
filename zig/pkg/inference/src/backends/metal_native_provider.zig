@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Metal-native provider for termite's decoder runtime.
+// Metal-native provider for the inference decoder runtime.
 //
 // Mirrors the Metal-native portion of `MetalProvider` (metal_provider.zig)
 // without any `c.backend_array`-typed methods. Used by
@@ -94,6 +94,14 @@ comptime {
 }
 
 pub const MetalNativeProvider = if (build_options.enable_metal) struct {
+    pub const ProjectorSlotKey = struct {
+        weight: u64,
+        bias: u64,
+        in_dim: usize,
+        out_dim: usize,
+        dense_mirror: bool,
+    };
+    pub const ProjectorSlot = struct { slot: usize, declaration: u64 };
     pub const image_coefficient_budget: usize = 16 * 1024 * 1024;
     raw_provider: ?*RawMetalProvider,
     raw_decode_runtime: ?*RawMetalDecodeRuntime,
@@ -103,6 +111,9 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     /// their names and raw slots, never a request tensor or allocator. The
     /// admission pointer belongs to the same drained model WeightStore.
     embeddinggemma2_linear_cache: std.StringHashMapUnmanaged(EmbeddingGemma2LinearCacheEntry) = .empty,
+    /// Session projector slots use the model load lease and the exclusive
+    /// provider operation. Only immutable source identities enter this map.
+    projector_linear_slots: std.AutoHashMapUnmanaged(ProjectorSlotKey, ProjectorSlot) = .empty,
     embeddinggemma2_constant_cache: std.StringHashMapUnmanaged(PreparedConstant) = .empty,
     embeddinggemma2_constant_bytes: usize = 0,
     embeddinggemma2_linear_cache_bytes: usize = 0,
@@ -393,8 +404,8 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
             operations.releaseClosedStorage();
         };
         const endpoint = try @import("metal_runtime_lifetime.zig").Lifetime.prepare();
-        const raw_provider = metal_runtime.termite_metal_provider_create();
-        const raw_decode_runtime = metal_runtime.termite_metal_decode_runtime_create_for_quant_formats(formats orelse std.math.maxInt(u16));
+        const raw_provider = metal_runtime.antfly_metal_provider_create();
+        const raw_decode_runtime = metal_runtime.antfly_metal_decode_runtime_create_for_quant_formats(formats orelse std.math.maxInt(u16));
         endpoint.bindEndpointAddress(if (raw_decode_runtime) |runtime| @intFromPtr(runtime) else 0);
         var result = MetalNativeProvider{
             .operations = operations,
@@ -419,11 +430,11 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
 
     pub fn hasDecoderRuntime(self: *const MetalNativeProvider) bool {
         const runtime = self.raw_decode_runtime orelse return false;
-        return metal_runtime.termite_metal_decode_runtime_ready(runtime) != 0;
+        return metal_runtime.antfly_metal_decode_runtime_ready(runtime) != 0;
     }
 
     pub fn trimEmbeddingWorkspace(self: *MetalNativeProvider) !void {
-        if (metal_runtime.termite_metal_decode_runtime_trim_embedding_workspace(self.raw_decode_runtime) != 0)
+        if (metal_runtime.antfly_metal_decode_runtime_trim_embedding_workspace(self.raw_decode_runtime) != 0)
             return error.MetalWorkspaceBusy;
     }
 
@@ -563,7 +574,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
             const candidate = self.embeddinggemma2_linear_cache.get(name).?;
             // These slots were published only from owned F32 snapshots. The
             // original checkpoint and shared canonical zero bias stay intact.
-            if (metal_runtime.termite_metal_decode_runtime_discard_owned_linear_slot(self.raw_decode_runtime, candidate.slot) != 0) {
+            if (metal_runtime.antfly_metal_decode_runtime_discard_owned_linear_slot(self.raw_decode_runtime, candidate.slot) != 0) {
                 // Every nonzero bridge status is explicitly before teardown.
                 if (candidate.owner) |owner| (prepared_slot.Owner.Retirement{ .owner = owner }).abortBeforeTeardown();
                 return error.MetalWorkspaceBusy;
@@ -586,7 +597,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
 
     pub fn reserveDecoderRuntime(self: *MetalNativeProvider, scratch_bytes: usize, token_bytes: usize) !bool {
         const runtime = self.raw_decode_runtime orelse return false;
-        return metal_runtime.termite_metal_decode_runtime_reserve(runtime, scratch_bytes, token_bytes) == 0;
+        return metal_runtime.antfly_metal_decode_runtime_reserve(runtime, scratch_bytes, token_bytes) == 0;
     }
 
     pub fn workloadProfileBegin(self: *MetalNativeProvider, regime: metal_runtime.WorkloadRegime) !void {
@@ -823,6 +834,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         self.deberta_relative_embedding_cache.deinit();
         for (&self.deberta_relative_projection_cache) |*entry| entry.deinit();
         for (0..decoder_runtime_linear_slot_capacity) |slot| metal_runtime.releaseRawLinearSlot(self, slot);
+        self.projector_linear_slots.deinit(std.heap.c_allocator);
         var constants = self.embeddinggemma2_constant_cache.iterator();
         while (constants.next()) |entry| {
             entry.value_ptr.tensor.deinit();
@@ -848,13 +860,13 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         self.embeddinggemma2_audio_linear_cache_bytes = 0;
         for (0..decoder_runtime_layer_norm_slot_capacity) |slot| metal_runtime.releaseRawLayerNormSlot(self, slot);
         for (0..decoder_runtime_rms_norm_slot_capacity) |slot| metal_runtime.releaseRawRmsNormSlot(self, slot);
-        metal_runtime.termite_metal_provider_destroy(self.raw_provider);
-        metal_runtime.termite_metal_decode_runtime_destroy(self.raw_decode_runtime);
+        metal_runtime.antfly_metal_provider_destroy(self.raw_provider);
+        metal_runtime.antfly_metal_decode_runtime_destroy(self.raw_decode_runtime);
         if (self.workspace_endpoint) |endpoint| {
             self.workspace_endpoint = null;
             endpoint.release();
         }
-        for (&self.jit_pipeline_owners) |*generated| metal_runtime.termite_metal_generated_pipeline_destroy(generated.*);
-        for (&self.jit_exact_pipeline_owners) |*generated| metal_runtime.termite_metal_generated_pipeline_destroy(generated.*);
+        for (&self.jit_pipeline_owners) |*generated| metal_runtime.antfly_metal_generated_pipeline_destroy(generated.*);
+        for (&self.jit_exact_pipeline_owners) |*generated| metal_runtime.antfly_metal_generated_pipeline_destroy(generated.*);
     }
 } else void;

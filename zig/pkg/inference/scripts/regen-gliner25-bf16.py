@@ -95,7 +95,11 @@ def main():
             raise RuntimeError("GLiNER BF16 artifact is not reproducible")
         else:
             record = json.loads(metadata.read_text())
-            if record.get("nvcc_version") != version or any(
+            # Release and build identify the compiler; the banner timestamp
+            # differs between toolkit packagings of the same build.
+            if record.get("nvcc_version", "").strip().splitlines()[
+                -2:
+            ] != version.splitlines()[-2:] or any(
                 record.get(key) != value for key, value in expected.items()
             ):
                 raise RuntimeError("GLiNER BF16 metadata is stale")

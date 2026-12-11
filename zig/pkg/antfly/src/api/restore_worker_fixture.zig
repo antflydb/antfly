@@ -18,6 +18,16 @@
 const std = @import("std");
 const http = @import("http_server.zig");
 const metadata_service = @import("../metadata/service.zig");
+
+/// Runs metadata rounds until the cluster incarnation the lifecycle driver
+/// normally establishes is applied; guarded restore actions require it.
+fn establishMetadataIncarnation(svc: *metadata_service.MetadataService) !void {
+    for (0..16) |_| {
+        try svc.runRound();
+        if (try svc.metadataIncarnation() != null) return;
+    }
+    return error.MetadataIncarnationUnavailable;
+}
 const metadata = @import("../metadata/api.zig");
 const tables = @import("../metadata/table_manager.zig");
 const stages = @import("../metadata/restore_staging.zig");
@@ -590,7 +600,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
     defer svc.deinit();
     _ = try svc.ensureMetadataReplica(.{ .group_id = 1988, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try establishMetadataIncarnation(&svc);
     const source = http.StatusSource.fromMetadataService(&svc);
     fixture.source = source;
     var node_config = try Driver.nodeConfig(alloc);
@@ -952,11 +962,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     defer svc.deinit();
     _ = try svc.ensureMetadataReplica(.{ .group_id = 1988, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
-    for (0..8) |_| {
-        try svc.runRound();
-        if (try svc.metadataIncarnation() != null) break;
-    }
-    try std.testing.expect(try svc.metadataIncarnation() != null);
+    try establishMetadataIncarnation(&svc);
     const source = override orelse http.StatusSource.fromMetadataService(&svc);
     fixture.source = source;
     var node_config = try Driver.nodeConfig(alloc);
@@ -1356,7 +1362,7 @@ pub fn runPopulation(comptime Driver: type, scenario: PopulationScenario) !void 
     defer svc.deinit();
     _ = try svc.ensureMetadataReplica(.{ .group_id = 1988, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try establishMetadataIncarnation(&svc);
     const source = http.StatusSource.fromMetadataService(&svc);
     fixture.source = source;
     var node_config = try Driver.nodeConfig(alloc);
@@ -1537,7 +1543,7 @@ fn runPopulationPublicMode(comptime Driver: type, case_id: []const u8, document:
     defer svc.deinit();
     _ = try svc.ensureMetadataReplica(.{ .group_id = 1988, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    try establishMetadataIncarnation(&svc);
     const source = http.StatusSource.fromMetadataService(&svc);
     fixture.source = source;
     var node_config = try Driver.nodeConfig(alloc);

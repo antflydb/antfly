@@ -102,8 +102,7 @@ pub fn bindSearchScans(a: Allocator, input_scans: []const catalog.StatementScan,
                 {
                     const aliases = @import("../api/index_aliases.zig");
                     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, scan.table.index_catalog_json, .{});
-                    var body = try std.json.parseFromSliceLeaky(std.json.Value, a, request.string, .{});
-                    try aliases.bindQuery(a, root, &body);
+                    const body = try aliases.parseBoundQuery(a, root, request.string);
                     search.request_text = try std.json.Stringify.valueAlloc(a, body, .{});
                 }
                 if (expression.limit) |input| {
@@ -164,7 +163,7 @@ test "graph condition deduplication preserves exact operand domains and NULL sem
 pub fn outerGraphScans(a: Allocator, relation: *const binding.Bound, predicate: ?scalar.Program) ![]const catalog.StatementScan {
     const program = predicate orelse return relation.scans;
     const has_graph = for (relation.scans) |scan| {
-        if (scan.table.graph != null and !scan.request.graph_source_ordinals) break true;
+        if ((scan.table.graph != null or scan.request.search != null) and !scan.request.graph_source_ordinals) break true;
     } else false;
     if (!has_graph) return relation.scans;
     const scans = try a.dupe(catalog.StatementScan, relation.scans);
@@ -4114,13 +4113,25 @@ fn Source(comptime Context: type) type {
                     out.column = origin.name;
                 }
                 const index = scan_index orelse break :negotiate;
-                if (scans[index].table.graph == null) break :negotiate;
+                // A search scan may also attest order: the hierarchy
+                // navigation scan behind `_hierarchy_parent`/`_hierarchy_level`
+                // predicates already returns `_hierarchy_position` order
+                // (`docs/design/query-api.md` "Hierarchy"). Whether it truly
+                // does is the cursor's own `order_satisfied` below, not this
+                // request-shape check, so proposing the order here is never
+                // unsound even for an ordinary (non-hierarchy) search.
+                if (scans[index].table.graph == null and scans[index].request.search == null) break :negotiate;
                 const changed = try search_arena.allocator().dupe(catalog.StatementScan, scans);
                 changed[index].request.order = physical;
                 // A costing row_goal is never a source cap. Grant a separate
                 // exact-prefix proof across identity frames and a completely
                 // consumed predicate, without fallible outputs or cardinality observers.
+                // The graph-predicate certificate below assumes a graph table;
+                // a search scan never attempts it (search has no comparable
+                // exact-filter proof), so it only ever gains the plain order
+                // attestation, never the extra `ordered_window` truncation.
                 license: {
+                    if (scans[index].table.graph == null) break :license;
                     if (relation.statement.limit == null or relation.statement.scalar_cardinality_limit or binding.rowPreservingScan(relation.root) != index) break :license;
                     for (context.binding.scalars.projections) |program| if (program) |value| {
                         if (value.instructions.len != 1 or value.root != 0) break :license;

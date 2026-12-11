@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ..models.geo_distance_query import GeoDistanceQuery
     from ..models.geo_shape_query import GeoShapeQuery
     from ..models.ip_range_query import IPRangeQuery
+    from ..models.join_filters_query import JoinFiltersQuery
     from ..models.match_all_query import MatchAllQuery
     from ..models.match_none_query import MatchNoneQuery
     from ..models.match_phrase_query import MatchPhraseQuery
@@ -36,7 +37,9 @@ if TYPE_CHECKING:
     from ..models.phrase_query import PhraseQuery
     from ..models.prefix_query import PrefixQuery
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.regexp_query import RegexpQuery
+    from ..models.similar_query import SimilarQuery
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -50,16 +53,21 @@ class JoinFilters:
     """Filters to apply to a table before joining.
 
     Attributes:
+        query (JoinFiltersQuery | Unset): Structured query deciding which right-table rows join, in the same form as
+            `QueryRequest.query`. It filters without scoring; `bool.must_not` clauses are
+            not supported here.
+             Example: {'term': {'field': 'tier', 'value': 'premium'}}.
         filter_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
             MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
-            PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
-            WildcardQuery):
-        filter_prefix (str | Unset): Key prefix filter for the table.
+            PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery |
+            TermRangeQuery | Unset | WildcardQuery):
+        filter_prefix (str | Unset): Key prefix filter for the table, as literal key text.
         limit (int | Unset): Maximum number of rows to include from this table.
     """
 
+    query: JoinFiltersQuery | Unset = UNSET
     filter_query: (
         AutocompleteQuery
         | BooleanQuery
@@ -88,7 +96,9 @@ class JoinFilters:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -113,6 +123,7 @@ class JoinFilters:
         from ..models.geo_bounding_box_query import GeoBoundingBoxQuery
         from ..models.geo_bounding_polygon_query import GeoBoundingPolygonQuery
         from ..models.geo_distance_query import GeoDistanceQuery
+        from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
@@ -125,10 +136,15 @@ class JoinFilters:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
+
+        query: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.query, Unset):
+            query = self.query.to_dict()
 
         filter_query: dict[str, Any] | Unset
         if isinstance(self.filter_query, Unset):
@@ -193,6 +209,10 @@ class JoinFilters:
             filter_query = self.filter_query.to_dict()
         elif isinstance(self.filter_query, GeoBoundingPolygonQuery):
             filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, GeoShapeQuery):
+            filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, ReachableQuery):
+            filter_query = self.filter_query.to_dict()
         else:
             filter_query = self.filter_query.to_dict()
 
@@ -203,6 +223,8 @@ class JoinFilters:
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
+        if query is not UNSET:
+            field_dict["query"] = query
         if filter_query is not UNSET:
             field_dict["filter_query"] = filter_query
         if filter_prefix is not UNSET:
@@ -230,6 +252,7 @@ class JoinFilters:
         from ..models.geo_distance_query import GeoDistanceQuery
         from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
+        from ..models.join_filters_query import JoinFiltersQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
         from ..models.match_phrase_query import MatchPhraseQuery
@@ -241,12 +264,20 @@ class JoinFilters:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
+        from ..models.similar_query import SimilarQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
 
         d = dict(src_dict)
+        _query = d.pop("query", UNSET)
+        query: JoinFiltersQuery | Unset
+        if isinstance(_query, Unset):
+            query = UNSET
+        else:
+            query = JoinFiltersQuery.from_dict(_query)
 
         def _parse_filter_query(
             data: object,
@@ -278,7 +309,9 @@ class JoinFilters:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -526,11 +559,27 @@ class JoinFilters:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         filter_query = _parse_filter_query(d.pop("filter_query", UNSET))
 
@@ -539,6 +588,7 @@ class JoinFilters:
         limit = d.pop("limit", UNSET)
 
         join_filters = cls(
+            query=query,
             filter_query=filter_query,
             filter_prefix=filter_prefix,
             limit=limit,

@@ -208,6 +208,10 @@ pub const TableApi = struct {
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
         EmbeddingIndexNotFound,
+        QueryIndexNotFound,
+        SemanticIndexRequired,
+        AmbiguousSemanticIndex,
+        AmbiguousTextIndex,
         QueryEmbeddingOverloaded,
         EmbedRateLimited,
         EmbedTransientFailure,
@@ -999,6 +1003,49 @@ pub fn foreignSourceFailureOwnedResponse(alloc: std.mem.Allocator, source: []con
     };
 }
 
+/// 404 `index_not_found` naming the index; never retryable, since the request
+/// names an index the table does not declare.
+pub fn queryIndexNotFoundOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    const name = query_request_diagnostics.missingIndex() orelse
+        return queryDependencyErrorOwnedResponse(alloc, 404, "index_not_found", "index not found", false);
+    const message = try std.fmt.allocPrint(alloc, "index {s} not found", .{name});
+    defer alloc.free(message);
+    return .{
+        .status = 404,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = "index_not_found", .message = message, .index = name, .retryable = false }, .{}),
+        .json = true,
+    };
+}
+
+/// 400 `semantic_index_required`: no embedding index on the table can serve
+/// a semantic retriever that names none.
+pub fn semanticIndexRequiredOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return queryDependencyErrorOwnedResponse(alloc, 400, "semantic_index_required", "no embedding index on this table can serve the semantic retriever; name one with index", false);
+}
+
+/// 400 `ambiguous_text_index`: a text retriever without `index` on a table
+/// with several full-text indexes and none active; name one.
+pub fn ambiguousTextIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_text_index", "several full-text indexes match");
+}
+
+/// 400 `ambiguous_semantic_index` listing the indexes a semantic retriever
+/// without `index` could use. Name one; Antfly never guesses between them.
+pub fn ambiguousSemanticIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_semantic_index", "several embedding indexes match");
+}
+
+fn candidatesResponse(alloc: std.mem.Allocator, code: []const u8, lead: []const u8) !OwnedResponse {
+    const candidates = query_request_diagnostics.indexCandidates();
+    const message = try std.fmt.allocPrint(alloc, "{s}; name one with index", .{lead});
+    defer alloc.free(message);
+    return .{
+        .status = 400,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .candidates = candidates, .retryable = false }, .{}),
+        .json = true,
+    };
+}
+
 pub fn queryDependencyErrorOwnedResponse(
     alloc: std.mem.Allocator,
     status: u16,
@@ -1113,7 +1160,7 @@ pub fn topologyChangedBody(alloc: std.mem.Allocator) ![]u8 {
 pub const UnsupportedHierarchyGroupingError = struct {
     status: u16 = 422,
     @"error": []const u8 = "unsupported_hierarchy_grouping",
-    message: []const u8 = "the selected index contains members without durable unit identity; use hierarchy.group_by.level=source, omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
+    message: []const u8 = "the selected index contains members without durable unit identity; group by _hierarchy.source (hierarchy.group_by.field), omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
     reason: []const u8 = "unit_identity_unavailable",
     field: []const u8 = "hierarchy.group_by.level",
     action: []const u8 = "use_source_grouping_or_direct_members",
@@ -1986,7 +2033,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
 pub fn handleTableQueryRequest(
     alloc: std.mem.Allocator,
     table_name: []const u8,
-    body: []const u8,
+    raw_body: []const u8,
     row_filter_json: ?[]const u8,
     api: TableApi,
 ) !OwnedResponse {
@@ -1994,10 +2041,19 @@ pub fn handleTableQueryRequest(
     const diagnostic_scope = query_request_diagnostics.Scope.init(&diagnostic_context);
     defer diagnostic_scope.deinit();
 
-    if (try bodyHasInternalShardQueryFields(alloc, body)) {
+    if (try bodyHasInternalShardQueryFields(alloc, raw_body)) {
         std.log.warn("public table query rejected internal fields table={s}", .{table_name});
         return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") };
     }
+    // Lower stage keys after the raw internal-field check: lowering emits
+    // the wire fields for per-list `k` and several text lists.
+    const shaped_body = query_contract.lowerPublicQueryShapeAlloc(alloc, raw_body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedQueryRequest => return .{ .status = 422, .body = try alloc.dupe(u8, "unsupported query request") },
+        error.InvalidQueryRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") },
+    };
+    defer if (shaped_body) |owned| alloc.free(owned);
+    const body = shaped_body orelse raw_body;
 
     db_mod.resetLastSortRejectionDiagnostic();
     query_request_diagnostics.reset();
@@ -2173,6 +2229,10 @@ pub fn handleTableQueryRequest(
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
             },
+            error.QueryIndexNotFound => return try queryIndexNotFoundOwnedResponse(alloc),
+            error.SemanticIndexRequired => return try semanticIndexRequiredOwnedResponse(alloc),
+            error.AmbiguousSemanticIndex => return try ambiguousSemanticIndexOwnedResponse(alloc),
+            error.AmbiguousTextIndex => return try ambiguousTextIndexOwnedResponse(alloc),
             error.QueryEmbeddingOverloaded => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true);
             },
@@ -2298,6 +2358,9 @@ fn objectHasInternalShardQueryField(object: std.json.ObjectMap) bool {
         "native_doc_id_constraints",
         "_filter_query_json",
         "_exclusion_query_json",
+        "_filter_predicate",
+        "_exclusion_predicate",
+        "_fusion_union",
         "_identity_read_generation",
         "identity_read_generation",
         "_filter_doc_ids",

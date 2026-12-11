@@ -72,6 +72,22 @@ pub const Sink = struct {
         self.active = false;
         try self.raw.finish();
     }
+
+    pub fn finishBeforeParentSync(self: *Sink) !bool {
+        if (self.encrypted) |encrypted| try encrypted.pages.finish();
+        self.active = false;
+        return self.raw.finishBeforeParentSync();
+    }
+
+    /// Transfers the fully encoded file to the durability batch. The batch
+    /// must finish or abort the returned sink before publishing its receipt.
+    pub fn startFileSync(self: *Sink) !lsm.storage_io.AtomicWriteSink {
+        if (self.encrypted) |encrypted| try encrypted.pages.finish();
+        try self.raw.startFileSync();
+        self.active = false;
+        return self.raw;
+    }
+
     pub fn deinit(self: *Sink) void {
         if (self.encrypted) |encrypted| {
             encrypted.pages.deinit();
@@ -89,10 +105,19 @@ pub const Block = struct {
     tiny: []u8,
 
     pub fn open(alloc: Allocator, storage: lsm.Storage, path: []const u8, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
+        return openMapped(alloc, try storage.mapDirectImmutableArtifact(alloc, path), owner, generation, shard, length);
+    }
+
+    pub fn openFresh(alloc: Allocator, storage: lsm.Storage, path: []const u8, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
+        return openMapped(alloc, try storage.mapFreshImmutableArtifact(alloc, path, .preserve_cached), owner, generation, shard, length);
+    }
+
+    fn openMapped(alloc: Allocator, mapping: MappedArtifact, owner: *const lsm.WalProtection, generation: u64, shard: u32, length: u64) !*Block {
+        var owned_mapping = mapping;
+        errdefer owned_mapping.deinit();
         const self = try alloc.create(Block);
         errdefer alloc.destroy(self);
-        self.mapping = try storage.mapDirectImmutableArtifact(alloc, path);
-        errdefer self.mapping.deinit();
+        self.mapping = owned_mapping;
         var scope = shardScope(owner, shard);
         defer scope.deinit();
         self.pages = try cipher.Reader.open(.{ .contiguous = self.mapping.bytes }, &scope.runs.?, generation);

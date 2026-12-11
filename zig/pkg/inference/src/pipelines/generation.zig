@@ -97,6 +97,9 @@ pub const Message = struct {
     /// to 60s; CPU and Metal take the portable codecs, capped at 32 uniform frames.
     /// A request has one video, in its own message, with no image or audio parts.
     video_bytes: ?[]const u8 = null,
+    /// Byte offset in the joined text at which the caller supplied the video.
+    /// Legacy messages without ordered parts use the checkpoint's video prefix.
+    video_text_offset: ?usize = null,
     /// Raw encoded audio bytes for multimodal messages.
     /// Null or empty for text/image-only messages.
     audio_bytes: ?[]const []const u8 = null,
@@ -106,6 +109,12 @@ pub const Message = struct {
     /// Optional structured content parts preserving text/image ordering.
     /// Image/audio parts store the index into `image_bytes`/`audio_bytes`.
     content_parts: ?[]const ContentPart = null,
+
+    fn videoPromptParts(self: Message, prefix_separator: []const u8) ![4][]const u8 {
+        const offset = self.video_text_offset orelse 0;
+        if (offset > self.content.len) return error.InvalidMessageVideoOffset;
+        return .{ self.content[0..offset], "<|video|>", if (self.video_text_offset == null) prefix_separator else "", self.content[offset..] };
+    }
 
     pub fn textBytes(self: Message) usize {
         var bytes = self.content.len;
@@ -195,12 +204,29 @@ test "video prompt allowance is independent of the image token setting" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<|video|> describe") != null);
 }
 
+fn usesUnifiedVideoProjector(file: *const @import("../gguf/format.zig").File) bool {
+    const kind = @import("../gguf/metadata.zig").View.init(file).getString("clip.vision.projector_type") orelse return false;
+    return std.mem.eql(u8, kind, "gemma4uv");
+}
+
+fn unifiedVideoVisibilityEnabled(file: *const @import("../gguf/format.zig").File) bool {
+    return usesUnifiedVideoProjector(file) and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_UNIFIED_VIDEO_VISIBILITY");
+}
+
 pub const NativeGenerationMediaAdmission = struct {
     token_allowance: usize = 0,
+    unified_video_visibility: bool = false,
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
     prompt_images: ?qwen3vl_projector.PromptImages = null,
     frame_workspace: qwen3vl_projector.FrameWorkspace = .{},
+
+    pub fn accountVisibility(self: *NativeGenerationMediaAdmission, prompt_tokens: usize) !void {
+        if (!self.unified_video_visibility) return;
+        const bytes = try gemma4_mm.frameVisibilityMaskBytes(prompt_tokens);
+        self.host_scratch_bytes = try std.math.add(usize, self.host_scratch_bytes, try std.math.mul(usize, bytes, 2));
+        self.backend_scratch_bytes = try std.math.add(usize, self.backend_scratch_bytes, bytes);
+    }
 
     pub fn imageLimits(self: *const NativeGenerationMediaAdmission) ?qwen3vl_projector.Limits {
         return if (self.prompt_images) |*images| images.limits else null;
@@ -296,23 +322,28 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         };
     }
     var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationImageTokenAllowance(messages, config) };
+    const work = control.imageWorkControl();
+    const audio_control: @import("inference_audio").work_control.Control = .{ .context = work.context, .check_fn = work.check_fn };
     if (projector_file) |file| if (messagesHaveAudio(messages)) {
         const inputs = try collectAudioInPromptOrder(allocator, messages);
         defer allocator.free(inputs);
-        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(file, inputs));
+        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, inputs, audio_control));
     };
     // CUDA decodes on the device. Portable decoding runs in host memory, and
     // CUDA's fallback to it admits that memory only when the fallback happens.
     if (video_bytes) |bytes| {
         // Malformed inputs retain the decoder's detailed diagnostic. The
         // scheduling estimate is permitted to be conservative in that case.
+        if (backend == .cuda) if (projector_file) |file| {
+            admission.unified_video_visibility = unifiedVideoVisibilityEnabled(file);
+        };
         admission.token_allowance +|= gemma4_video.promptAllowance(allocator, bytes, control, inspection) catch |err| switch (err) {
             error.OutOfMemory, error.VideoInputTooLarge, error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => return err,
             else => gemma4_video.token_allowance,
         };
         if (projector_file) |file| if (try gemma4_video.soundtrack(bytes, file, control)) |track| {
             admission.host_scratch_bytes = @import("inference_audio").default_decode_working_bytes;
-            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(file, &.{track});
+            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, &.{track}, audio_control);
             admission.token_allowance = try std.math.add(usize, admission.token_allowance, extra);
         };
         if (backend != .cuda) {
@@ -466,6 +497,9 @@ pub const GenerationConfig = struct {
     /// 0.02 = 50x compression, 0.1 = 10x compression.
     cache_compaction_ratio: ?f32 = null,
     kv_cache_mode: KvCacheMode = .exact_hybrid,
+    /// Honor a caller's explicit KV policy even if the resident worker has
+    /// opted into experimental attention matching for requests with no policy.
+    kv_cache_mode_explicit: bool = false,
     kv_cache_version: KvCacheVersion = .v1,
     /// Absolute token spans that lossy selection must retain (system prompt,
     /// tool schema, and any unresolved tool-call exchange).
@@ -675,7 +709,7 @@ pub const ChatTemplate = struct {
             }
             chat_msgs[i] = .{
                 .role = m.role,
-                .content = if (m.video_bytes != null) try std.mem.concat(arena, u8, &.{ "<|video|>", options.video_text_separator, m.content }) else m.content,
+                .content = if (m.video_bytes != null) try std.mem.concat(arena, u8, &(try m.videoPromptParts(options.video_text_separator))) else m.content,
                 .parts = parts,
                 .content_is_null = m.content_is_null,
                 .tool_calls = m.tool_calls,
@@ -1509,7 +1543,7 @@ const SamplingPenaltyState = struct {
 };
 
 fn enableGenerationStageDebug() bool {
-    return getenvBool("TERMITE_GEN_STAGE_DEBUG");
+    return getenvBool("ANTFLY_GEN_STAGE_DEBUG");
 }
 
 // Promoted default: the CUDA prefill-first-token path is default-on. The
@@ -1558,7 +1592,7 @@ fn firstTokenTopKTraceCount() usize {
 }
 
 fn enableGemma4MtpDebug() bool {
-    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("TERMITE_DEBUG_GEMMA4_MTP");
+    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("ANTFLY_DEBUG_GEMMA4_MTP");
 }
 
 const enableGemma4MtpVerifyTrace = decoder_forward.hiddenRowsTraceEnabled;
@@ -3171,7 +3205,10 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
-        const projector_kind = if (has_images or has_audio)
+        const shared_qwen_projector = if (has_images or has_audio) self.cb.session_projector else null;
+        const projector_kind: ?projector_format_mod.Kind = if (shared_qwen_projector != null)
+            .clip_qwen3vl_image
+        else if (has_images or has_audio)
             if (self.gguf_projector_path) |path| try projector_format_mod.detectPath(allocator, path) else null
         else
             null;
@@ -3245,7 +3282,8 @@ pub const NativeGenerationPipeline = struct {
             defer allocator.free(audio_clips);
             debugGenerationStage("multimodal collected images={d} audio={d}", .{ images.len, audio_clips.len });
 
-            if (self.gguf_projector_path) |projector_path| {
+            if (shared_qwen_projector != null or self.gguf_projector_path != null) {
+                const projector_path = self.gguf_projector_path orelse "";
                 if (projector_format_mod.isAntfly(projector_kind.?)) {
                     if (has_audio) return error.NativeAudioGenerationNotImplemented;
                     if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
@@ -3277,30 +3315,25 @@ pub const NativeGenerationPipeline = struct {
                     );
                 } else if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
-                    if (self.gpt_config.family != .qwen3_vl or !decode_state.isPaged()) return error.InvalidModelForGeneration;
+                    if ((self.gpt_config.family != .qwen3_vl and !self.gpt_config.hasQwen35VisionArchitectureContract()) or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-                    const per_image_budget = expanded_prompt_token_limit / images.len;
-                    // The pinned Qwen smart-resize contract has a 64-token
-                    // minimum (65,536 pixels). Reject before media work when
-                    // the text budget cannot hold that geometry.
-                    if (per_image_budget < 64) return error.InputTokenLimitExceeded;
-                    const per_image_limit = @min(@as(usize, 576), per_image_budget);
-                    var projected = if (config.qwen3vl_parity_json_path != null)
-                        try qwen3vl_projector.encodeProjectedImagesForQualification(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        )
-                    else
-                        try qwen3vl_projector.encodeProjectedImages(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        );
+                    const vision_limits = if (self.gpt_config.isQwen35()) limits: {
+                        const base = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, self.model_dir orelse return error.MissingModelDirForMultimodal, self.gpt_config);
+                        break :limits try base.forPrompt(expanded_prompt_token_limit, images.len);
+                    } else limits: {
+                        const per_image_budget = expanded_prompt_token_limit / images.len;
+                        if (per_image_budget < 64) return error.InputTokenLimitExceeded;
+                        break :limits qwen3vl_projector.Limits{ .max_images = 8, .max_merged_tokens = @min(@as(usize, 576), per_image_budget) };
+                    };
+                    var projected = try qwen3vl_projector.encodeProjectedImagesQualified(
+                        &self.cb,
+                        allocator,
+                        projector_path,
+                        images,
+                        vision_limits,
+                        config.qwen3vl_parity_json_path != null,
+                        if (self.gpt_config.isQwen35()) &self.gpt_config else null,
+                    );
                     defer projected.deinit();
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,
@@ -3459,7 +3492,8 @@ pub const NativeGenerationPipeline = struct {
             .shared_prefix = self.prompt_cache != null or config.prompt_cache_enabled,
             .checkpoint = native_checkpoint,
             .exact_history = config.kv_cache_mode == .exact_hybrid,
-            .allow_default = gemma4DefaultReplayConfigEligible(config, false),
+            .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
+                (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);
@@ -4836,7 +4870,7 @@ pub const NativeGenerationPipeline = struct {
         return self.prefill_logits_out != null or self.checkpoint_prepare != null or config.token_observer != null or
             config.qwen3vl_parity_json_path != null or config.qwen3vl_parity_logits_path != null or
             firstTokenTopKTraceCount() > 0 or platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE") or
-            platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") != null or
+            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") != null or
             @import("../backends/decoder_tail_runtime.zig").repackQualityRawLogitsEnabled();
     }
 
@@ -4899,6 +4933,7 @@ pub const NativeGenerationPipeline = struct {
             .sequence_length = seq_len,
             .plan = plan,
             .attention_mask = prepared.attn_or_mask,
+            .frame_visibility_on_sliding_layers = prepared.frame_visibility_on_sliding_layers,
         });
         errdefer if (logits.last_logits) |values| self.allocator.free(values);
         errdefer if (logits.last_hidden) |hidden| self.cb.free(hidden);
@@ -7913,7 +7948,8 @@ pub const NativeGenerationPipeline = struct {
             null;
         defer if (request_projector) |store| store.close();
         const projector = if (self.projector_store != null) self.projector_store else request_projector;
-        const media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+        var media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+        if (self.execution_control) |control| media_backend.execution_control = control;
         var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
         defer if (projected_video) |*video| video.deinit();
         var compiled_images = if (pjrt_session != null and images.len != 0)
@@ -7926,13 +7962,19 @@ pub const NativeGenerationPipeline = struct {
         else
             null;
         defer if (native_images) |*projected| projected.deinit();
+        var soundtrack_marker: gemma4_mm.VideoSoundtrack = .none;
         const video_audio: ?gemma4_projector.AudioInput = if (video_bytes) |bytes| track: {
             const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
-            break :track try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
+            const clip = try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
+            if (clip != null) soundtrack_marker = if (usesUnifiedVideoProjector(metadata)) .adjacent else .separate;
+            break :track clip;
         } else null;
         const soundtrack_clip = [1]gemma4_projector.AudioInput{video_audio orelse undefined};
         const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio != null) &soundtrack_clip else audio_clips;
-        const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, video_audio != null) else null;
+        const video_prompt = if (projected_video) |*video|
+            try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, soundtrack_marker)
+        else
+            null;
         defer if (video_prompt) |text| allocator.free(text);
         if (native_images) |*projected| try projected.prepareHost();
         defer if (native_images) |*projected| projected.releaseHost();
@@ -7970,7 +8012,7 @@ pub const NativeGenerationPipeline = struct {
             rows.rows_per_item,
             if (projected_video) |*video| video.timestamps_us else @as([]const i64, &.{}),
         });
-        return gemma4_mm.prepareExpandedPromptEmbeddingsFromRows(
+        var prepared = try gemma4_mm.prepareExpandedPromptEmbeddingsFromRows(
             &self.cb,
             allocator,
             self.tokenizer,
@@ -7979,6 +8021,15 @@ pub const NativeGenerationPipeline = struct {
             image_rows,
             if (projected_audio) |*audio| audio.promptRows() else null,
         );
+        errdefer prepared.deinit(&self.cb);
+        if (video_bytes != null and self.cb.kind() == .cuda) if (projector) |store| {
+            if (unifiedVideoVisibilityEnabled(&store.gguf.parsed)) {
+                const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
+                prepared.attn_or_mask = try gemma4_mm.frameVisibilityMask(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
+                prepared.frame_visibility_on_sliding_layers = true;
+            }
+        };
+        return prepared;
     }
 
     fn openRequestProjector(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, path: []const u8) !*gemma4_projector.ProjectorStore {
@@ -8779,6 +8830,27 @@ test "chat template video marker follows the checkpoint text separator" {
     defer a.free(diffusion);
     try std.testing.expectEqualStrings("<|video|> Name the colors.", regular);
     try std.testing.expectEqualStrings("<|video|>Name the colors.", diffusion);
+}
+
+test "ordered video stays between the caller's text parts" {
+    const a = std.testing.allocator;
+    var template = try ChatTemplate.init(a, "{{ messages[0].content }}", "", "", "", "");
+    defer template.deinit();
+    var message = Message{ .role = "user", .content = "beforeafter", .video_bytes = "clip", .video_text_offset = 6 };
+    const ordered = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(ordered);
+    try std.testing.expectEqualStrings("before<|video|>after", ordered);
+    const plain = try formatMessages(a, &.{message});
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "before<|video|>after") != null);
+    message.video_text_offset = 0;
+    const first = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(first);
+    try std.testing.expectEqualStrings("<|video|>beforeafter", first);
+    message.video_text_offset = message.content.len;
+    const last = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(last);
+    try std.testing.expectEqualStrings("beforeafter<|video|>", last);
 }
 
 test "chat template preserves tool history and structured arguments" {
@@ -12684,9 +12756,8 @@ pub fn formatMessages(allocator: std.mem.Allocator, messages: []const Message) !
         }
         if (msg.video_bytes != null) {
             if (msg.content_parts != null) return error.UnsupportedMixedVideoInput;
-            try buf.appendSlice(allocator, "<|video|> ");
-        }
-        if (msg.content_parts) |parts| {
+            for (try msg.videoPromptParts(" ")) |segment| try buf.appendSlice(allocator, segment);
+        } else if (msg.content_parts) |parts| {
             for (parts) |part| {
                 switch (part) {
                     .text => |text| try buf.appendSlice(allocator, text),

@@ -2067,6 +2067,14 @@ pub fn coherentLinearizableAdminSnapshot(
     return error.MetadataLinearizableReadTimeout;
 }
 
+fn linearizableMetadataReadDeadline(request: api_operation.RequestContext) !u64 {
+    // The Raft progress loop sleeps on native time. Keep the caller clock
+    // for request checkpoints and translate the cap for the native loop.
+    const native = try request.platformDeadline();
+    const local_deadline = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
+    return @min(local_deadline, native.deadline_ns orelse local_deadline);
+}
+
 /// Return a compact catalog projection captured after a linearizable read
 /// barrier. This is used to confirm negative routing results without paying
 /// the cost of an administrative snapshot.
@@ -8851,7 +8859,7 @@ pub const MetadataService = struct {
         self: *MetadataService,
         request: api_operation.RequestContext,
     ) !void {
-        try request.ensureActive();
+        const deadline_ns = try linearizableMetadataReadDeadline(request);
         const request_id = try self.linearizable_read_tracker.registerRequest();
         defer self.linearizable_read_tracker.finishRequest(request_id);
         var request_ctx_buf: [64]u8 = undefined;
@@ -8861,11 +8869,6 @@ pub const MetadataService = struct {
             .{ linearizable_metadata_read_prefix, request_id },
         );
 
-        const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
-        const deadline_ns = if (request.deadline_ns) |caller_deadline_ns|
-            @min(local_deadline_ns, caller_deadline_ns)
-        else
-            local_deadline_ns;
         var next_request_ns: u64 = 0;
         var retry_ns = linearizable_metadata_read_retry_ns;
         while (platform_time.monotonicNs() < deadline_ns) {
@@ -15762,7 +15765,7 @@ pub const MetadataHttpService = struct {
         request: api_operation.RequestContext,
         passive: bool,
     ) !void {
-        try request.ensureActive();
+        const deadline_ns = try linearizableMetadataReadDeadline(request);
         const request_id = try self.linearizable_read_tracker.registerRequest();
         defer self.linearizable_read_tracker.finishRequest(request_id);
         var request_ctx_buf: [64]u8 = undefined;
@@ -15772,11 +15775,6 @@ pub const MetadataHttpService = struct {
             .{ linearizable_metadata_read_prefix, request_id },
         );
 
-        const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
-        const deadline_ns = if (request.deadline_ns) |caller_deadline_ns|
-            @min(local_deadline_ns, caller_deadline_ns)
-        else
-            local_deadline_ns;
         var next_request_ns: u64 = 0;
         var retry_ns = linearizable_metadata_read_retry_ns;
         var request_attempts: usize = 0;
@@ -27303,6 +27301,13 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try std.testing.expect(svc.raft.host.http_host.host.isLocalLeader(2910));
     const before_read = svc.raft.host.http_host.host.runtime_host.virtualTimeMs();
     try svc.ensureLinearizableRead();
+    var executor = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer executor.deinit();
+    const io = executor.io();
+    try svc.ensureLinearizableReadWithContext(.{
+        .deadline_ns = 2 * std.time.ns_per_s,
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+    });
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
     try std.testing.expect(svc.raft.host.http_host.host.isLocalLeader(2910));
     try std.testing.expect(svc.metrics().read_index_requests > 0);

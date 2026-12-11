@@ -231,6 +231,9 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             defer finishOpenPhase(BackendType, backend, .replaying_wal, phase_start);
             try backend.replayWalIntoMutable();
             recordOpenReplayComplete(BackendType, backend);
+            if (platform.env.getenvBool("ANTFLY_DB_OPEN_PROFILE")) {
+                std.log.info("lsm_open_stage root={s} phase=wal_replay_complete at_ns={d}", .{ backend.root_dir.?, platform.time.monotonicNs() });
+            }
             if (debug_open) {
                 std.log.info(
                     "lsm backend open wal replay done root={s} mutable_entries={d} immutable_memtables={d}",

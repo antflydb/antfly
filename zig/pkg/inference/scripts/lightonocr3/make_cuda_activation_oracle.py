@@ -30,14 +30,14 @@ def main():
     args = parser.parse_args()
     reference = args.reference.read_text()
     headers = [
-        "__device__ __forceinline__ unsigned short termite_f32_to_bf16(",
-        "template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>\n__device__ __forceinline__ void termite_rms_norm_impl(",
-        'extern "C" __global__ void termite_rms_norm_f32(',
-        'extern "C" __global__ void termite_add_scalar_f32(',
-        'extern "C" __global__ void termite_f32_to_bf16(',
-        "__device__ __forceinline__ float termite_decoder_activation_f32(",
-        'extern "C" __global__ void termite_silu_multiply_f32(',
-        'extern "C" __global__ void termite_activation_multiply_fused_gate_up_f32(',
+        "__device__ __forceinline__ unsigned short antfly_f32_to_bf16(",
+        "template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>\n__device__ __forceinline__ void antfly_rms_norm_impl(",
+        'extern "C" __global__ void antfly_rms_norm_f32(',
+        'extern "C" __global__ void antfly_add_scalar_f32(',
+        'extern "C" __global__ void antfly_f32_to_bf16(',
+        "__device__ __forceinline__ float antfly_decoder_activation_precise_f32(",
+        'extern "C" __global__ void antfly_silu_multiply_f32(',
+        'extern "C" __global__ void antfly_activation_multiply_fused_gate_up_f32(',
     ]
     functions = "\n\n".join(extract(reference, header) for header in headers)
     abi = expand_native_source(args.reference.parent.parent / "kernels/kernel_abi.cuh")

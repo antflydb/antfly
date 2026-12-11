@@ -37391,6 +37391,35 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    /// Capture the policy version and revision from the same committed
+    /// snapshot, using the table name index to read only the requested table.
+    pub fn capturePrivacyPolicyBinding(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        budget: @import("../../api/table_catalog.zig").RoutingBudget,
+    ) !@import("../api.zig").PrivacyPolicyBinding {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const cursor = try readCatalogCursorTxn(&txn, group_id);
+        const version = if (try self.getTableByNameTxn(alloc, &txn, group_id, table_name)) |table| blk: {
+            defer metadata_table_manager.freeTable(alloc, table);
+            break :blk @import("antfly_local_sources").privacy_catalog.policyBinding(alloc, table.indexes_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidPrivacyCatalog,
+            };
+        } else @as([64]u8, @splat(0));
+        try budget.checkpoint();
+        return .{
+            .metadata_group_id = group_id,
+            .metadata_incarnation = cursor.metadata_incarnation,
+            .catalog_revision = cursor.revision,
+            .policy_version = version,
+        };
+    }
+
     /// Scope the read to the derived table name and range membership indexes.
     /// Capture the authority, revision, and physical bounds in one transaction.
     pub fn captureCatalogTableProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {

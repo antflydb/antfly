@@ -1,0 +1,1097 @@
+{
+  "hardware": "Glowworm, SM121. Same Q4_0 GGUF, 29 prompt IDs, 512 fixed decode history IDs, 544-slot contiguous F16 cache.",
+  "method": "Untraced reverse-order wall-clock comparisons on idle GPU with warm filesystem pages. Native greedy output checked in full. Pinned replays that history. Operator-only pilot arms substitute compiled kernels at driver lookup; paired package verification is recorded separately.",
+  "source_receipts": "Glowworm ~/antfly/.benchmark-results/a4b/goal-short-four-columns/",
+  "vector_score": {
+    "schedule": "Width 256 uses one query head per warp with two contiguous values per lane. Width 512 uses two adjacent query heads and eight contiguous values per lane. The warp retains the baseline dot-product binary tree and runtime reciprocal-square-root scale.",
+    "replay": "Rotating 64 independent copies of captured K at 148 and 484 keys. Every tested candidate score word matched at both widths.",
+    "frozen_score_words_per_schedule": 20224
+  },
+  "pilot_29_512": [
+    {
+      "arm": "none:none",
+      "decode_ms": 6700,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "parallel1c2:parallel1c2",
+      "decode_ms": 6511,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "none:parallel1c2",
+      "decode_ms": 6619,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "parallel1c2:none",
+      "decode_ms": 6587,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "none:pair2x32",
+      "decode_ms": 6666,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "parallel1c2:parallel1c2:vec256h1v2:vec512h2v8",
+      "decode_ms": 6467,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "parallel1c2:parallel1c2:vec256h2v4:vec512h2v8",
+      "decode_ms": 6476,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "parallel1c2:parallel1c2:none:vec512h2v8",
+      "decode_ms": 6488,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "none:none:vec256h1v2:vec512h2v8",
+      "decode_ms": 6661,
+      "frozen_prefix": 512
+    },
+    {
+      "arm": "fastw16c2f0d0:fastw8c2f0d0:vec256h1v2:vec512h2v8",
+      "decode_ms": 6475,
+      "frozen_prefix": 3
+    },
+    {
+      "arm": "fastw16c2f1d1:fastw8c2f1d1:vec256h1v2:vec512h2v8",
+      "decode_ms": 6461,
+      "frozen_prefix": 3
+    },
+    {
+      "arm": "fastw16c2f1d0:fastw8c2f1d0:vec256h1v2:vec512h2v8",
+      "decode_ms": 6481,
+      "frozen_prefix": 3
+    },
+    {
+      "arm": "fastw16c2f0d1:fastw8c2f0d1:vec256h1v2:vec512h2v8",
+      "decode_ms": 6478,
+      "frozen_prefix": 3
+    }
+  ],
+  "reverse_order_parallel_value_and_vector_score": [
+    {
+      "arm": "baseline",
+      "binary_sha256": "0b7623e1983e535a125a322e60e15ebc70537216da715d38b5271169ea13e25f",
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "frozen_prefix": 512,
+      "decode_ms": 6696,
+      "prefill_ms": 118,
+      "fresh_s": 9.007874100003392
+    },
+    {
+      "arm": "pinned",
+      "order": 1,
+      "fresh_s": 9.402604920323938,
+      "decode_ms": 6431.59,
+      "prefill_ms": 205.89,
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+    },
+    {
+      "arm": "candidate",
+      "binary_sha256": "0b7623e1983e535a125a322e60e15ebc70537216da715d38b5271169ea13e25f",
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "frozen_prefix": 512,
+      "decode_ms": 6489,
+      "prefill_ms": 117,
+      "fresh_s": 8.72263728827238
+    },
+    {
+      "arm": "candidate",
+      "binary_sha256": "0b7623e1983e535a125a322e60e15ebc70537216da715d38b5271169ea13e25f",
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "frozen_prefix": 512,
+      "decode_ms": 6484,
+      "prefill_ms": 117,
+      "fresh_s": 8.842886537313461
+    },
+    {
+      "arm": "pinned",
+      "order": 4,
+      "fresh_s": 9.400881344918162,
+      "decode_ms": 6438.52,
+      "prefill_ms": 204.76,
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+    },
+    {
+      "arm": "baseline",
+      "binary_sha256": "0b7623e1983e535a125a322e60e15ebc70537216da715d38b5271169ea13e25f",
+      "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "frozen_prefix": 512,
+      "decode_ms": 6693,
+      "prefill_ms": 117,
+      "fresh_s": 8.951221679802984
+    }
+  ],
+  "boundary_pilots": {
+    "vector": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 60,
+        "output_sha256": "f83928b6235e807de8d8ea02bdee6adec32fbf660be81d4ff0cfc2c446ce6547",
+        "decode_ms": 6480
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 30,
+        "output_sha256": "da8e52eab8e528dc42f11b437fbb3a9a0df10b785620c7f1ba95ea1d09d80b7d",
+        "decode_ms": 6471
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "decode_ms": 217
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "decode_ms": 320
+      }
+    ],
+    "score": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "decode_ms": 6665
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "decode_ms": 6656
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "decode_ms": 216
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "decode_ms": 320
+      }
+    ]
+  },
+  "decision": "Keep vector scores independent of the value experiment. The parallel value path saved about 208 ms at 29/512 but first disagreed at output IDs 61 and 31 on the 17- and 32-token prompts. The global two-head value reuse pilot saved only 34 ms. The fast 16-warp local value variants diverged at output ID 4.",
+  "paired_pilot_median_ms": {
+    "current_package": 6694.5,
+    "parallel_value_and_vector_score": 6486.5,
+    "pinned": 6435.055,
+    "parallel_value_gain_vs_package": 208,
+    "parallel_value_gap_vs_pinned": 51.445
+  },
+  "cross_engine_comparison": "Pinned forced replay validates shared token history and timing. Natural cross-engine generation agreement was not established.",
+  "canonical_artifact": {
+    "fatbin_sha256": "d8aa335a1bd347918ce416087bdac4dbf2774503c806e6d924efedabef8fc554",
+    "binary_sha256": "46b10a56065781f45227401cb5f36b121497e25002ee692dfc3b66bebea24fc9",
+    "compiler": "CUDA 13.2.86 canonical all-architecture fatbin. Native SM120 image on SM121. Nix Zig ReleaseFast build, 28/28 steps succeeded.",
+    "ordered_f32_score_words": 20224,
+    "mismatches": 0,
+    "rotating_64_buffers_median_microseconds": [
+      {
+        "width": 256,
+        "visible_keys": 148,
+        "previous": 8.206,
+        "candidate": 6.3535
+      },
+      {
+        "width": 256,
+        "visible_keys": 484,
+        "previous": 14.334,
+        "candidate": 14.703
+      },
+      {
+        "width": 512,
+        "visible_keys": 148,
+        "previous": 11.122,
+        "candidate": 5.999
+      },
+      {
+        "width": 512,
+        "visible_keys": 484,
+        "previous": 24.4775,
+        "candidate": 10.6525
+      }
+    ]
+  },
+  "packaged_untraced": {
+    "runs": [
+      {
+        "arm": "rollback",
+        "decode_ms": 6694,
+        "prefill_ms": 118,
+        "fresh_s": 9.001567869912833,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6658,
+        "prefill_ms": 118,
+        "fresh_s": 8.84891880908981,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6436.6,
+        "prefill_ms": 205.68,
+        "fresh_s": 9.389461409300566,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6435.01,
+        "prefill_ms": 209.94,
+        "fresh_s": 9.703857567626983,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6661,
+        "prefill_ms": 120,
+        "fresh_s": 9.09080588305369,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "rollback",
+        "decode_ms": 6694,
+        "prefill_ms": 118,
+        "fresh_s": 8.957038735970855,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      }
+    ],
+    "median_by_arm": {
+      "default": {
+        "decode_ms": 6659.5,
+        "prefill_ms": 119.0,
+        "fresh_s": 8.96986234607175
+      },
+      "rollback": {
+        "decode_ms": 6694.0,
+        "prefill_ms": 118.0,
+        "fresh_s": 8.979303302941844
+      },
+      "pinned": {
+        "decode_ms": 6435.805,
+        "prefill_ms": 207.81,
+        "fresh_s": 9.546659488463774
+      }
+    },
+    "rollback": "ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE=0",
+    "default_environment": "No Antfly tuning or loader injection.",
+    "public_vs_pinned_decode_gap_ms": 223.695,
+    "same_binary_saved_decode_ms": 34.5
+  },
+  "packaged_dispatch": {
+    "default": {
+      "hd256_vec2": 100,
+      "hd512_pair_vec8": 20
+    },
+    "rollback": {
+      "hd256_warp_per_key": 100,
+      "hd512_warp_per_key": 20
+    }
+  },
+  "packaged_boundary_runs": [
+    {
+      "label": "prompt17",
+      "input_tokens": 17,
+      "output_tokens": 512,
+      "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+      "frozen_prefix": 512,
+      "decode_ms": 6670
+    },
+    {
+      "label": "prompt32",
+      "input_tokens": 32,
+      "output_tokens": 512,
+      "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+      "frozen_prefix": 512,
+      "decode_ms": 6661
+    },
+    {
+      "label": "short-cap",
+      "input_tokens": 29,
+      "output_tokens": 16,
+      "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+      "frozen_prefix": 16,
+      "decode_ms": 215
+    },
+    {
+      "label": "long",
+      "input_tokens": 3750,
+      "output_tokens": 16,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "frozen_prefix": 16,
+      "decode_ms": 320
+    }
+  ],
+  "global_four_column_value": {
+    "method": "Select only an existing embedded value symbol and its 32-thread launch at driver interception. Local four-column scheduling remains constant during global comparison. 544-slot, single-row contiguous GQA only. Warm files, quiet GPU, no package rebuild during measurement.",
+    "pilot_arms_local_cols_x_threads_global_cols_x_threads": [
+      {
+        "arm": "2x32:2x32",
+        "decode_ms": 6741,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6611,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "2x32:1x32",
+        "decode_ms": 6769,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:2x32",
+        "decode_ms": 6634,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:1x128",
+        "decode_ms": 6656,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6610,
+        "prefill_ms": 116,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6622,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:1x128",
+        "decode_ms": 6664,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      }
+    ],
+    "boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "frozen_prefix": 512,
+        "decode_ms": 6611
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "frozen_prefix": 512,
+        "decode_ms": 6616
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 217
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "frozen_prefix": 16,
+        "decode_ms": 318
+      }
+    ],
+    "rotating_global_value_captures": [
+      {
+        "visible_keys": 148,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 13.4835,
+          "four_columns": 9.2605
+        }
+      },
+      {
+        "visible_keys": 484,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 61.197998,
+          "four_columns": 28.682501
+        }
+      }
+    ]
+  },
+  "ordered_full_key_tiles": {
+    "implementation": "Separate fully live 32-key groups from the final partial group. Prefetch each full group without testing 32 per-element bounds. Preserve each chronological rescale and F32 FMA. Qualified on the 544-slot, aligned single-token local and global shapes.",
+    "individual_unroll_screen_ms": {
+      "fulltile8": 6759,
+      "fulltile16": 6665,
+      "fulltile32": 6616
+    },
+    "paired_with_global_four_columns": [
+      {
+        "arm": "global",
+        "decode_ms": 6608,
+        "frozen_prefix": 512,
+        "fresh_s": 8.952315752860159
+      },
+      {
+        "arm": "combined",
+        "decode_ms": 6579,
+        "frozen_prefix": 512,
+        "fresh_s": 8.919637136161327
+      },
+      {
+        "arm": "combined",
+        "decode_ms": 6580,
+        "frozen_prefix": 512,
+        "fresh_s": 8.79450268484652
+      },
+      {
+        "arm": "global",
+        "decode_ms": 6617,
+        "frozen_prefix": 512,
+        "fresh_s": 8.935975665226579
+      }
+    ],
+    "rotating_value_captures": [
+      {
+        "visible_keys": 148,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 12.326,
+          "separate_full_tiles": 10.2525
+        }
+      },
+      {
+        "visible_keys": 484,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 30.554499,
+          "separate_full_tiles": 24.312
+        }
+      }
+    ],
+    "boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e"
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2"
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd"
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    ],
+    "local_only_vs_both_widths": [
+      {
+        "arm": "local",
+        "decode_ms": 6574,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "both",
+        "decode_ms": 6567,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "both",
+        "decode_ms": 6568,
+        "prefill_ms": 116,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "local",
+        "decode_ms": 6573,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      }
+    ],
+    "both_widths_boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e"
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2"
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd"
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    ],
+    "clean_sm120_rotating_medians": [
+      {
+        "width": 256,
+        "visible_keys": 148,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "candidate_us": 10.2525
+      },
+      {
+        "width": 256,
+        "visible_keys": 484,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "candidate_us": 24.3335
+      },
+      {
+        "width": 512,
+        "visible_keys": 148,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "candidate_us": 8.0135
+      },
+      {
+        "width": 512,
+        "visible_keys": 484,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "candidate_us": 22.5385
+      }
+    ],
+    "larger_prefetch_pilot": [
+      {
+        "arm": "control",
+        "decode_ms": 6570,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "multitile128e0",
+        "decode_ms": 6604,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "multitile64e1",
+        "decode_ms": 6578,
+        "frozen_prefix": 512
+      }
+    ]
+  },
+  "packaged_ordered_values_and_vector_scores": {
+    "isolated_checkout_base": "244465a4b4d95485cabc125405523558dbacd88a",
+    "isolated_snapshot_commit": "0db57fb98fe549b448970427ab8f724ef01f93ca",
+    "isolated_snapshot_tree": "b010cbcfea34b60b1848802fe21f6bb962f57f9a",
+    "remote_ref": "refs/qualification/short-cuda-ordered-dec2026",
+    "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+    "CUDA_source_sha256": "bcf050a302d2fefb6a08ec07e396a5966b174cdc1e38a4b1d850397f46cbbd1a",
+    "fatbin_sha256": "7bcbef6e8356e7fcba1c2a649dced47fcf5c47b8560b3359de55663e455bd6fe",
+    "shape_gate": "SM121, one query row and batch, 16 query heads, contiguous aligned F16, physical and score capacity both 544. Local 256/8/1024-window or global 512/2/full-width. The short-cap and long-prompt controls entered the ordinary consumers.",
+    "untimed_boundary_checks": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=25 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=5 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "original-512",
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=4096 first-stride=1024",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=4096 first-stride=4096",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      }
+    ],
+    "untimed_score_words_checked_and_mismatches": [
+      20224,
+      0
+    ],
+    "untimed_value_words_checked_and_mismatches": [
+      24576,
+      0
+    ],
+    "untraced_ordered_pairs": [
+      {
+        "arm": "prior",
+        "decode_ms": 6665,
+        "prefill_ms": 118,
+        "fresh_s": 9.42356653092429,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856321621447306,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 305.6
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6562,
+        "prefill_ms": 116,
+        "fresh_s": 9.280089376028627,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856341505958800,
+        "audit_samples": 31,
+        "largest_gpu_poll_gap_ms": 305.2
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6440.35,
+        "prefill_ms": 215.83,
+        "fresh_s": 10.113354803062975,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856390160357074,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 704.4
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6438.23,
+        "prefill_ms": 223.01,
+        "fresh_s": 10.041843658313155,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856410647065783,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 673.0
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6558,
+        "prefill_ms": 119,
+        "fresh_s": 9.559580528177321,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856431037042975,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 306.0
+      },
+      {
+        "arm": "prior",
+        "decode_ms": 6663,
+        "prefill_ms": 117,
+        "fresh_s": 9.558530616108328,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856451158010290,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 305.5
+      }
+    ],
+    "median_by_arm": {
+      "default": {
+        "decode_ms": 6560.0,
+        "prefill_ms": 117.5,
+        "fresh_s": 9.419834952102974
+      },
+      "prior": {
+        "decode_ms": 6664.0,
+        "prefill_ms": 117.5,
+        "fresh_s": 9.49104857351631
+      },
+      "pinned": {
+        "decode_ms": 6439.29,
+        "prefill_ms": 219.42000000000002,
+        "fresh_s": 10.077599230688065
+      }
+    },
+    "prior_configuration": "Same package, four-column global and full-key tile selection disabled. Vector scores and existing local four-column value remain enabled.",
+    "profile": {
+      "trace_sha256": "4bc369ac5f9c9f275eb2aa13369206135c3294bcab044ba3e2ea862f36a6ea50",
+      "windows": {
+        "336": {
+          "first_anchor_index": 63,
+          "last_anchor_index": 175,
+          "ms_per_step": {
+            "local_score": 0.130709,
+            "local_value": 0.213563,
+            "local_handoff": 0.002897,
+            "global_score": 0.020809,
+            "global_value": 0.038949,
+            "global_handoff": 0.000557
+          },
+          "total_including_handoffs_ms_per_step": 0.407485,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 570240.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.270096
+        },
+        "224": {
+          "first_anchor_index": 175,
+          "last_anchor_index": 287,
+          "ms_per_step": {
+            "local_score": 0.19567,
+            "local_value": 0.324463,
+            "local_handoff": 0.002887,
+            "global_score": 0.028316,
+            "global_value": 0.060056,
+            "global_handoff": 0.000553,
+            "producer_consumer_overlap": 1e-06
+          },
+          "total_including_handoffs_ms_per_step": 0.611943,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.008928571428571428
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1000320.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.417526
+        },
+        "112": {
+          "first_anchor_index": 287,
+          "last_anchor_index": 399,
+          "ms_per_step": {
+            "local_score": 0.262715,
+            "local_value": 0.441474,
+            "local_handoff": 0.002915,
+            "global_score": 0.038143,
+            "global_value": 0.082381,
+            "global_handoff": 0.00055,
+            "producer_consumer_overlap": 3e-06
+          },
+          "total_including_handoffs_ms_per_step": 0.828175,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.026785714285714284
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1430400.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.709104
+        },
+        "0": {
+          "first_anchor_index": 399,
+          "last_anchor_index": 511,
+          "ms_per_step": {
+            "local_score": 0.322774,
+            "local_value": 0.551184,
+            "local_handoff": 0.002896,
+            "global_score": 0.047598,
+            "global_value": 0.103846,
+            "global_handoff": 0.000556,
+            "producer_consumer_overlap": 3e-06
+          },
+          "total_including_handoffs_ms_per_step": 1.028852,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.008928571428571428
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1860480.0,
+          "sync_activity_count_in_window": 222,
+          "step_elapsed_ms": 13.835758
+        }
+      }
+    },
+    "quiet_audit": "Each accepted launch-through-exit interval had 31\u201332 independent NVML compute-process and host compiler samples. Across the six runs the largest interval between samples was 704.4 ms. A separate first attempt overlapped another CUDA user and was excluded. The measured binary came from the isolated snapshot; the merged-image checks above qualify its numerical behavior separately.",
+    "remaining_decode_gap_ms": 120.71,
+    "decode_saving_against_same_binary_prior_ms": 104.0,
+    "comparison_to_pinned_attention_windows": [
+      {
+        "first_output_anchor": 63,
+        "last_output_anchor": 175,
+        "native_ms_per_step": {
+          "local": 0.347169,
+          "global": 0.060315
+        },
+        "pinned_ms_per_step": {
+          "local": 0.317754,
+          "global": 0.094789
+        }
+      },
+      {
+        "first_output_anchor": 175,
+        "last_output_anchor": 287,
+        "native_ms_per_step": {
+          "local": 0.52302,
+          "global": 0.088925
+        },
+        "pinned_ms_per_step": {
+          "local": 0.430076,
+          "global": 0.104047
+        }
+      },
+      {
+        "first_output_anchor": 287,
+        "last_output_anchor": 399,
+        "native_ms_per_step": {
+          "local": 0.707104,
+          "global": 0.121074
+        },
+        "pinned_ms_per_step": {
+          "local": 0.535108,
+          "global": 0.11256
+        }
+      },
+      {
+        "first_output_anchor": 399,
+        "last_output_anchor": 511,
+        "native_ms_per_step": {
+          "local": 0.876854,
+          "global": 0.152
+        },
+        "pinned_ms_per_step": {
+          "local": 0.597412,
+          "global": 0.118847
+        }
+      }
+    ],
+    "interpretation": "At output anchors 399\u2013511, native score/value spans measure 1.029 ms/step versus 0.716 ms/step for the pinned fused/combine spans. Across the 25 local-attention layers, the remaining difference was 0.279 ms/step. Across the five global-attention layers it was 0.033 ms/step. No same-stream synchronization or memcpy overlapped the measured handoffs. Anchors 63\u2013175 were 0.407 vs 0.413 ms/step. These profiled spans indicate where to tune. The untraced fixed-history comparisons measure overall decode."
+  },
+  "main_merge_image_check": {
+    "commit": "4427e618b3",
+    "CUDA_source_sha256": "7fac5b0536b0b507e2183700318370c9e8f8ffbc0ffabb9a14503f7b726d9edf",
+    "fatbin_sha256": "8b7a16105ee5299aaa78e40ed0e8f43598195c16f9bf7d842dcffef8c8f97603",
+    "method": "Untimed GPU check while independent CPU compilation was active. The isolated verified CLI loaded the byte-for-byte merged CUDA module in place of its own; each run confirmed exactly one replacement at cuModuleLoadDataEx. Separate captured Q/K and score/V hardware replays resolved the three named symbols directly from the merged image. The host executable was built from the isolated snapshot.",
+    "frozen_guards": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=25 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=5 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "original-512",
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=4096 first-stride=1024",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=4096 first-stride=4096",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      }
+    ],
+    "score_words_checked_and_mismatches": [
+      20224,
+      0
+    ],
+    "value_words_checked_and_mismatches": [
+      24576,
+      0
+    ]
+  }
+}

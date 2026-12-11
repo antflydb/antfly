@@ -58,6 +58,37 @@ fn rowIdentity(a: A, keys: []const []const u8, row: V, kinds: []const KeyKind) !
         else => err,
     };
 }
+/// `fusion.sources`: `{"method": "rrf", "weights": {<source table>: n}}`.
+/// Each source keeps its own ranking; RRF interleaves them, a weight scaling
+/// its source's reciprocal ranks. Unlisted sources weigh 1.
+fn parseSourceFusion(scratch: A, sources: V, leaves: []const V, weights: *std.StringHashMapUnmanaged(f64)) !void {
+    if (sources != .object) return error.InvalidQueryRequest;
+    var it = sources.object.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "method")) {
+            const method = entry.value_ptr.*;
+            if (method != .string or !std.mem.eql(u8, method.string, "rrf")) return error.UnsupportedQueryRequest;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "weights")) {
+            const named = entry.value_ptr.*;
+            if (named != .object) return error.InvalidQueryRequest;
+            var weight_it = named.object.iterator();
+            while (weight_it.next()) |weight| {
+                const known = for (leaves) |leaf| {
+                    const table = if (leaf == .object) leaf.object.get("table") else null;
+                    if (table) |name| if (name == .string and std.mem.eql(u8, name.string, weight.key_ptr.*)) break true;
+                } else false;
+                if (!known) return error.InvalidQueryRequest;
+                const value: f64 = switch (weight.value_ptr.*) {
+                    .integer => |n| @floatFromInt(n),
+                    .float => |f| f,
+                    else => return error.InvalidQueryRequest,
+                };
+                if (!std.math.isFinite(value) or value < 0) return error.InvalidQueryRequest;
+                try weights.put(scratch, weight.key_ptr.*, value);
+            }
+        } else return error.InvalidQueryRequest;
+    }
+}
 fn integer(value: V) !usize {
     return switch (value) {
         .integer => |number| std.math.cast(usize, number) orelse error.InvalidQueryRequest,
@@ -127,9 +158,21 @@ fn executeBudget(a: A, body: []const u8, executor: Executor, budget: *local.sql_
         .bool => |b| b,
         else => return error.InvalidQueryRequest,
     } else false;
-    const ranking = root.object.get("source_ranking");
-    const rrf = if (ranking) |value| value == .string and std.mem.eql(u8, value.string, "rrf") else false;
+    // Across-source fusion: `fusion.sources` (`source_ranking: "rrf"` is its
+    // v0.4 alias, with equal weights). `fusion`'s other keys fuse each
+    // source's own retriever lists and ride to every leaf with the request.
+    var ranking = root.object.get("source_ranking");
+    var rrf = if (ranking) |value| value == .string and std.mem.eql(u8, value.string, "rrf") else false;
     if (ranking != null and !rrf) return error.UnsupportedQueryRequest;
+    var source_weights: std.StringHashMapUnmanaged(f64) = .empty;
+    if (root.object.getPtr("fusion")) |fusion| if (fusion.* == .object) if (fusion.object.get("sources")) |sources| {
+        if (ranking != null) return error.InvalidQueryRequest;
+        try parseSourceFusion(scratch, sources, union_value.array.items, &source_weights);
+        _ = fusion.object.orderedRemove("sources");
+        if (fusion.object.count() == 0) _ = root.object.orderedRemove("fusion");
+        ranking = sources;
+        rrf = true;
+    };
     var orders: std.ArrayList(Order) = .empty;
     if (root.object.get("order_by")) |value| {
         const encoded = try std.json.Stringify.valueAlloc(scratch, value, .{});
@@ -173,7 +216,7 @@ fn executeBudget(a: A, body: []const u8, executor: Executor, budget: *local.sql_
         try fields.append(scratch, .{ .string = tombstone_field });
         try root.object.put(scratch, "fields", .{ .array = fields.toManaged(scratch) });
     }
-    return executeStreams(a, scratch, root, union_value.array.items, overlay_keys, overlay_kinds, tombstone_field, requested_fields, orders.items, rrf, overlay != null, limit, offset, count, cursor, expression_bytes, aggregations, graph_spec, executor, budget);
+    return executeStreams(a, scratch, root, union_value.array.items, overlay_keys, overlay_kinds, tombstone_field, requested_fields, orders.items, rrf, &source_weights, overlay != null, limit, offset, count, cursor, expression_bytes, aggregations, graph_spec, executor, budget);
 }
 
 const batch_size = 128;
@@ -425,7 +468,7 @@ fn maskTombstones(stream: *Stream, field: []const u8) !void {
         }
     }
 }
-fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []const u8, kinds: []const KeyKind, tombstone: []const u8, fields: ?V, orders: []const Order, rrf: bool, overlay: bool, limit: usize, offset: usize, count: bool, cursor: ?V, expression: []const u8, aggregations: ?V, graph_spec: ?V, executor: Executor, budget: *local.sql_memory_budget) !Response {
+fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []const u8, kinds: []const KeyKind, tombstone: []const u8, fields: ?V, orders: []const Order, rrf: bool, source_weights: *const std.StringHashMapUnmanaged(f64), overlay: bool, limit: usize, offset: usize, count: bool, cursor: ?V, expression: []const u8, aggregations: ?V, graph_spec: ?V, executor: Executor, budget: *local.sql_memory_budget) !Response {
     if (aggregations == null and graph_spec == null and count and !overlay) {
         var total: usize = 0;
         const requests = try scratch.alloc(SourceRequest, leaves.len);
@@ -597,7 +640,7 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
             }
             if (stream.done()) continue;
             var hit = stream.hits[stream.at];
-            if (rrf) hit.score = 1.0 / (60.0 + @as(f64, @floatFromInt(stream.position.visible_count + 1)));
+            if (rrf) hit.score = (source_weights.get(stream.position.table) orelse 1.0) / (60.0 + @as(f64, @floatFromInt(stream.position.visible_count + 1)));
             if (selected != null and !rrf) for (orders, 0..) |_, column| {
                 if (hit.keys[column] != .null and best.keys[column] != .null) _ = local.sql_scalar.compare(hit.keys[column], best.keys[column]) catch return error.UnsupportedQueryRequest;
             };
@@ -864,6 +907,49 @@ test "external lake disjoint RRF union proves a bounded window over archive-scal
     try std.testing.expectEqual(@as(usize, 3), marker);
     try std.testing.expectEqual(@as(i64, 2000000), hits.object.get("total").?.object.get("value").?.integer);
     try std.testing.expectEqual(@as(usize, 2), hits.object.get("hits").?.array.items.len);
+}
+
+test "external lake composed fusion sources weight each source's reciprocal ranks" {
+    const Fixture = struct {
+        fn checkpoint(_: *anyopaque) !void {}
+        fn execute(_: *anyopaque, a: A, table: []const u8, body: []const u8) !Response {
+            // Each leaf fuses its own lists with the rest of `fusion`.
+            if (std.mem.indexOf(u8, body, "\"sources\"") != null) return error.TestUnexpectedResult;
+            if (std.mem.indexOf(u8, body, "\"fusion\":{\"k\":30}") == null) return error.TestUnexpectedResult;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var hits: std.ArrayList(V) = .empty;
+            for (0..3) |rank| {
+                const id = try std.fmt.allocPrint(scratch, "{s}{d}", .{ table[0..1], rank });
+                const item = try std.json.Stringify.valueAlloc(scratch, .{ ._id = id, ._sort = [_]V{ .{ .float = 1.0 / @as(f64, @floatFromInt(rank + 1)) }, .{ .string = id } }, ._source = .{ .id = id } }, .{});
+                try hits.append(scratch, try std.json.parseFromSliceLeaky(V, scratch, item, .{}));
+            }
+            return @import("contextual_operations.zig").json(try std.json.Stringify.valueAlloc(a, .{ .responses = .{.{ .hits = .{ .total = .{ .value = 3, .relation = "exact" }, .hits = hits.items } }} }, .{}), false);
+        }
+    };
+    var marker: usize = 0;
+    const a = std.testing.allocator;
+    const executor: Executor = .{ .ptr = &marker, .execute = Fixture.execute, .checkpoint = Fixture.checkpoint };
+    var response = try execute(a,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"method":"rrf","weights":{"history":3}},"k":30},"limit":4}
+    , executor);
+    defer response.deinit(a);
+    var decoded = try std.json.parseFromSlice(V, a, response.body, .{});
+    defer decoded.deinit();
+    const hits = decoded.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), hits.len);
+    // 3/61, 3/62 and 3/63 all outrank current's best, 1/61.
+    for (hits[0..3]) |hit| try std.testing.expectEqualStrings("history", hit.object.get("_table").?.string);
+    try std.testing.expectEqualStrings("current", hits[3].object.get("_table").?.string);
+    for ([_][]const u8{
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"weights":{"archive":2}}}}
+        ,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"source_ranking":"rrf","fusion":{"sources":{"method":"rrf"}}}
+        ,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"weights":{"history":-1}}}}
+        ,
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, execute(a, body, executor));
 }
 
 const ArchiveOverlayFixture = struct {

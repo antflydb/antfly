@@ -202,6 +202,9 @@ fn cypherAdjacencyRoutes(self: *DB, alloc: Allocator) engine.Outcome([]const @im
 fn cypherPinnedAdjacencyRoutes(self: *DB, alloc: Allocator, cut: *DB.CypherPinnedSnapshot) engine.Outcome([]const @import("cypher").backend.AdjacencyRoute) {
     return .{ .value = self.cypherPinnedAdjacencyRoutes(alloc, cut) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
+fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8, cut: ?*DB.CypherPinnedSnapshot) engine.Outcome(?types.LookupResult) {
+    return .{ .value = self.cypherArtifactPayload(alloc, key, cut) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn graphEdgesForCypherPinnedSnapshot(self: *DB, alloc: Allocator, cut: *DB.CypherPinnedSnapshot, index: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits) engine.Outcome(graph_mod.CypherEdgePage) {
     return .{ .value = self.graphEdgesForCypherPinnedSnapshot(alloc, cut, index, key, edge_types, direction, cursor, limits) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -2304,8 +2307,8 @@ fn writeRepairStorageKernelRestoreDb(alloc: std.mem.Allocator, database: *@impor
     return .{ .value = @import("write.zig").repairStorageKernelRestoreDb(alloc, database, group_id, schema_json, indexes_json, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn writeReconcileStorageKernelOwnerDb(alloc: std.mem.Allocator, database: *@import("db/mod.zig").DB, table_name: []const u8, schema_json: []const u8, indexes_json: []const u8, target_index_name: ?[]const u8, advance_index_repair: bool, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, inference: @import("write.zig").InferenceDefaults, installed: ?*@import("write.zig").OwnerManagedConfig) engine.Outcome(@import("../api/write_contract.zig").StorageKernelReconcileResult) {
-    return .{ .value = @import("write.zig").reconcileStorageKernelOwnerDb(alloc, database, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn writeReconcileStorageKernelOwnerDb(alloc: std.mem.Allocator, database: *@import("db/mod.zig").DB, table_name: []const u8, schema_json: []const u8, indexes_json: []const u8, target_index_name: ?[]const u8, advance_index_repair: bool, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, inference: @import("write.zig").InferenceDefaults, installed: ?*@import("write.zig").OwnerManagedConfig, publication: ?@import("db/mod.zig").types.RepairActivationCheck) engine.Outcome(@import("../api/write_contract.zig").StorageKernelReconcileResult) {
+    return .{ .value = @import("write.zig").reconcileStorageKernelOwnerDbStaged(alloc, database, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, publication) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn writeRepairStorageKernelOwnerDb(alloc: std.mem.Allocator, database: *@import("db/mod.zig").DB, target_index_name: ?[]const u8, advance_index_repair: bool, options: @import("db/mod.zig").types.ArtifactRepairRunOptions) engine.Outcome(@import("../api/write_contract.zig").StorageKernelReconcileResult) {

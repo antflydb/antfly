@@ -734,7 +734,8 @@ pub const ranking_clauses = [_][]const u8{
     "cypher",  "sql",          "full_text_search", "semantic_search", "embeddings",
     "indexes", "merge_config", "reranker",         "exclusion_query", "graph_queries",
     "limit",   "text",         "text_field",       "vector",          "vector_index",
-    "k",
+    "k",       "retrievers",   "fusion",           "rerank",          "post_filter",
+    "graph",
 };
 const search_shorthands = [_][]const u8{ "text", "text_field", "vector", "vector_index", "k" };
 
@@ -766,7 +767,7 @@ fn liveTraversalOp(query: std.json.ObjectMap) ?struct { index: []const u8, trave
     var it = query.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.eql(u8, key, "table") and !std.mem.eql(u8, key, "graph_queries") and !std.mem.eql(u8, key, "filter_query")) return null;
+        if (!std.mem.eql(u8, key, "table") and !std.mem.eql(u8, key, "graph_queries") and !std.mem.eql(u8, key, "filter_query") and !std.mem.eql(u8, key, "query")) return null;
     }
     const queries = query.get("graph_queries") orelse return null;
     if (queries != .object or queries.object.count() != 1) return null;
@@ -802,6 +803,10 @@ fn traversalTargetAlloc(a: Allocator, query: std.json.ObjectMap) Error!std.json.
     var target: std.json.ObjectMap = .empty;
     if (query.get("table")) |t| try target.put(a, "table", t);
     if (query.get("filter_query")) |f| try target.put(a, "filter_query", f);
+    if (query.get("query")) |f| {
+        if (query.get("filter_query") != null) return error.InvalidContextSourcesConfig;
+        try target.put(a, "filter_query", f);
+    }
     try target.put(a, "graph_index", .{ .string = op.index });
     var it = op.traverse.iterator();
     while (it.next()) |entry| {
@@ -820,10 +825,12 @@ fn traversalTargetAlloc(a: Allocator, query: std.json.ObjectMap) Error!std.json.
 /// Clauses that make a ranked request return scored hits. A request with
 /// `graph_queries` and none of these is graph-only: its members are the
 /// nodes its graph operations return, not the request's hits.
-const hit_clauses = [_][]const u8{ "full_text_search", "semantic_search", "embeddings" };
+const hit_clauses = [_][]const u8{ "full_text_search", "semantic_search", "embeddings", "retrievers", "text", "vector" };
 
+/// A request whose members are its graph results (`graph_queries`, or the
+/// stage-shaped `graph`) and that ranks no hits.
 pub fn graphOnlyRequestValue(request: std.json.ObjectMap) bool {
-    if (request.get("graph_queries") == null) return false;
+    if (request.get("graph_queries") == null and request.get("graph") == null) return false;
     inline for (hit_clauses) |clause| if (request.get(clause) != null) return false;
     return true;
 }
@@ -1202,7 +1209,10 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
                 if (field != .string or !validPointer(field.string)) return error.InvalidContextSourcesConfig;
                 source.key_from = try a.dupe(u8, field.string);
             } else return error.InvalidContextSourcesConfig,
-            .query => if (std.mem.eql(u8, key, "filter_query")) {
+            // `query` is the structured spelling of the membership filter;
+            // `filter_query` is its v0.4 alias.
+            .query => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
+                if (seen_filter) return error.InvalidContextSourcesConfig;
                 seen_filter = true;
                 const parsed = try parseFilter(a, field, opts);
                 source.conjuncts = parsed.conjuncts;
@@ -1218,7 +1228,9 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
             } else if (std.mem.eql(u8, key, "order_by")) {
                 source.order_by = try parseOrderBy(a, field);
             } else return error.InvalidContextSourcesConfig,
-            .graph => if (std.mem.eql(u8, key, "filter_query")) {
+            .graph => if (std.mem.eql(u8, key, "filter_query") or std.mem.eql(u8, key, "query")) {
+                if (seen_filter) return error.InvalidContextSourcesConfig;
+                seen_filter = true;
                 // Narrows the reached rows; evaluated per reached row.
                 const parsed = try parseFilter(a, field, opts);
                 source.conjuncts = parsed.conjuncts;
@@ -1265,7 +1277,8 @@ fn parseTarget(a: Allocator, source: *Source, object: std.json.ObjectMap, opts: 
                 return;
             }
             if (has_text == has_vector) return error.InvalidContextSourcesConfig;
-            if (has_text and s.text_field.len == 0) return error.InvalidContextSourcesConfig;
+            // A bare `text` searches every text field, as `/query`'s shorthand does.
+            if (has_text and s.text_field.len == 0) source.search.text_field = try a.dupe(u8, "_all");
             if (has_vector and s.vector_index.len == 0) return error.InvalidContextSourcesConfig;
         },
     }
@@ -1346,7 +1359,7 @@ fn parseSearchField(a: Allocator, s: *SearchSpec, key: []const u8, field: std.js
         // A graph-only request's members are its graph results; a top-level
         // filter does not scope graph operations, so it would silently not
         // apply. Put constraints on the graph operation instead.
-        if (graphOnlyRequestValue(field.object) and field.object.get("filter_query") != null) return error.UnsupportedContextPredicate;
+        if (graphOnlyRequestValue(field.object) and (field.object.get("filter_query") != null or field.object.get("query") != null)) return error.UnsupportedContextPredicate;
         if (cypherRequestValue(field.object)) try validateCypherRequest(field.object);
         if (sqlRequestValue(field.object)) try validateSqlRequest(field.object);
         if (field.object.get("limit")) |limit| s.k = @intCast(try uintField(limit, 1, max_search_k));
@@ -4305,6 +4318,33 @@ test "graph and ranked query sources bind and validate" {
     , ""));
     try testing.expectError(error.InvalidContextSourcesConfig, parsePublicJson(alloc,
         \\{"s":{"search":{"text":"solar","text_field":"body","k":5},"fields":["t"]}}
+    , ""));
+    // Without `text_field`, text searches every text field, as on `/query`.
+    var bare = try parsePublicJson(alloc,
+        \\{"s":{"query":{"text":"solar","k":5},"fields":["t"]}}
+    , "");
+    defer bare.deinit();
+    try testing.expectEqualStrings("_all", bare.sources[0].search.text_field);
+    // The retriever-shaped request is the same grammar as `/query`; its
+    // structured `query` filters, and it is a snapshot.
+    var retrievers = try parsePublicJson(alloc,
+        \\{"s":{"query":{"table":"docs","retrievers":{"body":{"text":{"query":{"match":{"field":"body","text":{"$source":"/q"}}}}}},
+        \\ "query":{"bool":{"filter":[{"term":{"field":"kind","value":"faq"}}]}},"limit":3},"fields":["t"]}}
+    , "");
+    defer retrievers.deinit();
+    try testing.expectEqual(SourceKind.search, retrievers.sources[0].kind);
+    try testing.expectEqual(Tracking.snapshot, retrievers.sources[0].tracking);
+    try testing.expect(std.mem.indexOf(u8, retrievers.sources[0].search.request, "\"retrievers\"") != null);
+    try testing.expectEqual(@as(u32, 3), retrievers.sources[0].search.k);
+    // A structured `query` alone is the live membership filter.
+    var live = try parsePublicJson(alloc,
+        \\{"s":{"query":{"query":{"bool":{"filter":[{"field":"k","term":"v"}]}}},"fields":["t"]}}
+    , "");
+    defer live.deinit();
+    try testing.expectEqual(SourceKind.query, live.sources[0].kind);
+    try testing.expectEqual(Tracking.live, live.sources[0].tracking);
+    try testing.expectError(error.InvalidContextSourcesConfig, parsePublicJson(alloc,
+        \\{"s":{"query":{"query":{"field":"k","term":"v"},"filter_query":{"field":"k","term":"v"}},"fields":["t"]}}
     , ""));
     try testing.expectError(error.UnsupportedContextPredicate, parsePublicJson(alloc,
         \\{"s":{"query":{"full_text_search":{"query":"x"},"order_by":{"field":"at"}},"fields":["t"]}}

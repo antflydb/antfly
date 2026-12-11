@@ -85,7 +85,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"
+      "ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -273,11 +273,11 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_disentangled_relative_attention_f32",
-      "termite_disentangled_relative_attention_f32_flash4"
+      "antfly_disentangled_relative_attention_f32",
+      "antfly_disentangled_relative_attention_f32_flash4"
      ],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"
+      "ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -393,7 +393,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN"
+      "ANTFLY_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -507,7 +507,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_gliner_word_embeddings_f32"
+      "antfly_gliner_word_embeddings_f32"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -593,7 +593,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"
+      "ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"
      ],
      "backend": "metal",
      "fusedOps": []
@@ -714,7 +714,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_gliner_gru_combine_f32"
+      "antfly_gliner_gru_combine_f32"
      ],
      "envFlagNames": [],
      "backend": "metal",

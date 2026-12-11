@@ -51,11 +51,13 @@ func TestDocumentEngineGuideExamplesRoundTrip(t *testing.T) {
 	}
 
 	blocks := extractJSONFenceBlocks(t, content)
-	if got, want := len(blocks), 5; got != want {
+	if got, want := len(blocks), 6; got != want {
 		t.Fatalf("json example block count = %d, want %d", got, want)
 	}
 
 	var sawLogicalQuery bool
+	var sawStageOverview bool
+	var sawRelations bool
 	var sawSchema bool
 	var sortedQueries int
 	var sawCursorQuery bool
@@ -75,13 +77,32 @@ func TestDocumentEngineGuideExamplesRoundTrip(t *testing.T) {
 			}
 			sawSchema = true
 			assertDocumentEngineSchemaExample(t, block)
+		case root["retrievers"] != nil:
+			var req oapi.QueryRequest
+			if err := json.Unmarshal(block, &req); err != nil {
+				t.Fatalf("stage-shaped example does not unmarshal as QueryRequest: %v\n%s", err, block)
+			}
+			if len(req.Retrievers) == 0 {
+				t.Fatalf("stage-shaped example lost its retrievers: %s", block)
+			}
+			if req.Aggregations != nil {
+				sawRelations = true
+				if req.Aggregations["page_tags"].From != "$hits" || req.Aggregations["keyword_tags"].From != "$retrievers.keywords" {
+					t.Fatalf("relation example lost its aggregation sources: %s", block)
+				}
+			} else {
+				sawStageOverview = true
+				if !req.Execution.Profile || len(req.Query) == 0 {
+					t.Fatalf("stage overview must filter with query and profile through execution: %s", block)
+				}
+			}
 		case root["execution"] != nil:
 			sawLogicalQuery = true
 			var req oapi.QueryRequest
 			if err := json.Unmarshal(block, &req); err != nil {
 				t.Fatal(err)
 			}
-			if !req.Execution.ValueVerification.AllowScan || !req.Profile {
+			if !req.Execution.ValueVerification.AllowScan || !req.Execution.Profile {
 				t.Fatal("logical example must explicitly permit scans and enable profiling")
 			}
 			var logical oapi.ContainsQuery
@@ -106,8 +127,8 @@ func TestDocumentEngineGuideExamplesRoundTrip(t *testing.T) {
 			t.Fatalf("json block %d is not a recognized document-engine example: %s", i, block)
 		}
 	}
-	if !sawLogicalQuery || !sawSchema || sortedQueries != 2 || !sawCursorQuery {
-		t.Fatalf("expected schema, sorted query, and cursor query examples; saw schema=%t sorted=%t cursor=%t", sawSchema, sortedQueries == 2, sawCursorQuery)
+	if !sawLogicalQuery || !sawSchema || !sawStageOverview || !sawRelations || sortedQueries != 1 || !sawCursorQuery {
+		t.Fatalf("expected schema, stage overview, relations, sorted query, and cursor query examples; saw schema=%t overview=%t relations=%t sorted=%d cursor=%t", sawSchema, sawStageOverview, sawRelations, sortedQueries, sawCursorQuery)
 	}
 }
 
@@ -199,18 +220,12 @@ func assertDocumentEngineQueryExample(t *testing.T, block []byte, expectCursor b
 	if !req.OrderBy[0].Desc {
 		t.Fatalf("query order_by desc = false, want true")
 	}
-	if len(req.FilterQuery) == 0 {
-		t.Fatalf("query example missing filter_query")
+	if len(req.Query) == 0 {
+		t.Fatalf("query example missing query")
 	}
 	var filter oapi.Query
-	if err := json.Unmarshal(req.FilterQuery, &filter); err != nil {
-		t.Fatalf("filter_query does not unmarshal as Query: %v", err)
-	}
-	if len(req.FullTextSearch) > 0 {
-		var fullText oapi.Query
-		if err := json.Unmarshal(req.FullTextSearch, &fullText); err != nil {
-			t.Fatalf("full_text_search does not unmarshal as Query: %v", err)
-		}
+	if err := json.Unmarshal(req.Query, &filter); err != nil {
+		t.Fatalf("query does not unmarshal as Query: %v", err)
 	}
 	if expectCursor {
 		if req.RemoteSnapshot == "" {

@@ -89,7 +89,7 @@ const runtime = @import("../runtime/root.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
 
 const cuda_compute_mod = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
-const a4b_prepared_pack_mod = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack_mod = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 pub const CudaRuntimeStats = if (build_options.enable_cuda) cuda_compute_mod.RuntimeStats else void;
 const CudaCapabilityProfile = cuda_weights.CudaCapabilityProfile;
 
@@ -124,7 +124,7 @@ fn parseMetalGemmaKvDTypeOverride(value: []const u8) ?runtime.kv.pool.KvDType {
 }
 
 fn metalGemmaKvDTypeOverride() ?runtime.kv.pool.KvDType {
-    const value = platform.env.getenv("TERMITE_METAL_GEMMA_KV_DTYPE") orelse
+    const value = platform.env.getenv("ANTFLY_METAL_GEMMA_KV_DTYPE") orelse
         platform.env.getenv("ANTFLY_INFERENCE_METAL_GEMMA_KV_DTYPE") orelse
         return null;
     return parseMetalGemmaKvDTypeOverride(value);
@@ -273,7 +273,7 @@ pub fn isPackedLayaModel(allocator: std.mem.Allocator, model_path: []const u8) b
 pub fn layaResidentLoadAmounts(mf: manifest_mod.ModelManifest, source_bytes: usize) !?GlinerBoundaryResidentLoadAmounts {
     if (comptime !build_options.enable_metal) return null;
     // GLiDE checkpoints also grant typed_decisions but are never Laya.
-    if (!@import("../ops/laya_metal.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.glide_declared) return null;
+    if (!@import("../ops/metal/families/laya.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.glide_declared) return null;
     if (!modern_bert_arch.isModernBertModel(mf.config_model_arch)) return error.UnsupportedLayaArtifact;
     const metadata: usize = 8 * 1024 * 1024;
     const resident = runtime.tier.memory.AdmissionAmounts{
@@ -292,11 +292,11 @@ pub fn prepareLayaResident(session: Session, control: ?InferenceExecutionControl
 
 fn prepareLayaResidentImpl(session: Session, published: Session, control: ?InferenceExecutionControl) !void {
     if (comptime !build_options.enable_metal) return;
-    if (session.vtable != &arch_vtable or !@import("../ops/laya_metal.zig").enabled()) return;
+    if (session.vtable != &arch_vtable or !@import("../ops/metal/families/laya.zig").enabled()) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     // Packed rows use the generic masked encoder, not the fused resident kernels.
     if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self)) return;
-    if (!@import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return;
+    if (!@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return;
     try @import("../models/resident_preparation.zig").prepareLaya(.{ .ptr = self, .session = session, .create = createPreparationBackend }, published, self.allocator, self.arch_config.modern_bert, control);
 }
 
@@ -444,6 +444,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     }
     var host_preparation = preparation.weights;
     host_preparation.include_auxiliary_tensors = preparation.backend == .pjrt;
+    host_preparation.bind_native_packed_experts = preparation.backend == .native and host_preparation.intent == .execute;
     var prepared = try host_weights.prepare(allocator, model_path, loaded_model, host_preparation);
     defer prepared.deinit();
     const mf = loaded_model.manifest;
@@ -480,6 +481,9 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     glide_head_owned = false;
     errdefer archClose(impl);
     try impl.model_lifetime.prepareFinalResources();
+    if (impl.backend_type == .native and arch_config == .gpt and mf.hasLightOnOcr3GgufProjector()) {
+        try loadSessionProjector(impl, mf.gguf_projector_path.?);
+    }
     // The final union member is in place before queues borrow its address.
     // Client ownership transfers directly to the session; all subsequent
     // failures close it together with the native weight inventory.
@@ -755,7 +759,7 @@ pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
         const compute = self.backend_data.cuda.compute;
         const cfg = getGptConfig(session) orelse return error.WrongArchitecture;
-        if (compute.gemma4_dense_qualified and @import("../ops/cuda/ple_host.zig").eligibleConfig(cfg) and
+        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(cfg) and
             compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1)
             try compute.configureGemma4Projector(.qualification);
     }
@@ -1209,6 +1213,7 @@ fn createGpuHostedSessionWithTaskOverride(
         .scope = prepared.jit_scope,
         .load_context = kernel_jit_load_context,
     });
+    if (prepared.projector_path) |path| try loadSessionProjector(impl, path);
     return archSessionHandle(impl);
 }
 
@@ -1642,7 +1647,7 @@ test "gpu-hosted Metal disabled constructors reject before model allocation" {
 
 test "gpu-hosted Metal availability gate agrees with linked runtime probe" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (metal_runtime.termite_metal_device_available() == 0) return error.SkipZigTest;
+    if (metal_runtime.antfly_metal_device_available() == 0) return error.SkipZigTest;
     try ensureMetalHostedSessionAvailable();
 }
 
@@ -2945,6 +2950,7 @@ const ArchSession = struct {
     video_coefficient_device_permit: ?@import("../backends/session.zig").RunPermit = null,
     video_coefficient_suspended: bool = false,
     allocator: std.mem.Allocator,
+    projector: ?@import("../architectures/qwen3vl_projector.zig").SharedGgufWeights = null,
     arch_config: ArchConfig,
     recurrent_execution: ?qwen35_execution.Decision = null,
     boundary_identity: ?boundary_bundle.Identity = null,
@@ -2993,6 +2999,19 @@ const ArchSession = struct {
     dense_decoder_definition_retirement_mutex: std.atomic.Mutex = .unlocked,
     retired_dense_decoder_definitions: ?*@import("dense_decoder_schedule.zig").Definition = null,
 };
+
+fn loadSessionProjector(self: *ArchSession, path: []const u8) !void {
+    const Weights = @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights;
+    switch (self.backend_type) {
+        .native => self.projector = try Weights.load(self.allocator, path, &self.arch_config.gpt),
+        .metal => if (comptime build_options.enable_metal) {
+            var cb = try makeMetalHostedComputeBackend(self, self.allocator, null);
+            defer cb.deinitWithCleanup(.{ .outside_execution = true });
+            self.projector = try Weights.loadForBackend(self.allocator, path, &self.arch_config.gpt, &cb);
+        } else return error.MetalNotEnabled,
+        else => return error.UnsupportedBackend,
+    }
+}
 
 const GlinerDecisionIdentityHandoff = struct {
     identity: ?gliner_decide_qualification.Identity,
@@ -3886,7 +3905,7 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
     var census = (try snapshotQwenWorkspaceOutsideExecution(session, control)) orelse return null;
     var census_owned = true;
     defer if (census_owned) census.deinitOutsideExecution();
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     // Tie the request to the ACTUAL factory-owned config, not a forwarded
     // model-contract pointer or caller-supplied dimensions. Full table was
     // accepted by the retained target before this context cast.
@@ -4666,6 +4685,7 @@ fn makeComputeBackend(
         .native => try @import("../backends/compute_factory.zig").createNative(allocator, &self.backend_data.native, run_budget, self.io, .{
             .observe_allocations = self.diagnostics.enabled.load(.acquire),
             .quantized_activations = if (self.arch_config == .gliner_boundary or self.arch_config == .bert) .strict_f32 else .automatic,
+            .bf16_decoder_prefill = self.arch_config == .gpt and self.arch_config.gpt.family == .qwen3_5,
             .borrow_bf16_linear_weights = self.arch_config == .gpt and (self.arch_config.gpt.family == .qwen3 or self.arch_config.gpt.family == .qwen3_5),
             .decoder_weight_prefix = if (self.arch_config == .gpt) self.arch_config.gpt.weight_prefix else "model",
             .cache_bf16_weight_mirrors = self.arch_config == .embedding_gemma2,
@@ -4701,6 +4721,12 @@ pub fn getGptConfig(session: Session) ?gpt_mod.Config {
         .gpt => |cfg| cfg,
         else => null,
     };
+}
+
+pub fn getSessionProjector(session: Session) ?*const @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    return if (self.projector) |*projector| projector else null;
 }
 
 pub fn getEmbeddingGemma2ResidentConfig(session: Session) ?embedding_gemma2_model.Config {
@@ -4782,12 +4808,12 @@ fn refineGptConfigFromManifestTensorMetadata(
 }
 
 /// Arithmetic policy is frozen with the session identity, never re-read by queues.
-pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/embedding_gemma2_policy.zig").Policy {
+pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.backend_type != .cuda or self.arch_config != .embedding_gemma2) return null;
-    return self.backend_data.cuda.compute.embedding_gemma2_policy;
+    return self.backend_data.cuda.compute.embedding_gemma2.policy;
 }
 
 /// Immutable load-time precision, for admission before the execution lock.
@@ -4796,7 +4822,7 @@ pub fn glinerCudaBf16Enabled(session: Session) ?bool {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return if (self.backend_type == .cuda) self.backend_data.cuda.compute.gliner_bf16_reference else null;
+    return if (self.backend_type == .cuda) self.backend_data.cuda.compute.gliner.bf16_reference else null;
 }
 
 /// Choose the measured tensor-core prompt widths before idle scheduler and
@@ -4808,7 +4834,7 @@ pub fn cudaTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, 
     const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.backend_type != .cuda) return ceiling;
     const compute = owner.backend_data.cuda.compute;
-    const experts = if (compute.a4b_runtime) |*resident| resident else return ceiling;
+    const experts = if (compute.gemma4.a4b_runtime) |*resident| resident else return ceiling;
     if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or
         experts.config.residency_mode != .resident) return ceiling;
     // 512 rows qualified the short/medium grid. Larger prompts repay the
@@ -4845,7 +4871,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     if (self.arch_config == .embedding_gemma2) {
         const eligible = self.arch_config.embedding_gemma2.resident != null and
             self.backend_data.cuda.compute.capability_profile == .embedding_gemma2 and
-            self.backend_data.cuda.compute.embedding_gemma2_policy.arithmeticBits() == 0;
+            self.backend_data.cuda.compute.embedding_gemma2.policy.arithmeticBits() == 0;
         return .{ .text_batch_rows = if (eligible) 4 else 1, .text_batch_tokens = if (eligible) 8192 else 0, .text_batch_padded_tokens = if (eligible) 8192 else 0 };
     }
     if (self.arch_config != .gpt) return .{};
@@ -4853,7 +4879,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     const compute = self.backend_data.cuda.compute;
     const eager = cfg.family == .gemma and cfg.usesGemma4Channels() and !cfg.usesMoe() and !cfg.gemma4_mtp_assistant and
         compute.capability_profile == .gemma4 and compute.lazy_host_store == null and
-        compute.a4b_inference == null and !compute.resident_training_cache and compute.stats.resident_weight_bytes > 0;
+        compute.gemma4.a4b_inference == null and !compute.resident_training_cache and compute.stats.resident_weight_bytes > 0;
     // Qualification fence belongs to the backend, alongside the state contract.
     // Widening this declaration requires independent output/fairness evidence.
     const cooperative = eager and cfg.hidden_size == 2560 and cfg.num_attention_heads == 8 and
@@ -4880,7 +4906,7 @@ pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
     const compute: *cuda_compute_mod.CudaCompute = owner.backend_data.cuda.compute;
     const eager = (owner.arch_config == .whisper and compute.capability_profile == .transformer_seq2seq) or
         (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
-    if (!eager or compute.lazy_host_store != null or compute.a4b_inference != null or
+    if (!eager or compute.lazy_host_store != null or compute.gemma4.a4b_inference != null or
         compute.resident_training_cache or compute.stats.resident_weight_bytes == 0) return null;
     return @max(compute.stats.resident_weight_bytes, compute.ctx.device_allocations.snapshot().physical_live);
 }
@@ -5236,6 +5262,7 @@ fn acquireComputeBackendForRequest(session: Session, allocator: std.mem.Allocato
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     var cb = try makeComputeBackend(self, allocator, options.run_budget);
+    cb.session_projector = getSessionProjector(session);
     const scoped_cleanup = options.cleanup.boundary != null or options.cleanup.operation != null or options.cleanup.outside_execution;
     errdefer if (scoped_cleanup) cb.deinitWithCleanup(options.cleanup) else cb.deinit();
     const factory = @import("../backends/compute_factory.zig");
@@ -5310,7 +5337,7 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.backend_type != .metal) return .{ .io = self.io, .device = null };
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
-    const device = metal_runtime.termite_metal_video_preparation_device() orelse return error.MetalRuntimeUnavailable;
+    const device = metal_runtime.antfly_metal_video_preparation_device() orelse return error.MetalRuntimeUnavailable;
     if (self.io) |io| {
         self.video_coefficient_mutex.lockUncancelable(io);
         defer self.video_coefficient_mutex.unlock(io);
@@ -8219,13 +8246,13 @@ fn isQwen3GenerativeRerankerFamily(family: gpt_arch.ModelFamily) bool {
 fn archHasLayaDecisions(ptr: *anyopaque) bool {
     if (comptime !build_options.enable_metal) return false;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    return self.backend_type == .metal and self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null and !isPackedLaya(self) and @import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?);
+    return self.backend_type == .metal and self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null and !isPackedLaya(self) and @import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?);
 }
 
 fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?[]Tensor {
     if (comptime !build_options.enable_metal) return null;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
+    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
     if (inputs.len != 4) return error.InvalidLayaInputs;
     const bi = try parseBertRunInputs(inputs[0..2]);
     const kinds = try validateI64Matrix(inputs[2], .{ bi.batch, 1 });
@@ -8234,11 +8261,11 @@ fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.
     var cb = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     defer cb.deinit();
-    return try @import("../ops/laya_metal.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
+    return try @import("../ops/metal/families/laya.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
 }
 
 /// Snapshot only while holding the session lifetime and exclusive execution access.
-pub fn layaResidentStats(session: Session) ?@import("../ops/laya_metal.zig").Stats {
+pub fn layaResidentStats(session: Session) ?@import("../ops/metal/families/laya.zig").Stats {
     if (comptime !build_options.enable_metal) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -9191,8 +9218,8 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 const markers = try validateI64Matrix(inputs[3], null);
                 if (markers.shape[0] != bi.batch) return error.InvalidLayaInputs;
                 if (comptime build_options.enable_metal) {
-                    if (self.backend_type == .metal and @import("../ops/laya_metal.zig").enabledFor(cfg.laya.?)) {
-                        return @import("../ops/laya_metal.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
+                    if (self.backend_type == .metal and @import("../ops/metal/families/laya.zig").enabledFor(cfg.laya.?)) {
+                        return @import("../ops/metal/families/laya.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
                     }
                 }
                 const hidden = try modern_bert_arch.forwardCT(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
@@ -9327,7 +9354,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 // Long-sequence DeBERTa rerankers need the same bounded F16
                 // mirrors as GLiNER to stay on the resident fused-layer path.
                 // Non-Metal backends ignore this preference, and the existing
-                // TERMITE_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS switch opts out.
+                // ANTFLY_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS switch opts out.
                 const prefer_weight_mirrors = debertaRerankerPrefersWeightMirrors(
                     self.deberta_reranker_weight_mirrors,
                     batch,
@@ -10331,8 +10358,8 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
                     try layaCudaWorkspace(batch, input_seq, count, cfg.hidden_size, cfg.intermediate_size)
                 else
                     try std.math.mul(usize, 2, try attentionFfnWorkspace(batch, input_seq, input_seq, cfg.hidden_size, @max(cfg.num_attention_heads, cfg.hidden_size / 64), cfg.hidden_size * 4));
-                if (comptime build_options.enable_metal) if (self.backend_type == .metal and @import("../ops/laya_metal.zig").enabledFor(cfg.laya.?)) {
-                    workspace_bytes = try @import("../ops/laya_metal.zig").workspaceBound(cfg, batch, input_seq, count);
+                if (comptime build_options.enable_metal) if (self.backend_type == .metal and @import("../ops/metal/families/laya.zig").enabledFor(cfg.laya.?)) {
+                    workspace_bytes = try @import("../ops/metal/families/laya.zig").workspaceBound(cfg, batch, input_seq, count);
                 };
                 break :blk count + @max(laya.n_act, 6);
             }
@@ -10722,6 +10749,7 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
     if (self.backend_type == .native) self.backend_data.native.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
 
     self.model_lifetime.discardUnpublishedFinalResources();
+    if (self.projector) |*projector| projector.deinit(current);
     self.captured_programs.deinit(self.allocator);
     if (self.video_coefficients) |*cache| cache.deinit();
     if (self.video_coefficient_permit) |*permit| permit.deinit();
@@ -11088,17 +11116,54 @@ test "qwen3 gguf weights normalize onto hf names" {
     );
 }
 
-test "qwen3_5 gguf weights are not claimed as mappable" {
-    // qwen3_5 carries ssm_*/attn_qkv/attn_gate tensors with no mapping to the
-    // linear-attention runtime. Claiming support would fail late with a wall of
-    // missing tensors instead of a clear unsupported-architecture error.
+test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contracts" {
+    const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
+    // The full tokenizer metadata has hundreds of thousands of strings.
+    const a = std.heap.smp_allocator;
+    var manifest = try manifest_mod.loadFromDir(a, dir);
+    defer manifest.deinit();
+    const decoder = try tensor_store_mod.GgufStore.initAbsolute(a, manifest.gguf_path.?);
+    defer decoder.tensorStore().deinit();
+    const config = (try model_definition.detectArchitectureWithGgufFile(a, dir, manifest, &decoder.parsed)).gpt;
+    try std.testing.expectEqual(@as(f32, 0), config.norm_weight_offset);
+    try std.testing.expect(shouldKeepResidentGptEmbeddingQuantizedOnly(config, .{ .known = .Q6_K }));
+    try std.testing.expect(shouldKeepResidentGptWeightQuantizedOnly(config, "model.layers.0.linear_attn.in_proj_qkv.weight", .{ .known = .Q4_K }));
+    for (decoder.parsed.tensors) |*tensor| {
+        if (!std.mem.eql(u8, tensor.name, "token_embd.weight")) continue;
+        const original = tensor.dimensions;
+        var wrong = [_]u64{ config.hidden_size, config.vocab_size + 1 };
+        tensor.dimensions = &wrong;
+        defer tensor.dimensions = original;
+        try std.testing.expectError(error.InvalidTensorShape, model_definition.detectArchitectureWithGgufFile(a, dir, manifest, &decoder.parsed));
+        break;
+    } else return error.MissingWeight;
+    const projector = try tensor_store_mod.GgufStore.initAbsolute(a, manifest.gguf_projector_path.?);
+    defer projector.tensorStore().deinit();
+    const format = @import("../architectures/projector_format.zig");
+    const contract = try format.inspectQwen35ClipContract(&projector.parsed, &config);
+    var narrower = config;
+    narrower.vision_intermediate_size /= 2;
+    try std.testing.expectError(error.InvalidProjectorContract, format.inspectQwen35ClipContract(&projector.parsed, &narrower));
+    for (projector.parsed.metadata) |entry| {
+        if (!std.mem.eql(u8, entry.key, "clip.vision.image_std")) continue;
+        const channels = entry.value.array.values;
+        const original = channels[0];
+        channels[0] = .{ .f32 = 0 };
+        defer channels[0] = original;
+        try std.testing.expectError(error.InvalidProjectorContract, format.inspectQwen35ClipContract(&projector.parsed, &config));
+        break;
+    } else return error.MissingProjectorNormalization;
+    try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
+    try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
+}
+
+test "Qwen3.5 GGUF separate recurrent parameters map to native decoder names" {
     var buf: [256]u8 = undefined;
-    try std.testing.expect(!gpt_mod.ggufWeightMappingSupported(.qwen3_5));
-    try std.testing.expect(normalizeGgufGptWeightKey(
-        .{ .family = .qwen3_5 },
-        "blk.0.attn_q.weight",
-        &buf,
-    ) == null);
+    const cfg = gpt_mod.Config{ .family = .qwen3_5 };
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_qkv.weight", normalizeGgufGptWeightKey(cfg, "blk.0.attn_qkv.weight", &buf).?);
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.A_log", normalizeGgufGptWeightKey(cfg, "blk.0.ssm_a", &buf).?);
+    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_proj.weight", normalizeGgufGptWeightKey(cfg, "blk.3.attn_q.weight", &buf).?);
+    try std.testing.expect(normalizeGgufGptWeightKey(cfg, "blk.0.ssm_beta_alpha.weight", &buf) == null);
 }
 
 test "mistral gguf ffn norm maps to post-attention layernorm" {
@@ -11751,7 +11816,7 @@ test "LightOnOCR3 4B budget covers both weight domains and preserves explicit li
 test "embeddinggemma2 coefficient cache relinquishes device credit before recovery and readmits before publication" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     const Cache = @import("antfly_video").preparation.CoefficientCache;
-    const device = metal_runtime.termite_metal_video_preparation_device() orelse return error.SkipZigTest;
+    const device = metal_runtime.antfly_metal_video_preparation_device() orelse return error.SkipZigTest;
     var controller = runtime.tier.memory.AdmissionController{};
     defer controller.deinit();
     // This probe exercises only the independently owned preparation context;
@@ -15269,7 +15334,7 @@ pub const StagedExecution = struct {
         const original_compute = try self.cudaStageCompute();
         const raw = self.legacyRawCudaStage();
         if (!raw and !try cuda_compute_mod.CudaCompute.keepEmbeddingStageInput(self.cb, original_compute, input)) return error.CudaStageInputRequiresHandoff;
-        if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2_media_batches += 1;
+        if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2.media_batches += 1;
         const caches = &self.reusable_cache_phase;
         // Raw public callers retain their original cache policy/constructors;
         // no prepared funding, managed loan or pause hook is installed for it.
@@ -16088,12 +16153,12 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 var guard = try stage.control.enterUninterruptible(session.interruption());
                 defer guard.deinit();
                 compute.temp_slot_config = .{};
-                try compute.configureEmbeddingGemma2Admission(.{ .controller = &domain.controller, .limits = session.run_admission.?.limits, .check_live_memory = false });
-                _ = try compute.embedding_gemma2_resize.plan(a, &compute.ctx, .{ .width = 2, .height = 2, .target_width = 2, .target_height = 2, .resident = false });
-                const prepared_rows = (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage-packed", 256)) orelse return error.MissingActualPackedCache;
+                try compute.configureCacheAdmission(.{ .controller = &domain.controller, .limits = session.run_admission.?.limits, .check_live_memory = false });
+                _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, .{ .width = 2, .height = 2, .target_width = 2, .target_height = 2, .resident = false });
+                const prepared_rows = (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage-packed", 256)) orelse return error.MissingActualPackedCache;
                 const bytes: [32]u8 = @splat(7);
-                try compute.embedding_gemma2_resize.uploadSource(&compute.ctx, prepared_rows, &bytes);
-                _ = (try compute.embedding_gemma2_execution.bindArenaRequest(&compute.ctx, .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = .{ 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } })) orelse return error.MissingActualExecutionArena;
+                try compute.embedding_gemma2.resize.uploadSource(&compute.ctx, prepared_rows, &bytes);
+                _ = (try compute.embedding_gemma2.execution.bindArenaRequest(&compute.ctx, .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = .{ 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } })) orelse return error.MissingActualExecutionArena;
                 const source_value = try seed_backend.fromFloat32(&.{ 1, 2, 3, 4 });
                 defer seed_backend.free(source_value);
                 held_constant = (try seed_backend.modelConstant("audio_tower.prepared.stage-ownership-fixture", source_value)) orelse return error.MissingActualModelConstant;
@@ -16108,8 +16173,8 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
             // held physical constant retains its exact old16-byte charge.
             const expected_after_retry = try base.lease.?.amounts.merge(.{ .backend_scratch_bytes = 16 });
             try std.testing.expectEqualDeep(expected_after_retry, domain.controller.snapshot());
-            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2_constants.count());
-            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2_execution.weights.count());
+            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2.constants.count());
+            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2.execution.weights.count());
             try std.testing.expect(stage.managed == null and !stage.active);
             try stage.enterInitial(a, .{ .native_call_policy = .in_process });
             const cb = stage.backend();
@@ -16129,7 +16194,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 cache_requests[0] = try Cache.Request.packedSpan("stage.prepared.scope", 64);
                 try std.testing.expect(cache_phase.cold != null and compute.ctx.prepared_cache_funding == cache_phase.binding());
                 const calls = probe.calls;
-                const packed_span = (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
+                const packed_span = (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
                 try std.testing.expect(packed_span.ptr != 0 and probe.calls == calls);
                 cold_packed_ptr = packed_span.ptr;
                 cache_phase.close();
@@ -16149,8 +16214,8 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 const calls = probe.calls;
                 // Match the actual numerical producer: reuse an existing key
                 // before invoking the cold-only allocating admission path.
-                const packed_span = compute.embedding_gemma2_execution.findPacked("stage.prepared.scope") orelse
-                    (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
+                const packed_span = compute.embedding_gemma2.execution.findPacked("stage.prepared.scope") orelse
+                    (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
                 try std.testing.expectEqual(cold_packed_ptr, packed_span.ptr);
                 try std.testing.expectEqual(calls, probe.calls);
                 warm.close();
@@ -16166,7 +16231,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 defer declined.close();
                 try std.testing.expect(declined.cold == null and declined.warm.deny_cold_misses);
                 const before_cache = compute.ctx.device_allocations.snapshot();
-                try std.testing.expect((try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.optional.declined", 64)) == null);
+                try std.testing.expect((try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.optional.declined", 64)) == null);
                 try std.testing.expectEqualDeep(before_cache, compute.ctx.device_allocations.snapshot());
             }
             if (compute.ctx.info.compute_major >= 8) {
@@ -16196,17 +16261,17 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                     const allocations_before = compute.ctx.device_allocations.snapshot();
                     var scope = try cb.embedding_stage.?.imageCache(cb, request, &.{});
                     defer scope.close();
-                    const old_ordinal = compute.embedding_gemma2_resize.next_source;
+                    const old_ordinal = compute.embedding_gemma2.resize.next_source;
                     try std.testing.expectEqual(@as(u1, @intCast(old_ordinal % 2)), stage.cache_scope.?.work.requests[1].source.index);
                     if (index == 7) try std.testing.expect(stage.reusable_cache_phase.cold == null);
-                    const cache_key = @import("../ops/cuda/embedding_gemma2_resize.zig").Key{ .width = width, .height = 2, .target_width = 48, .target_height = 48, .resident = false };
-                    _ = try compute.embedding_gemma2_resize.plan(a, &compute.ctx, cache_key);
-                    try compute.embedding_gemma2_resize.uploadSource(&compute.ctx, destination, bytes[0..span]);
-                    try std.testing.expectEqual(old_ordinal + 1, compute.embedding_gemma2_resize.next_source);
-                    try std.testing.expect(compute.embedding_gemma2_resize.contains(cache_key));
+                    const cache_key = @import("../ops/cuda/families/embedding_gemma2/resize.zig").Key{ .width = width, .height = 2, .target_width = 48, .target_height = 48, .resident = false };
+                    _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, cache_key);
+                    try compute.embedding_gemma2.resize.uploadSource(&compute.ctx, destination, bytes[0..span]);
+                    try std.testing.expectEqual(old_ordinal + 1, compute.embedding_gemma2.resize.next_source);
+                    try std.testing.expect(compute.embedding_gemma2.resize.contains(cache_key));
                     // Every new published cache lease must have pure prepared
                     // custody; no raw final-close compatibility is minted.
-                    for (compute.embedding_gemma2_resize.plans) |entry| if (entry) |plan| try std.testing.expect(plan.quota != .raw);
+                    for (compute.embedding_gemma2.resize.plans) |entry| if (entry) |plan| try std.testing.expect(plan.quota != .raw);
                     scope.close();
                     if (index == 7) {
                         try std.testing.expectEqual(calls_before, probe.calls);
@@ -16214,11 +16279,11 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                     }
                 }
                 var retained_plans: usize = 0;
-                for (compute.embedding_gemma2_resize.plans) |entry| if (entry != null) {
+                for (compute.embedding_gemma2.resize.plans) |entry| if (entry != null) {
                     retained_plans += 1;
                 };
                 try std.testing.expectEqual(@as(usize, 4), retained_plans);
-                try std.testing.expect(!compute.embedding_gemma2_resize.contains(.{ .width = 2, .height = 2, .target_width = 48, .target_height = 48, .resident = false }));
+                try std.testing.expect(!compute.embedding_gemma2.resize.contains(.{ .width = 2, .height = 2, .target_width = 48, .target_height = 48, .resident = false }));
                 try compute.ctx.synchronize();
                 const actual = try cb.toFloat32(input, a);
                 defer a.free(actual);
@@ -17122,7 +17187,7 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
         const backend = cb orelse return;
         try self.beginRequest(epoch);
         errdefer self.unbindExpected();
-        try self.compute.configureEmbeddingGemma2AdmissionWithCleanup(self.desired, .{ .boundary = epoch });
+        try self.compute.configureCacheAdmissionWithCleanup(self.desired, .{ .boundary = epoch });
         try self.bind(backend, epoch);
     }
     pub fn validateForCohort(self: *@This(), session: Session, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter) !void {
@@ -18916,7 +18981,7 @@ test "cooperative backend declaration uses eager weight inventory independently 
     compute.capability_profile = .gemma4;
     compute.resident_weights = .{};
     compute.lazy_host_store = null;
-    compute.a4b_inference = null;
+    compute.gemma4.a4b_inference = null;
     compute.resident_training_cache = false;
     compute.stats = .{};
     compute.stats.resident_weight_bytes = 4096;
@@ -23081,7 +23146,7 @@ pub fn createSessionFromManifestWithCudaOptions(
     }
 
     if (manifest.isQwen4()) {
-        if (backend != .cuda or !manifest.usesGgufWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        if (backend != .cuda or !manifest.hasQwen4CudaWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest);
     }
@@ -23441,7 +23506,7 @@ test "GLiDE CUDA admission covers chunk scratch and bounds long attention" {
     } };
     for ([_]usize{ 1, 257, 5129, 40000 }) |sequence| {
         const geometry = try glideRunGeometry(&session, 2, sequence);
-        const chunk = try @import("../ops/cuda/glide_delta.zig").layout(sequence, 16);
+        const chunk = try @import("../ops/cuda/families/qwen35/glide/delta.zig").layout(sequence, 16);
         const ordinary = 2 * sequence * 20 * 1024 * @sizeOf(f32);
         try std.testing.expect(geometry.workspace_bytes >= ordinary + (if (sequence >= 256) chunk.total else 0) + 64 * 1024 * 1024);
         try std.testing.expect(geometry.workspace_bytes <= 2 * sequence * 128 * 1024 + 320 * 1024 * 1024);

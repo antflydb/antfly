@@ -1302,6 +1302,8 @@ pub const Query = union(enum) {
     match_none_query: *MatchNoneQuery,
     multi_match_query: *MultiMatchQuery,
     query_string_query: *QueryStringQuery,
+    reachable_query: *ReachableQuery,
+    similar_query: *SimilarQuery,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
         const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
@@ -1514,6 +1516,16 @@ pub const Query = union(enum) {
         })) {
             if (try parseStructuralVariant(QueryStringQuery, allocator, source, options)) |parsed| return .{ .query_string_query = parsed };
         }
+        if (objectHasAnyKey(source.object, &.{
+            "reachable",
+        })) {
+            if (try parseStructuralVariant(ReachableQuery, allocator, source, options)) |parsed| return .{ .reachable_query = parsed };
+        }
+        if (objectHasAnyKey(source.object, &.{
+            "similar",
+        })) {
+            if (try parseStructuralVariant(SimilarQuery, allocator, source, options)) |parsed| return .{ .similar_query = parsed };
+        }
         return error.UnexpectedToken;
     }
 
@@ -1550,6 +1562,8 @@ pub const Query = union(enum) {
             .match_none_query => |v| try jw.write(v.*),
             .multi_match_query => |v| try jw.write(v.*),
             .query_string_query => |v| try jw.write(v.*),
+            .reachable_query => |v| try jw.write(v.*),
+            .similar_query => |v| try jw.write(v.*),
         }
     }
 };
@@ -1575,6 +1589,35 @@ pub const QueryStringQuery = struct {
         }
         try jw.endObject();
     }
+};
+
+/// Membership predicate: a document matches iff a breadth-first traversal of a graph index reaches it within `max_depth` hops from `start.keys`, same table only. This is an exact test, not a ranked list; a ranked traversal belongs in `retrievers.traverse` instead.
+pub const ReachableQuery = struct {
+    reachable: std.json.Value,
+    boost: OpenApiOptionalNullable(std.meta.Child(Boost)) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("reachable");
+        try jw.write(self.reachable);
+        switch (self.boost) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("boost");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("boost");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
+pub const ReachableStart = struct {
+    /// Document keys the traversal starts from, in the same table.
+    keys: []const []const u8,
 };
 
 /// Match post-analysis indexed terms. Patterns are not stemmed; use match for analyzed natural-language input.
@@ -1613,6 +1656,30 @@ pub const RegexpQuery = struct {
             try jw.objectField("field");
             try jw.write(value);
         }
+        switch (self.boost) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("boost");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("boost");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
+/// Membership predicate: a document matches iff its embedding in `index` is strictly closer than `max_distance` to the query vector (exact range semantics, not top-k). `text` is embedded with the index's own embedder at admission; storage only ever sees `vector`.
+pub const SimilarQuery = struct {
+    similar: std.json.Value,
+    boost: OpenApiOptionalNullable(std.meta.Child(Boost)) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("similar");
+        try jw.write(self.similar);
         switch (self.boost) {
             .absent => {},
             .null_value => {

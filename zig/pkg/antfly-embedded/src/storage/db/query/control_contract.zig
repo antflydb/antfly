@@ -207,6 +207,11 @@ pub const DenseSearchProfile = struct {
     hbc_rerank_distance_ns: u64 = 0,
     doc_key_resolve_ns: u64 = 0,
     doc_ordinal_lookup_ns: u64 = 0,
+    db_request_ns: u64 = 0,
+    db_access_wait_ns: u64 = 0,
+    request_prepare_ns: u64 = 0,
+    result_finalize_ns: u64 = 0,
+    projected_document_batches: u64 = 0,
     load_projected_document_ns: u64 = 0,
     postprocess_ns: u64 = 0,
     raw_hit_count: u32 = 0,
@@ -232,7 +237,7 @@ pub fn isDefaultMatchAll(query: types.Query) bool {
 
 /// Whether execution fuses multiple retrieval lanes after normalization.
 pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
-    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0) return true;
+    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0 or req.graph_retrievers.len > 0) return true;
 
     var base_result_sets: u32 = 0;
     if (req.full_text != null) base_result_sets += 1;
@@ -311,6 +316,17 @@ pub fn pagingPlanInput(req: types.SearchRequest) @import("paging_plan.zig").Inpu
         .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count } else null,
         .has_pruner = req.pruner != null,
     };
+}
+
+/// The candidates each shard returns for a distributed search: the window
+/// of the first coordinator stage (hit evaluation, the graph metric blend, a
+/// model reranker, in the request's order), otherwise the caller's page.
+pub fn distributedShardLimit(req: types.SearchRequest) u32 {
+    // The first rerank stage's window; later stages narrow its output.
+    if (req.rerank_order.retrievalWindow(req)) |window| return window;
+    if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
+    const shard_limit = req.limit +| req.offset;
+    return if (shard_limit == 0) req.limit else shard_limit;
 }
 
 pub fn componentPaging(req: types.SearchRequest) ComponentPaging {

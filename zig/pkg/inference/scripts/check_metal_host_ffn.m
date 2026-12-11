@@ -16,18 +16,19 @@
 #include "../src/backends/metal_kernels.m"
 #include "metal_host_ffn_trace.h"
 #include "metal_host_ternary_ffn_check.h"
+#include "metal_packed_projection_check.h"
 
-typedef int (*HostFfn)(termite_metal_decode_runtime *, const float *, const float *, size_t,
+typedef int (*HostFfn)(antfly_metal_decode_runtime *, const float *, const float *, size_t,
     size_t, size_t, uint32_t, size_t, size_t, size_t, size_t, size_t, float *);
 #ifdef ANTFLY_HOST_FFN_BASELINE_HEADER
 #include ANTFLY_HOST_FFN_BASELINE_HEADER
 #endif
 
 static const HostFfn host_ffn_candidates[] = {
-    termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots,
-    termite_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots,
-    termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots,
-    termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots,
+    antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots,
+    antfly_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots,
+    antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots,
+    antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots,
 };
 #ifdef ANTFLY_HOST_FFN_BASELINE_HEADER
 static const HostFfn host_ffn_baselines[] = {
@@ -38,19 +39,19 @@ static const HostFfn host_ffn_baselines[] = {
 #define host_ffn_baselines host_ffn_candidates
 #endif
 static const uint32_t host_gate_formats[] = {
-    TERMITE_METAL_QUANT_FORMAT_Q4_K, TERMITE_METAL_QUANT_FORMAT_Q6_K,
-    TERMITE_METAL_QUANT_FORMAT_Q4_K, TERMITE_METAL_QUANT_FORMAT_Q4_K,
+    ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_QUANT_FORMAT_Q6_K,
+    ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_QUANT_FORMAT_Q4_K,
 };
 static const uint32_t host_down_formats[] = {
-    TERMITE_METAL_QUANT_FORMAT_Q4_K, TERMITE_METAL_QUANT_FORMAT_Q6_K,
-    TERMITE_METAL_QUANT_FORMAT_Q5_K, TERMITE_METAL_QUANT_FORMAT_Q6_K,
+    ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_QUANT_FORMAT_Q6_K,
+    ANTFLY_METAL_QUANT_FORMAT_Q5_K, ANTFLY_METAL_QUANT_FORMAT_Q6_K,
 };
 
 // Independently construct blocks with one known value per 256-value block.
 // Scale/code patterns vary by plane, row and block; no production dequantizer
 // participates in the reference. All scales are exactly representable halves.
 static uint8_t *host_weights(uint32_t format, size_t in, size_t out, size_t plane, float *dense, size_t *bytes) {
-    const size_t block_bytes = format == TERMITE_METAL_QUANT_FORMAT_Q4_K ? 144 : format == TERMITE_METAL_QUANT_FORMAT_Q5_K ? 176 : 210;
+    const size_t block_bytes = format == ANTFLY_METAL_QUANT_FORMAT_Q4_K ? 144 : format == ANTFLY_METAL_QUANT_FORMAT_Q5_K ? 176 : 210;
     const size_t blocks = in / 256;
     *bytes = out * blocks * block_bytes;
     uint8_t *raw = calloc(1, *bytes);
@@ -62,7 +63,7 @@ static uint8_t *host_weights(uint32_t format, size_t in, size_t out, size_t plan
         const _Float16 scale = (_Float16)((1 + seed % 11) / 2048.0f);
         uint8_t *block = raw + (row * blocks + b) * block_bytes;
         int code;
-        if (format == TERMITE_METAL_QUANT_FORMAT_Q6_K) {
+        if (format == ANTFLY_METAL_QUANT_FORMAT_Q6_K) {
             memset(block, nibble * 17, 128);
             memset(block + 128, high * 85, 64);
             memset(block + 192, 1, 16);
@@ -71,7 +72,7 @@ static uint8_t *host_weights(uint32_t format, size_t in, size_t out, size_t plan
         } else {
             memcpy(block, &scale, 2);
             memset(block + 4, 1, 12);
-            const bool q5 = format == TERMITE_METAL_QUANT_FORMAT_Q5_K;
+            const bool q5 = format == ANTFLY_METAL_QUANT_FORMAT_Q5_K;
             if (q5) memset(block + 16, seed % 2 ? 255 : 0, 32);
             memset(block + (q5 ? 48 : 16), nibble * 17, 128);
             code = (int)nibble + (q5 && seed % 2 ? 16 : 0);
@@ -119,7 +120,7 @@ static void host_reference(const float *input, const float *residual, const floa
     free(product);
 }
 
-static HostFfnTrace *host_trace_call(HostFfn fn, termite_metal_decode_runtime *runtime,
+static HostFfnTrace *host_trace_call(HostFfn fn, antfly_metal_decode_runtime *runtime,
     const float *input, const float *residual, size_t rows, size_t h, size_t d,
     unsigned activation, unsigned norms, float *output, BOOL forceCopy, NSUInteger failEncoder, BOOL failCommand, BOOL failCompletion, NSUInteger failAllocation, int *status) {
     HostFfnTrace *trace = [HostFfnTrace new];
@@ -134,10 +135,10 @@ static HostFfnTrace *host_trace_call(HostFfn fn, termite_metal_decode_runtime *r
     return trace;
 }
 
-static bool host_weight_unchanged(termite_metal_decode_runtime *runtime, uint32_t format,
+static bool host_weight_unchanged(antfly_metal_decode_runtime *runtime, uint32_t format,
     size_t slot, size_t in, size_t out, const void *bytes, size_t length) {
-    termite_metal_quant_linear_slot_view view;
-    if (termite_metal_decode_runtime_require_quant_linear_slot(runtime,format,slot,in,out,&view)) return false;
+    antfly_metal_quant_linear_slot_view view;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime,format,slot,in,out,&view)) return false;
     id<MTLBuffer> copy = [runtime->device newBufferWithLength:length options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> command = [runtime->queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
@@ -146,9 +147,9 @@ static bool host_weight_unchanged(termite_metal_decode_runtime *runtime, uint32_
     return command.status == MTLCommandBufferStatusCompleted && memcmp(copy.contents,bytes,length)==0;
 }
 
-static int host_admission(HostFfn fn, termite_metal_decode_runtime *runtime, const float *input, const float *residual, float *output) {
+static int host_admission(HostFfn fn, antfly_metal_decode_runtime *runtime, const float *input, const float *residual, float *output) {
     for (unsigned which = 0; which < 20; ++which) {
-        termite_metal_decode_runtime *rt = runtime;
+        antfly_metal_decode_runtime *rt = runtime;
         const float *x = input, *r = residual; float *y = output;
         size_t rows = 1, h = 256, d = 512, g = 0, u = 1, down = 2, gn = SIZE_MAX, dn = SIZE_MAX;
         int expected;
@@ -161,16 +162,16 @@ static int host_admission(HostFfn fn, termite_metal_decode_runtime *runtime, con
             case 5: rows = (size_t)UINT32_MAX + 1; expected = -3; break;
             case 6: h = 0; expected = -3; break;
             case 7: d = 513; expected = -4; break;
-            case 8: g = TERMITE_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
-            case 9: u = TERMITE_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
-            case 10: down = TERMITE_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
+            case 8: g = ANTFLY_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
+            case 9: u = ANTFLY_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
+            case 10: down = ANTFLY_METAL_LINEAR_SLOT_CAPACITY; expected = -5; break;
             case 11: g = 99; expected = -6; break;
             case 12: u = 99; expected = -7; break;
             case 13: down = 99; expected = -8; break;
-            case 14: gn = TERMITE_METAL_RMS_NORM_SLOT_CAPACITY; expected = -9; break;
+            case 14: gn = ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY; expected = -9; break;
             case 15: gn = 99; expected = -10; break;
             case 16: gn = 1; expected = -10; break;
-            case 17: dn = TERMITE_METAL_RMS_NORM_SLOT_CAPACITY; expected = -11; break;
+            case 17: dn = ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY; expected = -11; break;
             case 18: dn = 99; expected = -12; break;
             default: dn = 0; expected = -12; break;
         }
@@ -187,7 +188,7 @@ static uint64_t host_now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW, &t);
     return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
 }
-static uint64_t host_duration(HostFfn fn, termite_metal_decode_runtime *runtime,
+static uint64_t host_duration(HostFfn fn, antfly_metal_decode_runtime *runtime,
     const float *input, const float *residual, size_t rows, size_t h, size_t d, unsigned norms, float *output, size_t reps) {
     const uint64_t start = host_now();
     for (size_t i = 0; i < reps; ++i) if (fn(runtime, input, residual, rows, h, d, 0, 0, 1,
@@ -197,7 +198,7 @@ static uint64_t host_duration(HostFfn fn, termite_metal_decode_runtime *runtime,
 
 // GPU timestamps exclude host allocation/encoding/wait scheduling. The proxy
 // captures the real completed command buffer; it adds no device commands.
-static uint64_t host_gpu_duration(HostFfn fn, termite_metal_decode_runtime *runtime,
+static uint64_t host_gpu_duration(HostFfn fn, antfly_metal_decode_runtime *runtime,
     const float *input, const float *residual, size_t rows, size_t h, size_t d, unsigned norms, float *output, size_t reps) {
     uint64_t total = 0;
     for (size_t i = 0; i < reps; ++i) {
@@ -218,12 +219,18 @@ int main(int argc, const char **argv) { @autoreleasepool {
 #ifndef ANTFLY_HOST_FFN_BASELINE_HEADER
     if (benchmark) { fprintf(stderr,"Benchmarking requires a frozen original-function header.\n"); return 2; }
 #endif
-    termite_metal_decode_runtime *runtime = termite_metal_decode_runtime_create();
+    antfly_metal_decode_runtime *runtime = antfly_metal_decode_runtime_create();
     if (runtime == NULL) return 1;
+    if (argc == 2 && strcmp(argv[1], "--packed-projection-cache") == 0) {
+        int rc = check_packed_projection_cache(runtime);
+        if (rc == 0) rc = check_bounded_q6_cache(runtime);
+        antfly_metal_decode_runtime_destroy(runtime);
+        return rc;
+    }
     if (argc == 2 && (strcmp(argv[1], "--benchmark-ternary-gpu") == 0 || strcmp(argv[1], "--benchmark-ternary-host") == 0)) {
         ternary_ffn_host_timing = strcmp(argv[1], "--benchmark-ternary-host") == 0;
         const int rc = check_host_ternary_ffn(runtime, true);
-        termite_metal_decode_runtime_destroy(runtime);
+        antfly_metal_decode_runtime_destroy(runtime);
         return rc;
     }
     size_t checked = 0, failures_checked = 0, alias_outputs = 0, copied_outputs = 0;
@@ -242,10 +249,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
         for (size_t i = 0; i < d; ++i) gn[i] = 0.8f + (i % 7) * 0.03f;
         for (size_t i = 0; i < h; ++i) dn[i] = 0.7f + (i % 11) * 0.02f;
         if (gr == NULL || ur == NULL || dr == NULL ||
-            termite_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_gate_formats[family], 0, gr, gb, h, d) ||
-            termite_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_gate_formats[family], 1, ur, ub, h, d) ||
-            termite_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_down_formats[family], 2, dr, db, d, h) ||
-            termite_metal_decode_runtime_prepare_rms_norm(runtime, 0, gn, d) || termite_metal_decode_runtime_prepare_rms_norm(runtime, 1, dn, h)) return 3;
+            antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_gate_formats[family], 0, gr, gb, h, d) ||
+            antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_gate_formats[family], 1, ur, ub, h, d) ||
+            antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, host_down_formats[family], 2, dr, db, d, h) ||
+            antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, gn, d) || antfly_metal_decode_runtime_prepare_rms_norm(runtime, 1, dn, h)) return 3;
         if (host_admission(host_ffn_baselines[family],runtime,input,residual,before) ||
             host_admission(host_ffn_candidates[family],runtime,input,residual,output_base)) return 13;
         NSData *input_snapshot = [NSData dataWithBytes:input length:capacity*sizeof(float)];
@@ -317,7 +324,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         free(gw);free(uw);free(dw);free(gr);free(ur);free(dr);free(input);free(residual);free(output_base);free(reference);free(before);free(gn);free(dn);
     }
     if (!benchmark) { const int rc = check_host_ternary_ffn(runtime, false); if (rc) return rc; }
-    termite_metal_decode_runtime_destroy(runtime);
+    antfly_metal_decode_runtime_destroy(runtime);
     if (alias_outputs == 0 || copied_outputs == 0) { fprintf(stderr,"HOST_COPY_COVERAGE alias=%zu copied=%zu checked=%zu failures=%zu\n",alias_outputs,copied_outputs,checked,failures_checked); return 11; }
     fprintf(stderr,"Host FFN oracle/trace/copy/canary/read-only checks passed: %zu cases; %zu failures; %zu aliased / %zu copied outputs\n",checked,failures_checked,alias_outputs,copied_outputs);
     return 0;

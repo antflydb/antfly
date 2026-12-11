@@ -890,8 +890,9 @@ extern "C" __global__ void antfly_group_routed_rows32_4096(
 
 // Count and reserve each expert's group range. A second grid scatters
 // individual rows to that range, so this does not use a rows-by-experts scan.
-extern "C" __global__ void antfly_group_routed_rows64_count(
-    LargeRouteGroup* groups, uint32_t* count, uint32_t* prefixes, uint32_t* cursors,
+template<unsigned Routes>
+__device__ void count_route_groups(
+    ExpertRouteGroup<Routes>* groups, uint32_t* count, uint32_t* prefixes, uint32_t* cursors,
     const uint32_t* ids, uint32_t rows, uint32_t experts
 ) {
     constexpr unsigned threads = 256;
@@ -906,27 +907,56 @@ extern "C" __global__ void antfly_group_routed_rows64_count(
     __syncthreads();
     for (unsigned expert = threadIdx.x; expert <= experts; expert += threads) {
         const unsigned matches = histogram[expert];
-        const unsigned needed = (matches + routes_per_large_group - 1) / routes_per_large_group;
+        const unsigned needed = (matches + Routes - 1) / Routes;
         prefixes[expert] = needed == 0 ? 0 : atomicAdd(&produced, needed);
         cursors[expert] = 0;
     }
     __syncthreads();
     if (threadIdx.x == 0) *count = produced;
-    for (unsigned index = threadIdx.x; index < produced * routes_per_large_group; index += threads)
-        groups[index / routes_per_large_group].rows[index % routes_per_large_group] = UINT32_MAX;
+    for (unsigned index = threadIdx.x; index < produced * Routes; index += threads)
+        groups[index / Routes].rows[index % Routes] = UINT32_MAX;
 }
 
-extern "C" __global__ void antfly_group_routed_rows64_scatter(
-    LargeRouteGroup* groups, const uint32_t* prefixes, uint32_t* cursors,
+template<unsigned Routes>
+__device__ void scatter_route_groups(
+    ExpertRouteGroup<Routes>* groups, const uint32_t* prefixes, uint32_t* cursors,
     const uint32_t* ids, uint32_t rows, uint32_t experts
 ) {
     const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     const unsigned expert = min(ids[row], experts);
     const unsigned local = atomicAdd(cursors + expert, 1);
-    auto& group = groups[prefixes[expert] + local / routes_per_large_group];
-    if (local % routes_per_large_group == 0) group.expert = expert;
-    group.rows[local % routes_per_large_group] = row;
+    auto& group = groups[prefixes[expert] + local / Routes];
+    if (local % Routes == 0) group.expert = expert;
+    group.rows[local % Routes] = row;
+}
+
+extern "C" __global__ void antfly_group_routed_rows8_count(
+    RouteGroup* groups, uint32_t* count, uint32_t* prefixes, uint32_t* cursors,
+    const uint32_t* ids, uint32_t rows, uint32_t experts
+) {
+    count_route_groups(groups, count, prefixes, cursors, ids, rows, experts);
+}
+
+extern "C" __global__ void antfly_group_routed_rows8_scatter(
+    RouteGroup* groups, const uint32_t* prefixes, uint32_t* cursors,
+    const uint32_t* ids, uint32_t rows, uint32_t experts
+) {
+    scatter_route_groups(groups, prefixes, cursors, ids, rows, experts);
+}
+
+extern "C" __global__ void antfly_group_routed_rows64_count(
+    LargeRouteGroup* groups, uint32_t* count, uint32_t* prefixes, uint32_t* cursors,
+    const uint32_t* ids, uint32_t rows, uint32_t experts
+) {
+    count_route_groups(groups, count, prefixes, cursors, ids, rows, experts);
+}
+
+extern "C" __global__ void antfly_group_routed_rows64_scatter(
+    LargeRouteGroup* groups, const uint32_t* prefixes, uint32_t* cursors,
+    const uint32_t* ids, uint32_t rows, uint32_t experts
+) {
+    scatter_route_groups(groups, prefixes, cursors, ids, rows, experts);
 }
 
 extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_sm120(
@@ -1213,4 +1243,35 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120(
 ) {
     project_nvfp4_expert_tile<true, 8>(output, act, as, weights, ws, groups, scale, k, n, experts, count,
                                     route_weights, gate_cap, up_cap);
+}
+
+// A calibrated scale is specific to the selected expert and projection.
+// Each thread publishes one block scale and eight adjacent E2M1 pairs.
+extern "C" __global__ void antfly_quantize_bf16_routed_e2m1_e4m3_calibrated(
+    const __nv_bfloat16* input, const uint32_t* ids, const float* input_scale, const float* weight_scale,
+    uint8_t* values, uint8_t* scales, float* outer, uint32_t k, uint32_t repeat, uint32_t expert_count
+) {
+    const unsigned row = blockIdx.y;
+    const unsigned group = blockIdx.x * blockDim.x + threadIdx.x;
+    if (group >= k / 16) return;
+    const unsigned expert = ids[row];
+    const float global = expert < expert_count ? input_scale[expert] : 1.f;
+    const auto* src = input + size_t(row / repeat) * k + group * 16;
+    float x[16], peak = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        x[i] = __bfloat162float(src[i]);
+        peak = fmaxf(peak, fabsf(x[i]));
+    }
+    const uint8_t sf = __nv_cvt_float_to_fp8(peak / (6.f * global), __NV_SATFINITE, __NV_E4M3);
+    const float scale = global * antfly_nvfp4::e4m3(sf);
+    const float inv = scale > 0.f ? 1.f / scale : 0.f;
+    const size_t block = size_t(row) * (k / 16) + group;
+    scales[block] = sf;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const float2 pair = make_float2(x[2 * i] * inv, x[2 * i + 1] * inv);
+        values[block * 8 + i] = __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
+    }
+    if (group == 0) outer[row] = expert < expert_count ? global * weight_scale[expert] : 0.f;
 }

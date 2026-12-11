@@ -41,12 +41,12 @@ import {
   type OrdinaryPaths,
 } from "./memory.js";
 import type { components, paths } from "./public-api.js";
+import { RequestAdmission } from "./request-admission.js";
 import {
   sqlCatalogObjectKinds,
   sqlCatalogOperationKinds,
   sqlCatalogOperationStates,
 } from "./sql-catalog-contract.generated.js";
-import { RequestAdmission } from "./request-admission.js";
 import { parseSSEFrames } from "./sse.js";
 import type {
   AntflyAuth,
@@ -1639,7 +1639,7 @@ export class AntflyClient {
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {
       validateTableQueryRequest(request, tableName);
     }
-    validateGraphQueryIdentifiers(request.graph_queries);
+    validateGraphQueryIdentifiers(request.graph ?? request.graph_queries);
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {
       const { data, error, response } = await this.client.POST("/db/v1/tables/{tableName}/query", {
         params: { path: { tableName } },
@@ -1674,7 +1674,8 @@ export class AntflyClient {
         validateTableQueryRequest(request, tableName, index);
       }
     }
-    for (const request of requests) validateGraphQueryIdentifiers(request.graph_queries);
+    for (const request of requests)
+      validateGraphQueryIdentifiers(request.graph ?? request.graph_queries);
     const encodeBody = () => `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`;
 
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {

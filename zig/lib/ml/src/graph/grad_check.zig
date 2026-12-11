@@ -548,7 +548,7 @@ fn evalNode(
 //
 //   scatter_add `pkg/inference/src/ops/native_compute.zig:primScatterAddOp`,
 //               `metal_compute.zig:primScatterAddOp` (kernel
-//               `termite_scatter_add_axis0_f32` in metal_kernels.m) and
+//               `antfly_scatter_add_axis0_f32` in metal_kernels.m) and
 //               the host fallback `graph/interpreter.zig:executeScatterAdd`.
 //               Semantics:
 //                 out[outer, indices[k], inner] += values[outer, k, inner]

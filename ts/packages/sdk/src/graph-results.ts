@@ -706,7 +706,7 @@ function canonicalOperationContract(
 }
 
 function requestDialect(request: QueryRequest, fallbackQueryTable?: string): RequestGraphContract {
-  const canonical = request.graph_queries;
+  const canonical = request.graph ?? request.graph_queries;
   if (canonical !== undefined && canonical !== null) {
     // The path parameter is authoritative for table-scoped endpoints. Their
     // public client rejects a redundant body table, but keep validation correct

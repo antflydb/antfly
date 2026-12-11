@@ -132,7 +132,7 @@ const VisionFrameGroup = struct {
 };
 
 fn qwen3VlProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE");
+    return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
 }
 
 fn monotonicNowNs() u64 {
@@ -628,9 +628,381 @@ const Config = struct {
 /// tensor for the whole multi-image request makes those identities unique,
 /// then retires transient slots before their wrappers die. Integrated Metal
 /// slots may instead retain their provider-cache-owned backing for the epoch.
+/// Immutable CPU weights owned by the loaded decoder session. Request
+/// tensors borrow these buffers for the lifetime of their session lease.
+pub const SharedGgufWeights = struct {
+    const Native = @import("../ops/native_compute.zig");
+    const QuantizedStorage = @import("../models/weight_source.zig").QuantizedStorage;
+    const Metal = metal_compute_mod.MetalCompute;
+    const MetalValue = if (build_options.enable_metal) union(enum) {
+        dense: @import("../backends/metal_tensor.zig").MetalTensor,
+        quantized: QuantizedStorage,
+    } else void;
+    const Entry = struct {
+        allocator: std.mem.Allocator,
+        storage: Native.RetainedHostF32 = undefined,
+        metal: ?MetalValue = null,
+        values: []f32 = &.{},
+        identity: u64,
+        shape: [2]i64,
+        rank: usize,
+
+        fn destroy(storage: *Native.RetainedHostF32, _: Cleanup) void {
+            const entry: *Entry = @fieldParentPtr("storage", storage);
+            entry.allocator.free(entry.values);
+            entry.allocator.destroy(entry);
+        }
+
+        fn deinit(self: *Entry, current: Cleanup) void {
+            if (comptime build_options.enable_metal) {
+                if (self.metal) |*metal| {
+                    switch (metal.*) {
+                        .dense => |*tensor| tensor.deinitWithCleanup(current),
+                        .quantized => |*quant| quant.deinit(),
+                    }
+                    self.allocator.destroy(self);
+                    return;
+                }
+            }
+            self.storage.release(current);
+        }
+
+        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend) !*Entry {
+            const entry = try allocator.create(Entry);
+            errdefer allocator.destroy(entry);
+            entry.* = .{
+                .allocator = allocator,
+                .identity = @import("../execution/source_identity.zig").next(),
+                .shape = .{ shape.rows, shape.columns },
+                .rank = if (shape.columns == 0) 1 else 2,
+            };
+            if (comptime build_options.enable_metal) if (metal != null and useMetalQuantized(tensor, shape)) {
+                var info = try store.tensorStore().describeTensor(allocator, tensor.name);
+                defer info.deinit(allocator);
+                var storage = (try store.tensorStore().loadQuantizedStorageRef(&info)) orelse return error.InvalidGgufProjector;
+                errdefer storage.deinit();
+                storage.raw_bytes = try allocator.dupe(u8, storage.raw_bytes);
+                storage.raw_owned = true;
+                storage.raw_mmap_backed = false;
+                storage.raw_mmap_source_bytes = null;
+                entry.metal = .{ .quantized = storage };
+                return entry;
+            };
+            var loaded = try projector_common.loadTensorF32(store, tensor.name);
+            defer loaded.deinit();
+            const transpose = shape.linear and loaded.shape[0] != shape.rows;
+            var prepared: ?[]f32 = null;
+            errdefer if (prepared) |values| allocator.free(values);
+            if (transpose) {
+                const rows: usize = @intCast(shape.rows);
+                const columns: usize = @intCast(shape.columns);
+                const values = try allocator.alloc(f32, loaded.data.len);
+                prepared = values;
+                for (0..rows) |row| for (0..columns) |column| {
+                    values[row * columns + column] = loaded.data[column * rows + row];
+                };
+            }
+            const source = prepared orelse loaded.data;
+            if (comptime build_options.enable_metal) if (metal) |cb| {
+                if (usesDeviceMatrix(tensor.name, shape)) {
+                    entry.metal = .{ .dense = try Metal.uploadSessionProjectorMatrix(cb, source, entry.shape) };
+                    if (prepared) |values| allocator.free(values);
+                    return entry;
+                }
+            };
+            if (prepared == null) prepared = try allocator.dupe(f32, source);
+            entry.values = prepared.?;
+            try entry.storage.init(allocator, entry.values, entry.shape[0..entry.rank], Entry.destroy);
+            return entry;
+        }
+
+        fn bind(self: *Entry, cb: *const ComputeBackend) !CT {
+            const shape = self.shape[0..self.rank];
+            if (comptime build_options.enable_metal) {
+                if (cb.kind() == .metal) {
+                    if (self.metal) |*metal| return switch (metal.*) {
+                        .dense => |*tensor| Metal.bindSessionProjectorDense(cb, tensor, self.identity),
+                        .quantized => |*quant| Metal.bindSessionProjectorHost(cb, &.{}, shape, quant, self.identity),
+                    };
+                    return Metal.bindSessionProjectorHost(cb, self.values, shape, null, self.identity);
+                }
+                if (self.metal != null) return error.UnsupportedBackend;
+            }
+            return self.storage.bind(cb, shape);
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    config: Config,
+    weights: std.StringHashMapUnmanaged(*Entry) = .empty,
+    request_host_scratch: usize = 0,
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config) !SharedGgufWeights {
+        return loadForBackend(allocator, path, decoder, null);
+    }
+
+    pub fn loadForBackend(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config, metal: ?*const ComputeBackend) !SharedGgufWeights {
+        const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
+        defer store.tensorStore().deinit();
+        const config = try parseClipConfig(&store.parsed, if (decoder.isQwen35()) decoder else null);
+        if (config.text_hidden != decoder.hidden_size) return error.InvalidGgufProjector;
+        var result = SharedGgufWeights{
+            .allocator = allocator,
+            .config = config,
+            .request_host_scratch = if (metal != null) (try footprint(allocator, &store.parsed, true)).slot_staging else 0,
+        };
+        errdefer result.deinit(.{ .outside_execution = true });
+        for (store.parsed.tensors) |tensor| {
+            const shape = result.shapeFor(tensor.name) orelse continue;
+            if (metal) |cb| try cb.checkExecutionControl();
+            if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
+            const key = try allocator.dupe(u8, tensor.name);
+            errdefer allocator.free(key);
+            const entry = try Entry.load(allocator, store, tensor, shape, metal);
+            errdefer entry.deinit(.{ .outside_execution = true });
+            try result.weights.putNoClobber(allocator, key, entry);
+        }
+        return result;
+    }
+
+    fn useMetalQuantized(tensor: gguf_format.TensorInfo, shape: Shape) bool {
+        if (comptime !build_options.enable_metal) return false;
+        return shape.linear and tensor.tensor_type.isQuantized() and tensor.dimensions.len == 2 and
+            tensor.dimensions[0] == @as(u64, @intCast(shape.columns)) and tensor.dimensions[1] == @as(u64, @intCast(shape.rows)) and
+            @import("../backends/metal_runtime.zig").isMetalNativeSupported(tensor.tensor_type);
+    }
+
+    fn usesDeviceMatrix(name: []const u8, shape: Shape) bool {
+        return shape.columns != 0 and !std.mem.eql(u8, name, "v.position_embd.weight");
+    }
+
+    pub const Footprint = struct {
+        host_resident: usize = 0,
+        backend_resident: usize = 0,
+        host_staging: usize = 0,
+        slot_staging: usize = 0,
+    };
+
+    /// The load planner calls this on metadata before the model lease exists.
+    /// Metal charges its packed source and its eventual prepared device weight.
+    pub fn footprint(allocator: std.mem.Allocator, file: *const gguf_format.File, metal: bool) !Footprint {
+        const add = std.math.add;
+        const mul = std.math.mul;
+        const classifier: ?SharedGgufWeights = if (metal) .{ .allocator = allocator, .config = try parseConfig(file) } else null;
+        var report: Footprint = .{};
+        for (file.tensors) |tensor| {
+            const elements = @import("../gguf/tensor_types.zig").elementCount(tensor.dimensions) orelse return error.ResourceLimitExceeded;
+            const count = std.math.cast(usize, elements) orelse return error.ResourceLimitExceeded;
+            const expanded = mul(usize, count, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+            if (classifier) |adapter| {
+                const shape = adapter.shapeFor(tensor.name) orelse continue;
+                const bias_bytes = mul(usize, @intCast(shape.rows), @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+                if (useMetalQuantized(tensor, shape)) {
+                    const raw_size = @import("../gguf/tensor_types.zig").byteLen(tensor.tensor_type, tensor.dimensions) orelse return error.ResourceLimitExceeded;
+                    const raw = std.math.cast(usize, raw_size) orelse return error.ResourceLimitExceeded;
+                    // A prepared slot may own a packed copy, a dense
+                    // fallback, and its own host and device bias.
+                    const host = add(usize, mul(usize, raw, 2) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    const device = add(usize, add(usize, raw, expanded) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.host_resident = add(usize, report.host_resident, host) catch return error.ResourceLimitExceeded;
+                    report.backend_resident = add(usize, report.backend_resident, device) catch return error.ResourceLimitExceeded;
+                    report.slot_staging = @max(report.slot_staging, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded);
+                    continue;
+                }
+                if (usesDeviceMatrix(tensor.name, shape)) {
+                    const device = add(usize, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.backend_resident = add(usize, report.backend_resident, device) catch return error.ResourceLimitExceeded;
+                    report.host_resident = add(usize, report.host_resident, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.host_staging = @max(report.host_staging, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded);
+                    continue;
+                }
+            }
+            report.host_resident = add(usize, report.host_resident, expanded) catch return error.ResourceLimitExceeded;
+            report.host_staging = @max(report.host_staging, expanded);
+        }
+        return report;
+    }
+
+    const Shape = struct { rows: i32, columns: i32 = 0, linear: bool = false };
+
+    fn shapeFor(self: *const SharedGgufWeights, name: []const u8) ?Shape {
+        const cfg = self.config;
+        const hidden: i32 = @intCast(cfg.vision_hidden);
+        const intermediate: i32 = @intCast(cfg.intermediate);
+        const merged: i32 = @intCast(cfg.mergedHidden());
+        const text: i32 = @intCast(cfg.text_hidden);
+        if (std.mem.eql(u8, name, "v.patch_embd.weight") or std.mem.eql(u8, name, "v.patch_embd.weight.1"))
+            return .{ .rows = hidden, .columns = @intCast(3 * cfg.patch_size * cfg.patch_size) };
+        if (std.mem.eql(u8, name, "v.position_embd.weight"))
+            return .{ .rows = @intCast((cfg.image_size / cfg.patch_size) * (cfg.image_size / cfg.patch_size)), .columns = hidden };
+        if (std.mem.eql(u8, name, "v.patch_embd.bias") or std.mem.eql(u8, name, "v.post_ln.weight") or std.mem.eql(u8, name, "v.post_ln.bias"))
+            return .{ .rows = hidden };
+        if (std.mem.eql(u8, name, "mm.0.weight")) return .{ .rows = merged, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.2.weight")) return .{ .rows = text, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.0.bias")) return .{ .rows = merged };
+        if (std.mem.eql(u8, name, "mm.2.bias")) return .{ .rows = text };
+        const deepstack = std.mem.startsWith(u8, name, "v.deepstack.");
+        const prefix: []const u8 = if (deepstack) "v.deepstack." else "v.blk.";
+        if (!std.mem.startsWith(u8, name, prefix)) return null;
+        const layer_name = name[prefix.len..];
+        const dot = std.mem.indexOfScalar(u8, layer_name, '.') orelse return null;
+        const layer = std.fmt.parseInt(usize, layer_name[0..dot], 10) catch return null;
+        if (layer >= cfg.block_count) return null;
+        const component = layer_name[dot + 1 ..];
+        if (deepstack) {
+            if (std.mem.indexOfScalar(usize, cfg.deepstack_layers[0..cfg.deepstack_len], layer) == null) return null;
+            if (std.mem.eql(u8, component, "fc1.weight")) return .{ .rows = merged, .columns = merged, .linear = true };
+            if (std.mem.eql(u8, component, "fc2.weight")) return .{ .rows = text, .columns = merged, .linear = true };
+            if (std.mem.eql(u8, component, "fc2.bias")) return .{ .rows = text };
+            if (std.mem.eql(u8, component, "norm.weight") or std.mem.eql(u8, component, "norm.bias") or std.mem.eql(u8, component, "fc1.bias"))
+                return .{ .rows = merged };
+            return null;
+        }
+        const specs = .{
+            .{ "ln1.weight", Shape{ .rows = hidden } },
+            .{ "ln1.bias", Shape{ .rows = hidden } },
+            .{ "ln2.weight", Shape{ .rows = hidden } },
+            .{ "ln2.bias", Shape{ .rows = hidden } },
+            .{ "attn_qkv.weight", Shape{ .rows = 3 * hidden, .columns = hidden, .linear = true } },
+            .{ "attn_qkv.bias", Shape{ .rows = 3 * hidden } },
+            .{ "attn_out.weight", Shape{ .rows = hidden, .columns = hidden, .linear = true } },
+            .{ "attn_out.bias", Shape{ .rows = hidden } },
+            .{ "ffn_up.weight", Shape{ .rows = intermediate, .columns = hidden, .linear = true } },
+            .{ "ffn_up.bias", Shape{ .rows = intermediate } },
+            .{ "ffn_down.weight", Shape{ .rows = hidden, .columns = intermediate, .linear = true } },
+            .{ "ffn_down.bias", Shape{ .rows = hidden } },
+        };
+        inline for (specs) |spec| if (std.mem.eql(u8, component, spec[0])) return spec[1];
+        return null;
+    }
+
+    pub fn deinit(self: *SharedGgufWeights, current: Cleanup) void {
+        var entries = self.weights.iterator();
+        while (entries.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit(current);
+        }
+        self.weights.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn bind(self: *const SharedGgufWeights, cb: *const ComputeBackend, name: []const u8) !CT {
+        const entry = self.weights.get(name) orelse return error.MissingWeight;
+        return entry.bind(cb);
+    }
+
+    pub fn encode(self: *const SharedGgufWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator, images: []const []const u8, limits: Limits, collect_preprocess_evidence: bool) !ProjectedImages {
+        var weights = WeightCache{ .allocator = allocator, .cb = cb, .source = .{ .shared_gguf = self } };
+        defer weights.deinit();
+        return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, self.config, images, limits, collect_preprocess_evidence);
+    }
+};
+
+test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
+    const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Native = @import("../ops/native_compute.zig");
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const path = try std.fs.path.join(a, &.{ dir, "mmproj.gguf" });
+    defer a.free(path);
+    var shared = try SharedGgufWeights.load(a, path, &config);
+    defer shared.deinit(.{ .outside_execution = true });
+    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    var first_compute = Native.NativeCompute.init(a, &store, null);
+    defer first_compute.deinit();
+    var second_compute = Native.NativeCompute.init(a, &store, null);
+    defer second_compute.deinit();
+    const first = first_compute.computeBackend();
+    const second = second_compute.computeBackend();
+    {
+        const left = try shared.bind(&first, "v.blk.0.attn_qkv.weight");
+        defer first.free(left);
+        const right = try shared.bind(&second, "v.blk.0.attn_qkv.weight");
+        defer second.free(right);
+        try std.testing.expectEqual(left, right);
+        try std.testing.expect((try second.hostFloat32Write(right)) == null);
+    }
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy = try encodeProjectedImagesQualified(&first, a, path, images, limits, false, &config);
+    defer legacy.deinit();
+    var projected = try shared.encode(&second, a, images, limits, false);
+    defer projected.deinit();
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
+}
+
+test "Qwen3-VL external CPU projector publishes DeepStack without reopening the artifact" {
+    const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Native = @import("../ops/native_compute.zig");
+    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    var compute = Native.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy = try encodeProjectedImages(&cb, a, path, images, limits);
+    defer legacy.deinit();
+    var shared = try SharedGgufWeights.load(a, path, &.{ .family = .qwen3_vl, .hidden_size = @intCast(legacy.hidden_size) });
+    defer shared.deinit(.{ .outside_execution = true });
+    cb.session_projector = &shared;
+    var projected = try encodeProjectedImages(&cb, a, "/unavailable-projector.gguf", images, limits);
+    defer projected.deinit();
+    try std.testing.expect(projected.deepstack_layer_count > 0);
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
+    try std.testing.expectEqualSlices(f32, legacy.deepstack_embeddings, projected.deepstack_embeddings);
+}
+
+test "Qwen3-VL external Metal projector reuses packed weights and dense device buffers" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const factory = @import("../backends/compute_factory.zig");
+    var store: @import("../ops/gpu_hosted_store.zig").WeightStore = .{ .allocator = a, .prefix = "", .lazy_weights = .empty };
+    defer factory.closeMetalWeights(a, &store);
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy: ProjectedImages = undefined;
+    var shared: SharedGgufWeights = undefined;
+    {
+        var first = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer first.deinitWithCleanup(.{ .outside_execution = true });
+        legacy = try encodeProjectedImages(&first, a, path, images, limits);
+        errdefer legacy.deinit();
+        shared = try SharedGgufWeights.loadForBackend(a, path, &.{ .family = .qwen3_vl, .hidden_size = @intCast(legacy.hidden_size) }, &first);
+    }
+    defer legacy.deinit();
+    defer shared.deinit(.{ .outside_execution = true });
+    var request = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+    defer request.deinitWithCleanup(.{ .outside_execution = true });
+    request.session_projector = &shared;
+    var quantized: usize = 0;
+    var device: usize = 0;
+    var entries = shared.weights.valueIterator();
+    while (entries.next()) |entry| {
+        if (entry.*.metal) |storage| switch (storage) {
+            .quantized => quantized += 1,
+            .dense => device += 1,
+        };
+    }
+    try std.testing.expect(quantized > 0 and device > 0);
+    var projected = try encodeProjectedImages(&request, a, "/unavailable-projector.gguf", images, limits);
+    defer projected.deinit();
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqual(legacy.deepstack_layer_count, projected.deepstack_layer_count);
+    for ([_][2][]const f32{ .{ legacy.embeddings, projected.embeddings }, .{ legacy.deepstack_embeddings, projected.deepstack_embeddings } }) |pair| {
+        try std.testing.expectEqual(pair[0].len, pair[1].len);
+        for (pair[0], pair[1]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 0.005);
+    }
+}
+
 const WeightCache = struct {
     const Source = union(enum) {
         gguf: *tensor_store_mod.GgufStore,
+        shared_gguf: *const SharedGgufWeights,
         resident: Config,
     };
 
@@ -683,6 +1055,7 @@ const WeightCache = struct {
         if (self.tensors.get(key)) |tensor| return tensor;
         const tensor = switch (self.source) {
             .gguf => |store| try projector_common.loadWeightCt(self.cb, self.allocator, store, name),
+            .shared_gguf => |shared| try shared.bind(self.cb, name),
             .resident => |cfg| blk: {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
@@ -694,6 +1067,7 @@ const WeightCache = struct {
     }
 
     fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "linear:{d}:{d}:{s}", .{ in_dim, out_dim, name });
         defer self.allocator.free(key);
@@ -707,10 +1081,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         if (self.cb.kind() == .metal) {
             var tensor_ref = try store.tensorStore().describeTensor(self.allocator, name);
@@ -752,6 +1127,7 @@ const WeightCache = struct {
     }
 
     fn patch(self: *WeightCache, name: []const u8, cfg: Config) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         const key = try std.fmt.allocPrint(self.allocator, "patch:{s}", .{name});
         defer self.allocator.free(key);
         if (self.tensors.get(key)) |tensor| return tensor;
@@ -788,10 +1164,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         const tensor = try loadPatchWeight(self.cb, store, name, cfg);
         errdefer self.cb.free(tensor);
@@ -806,7 +1183,7 @@ const WeightCache = struct {
     /// dense projections.
     fn fullResidentPatch(self: *WeightCache) !?CT {
         switch (self.source) {
-            .gguf => return null,
+            .gguf, .shared_gguf => return null,
             .resident => {},
         }
         const key = "patch:resident-full-bf16";
@@ -817,6 +1194,10 @@ const WeightCache = struct {
     }
 
     fn positionValues(self: *WeightCache, cfg: Config) ![]const f32 {
+        if (self.source == .shared_gguf) {
+            const entry = self.source.shared_gguf.weights.get("v.position_embd.weight") orelse return error.MissingWeight;
+            return entry.values;
+        }
         if (self.position_f32) |values| return values;
         const values = switch (self.source) {
             .gguf => |store| blk: {
@@ -828,6 +1209,7 @@ const WeightCache = struct {
                 const tensor = try self.weight("v.position_embd.weight");
                 break :blk try self.cb.toFloat32(tensor, self.allocator);
             },
+            .shared_gguf => unreachable,
         };
         const side = cfg.image_size / cfg.patch_size;
         const expected = try std.math.mul(usize, try std.math.mul(usize, side, side), cfg.vision_hidden);
@@ -935,7 +1317,7 @@ pub fn encodeProjectedImages(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false, null);
 }
 
 pub fn encodeProjectedImagesForQualification(
@@ -945,21 +1327,24 @@ pub fn encodeProjectedImagesForQualification(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true, null);
 }
 
-fn encodeProjectedImagesQualified(
+pub fn encodeProjectedImagesQualified(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     projector_path: []const u8,
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
     try cb.checkExecutionControl();
+    if (cb.session_projector) |shared|
+        return shared.encode(cb, allocator, images, limits, collect_preprocess_evidence);
     var store = try tensor_store_mod.GgufStore.initAbsolute(allocator, projector_path);
     defer store.tensorStore().deinit();
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence, qwen35_config);
 }
 
 pub fn encodeProjectedImagesFromStore(
@@ -969,7 +1354,7 @@ pub fn encodeProjectedImagesFromStore(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false, null);
 }
 
 fn encodeProjectedImagesFromStoreQualified(
@@ -979,8 +1364,9 @@ fn encodeProjectedImagesFromStoreQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
-    const cfg = try parseConfig(&store.parsed);
+    const cfg = try parseClipConfig(&store.parsed, qwen35_config);
     var weights = WeightCache.initGguf(allocator, cb, store);
     defer weights.deinit();
     return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, cfg, images, limits, collect_preprocess_evidence);
@@ -2200,7 +2586,7 @@ fn encodePreparedSingleImage(
         failed_layer = layer;
         // Bound retained blocks by the larger admitted frame envelope.
         try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_VISION_FRAME"));
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
         const block_started_at = if (profile) monotonicNowNs() else 0;
         const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -2536,17 +2922,19 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc1";
-    const fc1 = (linearNamed(cb, allocator, weights, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
+    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    defer cb.free(fc1);
+    defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
     failed_stage = "gelu";
-    const activated = (visionBlockActivation(cb, cfg, fc1) catch |zig017_err| {
+    const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
+    const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
+    if (consumed == fc1 and consumed != null) fc1 = null;
     defer cb.free(activated);
     const activation_ns = profileLap(profile, &stage_started_at);
     const fc2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}) catch |zig017_err| {
@@ -2554,7 +2942,7 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
+    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -2626,7 +3014,7 @@ fn visionAttention(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
+    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -2671,6 +3059,10 @@ fn visionAttention(
         defer cb.free(planes.second);
         defer cb.free(planes.third);
         split_rope_ns = profileLap(profile, &stage_started_at);
+        if (cfg.is_qwen35 and cb.kind() == .native) {
+            const native = @import("../ops/native_compute.zig");
+            if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
+        }
         break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
     };
     defer cb.free(attended);
@@ -2687,7 +3079,7 @@ fn visionAttention(
                 }
             }
         }
-        break :output try cb.linear(attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
     };
     if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
         layer,
@@ -2725,11 +3117,11 @@ fn mergeProjected(
     defer cb.free(merged);
     const normed = try layerNormNamed(cb, allocator, weights, merged, norm, cfg.mergedHidden(), cfg.layer_norm_eps);
     defer cb.free(normed);
-    const first = try linearNamed(cb, allocator, weights, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
+    const first = try linearNamed(cb, allocator, weights, false, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(first);
     const activated = try cb.geluExact(first) orelse try cb.gelu(first);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn mergeProjectedNamed(
@@ -2768,11 +3160,11 @@ fn mergeProjectedRows(
         cfg.mergedHidden(),
     );
     defer cb.free(merged);
-    const fc1 = try linearNamed(cb, allocator, weights, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
+    const fc1 = try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(fc1);
     const activated = try cb.geluExact(fc1) orelse try cb.gelu(fc1);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn layerNormNamed(
@@ -2797,10 +3189,18 @@ fn layerNormNamed(
     return cb.layerNorm(input, weight, bias, dim, eps);
 }
 
+fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
+    if (allow_reduced and cb.kind() == .native) {
+        if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
+    }
+    return cb.linear(input, weight, bias, rows, depth, columns);
+}
+
 fn linearNamed(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     weights: *WeightCache,
+    allow_reduced: bool,
     input: CT,
     prefix: []const u8,
     rows: usize,
@@ -2834,7 +3234,7 @@ fn linearNamed(
         return zig017_err;
     });
     failed_stage = "linear";
-    return cb.linear(input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
+    return visionLinear(cb, allow_reduced, input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
@@ -3134,10 +3534,17 @@ fn ceilScaledToFactor(value: f64, factor: usize) usize {
 }
 
 fn parseConfig(file: *const gguf_format.File) !Config {
-    const contract = try projector_format.inspectFileContract(file);
+    return parseClipConfig(file, null);
+}
+
+fn parseClipConfig(file: *const gguf_format.File, qwen35_config: ?*const gpt_config.Config) !Config {
+    const qwen35 = qwen35_config != null;
+    const contract = if (qwen35) try projector_format.inspectQwen35ClipContract(file, qwen35_config) else try projector_format.inspectFileContract(file);
     if (contract.kind != .clip_qwen3vl_image) return error.InvalidGgufProjector;
     const view = gguf_metadata.View.init(file);
     var cfg = Config{
+        .is_qwen35 = qwen35,
+        .block_gelu_tanh = qwen35,
         .text_hidden = @intCast(view.getU64("clip.vision.projection_dim") orelse return error.InvalidGgufProjector),
         .vision_hidden = @intCast(view.getU64("clip.vision.embedding_length") orelse return error.InvalidGgufProjector),
         .intermediate = @intCast(view.getU64("clip.vision.feed_forward_length") orelse return error.InvalidGgufProjector),
@@ -3166,7 +3573,7 @@ fn parseConfig(file: *const gguf_format.File) !Config {
             cfg.deepstack_len += 1;
         }
     }
-    if (cfg.deepstack_len == 0 or cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
+    if (cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
     return cfg;
 }
 
@@ -4183,7 +4590,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
             compute.resident_training_cache = false;
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
-        try std.testing.expectEqual(@as(usize, 3), compute.lighton_vision_fused.position_calls);
+        try std.testing.expectEqual(@as(usize, 3), compute.lighton.vision_fused.position_calls);
     };
 }
 

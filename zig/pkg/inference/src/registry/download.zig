@@ -271,7 +271,7 @@ const always_files = [_][]const u8{
     "added_tokens.json",
     "gliner_config.json",
     "encoder_config/config.json", // GLiNER2.5 boundary encoder config
-    "termite_bundle.json",
+    "antfly_bundle.json",
     "antfly_inference_bundle.json",
     "spm.model",
     "model_manifest.json",
@@ -2215,6 +2215,8 @@ pub fn downloadModel(
                 }
             }
         }
+        if (!hasFile(to_download.items, "tokenizer.json"))
+            _ = try appendMatchingFile(allocator, &to_download, files, "tokenizer-compat/tokenizer.json");
         _ = try appendAdapterArtifacts(allocator, &to_download, files);
     }
 
@@ -5694,6 +5696,12 @@ fn exerciseHubSnapshot(mode: []const u8, variant: []const u8, expected_format: ?
         defer allocator.free(template);
         try std.testing.expectEqualStrings("{% for message in messages %}{{ message.content }}{% endfor %}", template);
     }
+    if (std.mem.eql(u8, mode, "qwen4-tokenizer")) {
+        const artifact = receipt.find("tokenizer-compat/tokenizer.json") orelse return error.MissingTokenizer;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact.canonical_path, allocator, .limited(4096));
+        defer allocator.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "\"WordPiece\"") != null);
+    }
     const log = try tmp.dir.readFileAlloc(io, "requests.log", allocator, .limited(64 * 1024));
     defer allocator.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "/resolve/main/") == null);
@@ -5706,6 +5714,10 @@ test "Hub snapshot uses one resolved commit when main moves and auto selects onl
 
 test "Hub snapshot preserves the standalone LightOn chat template" {
     try exerciseHubSnapshot("lighton-template", "safetensors", "safetensors", null);
+}
+
+test "Hub snapshot publishes the Qwen4 compatibility tokenizer in a managed pull" {
+    try exerciseHubSnapshot("qwen4-tokenizer", "safetensors", "safetensors", null);
 }
 
 test "Hub snapshot resolves slash branches and downloads every ONNX dependency" {

@@ -4,8 +4,8 @@
 // Shared head-64 WMMA online attention. Native kernel scope; no include guard.
 // Callers retain entry ABI and launch bounds. Storage policies preserve each
 // qualified F32/BF16 acquisition and publication boundary.
-#ifndef TERMITE_VISION_BF16_KEY_LIMIT
-#define TERMITE_VISION_BF16_KEY_LIMIT seq_len
+#ifndef ANTFLY_VISION_BF16_KEY_LIMIT
+#define ANTFLY_VISION_BF16_KEY_LIMIT seq_len
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr unsigned int kThreads = 256u;
@@ -46,7 +46,7 @@
         const unsigned int row = index / kHeadDim;
         const unsigned int d = index - row * kHeadDim;
         const unsigned int qi = query_start + row;
-#ifdef TERMITE_VISION_BF16_NATIVE_IO
+#ifdef ANTFLY_VISION_BF16_NATIVE_IO
         q_tile[index] = qi < seq_len ? q[(b * seq_len + qi) * hidden + head_off + d] : __float2bfloat16_rn(0.0f);
 #else
         const float value = qi < seq_len ? q[(b * seq_len + qi) * hidden + head_off + d] : 0.0f;
@@ -60,19 +60,19 @@
     }
     __syncthreads();
 
-    for (unsigned int key_start = 0u; key_start < TERMITE_VISION_BF16_KEY_LIMIT; key_start += kKeyTile) {
+    for (unsigned int key_start = 0u; key_start < ANTFLY_VISION_BF16_KEY_LIMIT; key_start += kKeyTile) {
         for (unsigned int index = tid; index < kHeadDim * kKeyTile; index += kThreads) {
             const unsigned int d = index / kKeyTile;
             const unsigned int n = index - d * kKeyTile;
             const unsigned int ki = key_start + n;
-#ifdef TERMITE_VISION_BF16_NATIVE_IO
-            k_tile[index] = ki < TERMITE_VISION_BF16_KEY_LIMIT ? k[(b * seq_len + ki) * hidden + head_off + d] : __float2bfloat16_rn(0.0f);
-            v_tile[n * kHeadDim + d] = ki < TERMITE_VISION_BF16_KEY_LIMIT ? v[(b * seq_len + ki) * hidden + head_off + d] : __float2bfloat16_rn(0.0f);
+#ifdef ANTFLY_VISION_BF16_NATIVE_IO
+            k_tile[index] = ki < ANTFLY_VISION_BF16_KEY_LIMIT ? k[(b * seq_len + ki) * hidden + head_off + d] : __float2bfloat16_rn(0.0f);
+            v_tile[n * kHeadDim + d] = ki < ANTFLY_VISION_BF16_KEY_LIMIT ? v[(b * seq_len + ki) * hidden + head_off + d] : __float2bfloat16_rn(0.0f);
 #else
-            const float kval = ki < TERMITE_VISION_BF16_KEY_LIMIT ? k[(b * seq_len + ki) * hidden + head_off + d] : 0.0f;
+            const float kval = ki < ANTFLY_VISION_BF16_KEY_LIMIT ? k[(b * seq_len + ki) * hidden + head_off + d] : 0.0f;
             k_tile[index] = __float2bfloat16_rn(kval);
             v_tile[n * kHeadDim + d] = __float2bfloat16_rn(
-                ki < TERMITE_VISION_BF16_KEY_LIMIT ? v[(b * seq_len + ki) * hidden + head_off + d] : 0.0f
+                ki < ANTFLY_VISION_BF16_KEY_LIMIT ? v[(b * seq_len + ki) * hidden + head_off + d] : 0.0f
             );
 #endif
         }
@@ -99,7 +99,7 @@
             const unsigned int ki = key_start + key_lane;
             const unsigned int group_mask = lane_group == 0u ? 0x0000ffffu : 0xffff0000u;
             float score = kNegInf;
-            if (qi < seq_len && ki < TERMITE_VISION_BF16_KEY_LIMIT) score = scores[m * kKeyTile + key_lane] * scale;
+            if (qi < seq_len && ki < ANTFLY_VISION_BF16_KEY_LIMIT) score = scores[m * kKeyTile + key_lane] * scale;
             float tile_max = score;
             #pragma unroll
             for (unsigned int offset = 8u; offset > 0u; offset >>= 1u) {
@@ -153,7 +153,7 @@ running_sum[m] = running_sum[m] * alpha + tile_sum;
         const unsigned int qi = query_start + m;
         if (qi < seq_len) {
             const float denom = running_sum[m];
-#ifdef TERMITE_VISION_BF16_NATIVE_IO
+#ifdef ANTFLY_VISION_BF16_NATIVE_IO
             dst[(b * seq_len + qi) * hidden + head_off + d] = __float2bfloat16_rn(denom > 0.0f ? output[index] / denom : 0.0f);
 #else
             dst[(b * seq_len + qi) * hidden + head_off + d] = denom > 0.0f ? output[index] / denom : 0.0f;
@@ -170,6 +170,6 @@ running_sum[m] = running_sum[m] * alpha + tile_sum;
     (void)num_heads;
     (void)head_dim;
 #endif
-#undef TERMITE_VISION_BF16_NATIVE_IO
+#undef ANTFLY_VISION_BF16_NATIVE_IO
 
-#undef TERMITE_VISION_BF16_KEY_LIMIT
+#undef ANTFLY_VISION_BF16_KEY_LIMIT

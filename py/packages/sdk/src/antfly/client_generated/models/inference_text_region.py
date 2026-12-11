@@ -51,8 +51,8 @@ class InferenceTextRegion:
     bbox: list[float] | None
     id: int | Unset = UNSET
     origin: InferenceTextRegionOrigin | Unset = UNSET
-    reader_attribution: InferenceReaderAttribution | None | Unset = UNSET
-    reader_evidence: list[InferenceReaderEvidence] | Unset = UNSET
+    reader_attribution: InferenceReaderAttribution | None | Unset = _attrs_field(default=UNSET, kw_only=True)
+    reader_evidence: list[InferenceReaderEvidence] | Unset = _attrs_field(default=UNSET, kw_only=True)
     text_start: int | None | Unset = UNSET
     text_end: int | None | Unset = UNSET
     children: list[InferenceTextRegionChildrenItem] | Unset = UNSET

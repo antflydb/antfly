@@ -3217,18 +3217,18 @@ components:
     ReaderAttribution:
       type: object
       required: [model, revision, revision_source]
-      description: Configured immutable identity of the reader that supplied the attributed text or evidence.
+      description: Immutable identity of the reader that supplied the attributed text or evidence.
       properties:
         model:
           type: string
           description: Concrete model identifier including its artifact variant when configured.
         revision:
           type: string
-          description: Configured model revision.
+          description: Model revision captured from the binding or verified installation.
         revision_source:
           type: string
-          enum: [configured]
-          description: The coordinator resolved this revision from its immutable binding.
+          enum: [configured, verified_installation]
+          description: Evidence used to determine the executed revision.
     ReaderEvidence:
       type: object
       required: [kind]

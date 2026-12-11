@@ -43,7 +43,7 @@ loopback HTTP server is required.
 Use the same object with the native CLI:
 
 ```bash
-antfly agents retrieval --table docs --full-text-search 'deadline' --generate \
+antfly agents retrieval --table docs --text 'deadline' --generate \
   --generator '{"provider":"antfly","model":"your-agent-model"}' \
   --context-management '{"context_window_tokens":32768,"target_input_tokens":12000}'
 ```

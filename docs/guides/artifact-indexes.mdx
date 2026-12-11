@@ -83,17 +83,18 @@ A top-level `field` is inherited by every source that does not override it. A so
 
 `document_units_v1` indexes `summary`; `document_chunks_v1` inherits `text`. If neither level names a field, Antfly uses the default text projection. Missing, null, and non-text values add no postings.
 
-To query a named full-text index, set `full_text_index` together with `full_text_search` or a scoring text clause in the recursive `query` AST:
+To query a named full-text index, name it as the `index` of a `text` retriever:
 
 ```json
 {
-  "full_text_index": "document_text",
-  "full_text_search": { "query": "retrieval augmented generation" },
+  "retrievers": {
+    "passages": {"text": {"index": "document_text", "query": {"match": {"field": "text", "text": "retrieval augmented generation"}}}}
+  },
   "limit": 10
 }
 ```
 
-Filter-only and exclusion-only query trees are not scoring text queries and receive HTTP 422 when combined with `full_text_index`.
+A retriever's `query` must score: filter-only trees belong in the request's top-level `query`.
 
 ## Graph Sources and Edge Ownership
 
@@ -180,7 +181,7 @@ Use `edge_filter` on `traverse`, `shortest_path`, `k_shortest_paths`, or on each
 
 ```json
 {
-  "graph_queries": {
+  "graph": {
     "fact_paths": {
       "index": "facts",
       "k_shortest_paths": {
@@ -214,7 +215,7 @@ For a fixed one-hop MATCH, `count(*)` counts relationship matches, while a disti
 
 ```json
 {
-  "graph_queries": {
+  "graph": {
     "counts": {
       "index": "facts",
       "match": {
@@ -388,8 +389,8 @@ changes that preserve the producer's stable semantic identity remain allowed.
 Graph definitions are validated after resolving alias names; swaps that would
 map overlapping relationships to the same physical edge index are rejected.
 
-Use the alias in `full_text_index`, `indexes`, embedding map keys, canonical `graph_queries`
-`index` fields, or graph metric requests. Resolution happens before embedding
+Use the alias as a retriever's `index`, in embedding map keys, in `graph`
+operation `index` fields, or in graph metric requests. Resolution happens before embedding
 and shard dispatch. Native requests carry the selected index incarnation into
 storage admission; a retired target that is reconfigured or recreated cannot
 serve an older model’s query vector. Such a query fails with a catalog conflict
@@ -546,6 +547,29 @@ the new summary and lineage with the first version.
 Use live document lookups or supported filters when changes should trigger
 rebuilds. Ranked search, SQL, and Cypher context sources use snapshots and
 report `unverified`. Refresh those on a schedule or on demand.
+
+A ranked context source is written exactly like a `/query` request, with
+`{"$source": "/pointer"}` bindings from the dependent row. This one gives each
+ticket the three help articles closest to its subject, restricted to published
+articles:
+
+```json
+"context_sources": {
+  "articles": {
+    "query": {
+      "table": "help_articles",
+      "retrievers": {
+        "subject": {"text": {"query": {"match": {"field": "title", "text": {"$source": "/subject"}}}}}
+      },
+      "query": {"bool": {"filter": [{"term": {"field": "status", "value": "published"}}]}},
+      "limit": 3
+    },
+    "fields": ["title", "url"]
+  }
+}
+```
+
+`query` alone, without a ranking clause, is the live membership filter.
 
 ## Next Steps
 

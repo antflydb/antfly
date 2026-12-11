@@ -1210,6 +1210,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or opts.group_source_command != null))
                 preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
             var native_atomic_effects: execution_resources.NativeAtomicEffects = .{};
+            const stall_batch = types.write_stall_trace.batch(req.writes);
+            const previous_trace = types.write_stall_trace.enter(stall_batch);
+            defer _ = types.write_stall_trace.enter(previous_trace);
+            types.write_stall_trace.phase(stall_batch, "apply_lock");
             const apply_lock_wait_start_ns = monotonicTimeNs();
             if (opts.ordered_apply_receipt != null) {
                 // A committed Raft entry must yield its progress mutex when
@@ -1218,6 +1222,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else {
                 try self.lockApplyForPortableRuntime();
             }
+            types.write_stall_trace.phase(stall_batch, "apply_acquired");
             if (profile) |active_profile| active_profile.apply_lock_wait_ns += monotonicTimeNs() - apply_lock_wait_start_ns;
             if (S.ownerField(self, "local_execution").*.source_vectors.load(.acquire)) |source| source.recordBatchLockWait(monotonicTimeNs() -| apply_lock_wait_start_ns);
             var filtered_cleanup_edges: ?[]types.GraphEdgeDelete = null;
@@ -3509,6 +3514,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.build_derived_ns, build_derived_start_ns);
 
+            types.write_stall_trace.phase(stall_batch, "store_prepare");
             const store_write_start_ns = monotonicTimeNs();
             if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             var store_batch_options: backend_types.BatchOptions = if (opts.store_batch_options.mode != .default)
@@ -4863,6 +4869,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try effect_budget.checkpoint(write_buffers.store_writes.items, write_buffers.delete_keys.items);
                 if (replay_append) |entry| try effect_budget.reserve(entry.payload.len, 1);
             }
+            types.write_stall_trace.phase(stall_batch, "primary_submit");
+            const primary_submit_started_ns = if (profile != null) monotonicTimeNs() else 0;
             const transaction_applied = if (opts.transaction_resolution) |resolution| blk: {
                 const staged = try S.ownerField(self, "core").*.resolveTransactionIntentsWithExtraBatchStagedAndLegacy(
                     resolution.txn_id,
@@ -4917,7 +4925,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null)
                     S.ownerField(self, "local_execution").*.durable_replication_outbox_maybe.store(true, .release);
                 const stage_span = write_stage_profile.begin(.primary_stage);
-                primary_ticket = try S.ownerField(self, "core").*.store.putBatchWithHistoryTimeStaged(
+                primary_ticket = S.ownerField(self, "core").*.store.putBatchWithHistoryTimeStaged(
                     S.ownerField(self, "backend_runtime").*.io(),
                     write_buffers.store_writes.items,
                     write_buffers.delete_keys.items,
@@ -4928,11 +4936,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         std.math.cast(i64, S.ownerField(self, "backend_runtime").*.clock().nowRealtimeNs()) orelse 0
                     else
                         opts.ordered_history_commit_time_ns,
-                );
+                    if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
+                ) catch |err| {
+                    if (opts.prepared_commit_disposition) |d| {
+                        if (d.deferred_source != null) d.source_mutation = snapshot_mutation.retain();
+                    }
+                    stage_span.end();
+                    return err;
+                };
                 stage_span.end();
                 schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
+            types.write_stall_trace.phase(stall_batch, "primary_submitted");
+            if (profile) |active_profile| {
+                active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
+                recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);
+            }
             // The write is staged regardless of what happens next in this
             // function: once `putBatchWithReplayStagedAndParticipant`
             // returns a ticket, it will become durable on its own (WS2's
@@ -5090,6 +5110,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // `wait`, reporting which commit this was, for
                 // `opts.committed_sequence_out` (see `execution_resources.zig`)
                 // and for a resume on a replacement runtime.
+                types.write_stall_trace.phase(stall_batch, "primary_ticket_wait");
                 committed_primary_sequence = owned_ticket.waitSequence() catch |err| {
                     // `opts.primary_committed` was set true as soon as this
                     // write was staged into the group (above), before this
@@ -5118,6 +5139,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (txn_ticket) |ticket| {
                 txn_ticket = null;
                 var owned_ticket = ticket;
+                types.write_stall_trace.phase(stall_batch, "replay_ticket_wait");
                 owned_ticket.wait() catch |err| {
                     // Same reasoning as `primary_ticket`'s wait, immediately above.
                     if (opts.primary_committed) |committed| committed.* = false;
@@ -5125,6 +5147,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
             }
             replay_durable = true;
+            types.write_stall_trace.phase(stall_batch, "replay_durable");
             if (opts.reprocess_sequence_out) |out| out.* = staged_reprocess_sequence;
             // WS4 phase 2: the primary commit is durable now, and every
             // inline text publication's mutations rode in that SAME
@@ -5479,6 +5502,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var attempt_options = opts;
                 attempt_options.prepared_commit_disposition = &disposition;
                 self.batchInternalPrepared(req, profile, attempt_options, &generated_memo, allocator_guard) catch |err| {
+                    if (disposition.deferred_source) |session| {
+                        defer disposition.source_mutation.?.release();
+                        defer session.release();
+                        if (err != error.VectorPayloadAdmissionPending or disposition.state != .preparing) return err;
+                        try opts.visibility_cancellation.check();
+                        // The DB apply guard and backend writer have unwound.
+                        // Stage the immutable inputs, then reauthorize and rebuild
+                        // the primary transaction against its current generation.
+                        const trace = types.write_stall_trace;
+                        const previous = trace.enter(trace.batch(req.writes));
+                        defer _ = trace.enter(previous);
+                        trace.sourcePhase("source_deferred_prepare");
+                        try session.store.vtable.prepare(session.store.ptr, session.prepared.keys());
+                        trace.sourcePhase("source_deferred_prepared");
+                        continue;
+                    }
                     if (opts.checked_native_atomic != null or !disposition.permitsPreparationRetry(err) or retry_count >= max_prepared_generation_retries) return err;
                     retry_count += 1;
                     continue;
@@ -6140,7 +6179,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn lockApplyForPortableRuntime(self: anytype) !void {
             try self.enforcePortableRuntimeGate();
-            lockApply(self);
+            S.ownerField(self, "core").*.apply_mutex.lockExclusiveFrom(@returnAddress());
             errdefer S.ownerField(self, "core").*.unlockApply();
             try self.enforcePortableRuntimeGate();
         }

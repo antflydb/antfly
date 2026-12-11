@@ -20,7 +20,7 @@ You write a document whose `url` points to a PDF or an image, and Antfly extract
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/scans/query \
   -H 'Content-Type: application/json' \
-  -d '{"full_text_search": {"query": "grid"}, "fields": ["_id"], "limit": 3}'
+  -d '{"retrievers": {"text": {"text": {"query": {"query": "grid"}}}}, "fields": ["_id"], "limit": 3}'
 ```
 
 ```json
@@ -292,17 +292,22 @@ PNG and JPEG images work the same way with a `data:image/png;base64,...` or `dat
 
 ### 4. Check the Extracted Pages
 
-Each page becomes a unit under its source document. List them:
+Each page becomes a unit under its source document. List them in page order by filtering on the document's `_hierarchy` columns:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/scans/query \
   -H 'Content-Type: application/json' \
   -d '{
-    "fields": ["unit_type", "extraction_status", "extraction_warning", "text", "native_text_quality", "native_text_diagnostics", "text_blocks", "provenance.page_number"],
-    "hierarchy": {"children": {"parent": {"level": "source", "id": "scan-1"}, "level": "unit"}},
-    "order_by": [{"field": "_hierarchy.position"}]
+    "query": {"bool": {"filter": [
+      {"term": {"field": "_hierarchy.parent", "value": "scan-1"}},
+      {"term": {"field": "_hierarchy.level", "value": "unit"}}
+    ]}},
+    "order_by": [{"field": "_hierarchy.position"}],
+    "fields": ["unit_type", "extraction_status", "extraction_warning", "text", "native_text_quality", "native_text_diagnostics", "text_blocks", "provenance.page_number"]
   }'
 ```
+
+Set `limit` (at most 100 units per page) and pass the last hit's `_sort` values as `search_after`, with the response's `remote_snapshot`, to read the next page. Requests written with `hierarchy.children` keep working through the v0.4 series.
 
 Each unit's `text` holds the page's native text or the reader's transcription, and `extraction_status` reports where it is: `pending_ocr` while the reader runs, `completed` when the text is ready, `failed_ocr` if the reader failed, and `ocr_not_configured` if the page needed OCR but the enrichment has no `ocr` block. LightOnOCR returns Markdown, so a scanned table comes back as a table and a figure as a short description.
 

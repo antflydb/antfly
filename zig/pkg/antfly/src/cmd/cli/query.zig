@@ -83,6 +83,27 @@ const QueryOptions = struct {
     reranker_json: ?[]const u8 = null,
     pruner_json: ?[]const u8 = null,
     wait_ready_ms: ?u64 = null,
+    // Stage-shaped flags; the older ones above stay accepted through v0.4.
+    text: ?[]const u8 = null,
+    text_json: ?[]const u8 = null,
+    semantic: ?[]const u8 = null,
+    query_json: ?[]const u8 = null,
+    fusion_json: ?[]const u8 = null,
+    rerank_json: ?[]const u8 = null,
+    graph_json: ?[]const u8 = null,
+    computed_json: ?[]const u8 = null,
+    post_filter_json: ?[]const u8 = null,
+
+    fn usesStageShape(self: QueryOptions) bool {
+        return self.text != null or self.text_json != null or self.semantic != null or self.query_json != null or
+            self.fusion_json != null or self.rerank_json != null or self.graph_json != null or
+            self.computed_json != null or self.post_filter_json != null;
+    }
+
+    fn usesLegacyShape(self: QueryOptions) bool {
+        return self.full_text_search != null or self.full_text_search_json != null or self.semantic_search != null or
+            self.filter_query != null or self.exclusion_query != null or self.reranker_json != null;
+    }
 };
 
 const QueryParseIssue = union(enum) {
@@ -96,6 +117,8 @@ const QueryParseIssue = union(enum) {
     conflicting_search: void,
     semantic_offset: void,
     missing_table: void,
+    mixed_shapes: void,
+    semantic_without_indexes: void,
 };
 
 const QueryParseResult = union(enum) { value: QueryOptions, issue: QueryParseIssue };
@@ -158,20 +181,46 @@ fn parseQueryOptions(iterator: std.process.Args.Iterator) QueryParseResult {
         } else if (std.mem.eql(u8, arg, "--pruner")) {
             if (options.pruner_json != null) return .{ .issue = .{ .duplicate = arg } };
             options.pruner_json = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
+        } else if (stageFlag(arg, &options)) |slot| {
+            if (slot.* != null) return .{ .issue = .{ .duplicate = arg } };
+            slot.* = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
         } else {
             return .{ .issue = .{ .unknown = arg } };
         }
     }
-    if (options.full_text_search != null and options.full_text_search_json != null) {
+    if ((options.full_text_search != null and options.full_text_search_json != null) or
+        (options.text != null and options.text_json != null))
+    {
         return .{ .issue = .{ .conflicting_search = {} } };
     }
-    if (options.semantic_search != null and (options.offset orelse 0) != 0) {
+    if (options.usesStageShape() and options.usesLegacyShape()) return .{ .issue = .{ .mixed_shapes = {} } };
+    if (options.semantic != null and options.indexes_str == null) return .{ .issue = .{ .semantic_without_indexes = {} } };
+    if ((options.semantic_search != null or options.semantic != null) and (options.offset orelse 0) != 0) {
         return .{ .issue = .{ .semantic_offset = {} } };
     }
-    if ((options.semantic_search != null or options.wait_ready_ms != null) and options.table_name == null) {
+    if ((options.semantic_search != null or options.semantic != null or options.wait_ready_ms != null) and options.table_name == null) {
         return .{ .issue = .{ .missing_table = {} } };
     }
     return .{ .value = options };
+}
+
+/// The option slot a stage-shaped flag fills, or null for any other flag.
+fn stageFlag(arg: []const u8, options: *QueryOptions) ?*?[]const u8 {
+    const flags = .{
+        .{ "--text", "text" },
+        .{ "--text-json", "text_json" },
+        .{ "--semantic", "semantic" },
+        .{ "--query", "query_json" },
+        .{ "--fusion", "fusion_json" },
+        .{ "--rerank", "rerank_json" },
+        .{ "--graph", "graph_json" },
+        .{ "--computed", "computed_json" },
+        .{ "--post-filter", "post_filter_json" },
+    };
+    inline for (flags) |flag| {
+        if (std.mem.eql(u8, arg, flag[0])) return &@field(options, flag[1]);
+    }
+    return null;
 }
 
 fn fatalQueryParseIssue(issue: QueryParseIssue) noreturn {
@@ -183,9 +232,11 @@ fn fatalQueryParseIssue(issue: QueryParseIssue) noreturn {
         .non_positive => |value| cli.argumentError("{s} must be greater than zero: {s}", .{ value.flag, value.value }),
         .negative => |value| cli.argumentError("{s} must not be negative: {s}", .{ value.flag, value.value }),
         .too_large => |value| cli.argumentError("{s} exceeds the supported maximum: {s}", .{ value.flag, value.value }),
-        .conflicting_search => cli.argumentError("only one of --full-text-search or --full-text-search-json may be provided", .{}),
-        .semantic_offset => cli.argumentError("--offset is not supported with --semantic-search", .{}),
+        .conflicting_search => cli.argumentError("only one of --text or --text-json (--full-text-search or --full-text-search-json) may be provided", .{}),
+        .semantic_offset => cli.argumentError("--offset is not supported with --semantic", .{}),
         .missing_table => cli.argumentError("--table is required", .{}),
+        .mixed_shapes => cli.argumentError("--text, --semantic, --query, --fusion, --rerank, --graph, --computed and --post-filter replace --full-text-search, --semantic-search, --filter-query, --exclusion-query and --reranker; use one set", .{}),
+        .semantic_without_indexes => cli.argumentError("--semantic requires --indexes", .{}),
     }
 }
 
@@ -246,10 +297,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
     defer if (indexes) |slice| allocator.free(slice);
     if (indexes_str) |raw| indexes = try cli.splitCommaListAlloc(allocator, raw);
 
+    var stages = try StageFields.parse(allocator, options, indexes);
+    defer stages.deinit();
+
     const body = antfly_client.types.QueryRequest{
+        .query = stages.query,
+        .retrievers = stages.retrievers,
+        .fusion = stages.fusion,
+        .rerank = stages.rerank,
+        .graph = stages.graph,
+        .computed = stages.computed,
+        .post_filter = stages.post_filter,
         .full_text_search = if (full_text_value) |*parsed| parsed.value else null,
         .semantic_search = semantic_search,
-        .indexes = indexes,
+        .indexes = if (options.semantic != null) null else indexes,
         .fields = fields,
         .limit = limit,
         .offset = offset,
@@ -274,7 +335,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
         // diagnostics for missing or incompatible explicitly selected indexes.
         var advisory: SemanticReadinessAdvisory = .{};
         defer advisory.cancel(io);
-        if (shouldRunSemanticReadinessAdvisory(semantic_search, indexes)) {
+        if (shouldRunSemanticReadinessAdvisory(semantic_search orelse options.semantic, indexes)) {
             // Never fail a real query because its best-effort diagnostic could
             // not be scheduled on this I/O backend.
             advisory.start(io, client, tbl, indexes.?) catch {};
@@ -284,7 +345,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
             // the query. With implicit selection, defer the lookup until the
             // query actually fails: successful requests keep the fast path,
             // while failures still explain an empty table index catalog.
-            if (!cli.isAgent() and !advisory.awaitOnQueryFailure(io) and semantic_search != null) {
+            if (!cli.isAgent() and !advisory.awaitOnQueryFailure(io) and (semantic_search != null or options.semantic != null)) {
                 index_readiness.warnIfSemanticIndexesAreNotReady(client, tbl, indexes);
             }
             return err;
@@ -631,6 +692,70 @@ test "lookup parser accepts read consistency and decryption and rejects invalid 
     try std.testing.expectEqualStrings("eventual", invalid_consistency.issue.invalid_read_consistency);
 }
 
+/// The stage-shaped request members the CLI flags build. `--text` and
+/// `--text-json` make one `text` retriever; `--semantic` makes one semantic
+/// retriever per index in `--indexes`, named by the index.
+const StageFields = struct {
+    arena: std.heap.ArenaAllocator,
+    query: ?std.json.Value = null,
+    retrievers: ?std.json.ArrayHashMap(antfly_client.types.QueryRetriever) = null,
+    fusion: ?antfly_client.types.QueryFusion = null,
+    rerank: ?[]const antfly_client.types.QueryRerankStage = null,
+    graph: ?antfly_client.types.GraphQueries = null,
+    computed: ?std.json.Value = null,
+    post_filter: ?std.json.Value = null,
+
+    fn parse(allocator: std.mem.Allocator, options: QueryOptions, indexes: ?[]const []const u8) !StageFields {
+        var fields: StageFields = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+        errdefer fields.arena.deinit();
+        const a = fields.arena.allocator();
+        if (options.query_json) |raw| fields.query = parseJsonLeaky(std.json.Value, a, "--query", raw);
+        if (options.fusion_json) |raw| fields.fusion = parseJsonLeaky(antfly_client.types.QueryFusion, a, "--fusion", raw);
+        if (options.rerank_json) |raw| fields.rerank = parseJsonLeaky([]const antfly_client.types.QueryRerankStage, a, "--rerank", raw);
+        if (options.graph_json) |raw| fields.graph = parseJsonLeaky(antfly_client.types.GraphQueries, a, "--graph", raw);
+        if (options.computed_json) |raw| fields.computed = parseJsonLeaky(std.json.Value, a, "--computed", raw);
+        if (options.post_filter_json) |raw| fields.post_filter = parseJsonLeaky(std.json.Value, a, "--post-filter", raw);
+        if (options.text == null and options.text_json == null and options.semantic == null) return fields;
+
+        var retrievers = std.json.ObjectMap.empty;
+        if (options.text != null or options.text_json != null) {
+            const tree: std.json.Value = if (options.text) |text| blk: {
+                var query_string = std.json.ObjectMap.empty;
+                try query_string.put(a, "query", .{ .string = text });
+                break :blk .{ .object = query_string };
+            } else parseJsonLeaky(std.json.Value, a, "--text-json", options.text_json.?);
+            var text_retriever = std.json.ObjectMap.empty;
+            try text_retriever.put(a, "query", tree);
+            var retriever = std.json.ObjectMap.empty;
+            try retriever.put(a, "text", .{ .object = text_retriever });
+            try retrievers.put(a, "text", .{ .object = retriever });
+        }
+        if (options.semantic != null and indexes.?.len == 0) cli.argumentError("--semantic requires a nonempty index name", .{});
+        if (options.semantic) |text| for (indexes.?) |index| {
+            var semantic = std.json.ObjectMap.empty;
+            try semantic.put(a, "index", .{ .string = index });
+            try semantic.put(a, "text", .{ .string = text });
+            var retriever = std.json.ObjectMap.empty;
+            try retriever.put(a, "semantic", .{ .object = semantic });
+            if (retrievers.contains(index)) cli.argumentError("--indexes names {s} twice", .{index});
+            try retrievers.put(a, index, .{ .object = retriever });
+        };
+        const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = retrievers }, .{});
+        fields.retrievers = parseJsonLeaky(std.json.ArrayHashMap(antfly_client.types.QueryRetriever), a, "--text/--semantic", encoded);
+        return fields;
+    }
+
+    fn deinit(self: *StageFields) void {
+        self.arena.deinit();
+    }
+};
+
+fn parseJsonLeaky(comptime T: type, a: std.mem.Allocator, flag: []const u8, raw: []const u8) T {
+    return std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+        cli.argumentError("invalid JSON for {s}: {}", .{ flag, err });
+    };
+}
+
 fn buildFullTextSearchValue(allocator: std.mem.Allocator, query: []const u8) std.json.Parsed(antfly_client.types.RawQuery) {
     const escaped = std.json.Stringify.valueAlloc(allocator, query, .{}) catch |err| {
         cli.fatal("failed to encode --full-text-search: {}", .{err});
@@ -652,6 +777,24 @@ fn parseJsonArg(comptime T: type, allocator: std.mem.Allocator, flag: []const u8
     }) catch |err| {
         cli.argumentError("invalid JSON for {s}: {}", .{ flag, err });
     };
+}
+
+test "query parser accepts the stage-shaped flags and rejects mixing them with the older ones" {
+    const stage_argv = [_][*:0]const u8{ "--table", "wiki", "--text", "body:Einstein", "--semantic", "relativity", "--indexes", "title_body", "--fusion", "{\"method\":\"rsf\"}", "--rerank", "[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\"}}]" };
+    const parsed = parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = &stage_argv }));
+    try std.testing.expectEqualStrings("body:Einstein", parsed.value.text.?);
+    var fields = try StageFields.parse(std.testing.allocator, parsed.value, &.{"title_body"});
+    defer fields.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fields.retrievers.?.map.count());
+    try std.testing.expect(fields.retrievers.?.map.get("title_body") != null);
+    try std.testing.expectEqual(@as(usize, 1), fields.rerank.?.len);
+
+    const mixed_argv = [_][*:0]const u8{ "--text", "a", "--filter-query", "{}" };
+    try std.testing.expect(parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = &mixed_argv })).issue == .mixed_shapes);
+    const no_index_argv = [_][*:0]const u8{ "--table", "wiki", "--semantic", "a" };
+    try std.testing.expect(parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = &no_index_argv })).issue == .semantic_without_indexes);
+    const both_text_argv = [_][*:0]const u8{ "--text", "a", "--text-json", "{}" };
+    try std.testing.expect(parseQueryOptions(std.process.Args.Iterator.init(.{ .vector = &both_text_argv })).issue == .conflicting_search);
 }
 
 test "query wake parser requires a table and a bounded positive deadline" {

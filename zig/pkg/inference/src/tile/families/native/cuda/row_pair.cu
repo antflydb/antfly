@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_linear_f16_rowpair_f32
+// native-program:entry antfly_linear_f16_rowpair_f32
 #include <cuda_fp16.h>
 // One warp reduces two rows. Shared by plain/bias/GELU and three-output
 // projection entrypoints; static epilogue, no duplicated dot/reduction body.
@@ -52,25 +52,25 @@ __device__ void antfly_f16_rowpair_impl(float* out, const float* input,
     if (lane == 0) {
         if (row < outputs) {
             const float x = a + (bias ? bias[row] : 0);
-            out[row] = Gelu ? termite_decoder_activation_f32(x, 0u) : x;
+            out[row] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
         }
         if (row + 1 < outputs) {
             const float x = b + (bias ? bias[row + 1] : 0);
-            out[row + 1] = Gelu ? termite_decoder_activation_f32(x, 0u) : x;
+            out[row + 1] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
         }
     }
 }
-extern "C" __global__ void termite_linear_f16_rowpair_f32(float* dst,
+extern "C" __global__ void antfly_linear_f16_rowpair_f32(float* dst,
     const float* input, const __half* weight, const float* bias, unsigned inputs, unsigned outputs) {
     antfly_f16_rowpair_impl<false>(dst, input, weight, bias, inputs, outputs);
 }
-// native-program:entry termite_linear_f16_rowpair_gelu_f32
-extern "C" __global__ void termite_linear_f16_rowpair_gelu_f32(float* dst,
+// native-program:entry antfly_linear_f16_rowpair_gelu_f32
+extern "C" __global__ void antfly_linear_f16_rowpair_gelu_f32(float* dst,
     const float* input, const __half* weight, const float* bias, unsigned inputs, unsigned outputs) {
     antfly_f16_rowpair_impl<true>(dst, input, weight, bias, inputs, outputs);
 }
-// native-program:entry termite_linear_f16_rowpair_qkv_f32
-extern "C" __global__ void termite_linear_f16_rowpair_qkv_f32(float* q, float* k, float* v,
+// native-program:entry antfly_linear_f16_rowpair_qkv_f32
+extern "C" __global__ void antfly_linear_f16_rowpair_qkv_f32(float* q, float* k, float* v,
     const float* input, const __half* qw, const __half* kw, const __half* vw,
     const float* qb, const float* kb, const float* vb, unsigned inputs, unsigned q_outputs, unsigned kv_outputs) {
     float* out = blockIdx.y == 0 ? q : (blockIdx.y == 1 ? k : v);
@@ -79,9 +79,9 @@ extern "C" __global__ void termite_linear_f16_rowpair_qkv_f32(float* q, float* k
     const unsigned outputs = blockIdx.y == 0 ? q_outputs : kv_outputs;
     antfly_f16_rowpair_impl<false>(out, input, weight, bias, inputs, outputs);
 }
-// native-program:entry termite_add_bias_gelu_rows_f32
-extern "C" __global__ void termite_add_bias_gelu_rows_f32(float* dst,
+// native-program:entry antfly_add_bias_gelu_rows_f32
+extern "C" __global__ void antfly_add_bias_gelu_rows_f32(float* dst,
     const float* bias, unsigned rows, unsigned outputs) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * outputs) dst[i] = termite_decoder_activation_f32(dst[i] + bias[i % outputs], 0u);
+    if (i < rows * outputs) dst[i] = antfly_decoder_activation_precise_f32(dst[i] + bias[i % outputs], 0u);
 }

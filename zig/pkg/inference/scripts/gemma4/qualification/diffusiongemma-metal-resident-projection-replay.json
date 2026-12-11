@@ -1,0 +1,1015 @@
+{
+  "device": "Apple M4 Max",
+  "vision_exact_words_per_arm": 76362048,
+  "scope": "Synthetic, alternating calls. Compare compact BF16 weights with the ordinary FP32 weight input. Compare parallel batch allocation against reuse while changing file weights each rotation.",
+  "batch_checks": [
+    "Exact output including guard bytes across all rotations",
+    "Invalid file offset fails before output is written"
+  ],
+  "vision": [
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "0",
+      "exact_words": "18432",
+      "expanded_ms": "26.145000",
+      "resident_ms": "0.594125"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "1",
+      "exact_words": "18432",
+      "expanded_ms": "0.813167",
+      "resident_ms": "0.655416"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "2",
+      "exact_words": "18432",
+      "expanded_ms": "0.895417",
+      "resident_ms": "0.678166"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "3",
+      "exact_words": "18432",
+      "expanded_ms": "0.742500",
+      "resident_ms": "0.664500"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "4",
+      "exact_words": "18432",
+      "expanded_ms": "0.821125",
+      "resident_ms": "0.478208"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "5",
+      "exact_words": "18432",
+      "expanded_ms": "0.526417",
+      "resident_ms": "0.353292"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "0",
+      "exact_words": "68864",
+      "expanded_ms": "6.817125",
+      "resident_ms": "1.187125"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "1",
+      "exact_words": "68864",
+      "expanded_ms": "0.884500",
+      "resident_ms": "0.898000"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "2",
+      "exact_words": "68864",
+      "expanded_ms": "1.044125",
+      "resident_ms": "0.432292"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "3",
+      "exact_words": "68864",
+      "expanded_ms": "0.848083",
+      "resident_ms": "0.395583"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "4",
+      "exact_words": "68864",
+      "expanded_ms": "1.249000",
+      "resident_ms": "0.846250"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "16",
+      "pair": "5",
+      "exact_words": "68864",
+      "expanded_ms": "1.100833",
+      "resident_ms": "0.725750"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "0",
+      "exact_words": "18432",
+      "expanded_ms": "89.969166",
+      "resident_ms": "1.299167"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "1",
+      "exact_words": "18432",
+      "expanded_ms": "0.940583",
+      "resident_ms": "0.657500"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "2",
+      "exact_words": "18432",
+      "expanded_ms": "1.015459",
+      "resident_ms": "0.939084"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "3",
+      "exact_words": "18432",
+      "expanded_ms": "1.258333",
+      "resident_ms": "0.916458"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "4",
+      "exact_words": "18432",
+      "expanded_ms": "1.431458",
+      "resident_ms": "0.684042"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "16",
+      "pair": "5",
+      "exact_words": "18432",
+      "expanded_ms": "1.025458",
+      "resident_ms": "0.499125"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "0",
+      "exact_words": "294912",
+      "expanded_ms": "6.457375",
+      "resident_ms": "1.181792"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "1",
+      "exact_words": "294912",
+      "expanded_ms": "0.846375",
+      "resident_ms": "1.037417"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "2",
+      "exact_words": "294912",
+      "expanded_ms": "0.945708",
+      "resident_ms": "0.806334"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "3",
+      "exact_words": "294912",
+      "expanded_ms": "0.904209",
+      "resident_ms": "0.799666"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "4",
+      "exact_words": "294912",
+      "expanded_ms": "0.894709",
+      "resident_ms": "1.028459"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "5",
+      "exact_words": "294912",
+      "expanded_ms": "1.272250",
+      "resident_ms": "1.048833"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "0",
+      "exact_words": "1101824",
+      "expanded_ms": "8.068917",
+      "resident_ms": "2.263958"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "1",
+      "exact_words": "1101824",
+      "expanded_ms": "2.947833",
+      "resident_ms": "1.651583"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "2",
+      "exact_words": "1101824",
+      "expanded_ms": "2.109250",
+      "resident_ms": "1.784000"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "3",
+      "exact_words": "1101824",
+      "expanded_ms": "1.488208",
+      "resident_ms": "2.033708"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "4",
+      "exact_words": "1101824",
+      "expanded_ms": "1.978291",
+      "resident_ms": "1.918583"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "256",
+      "pair": "5",
+      "exact_words": "1101824",
+      "expanded_ms": "2.126833",
+      "resident_ms": "1.649458"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "0",
+      "exact_words": "294912",
+      "expanded_ms": "47.545208",
+      "resident_ms": "2.260625"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "1",
+      "exact_words": "294912",
+      "expanded_ms": "2.246083",
+      "resident_ms": "2.091125"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "2",
+      "exact_words": "294912",
+      "expanded_ms": "2.312917",
+      "resident_ms": "1.895083"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "3",
+      "exact_words": "294912",
+      "expanded_ms": "2.289541",
+      "resident_ms": "1.952000"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "4",
+      "exact_words": "294912",
+      "expanded_ms": "2.414292",
+      "resident_ms": "1.921708"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "256",
+      "pair": "5",
+      "exact_words": "294912",
+      "expanded_ms": "2.261042",
+      "resident_ms": "2.085416"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "0",
+      "exact_words": "725760",
+      "expanded_ms": "48.644541",
+      "resident_ms": "1.434125"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "1",
+      "exact_words": "725760",
+      "expanded_ms": "2.569042",
+      "resident_ms": "1.361042"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "2",
+      "exact_words": "725760",
+      "expanded_ms": "1.574417",
+      "resident_ms": "1.410250"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "3",
+      "exact_words": "725760",
+      "expanded_ms": "1.637875",
+      "resident_ms": "1.731667"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "4",
+      "exact_words": "725760",
+      "expanded_ms": "1.482042",
+      "resident_ms": "1.423917"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "5",
+      "exact_words": "725760",
+      "expanded_ms": "1.573958",
+      "resident_ms": "1.739292"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "0",
+      "exact_words": "2711520",
+      "expanded_ms": "69.860500",
+      "resident_ms": "4.525792"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "1",
+      "exact_words": "2711520",
+      "expanded_ms": "4.171541",
+      "resident_ms": "4.000333"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "2",
+      "exact_words": "2711520",
+      "expanded_ms": "5.030667",
+      "resident_ms": "3.734333"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "3",
+      "exact_words": "2711520",
+      "expanded_ms": "4.698875",
+      "resident_ms": "4.178292"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "4",
+      "exact_words": "2711520",
+      "expanded_ms": "5.097333",
+      "resident_ms": "4.367708"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "630",
+      "pair": "5",
+      "exact_words": "2711520",
+      "expanded_ms": "4.431584",
+      "resident_ms": "3.988584"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "0",
+      "exact_words": "725760",
+      "expanded_ms": "67.959625",
+      "resident_ms": "4.726875"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "1",
+      "exact_words": "725760",
+      "expanded_ms": "4.901000",
+      "resident_ms": "4.097416"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "2",
+      "exact_words": "725760",
+      "expanded_ms": "4.687708",
+      "resident_ms": "3.101583"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "3",
+      "exact_words": "725760",
+      "expanded_ms": "3.440500",
+      "resident_ms": "2.898208"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "4",
+      "exact_words": "725760",
+      "expanded_ms": "2.627000",
+      "resident_ms": "3.088500"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "630",
+      "pair": "5",
+      "exact_words": "725760",
+      "expanded_ms": "3.218250",
+      "resident_ms": "2.924708"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "0",
+      "exact_words": "1179648",
+      "expanded_ms": "7.355167",
+      "resident_ms": "2.155833"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "1",
+      "exact_words": "1179648",
+      "expanded_ms": "1.702250",
+      "resident_ms": "1.812250"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "2",
+      "exact_words": "1179648",
+      "expanded_ms": "1.946458",
+      "resident_ms": "1.912125"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "3",
+      "exact_words": "1179648",
+      "expanded_ms": "1.825459",
+      "resident_ms": "1.714542"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "4",
+      "exact_words": "1179648",
+      "expanded_ms": "1.867541",
+      "resident_ms": "1.831000"
+    },
+    {
+      "width": "1152",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "5",
+      "exact_words": "1179648",
+      "expanded_ms": "1.998542",
+      "resident_ms": "1.783084"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "0",
+      "exact_words": "4407296",
+      "expanded_ms": "11.543375",
+      "resident_ms": "5.797667"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "1",
+      "exact_words": "4407296",
+      "expanded_ms": "2.556000",
+      "resident_ms": "2.393334"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "2",
+      "exact_words": "4407296",
+      "expanded_ms": "2.742916",
+      "resident_ms": "2.336958"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "3",
+      "exact_words": "4407296",
+      "expanded_ms": "2.617666",
+      "resident_ms": "2.093000"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "4",
+      "exact_words": "4407296",
+      "expanded_ms": "2.908875",
+      "resident_ms": "2.152459"
+    },
+    {
+      "width": "1152",
+      "columns": "4304",
+      "rows": "1024",
+      "pair": "5",
+      "exact_words": "4407296",
+      "expanded_ms": "2.792958",
+      "resident_ms": "2.455042"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "0",
+      "exact_words": "1179648",
+      "expanded_ms": "62.748792",
+      "resident_ms": "13.446916"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "1",
+      "exact_words": "1179648",
+      "expanded_ms": "5.172334",
+      "resident_ms": "9.772834"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "2",
+      "exact_words": "1179648",
+      "expanded_ms": "5.748875",
+      "resident_ms": "4.448292"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "3",
+      "exact_words": "1179648",
+      "expanded_ms": "3.855583",
+      "resident_ms": "3.129250"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "4",
+      "exact_words": "1179648",
+      "expanded_ms": "3.953875",
+      "resident_ms": "3.235750"
+    },
+    {
+      "width": "4304",
+      "columns": "1152",
+      "rows": "1024",
+      "pair": "5",
+      "exact_words": "1179648",
+      "expanded_ms": "3.406792",
+      "resident_ms": "3.408375"
+    }
+  ],
+  "reused_batch_staging": [
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "reused": "0",
+      "milliseconds": "82.607834",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "reused": "1",
+      "milliseconds": "6.148792",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "reused": "1",
+      "milliseconds": "4.780583",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "reused": "0",
+      "milliseconds": "4.643416",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "reused": "0",
+      "milliseconds": "5.376375",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "reused": "1",
+      "milliseconds": "4.233333",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "3",
+      "reused": "1",
+      "milliseconds": "2.970875",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "3",
+      "reused": "0",
+      "milliseconds": "4.632292",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "4",
+      "reused": "0",
+      "milliseconds": "4.657084",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "4",
+      "reused": "1",
+      "milliseconds": "3.575000",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "5",
+      "reused": "1",
+      "milliseconds": "3.122333",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "5",
+      "reused": "0",
+      "milliseconds": "5.124875",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "6",
+      "reused": "0",
+      "milliseconds": "7.738541",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "6",
+      "reused": "1",
+      "milliseconds": "3.166042",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "7",
+      "reused": "1",
+      "milliseconds": "2.345958",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "7",
+      "reused": "0",
+      "milliseconds": "4.222041",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "reused": "0",
+      "milliseconds": "22.108917",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "reused": "1",
+      "milliseconds": "2.170500",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "reused": "1",
+      "milliseconds": "2.414708",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "reused": "0",
+      "milliseconds": "3.240167",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "reused": "0",
+      "milliseconds": "3.299292",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "reused": "1",
+      "milliseconds": "2.582792",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "3",
+      "reused": "1",
+      "milliseconds": "2.037458",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "3",
+      "reused": "0",
+      "milliseconds": "2.639167",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "4",
+      "reused": "0",
+      "milliseconds": "3.609583",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "4",
+      "reused": "1",
+      "milliseconds": "3.113250",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "5",
+      "reused": "1",
+      "milliseconds": "3.312000",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "5",
+      "reused": "0",
+      "milliseconds": "3.106125",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "6",
+      "reused": "0",
+      "milliseconds": "3.094209",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "6",
+      "reused": "1",
+      "milliseconds": "2.562958",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "7",
+      "reused": "1",
+      "milliseconds": "1.895333",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "pool",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "7",
+      "reused": "0",
+      "milliseconds": "3.657750",
+      "exact_output_words": "53504"
+    }
+  ],
+  "packaged_reverse_video": {
+    "host": "Wolfspider",
+    "package_sha256": "f3e175cae96bf5a8b2a5c93d2a80c5434774104e7528dca8a94c19c328f893c5",
+    "mp4_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+    "checkpoint": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+    "environment": {
+      "ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE": "builtin",
+      "ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS": "1",
+      "ANTFLY_INFERENCE_METAL_REUSE_BF16_FILE_STAGING": "1",
+      "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_VISION_PROJECTIONS": "1",
+      "ANTFLY_INFERENCE_METAL_REUSE_PARALLEL_BF16_STAGING": "1"
+    },
+    "runs": [
+      {
+        "pair": 0,
+        "arm": "parallel-reads",
+        "wall_s": 237.5631042078603,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10344485104,
+          "peak_process_rss_bytes": 9650110464,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 307,
+          "output_tokens": 27,
+          "committed_blocks": 1,
+          "decoder_passes": 3,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 41656592000,
+          "media_projection_ns": 1578755000,
+          "prompt_prefill_ns": 54625694000,
+          "refinement_ns": 140374966000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 195001471000,
+          "total_ns": 236658063000,
+          "first_commit_ns": 236657265000,
+          "first_commit_monotonic_ns": 1847377457018000,
+          "first_visible_ns": 236658048000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+        "batches": 3826,
+        "views": 17596,
+        "compact_matrices": 14520,
+        "compact_vectors": 3076,
+        "resident_vision_projections": 189,
+        "matches_validated_reverse_first_pass": true
+      }
+    ],
+    "validated_reverse_first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+    "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "comparison_scope": "The earlier internal-drive projector diagnostic used a different binary. The individual results do not establish the speedup of either option."
+}

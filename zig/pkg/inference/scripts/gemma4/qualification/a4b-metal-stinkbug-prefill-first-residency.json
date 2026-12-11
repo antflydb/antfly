@@ -1,0 +1,71 @@
+{
+  "scope": "Fresh Stinkbug processes using the retained Wolfspider-built resident Metal package on the same 870-token raw prompt, one generated token. The CPU observer records encoder creation, first and last dispatch and pipeline creation. GPU command timestamps and commit timestamps are in seconds since boot converted to milliseconds for intervals. Each instrumented run verified every prompt ID and output ID 236798. No default change.",
+  "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+  "prompt_sha256_i32_le": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "comparison": {
+    "cpu-trace.json": {
+      "trace_sha256": "654218c2aafc2e1d44c2042fa954e72e98cadc944c20818b68478a076b6a75b6",
+      "whole_prefill_ms": 1021,
+      "first_transformer_group_encoders": 169,
+      "time_after_embedding_scale_gpu_end_ms": {
+        "first_encoder_created": 0.150958,
+        "first_dispatch": 0.200833,
+        "last_dispatch": 91.039416,
+        "commit_cpu": 91.042791,
+        "gpu_started": 93.002667
+      },
+      "first_group_pipeline_calls": 11,
+      "first_group_pipeline_elapsed_ms": 0.391125,
+      "first_router_linear_to_route_select_encoder_ms": 77.564208,
+      "largest_empty_compute_buffer_commit_to_gpu_start_ms": 0.659584
+    },
+    "residency.trace.json": {
+      "trace_sha256": "00553fd8d69947bdd00bf8163586f00deb08565981163dc3baa917550bb7688a",
+      "whole_prefill_ms": 1021,
+      "first_transformer_group_encoders": 169,
+      "time_after_embedding_scale_gpu_end_ms": {
+        "first_encoder_created": 0.16325,
+        "first_dispatch": 0.215166,
+        "last_dispatch": 89.842375,
+        "commit_cpu": 89.845666,
+        "gpu_started": 91.800292
+      },
+      "first_group_pipeline_calls": 11,
+      "first_group_pipeline_elapsed_ms": 0.398333,
+      "first_router_linear_to_route_select_encoder_ms": 76.732916,
+      "largest_empty_compute_buffer_commit_to_gpu_start_ms": 0.659167
+    },
+    "defer.trace.json": {
+      "trace_sha256": "943423570d05da6d5dec54beae7c3428789915f5f31a9b76a093606942459e8e",
+      "whole_prefill_ms": 1020,
+      "first_transformer_group_encoders": 169,
+      "time_after_embedding_scale_gpu_end_ms": {
+        "first_encoder_created": 0.154,
+        "first_dispatch": 0.203291,
+        "last_dispatch": 89.51625,
+        "commit_cpu": 89.519625,
+        "gpu_started": 91.47075
+      },
+      "first_group_pipeline_calls": 11,
+      "first_group_pipeline_elapsed_ms": 0.28679,
+      "first_router_linear_to_route_select_encoder_ms": 0.448458,
+      "largest_empty_compute_buffer_commit_to_gpu_start_ms": 76.676292
+    }
+  },
+  "explicit_request": {
+    "allocated_bytes": 15074541568,
+    "elapsed_ms": 76.16725,
+    "stack": [
+      "runMoeBlockOp",
+      "ensurePackedMoeLinearDescriptor",
+      "decoderRuntimePreparePackedMoeLinear",
+      "prepare_model_mapped_buffer",
+      "requestResidency"
+    ]
+  },
+  "deferred_request": {
+    "observer_setting": "A4B_METAL_DEFER_RESIDENCY_BYTES=15074541568",
+    "meaning": "Suppressed one explicit request for the model. The real command queue still owns the published residency set."
+  },
+  "interpretation": "About 76 ms of first-group encoding is the model allocation residency request during the first packed-expert descriptor bind. In the intervention the gap moved to the next noncompute GPU submission. This one-pair difference of 1 ms in total prefill is below the advancement threshold."
+}

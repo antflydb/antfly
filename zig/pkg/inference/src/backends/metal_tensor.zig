@@ -243,32 +243,32 @@ fn getenvUsize(comptime name: [*:0]const u8) ?usize {
 }
 
 fn traceToHostLimit() usize {
-    return getenvUsize("TERMITE_METAL_TRACE_TO_HOST_LIMIT") orelse 0;
+    return getenvUsize("ANTFLY_METAL_TRACE_TO_HOST_LIMIT") orelse 0;
 }
 
 fn traceToHostStackLimit() usize {
-    return getenvUsize("TERMITE_METAL_TRACE_TO_HOST_STACK_LIMIT") orelse 0;
+    return getenvUsize("ANTFLY_METAL_TRACE_TO_HOST_STACK_LIMIT") orelse 0;
 }
 
 fn traceOwnedAllocLimit() usize {
-    return getenvUsize("TERMITE_METAL_TRACE_OWNED_ALLOC_LIMIT") orelse 0;
+    return getenvUsize("ANTFLY_METAL_TRACE_OWNED_ALLOC_LIMIT") orelse 0;
 }
 
 fn traceOwnedAllocMinBytes() usize {
-    return getenvUsize("TERMITE_METAL_TRACE_OWNED_ALLOC_MIN_BYTES") orelse 0;
+    return getenvUsize("ANTFLY_METAL_TRACE_OWNED_ALLOC_MIN_BYTES") orelse 0;
 }
 
 fn ownedPeakSnapshotTop() usize {
-    const requested = getenvUsize("TERMITE_METAL_OWNED_PEAK_SNAPSHOT_TOP") orelse 0;
+    const requested = getenvUsize("ANTFLY_METAL_OWNED_PEAK_SNAPSHOT_TOP") orelse 0;
     return @min(requested, 32);
 }
 
 fn ownedPeakSnapshotLimit() usize {
-    return getenvUsize("TERMITE_METAL_OWNED_PEAK_SNAPSHOT_LIMIT") orelse 8;
+    return getenvUsize("ANTFLY_METAL_OWNED_PEAK_SNAPSHOT_LIMIT") orelse 8;
 }
 
 fn ownedPeakSnapshotMinBytes() u64 {
-    return getenvUsize("TERMITE_METAL_OWNED_PEAK_SNAPSHOT_MIN_BYTES") orelse 0;
+    return getenvUsize("ANTFLY_METAL_OWNED_PEAK_SNAPSHOT_MIN_BYTES") orelse 0;
 }
 
 // The owned-allocation record table is consumed only by the (env-gated) peak
@@ -529,18 +529,18 @@ pub const DeviceStorage = struct {
     mirror_generation: u64 = 0,
 };
 
-extern fn termite_metal_buffer_alloc(
+extern fn antfly_metal_buffer_alloc(
     runtime: *anyopaque,
     length: usize,
     storage_mode: c_int,
 ) ?*anyopaque;
-extern fn termite_metal_buffer_alloc_fresh(
+extern fn antfly_metal_buffer_alloc_fresh(
     runtime: *anyopaque,
     length: usize,
     storage_mode: c_int,
 ) ?*anyopaque;
-extern fn termite_metal_buffer_allocated_size(handle: *anyopaque) usize;
-extern fn termite_metal_buffer_release(handle: *anyopaque) void;
+extern fn antfly_metal_buffer_allocated_size(handle: *anyopaque) usize;
+extern fn antfly_metal_buffer_release(handle: *anyopaque) void;
 extern fn antfly_metal_workspace_retain_reference(handle: *anyopaque, owns_handle: c_int) c_int;
 extern fn antfly_metal_workspace_validate_reference_release(handle: *anyopaque, current: *const @import("../execution/cleanup_context.zig").Context, accepted: *const anyopaque) c_int;
 extern fn antfly_metal_workspace_begin_reference_release(handle: *anyopaque, current: *const @import("../execution/cleanup_context.zig").Context) ?*anyopaque;
@@ -552,14 +552,14 @@ fn registerWorkspaceReference(handle: *anyopaque, owns_handle: bool) bool {
     if (result < 0) @import("antfly_platform").inference_process_supervisor.restartWorker();
     return result != 0;
 }
-extern fn termite_metal_decode_runtime_release_buffer(runtime: *anyopaque, handle: *anyopaque) void;
+extern fn antfly_metal_decode_runtime_release_buffer(runtime: *anyopaque, handle: *anyopaque) void;
 extern fn antfly_metal_decode_runtime_release_charged_buffer(runtime: *anyopaque, handle: *anyopaque) void;
 extern fn antfly_metal_standalone_device_retain(runtime: *anyopaque) ?*anyopaque;
 extern fn antfly_metal_standalone_device_release(device: *anyopaque) void;
 extern fn antfly_metal_standalone_allocation_bytes_mode(device: *anyopaque, bytes: usize, storage_mode: c_int) usize;
 extern fn antfly_metal_standalone_buffer_alloc_mode(device: *anyopaque, bytes: usize, storage_mode: c_int) ?*anyopaque;
-extern fn termite_metal_buffer_contents(handle: *anyopaque) ?*anyopaque;
-extern fn termite_metal_buffer_download(
+extern fn antfly_metal_buffer_contents(handle: *anyopaque) ?*anyopaque;
+extern fn antfly_metal_buffer_download(
     runtime: *anyopaque,
     handle: *anyopaque,
     offset: usize,
@@ -568,22 +568,22 @@ extern fn termite_metal_buffer_download(
 ) c_int;
 fn downloadBuffer(runtime: *anyopaque, handle: *anyopaque, offset: usize, output: *anyopaque, bytes: usize) !void {
     try transfer_audit.checkDeviceHostAccess();
-    const status = termite_metal_buffer_download(runtime, handle, offset, output, bytes);
+    const status = antfly_metal_buffer_download(runtime, handle, offset, output, bytes);
     if (status == -8) return error.MetalFrameSyncFailed;
     if (status != 0) return error.MetalBufferDownloadFailed;
     transfer_audit.download(bytes);
 }
-extern fn termite_metal_decode_runtime_flush_active_frame(runtime: *anyopaque) c_int;
-extern fn termite_metal_decode_runtime_has_active_frame(runtime: *anyopaque) c_int;
-extern fn termite_metal_decode_runtime_retain_active_frame_buffer(runtime: *anyopaque, handle: *anyopaque) c_int;
-extern fn termite_metal_buffer_upload(
+extern fn antfly_metal_decode_runtime_flush_active_frame(runtime: *anyopaque) c_int;
+extern fn antfly_metal_decode_runtime_has_active_frame(runtime: *anyopaque) c_int;
+extern fn antfly_metal_decode_runtime_retain_active_frame_buffer(runtime: *anyopaque, handle: *anyopaque) c_int;
+extern fn antfly_metal_buffer_upload(
     runtime: *anyopaque,
     handle: *anyopaque,
     offset: usize,
     src: *const anyopaque,
     length: usize,
 ) c_int;
-extern fn termite_metal_buffer_copy(
+extern fn antfly_metal_buffer_copy(
     runtime: *anyopaque,
     src_handle: *anyopaque,
     src_offset: usize,
@@ -891,15 +891,15 @@ pub const MetalTensor = struct {
                 else if (ref.retirement_witnessed.load(.acquire))
                     antfly_metal_decode_runtime_release_charged_buffer(ref.runtime, ref.handle)
                 else
-                    termite_metal_decode_runtime_release_buffer(ref.runtime, ref.handle);
-            } else termite_metal_buffer_release(ref.handle);
+                    antfly_metal_decode_runtime_release_buffer(ref.runtime, ref.handle);
+            } else antfly_metal_buffer_release(ref.handle);
             ref.released = true;
             noteDeviceOwnedRelease(ref.handle, ref.byte_len);
         }
         // A borrowed tagged view owns a separate SDK retain but remains a
         // borrowed diagnostic allocation; do not decrement owned-byte stats.
         if (ref.workspace_reference and !ref.release_on_drop and !ref.released)
-            termite_metal_buffer_release(ref.handle);
+            antfly_metal_buffer_release(ref.handle);
         if (workspace_release) |metadata| {
             if (endpoint_use) |pin| pin.endUse();
             if (antfly_metal_workspace_finish_reference_release(metadata, &cleanup) != 0)
@@ -998,7 +998,7 @@ pub const MetalTensor = struct {
         const dev = self.device orelse return error.InvalidPhysicalAllocation;
         if (self.dtype != .f32 or dev.byte_offset != 0 or dev.byte_len != dev.ref.byte_len or
             !dev.ref.initialization_pending or dev.ref.released or dev.ref.ref_count.load(.acquire) != 1) return error.InvalidPhysicalAllocation;
-        const raw = termite_metal_buffer_contents(dev.ref.handle) orelse return error.InvalidPhysicalAllocation;
+        const raw = antfly_metal_buffer_contents(dev.ref.handle) orelse return error.InvalidPhysicalAllocation;
         dev.ref.initialization_pending = false;
         const base: [*]f32 = @ptrCast(@alignCast(raw));
         return base[0 .. dev.byte_len / @sizeOf(f32)];
@@ -1064,9 +1064,9 @@ pub const MetalTensor = struct {
             return error.MetalUnavailable;
         }
         const handle = (if (fresh)
-            termite_metal_buffer_alloc_fresh(runtime, @max(byte_len, 1), @backingInt(mode))
+            antfly_metal_buffer_alloc_fresh(runtime, @max(byte_len, 1), @backingInt(mode))
         else
-            termite_metal_buffer_alloc(runtime, @max(byte_len, 1), @backingInt(mode))) orelse {
+            antfly_metal_buffer_alloc(runtime, @max(byte_len, 1), @backingInt(mode))) orelse {
             allocator.destroy(ref);
             return error.MetalBufferAllocFailed;
         };
@@ -1100,9 +1100,9 @@ pub const MetalTensor = struct {
         // extent, using the same minimal backing as checked allocations.
         const physical_bytes = @max(byte_len, 1);
         const handle = (if (fresh)
-            termite_metal_buffer_alloc_fresh(runtime, physical_bytes, @backingInt(mode))
+            antfly_metal_buffer_alloc_fresh(runtime, physical_bytes, @backingInt(mode))
         else
-            termite_metal_buffer_alloc(runtime, physical_bytes, @backingInt(mode))) orelse
+            antfly_metal_buffer_alloc(runtime, physical_bytes, @backingInt(mode))) orelse
             return error.MetalBufferAllocFailed;
         var tensor = deviceOwned(runtime, handle, 0, byte_len, dims);
         errdefer tensor.deinit();
@@ -1218,10 +1218,10 @@ pub const MetalTensor = struct {
     ) !MetalTensor {
         if (self.device) |d| {
             if (byte_offset_delta + byte_len > d.byte_len) return error.InvalidTensorShape;
-            const copied = termite_metal_buffer_alloc(d.ref.runtime, byte_len, @backingInt(StorageMode.private)) orelse
+            const copied = antfly_metal_buffer_alloc(d.ref.runtime, byte_len, @backingInt(StorageMode.private)) orelse
                 return error.MetalBufferAllocFailed;
-            errdefer termite_metal_buffer_release(copied);
-            if (termite_metal_buffer_copy(d.ref.runtime, d.ref.handle, d.byte_offset + byte_offset_delta, copied, 0, byte_len) != 0) {
+            errdefer antfly_metal_buffer_release(copied);
+            if (antfly_metal_buffer_copy(d.ref.runtime, d.ref.handle, d.byte_offset + byte_offset_delta, copied, 0, byte_len) != 0) {
                 return error.MetalBufferCopyFailed;
             }
             transfer_audit.deviceCopy(byte_len);
@@ -1363,7 +1363,7 @@ pub const MetalTensor = struct {
 
     pub fn allocatedDeviceBytes(self: *const MetalTensor) ?usize {
         const handle = self.deviceHandle() orelse return null;
-        return termite_metal_buffer_allocated_size(handle);
+        return antfly_metal_buffer_allocated_size(handle);
     }
 
     /// Physical allocation retained by a view, for lifetime admission.
@@ -1380,7 +1380,7 @@ pub const MetalTensor = struct {
     pub fn retainForActiveFrame(self: *const MetalTensor) !void {
         const d = self.device orelse return;
         const handle = self.deviceHandle() orelse return error.ReleasedDeviceBuffer;
-        const rc = termite_metal_decode_runtime_retain_active_frame_buffer(d.ref.runtime, handle);
+        const rc = antfly_metal_decode_runtime_retain_active_frame_buffer(d.ref.runtime, handle);
         if (rc != 0) return error.MetalFrameRetainFailed;
     }
 
@@ -1517,7 +1517,7 @@ pub const MetalTensor = struct {
             if (src_dev.ref.released or src_dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
             if (byte_len == 0) return;
             const runtime = if (cross_queue) src_dev.ref.runtime else dst_dev.ref.runtime;
-            const rc = termite_metal_buffer_copy(
+            const rc = antfly_metal_buffer_copy(
                 runtime,
                 src_dev.ref.handle,
                 src_dev.byte_offset,
@@ -1526,15 +1526,15 @@ pub const MetalTensor = struct {
                 byte_len,
             );
             if (rc != 0) return error.MetalBufferCopyFailed;
-            if (cross_queue and termite_metal_decode_runtime_has_active_frame(runtime) != 0 and
-                termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return error.MetalBufferCopyFailed;
+            if (cross_queue and antfly_metal_decode_runtime_has_active_frame(runtime) != 0 and
+                antfly_metal_decode_runtime_flush_active_frame(runtime) != 0) return error.MetalBufferCopyFailed;
             transfer_audit.deviceCopy(byte_len);
             return;
         }
 
         if (self.len * @sizeOf(f32) != byte_len) return error.InvalidTensorShape;
         if (byte_len == 0) return;
-        const rc = termite_metal_buffer_upload(
+        const rc = antfly_metal_buffer_upload(
             dst_dev.ref.runtime,
             dst_dev.ref.handle,
             dst_dev.byte_offset,
@@ -1552,9 +1552,9 @@ pub const MetalTensor = struct {
         const dev = self.device orelse return self.slice();
         if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
         if (dev.byte_offset % @alignOf(f32) != 0 or dev.byte_len % @sizeOf(f32) != 0) return error.InvalidTensorShape;
-        const raw = termite_metal_buffer_contents(dev.ref.handle) orelse return null;
+        const raw = antfly_metal_buffer_contents(dev.ref.handle) orelse return null;
         try transfer_audit.hostAccess(dev.byte_len);
-        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) return error.MetalFrameSyncFailed;
+        if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) return error.MetalFrameSyncFailed;
         const words: [*]const f32 = @ptrCast(@alignCast(raw));
         return words[dev.byte_offset / @sizeOf(f32) ..][0 .. dev.byte_len / @sizeOf(f32)];
     }
@@ -1588,7 +1588,7 @@ pub const MetalTensor = struct {
         if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
         if (input.len != dev.byte_len) return error.InvalidTensorShape;
         self.invalidateHostMirror();
-        if (termite_metal_buffer_upload(dev.ref.runtime, dev.ref.handle, dev.byte_offset, input.ptr, input.len) != 0)
+        if (antfly_metal_buffer_upload(dev.ref.runtime, dev.ref.handle, dev.byte_offset, input.ptr, input.len) != 0)
             return error.MetalBufferUploadFailed;
         transfer_audit.upload(input.len);
     }
@@ -1630,8 +1630,8 @@ pub const MetalTensor = struct {
         // frame is a stale-readback corruption class. The flush is a cheap
         // no-op when no frame is active.
         if (self.len == count) {
-            const frame_was_active = termite_metal_decode_runtime_has_active_frame(dev.ref.runtime) != 0;
-            if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
+            const frame_was_active = antfly_metal_decode_runtime_has_active_frame(dev.ref.runtime) != 0;
+            if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
                 return error.MetalFrameSyncFailed;
             }
             const generation = dev.ref.generation();
@@ -1656,12 +1656,12 @@ pub const MetalTensor = struct {
         // materialization is an explicit synchronization boundary. Drain the
         // current frame and reopen it so higher-level frame ownership can
         // continue after the host read.
-        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
+        if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
             return error.MetalFrameSyncFailed;
         }
 
         // Fast path: Shared storage exposes its contents pointer directly.
-        if (termite_metal_buffer_contents(dev.ref.handle)) |raw| {
+        if (antfly_metal_buffer_contents(dev.ref.handle)) |raw| {
             const base: [*]f32 = @ptrCast(@alignCast(raw));
             const start = dev.byte_offset / @sizeOf(f32);
             self.data = base + start;
@@ -1704,7 +1704,7 @@ pub const MetalTensor = struct {
     pub fn syncHostMirror(self: *MetalTensor) !void {
         if (self.device) |*dev| {
             if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
-            if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
+            if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
                 return error.MetalFrameSyncFailed;
             }
             const count = dev.byte_len / @sizeOf(f32);
@@ -1730,7 +1730,7 @@ pub const MetalTensor = struct {
             return acc;
         };
         if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
-        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
+        if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
             return error.MetalFrameSyncFailed;
         }
         const count = dev.byte_len / @sizeOf(f32);
@@ -1755,7 +1755,7 @@ pub const MetalTensor = struct {
     pub fn debugRawDeviceRowSumAbs(self: *MetalTensor, row_count: usize, row_width: usize) !f64 {
         const dev = if (self.device) |*d| d else return error.UnsupportedTensorType;
         if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
-        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
+        if (antfly_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) {
             return error.MetalFrameSyncFailed;
         }
         const count = dev.byte_len / @sizeOf(f32);
@@ -1942,11 +1942,11 @@ test "Metal nonfinal workspace alias refuses unregistered actual B before mirror
     var provider_live = true;
     defer if (provider_live) provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.ExpectedActualMetalRuntime;
-    const handle = runtime_mod.termite_metal_buffer_alloc_fresh(runtime, 512, 1) orelse return error.OutOfMemory;
+    const handle = runtime_mod.antfly_metal_buffer_alloc_fresh(runtime, 512, 1) orelse return error.OutOfMemory;
     var raw_live = true;
-    defer if (raw_live) runtime_mod.termite_metal_buffer_release(handle);
+    defer if (raw_live) runtime_mod.antfly_metal_buffer_release(handle);
     const zeros: [128]f32 = @splat(0);
-    try std.testing.expectEqual(@as(c_int, 0), runtime_mod.termite_metal_buffer_upload(runtime, handle, 0, &zeros, @sizeOf(@TypeOf(zeros))));
+    try std.testing.expectEqual(@as(c_int, 0), runtime_mod.antfly_metal_buffer_upload(runtime, handle, 0, &zeros, @sizeOf(@TypeOf(zeros))));
     const handles = [_]*anyopaque{handle};
     var witness_metadata = try R.BackendPreparation.prepare(std.testing.allocator, .metal, 1, 1);
     defer witness_metadata.deinit(std.testing.allocator);

@@ -19,7 +19,7 @@ const f = tile.fexpr;
 const expr = tile.native_math.cudaExpression;
 pub const source_0 = program.render(
     \\template <unsigned int ROWS_PER_BLOCK, unsigned int COLS, unsigned int MODE>
-    \\__device__ void termite_linear_bias_f32_tile_rows_cols(
+    \\__device__ void antfly_linear_bias_f32_tile_rows_cols(
     \\    float* dst,
     \\    const float* input,
     \\    const float* weight,

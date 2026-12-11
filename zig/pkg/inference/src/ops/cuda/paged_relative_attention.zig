@@ -176,7 +176,7 @@ pub const Module = struct {
         try self.program.init(ctx);
         var ptrs = [_]u64{ destination.planes.key.ptr, destination.planes.value.ptr, source.key.ptr, source.value.ptr, ids.ptr };
         var token: u32 = @intCast(start);
-        var page_tokens = range.page_tokens;
+        var page_tokens: u32 = range.page_tokens;
         var first_page: u32 = @intCast(range.first_page);
         var page_count: u32 = @intCast(range.page_count);
         var physical_pages: u32 = @intCast(range.physical_pages);

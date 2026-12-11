@@ -113,7 +113,33 @@ pub const SegmentSizing = struct {
     }
 };
 
+// Source writes may hold this lock through a WAL sync. Park contending host
+// threads so the I/O owner and foreground requests can use the available CPUs.
+const SourceMutex = struct {
+    const freestanding = @import("builtin").os.tag == .freestanding;
+    state: if (freestanding) std.atomic.Mutex else std.Io.Mutex = if (freestanding) .unlocked else .init,
+
+    pub fn tryLock(self: *@This()) bool {
+        return self.state.tryLock();
+    }
+
+    fn lock(self: *@This()) void {
+        if (comptime freestanding) {
+            while (!self.tryLock()) std.atomic.spinLoopHint();
+        } else self.state.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    pub fn unlock(self: *@This()) void {
+        if (comptime freestanding) self.state.unlock() else self.state.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+};
+
 pub const Store = struct {
+    pub const CheckpointWake = struct {
+        ptr: *anyopaque,
+        notify: *const fn (*anyopaque) void,
+    };
+
     /// Candidate references are protected by the durable migration job until
     /// all primary rows and their final reference coverage have been verified.
     migration_retention: std.atomic.Value(bool) = .init(false),
@@ -121,14 +147,16 @@ pub const Store = struct {
     migration_temporary_limit: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
     alloc: Allocator,
-    mutex: std.atomic.Mutex = .unlocked,
+    mutex: SourceMutex = .{},
     publication_mutex: std.atomic.Mutex = .unlocked,
     published: ?*ReadView = null,
     published_poisoned: bool = false,
     consolidation_requested: std.atomic.Value(bool) = .init(false),
     checkpoint_running: bool = false,
+    checkpoint_trace_id: u64 = 0,
     unlocked_checkpoint: bool = false,
     background_checkpoint: bool = false,
+    checkpoint_wake: ?CheckpointWake = null,
     checkpoint_publishing: bool = false,
     checkpoint_write_waiters: std.atomic.Value(usize) = .init(0),
     checkpoint_epoch: std.atomic.Value(u32) = .init(0),
@@ -136,6 +164,7 @@ pub const Store = struct {
     active_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     session_start_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     read_stats: ReadStats = .{},
+    outer_db_batch_lock_wait_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     opened: native.Opened,
     stats: Stats = .{},
     read_only: bool,
@@ -177,6 +206,7 @@ pub const Store = struct {
     garbage_since_ns: u64 = 0,
     garbage_deadline_seconds: ?u64 = null,
     capacity_observation: ?resources.CapacityObservation = null,
+    background_admission_deferred_ns: ?u64 = null,
     garbage_max_age_ns: u64 = 5 * std.time.ns_per_min,
     obsolete_debt: u64 = 0,
     inventory: Inventory = .{},
@@ -202,7 +232,7 @@ pub const Store = struct {
 
     directory: ?*@import("source_location_directory.zig").Directory = null,
 
-    pub const CheckpointPhase = enum { stage, publication };
+    pub const CheckpointPhase = enum { stage, validating, publication };
 
     fn waitCheckpointLocked(self: *Store) void {
         if (!self.checkpoint_running) return;
@@ -240,18 +270,28 @@ pub const Store = struct {
         }
     };
 
-    fn waitWriteAdmissionLocked(self: *Store) void {
+    fn checkpointBlocksAppend(self: *const Store) bool {
         const suffix_limit = self.wal_admission_bytes + @max(16 * 1024, self.wal_admission_bytes / 4);
+        return self.checkpoint_publishing or (self.checkpoint_running and self.opened.store.wal_committed_bytes >= suffix_limit);
+    }
+
+    fn waitWriteAdmissionLocked(self: *Store) void {
         var waiting = false;
         defer if (waiting) {
+            if (@import("db/write_stall_trace.zig").currentBatch()) |id|
+                std.log.info("antfly_stall_capacity batch={d} event=admitted epoch={d} at_ns={d}", .{ id, self.checkpoint_epoch.load(.acquire), time.monotonicNs() });
             _ = self.checkpoint_write_waiters.fetchSub(1, .release);
         };
-        while (self.checkpoint_publishing or (self.checkpoint_running and self.opened.store.wal_committed_bytes >= suffix_limit)) {
+        while (self.checkpointBlocksAppend()) {
             if (!waiting) {
                 waiting = true;
                 _ = self.checkpoint_write_waiters.fetchAdd(1, .release);
             }
             const observed = self.checkpoint_epoch.load(.acquire);
+            if (@import("db/write_stall_trace.zig").currentBatch()) |id|
+                std.log.info("antfly_stall_capacity batch={d} event=waiting checkpoint={d} reason={s} epoch={d} wal_bytes={d} generation={d} at_ns={d}", .{
+                    id, self.checkpoint_trace_id, if (self.checkpoint_publishing) "publication" else "suffix_limit", observed, self.opened.store.wal_committed_bytes, self.opened.store.manifest.?.latest_generation, time.monotonicNs(),
+                });
             self.mutex.unlock();
             self.waitCheckpointChange(observed);
             self.lock();
@@ -267,7 +307,10 @@ pub const Store = struct {
     }
 
     fn notifyCheckpointChange(self: *Store) void {
-        _ = self.checkpoint_epoch.fetchAdd(1, .release);
+        const previous = self.checkpoint_epoch.fetchAdd(1, .release);
+        if (self.checkpoint_trace_id != 0) std.log.info("antfly_stall_capacity_wake checkpoint={d} epoch={d} running={} wal_bytes={d} at_ns={d}", .{
+            self.checkpoint_trace_id, previous, self.checkpoint_running, self.opened.store.wal_committed_bytes, time.monotonicNs(),
+        });
         if (comptime @import("builtin").os.tag != .freestanding)
             std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.checkpoint_epoch.raw, std.math.maxInt(u32));
     }
@@ -726,6 +769,7 @@ pub const Store = struct {
         boundary: native.WalPrefixBoundary,
         staged: std.ArrayListUnmanaged(native.StagedBlock) = .empty,
         output: ?native.Store.StreamingBlock = null,
+        sealed: ?native.SealedBlock = null,
         scratch: std.ArrayListUnmanaged(f32) = .empty,
         read_buffer: ReadBuffer = .{},
         pos: usize = 0,
@@ -758,6 +802,7 @@ pub const Store = struct {
             for (self.validated.items) |*item| item.deinit(alloc);
             self.validated.deinit(alloc);
             if (self.output) |*output| output.deinit();
+            if (self.sealed) |sealed| sealed.discard(&self.input.store);
             if (!self.publication_attempted) self.input.store.discardStagedBlocks(self.staged.items);
             self.staged.deinit(alloc);
             self.read_buffer.deinit(alloc);
@@ -1100,10 +1145,10 @@ pub const Store = struct {
         defer self.mutex.unlock();
         if (self.scan_duty_percent == 0 or !self.mark_outside_lock or self.poisoned or
             self.stats.unresolved_primary_commits != 0) return null;
-        if (self.detached_collection) if (self.collection) |collection| {
-            if (!collection.plan_ready or collection.validated.items.len < collection.staged.items.len) return 0;
-            return @min(100 * std.time.ns_per_ms, scanPauseNs(self.last_copy_ns, self.scan_duty_percent));
-        };
+        if (self.collection) |collection| {
+            if (!collection.plan_ready or collection.sealed != null) return 0;
+            if (self.detached_collection) return @min(100 * std.time.ns_per_ms, scanPauseNs(self.last_copy_ns, self.scan_duty_percent));
+        }
         const marking = self.marking orelse return null;
         if (marking.running or marking.scan_done) return null;
         const pause = scanPauseNs(self.last_scan_ns, self.scan_duty_percent);
@@ -1166,7 +1211,7 @@ pub const Store = struct {
             self.stats.collection_retire_outside_lock_ns += time.monotonicNs() -| start;
         }
         defer self.mutex.unlock();
-        if (!self.detached_collection or self.poisoned) return;
+        if (self.poisoned) return;
         const collection = self.collection orelse return;
         if (collection.validation_running or collection.validation_error != null) return;
         if (!collection.plan_ready) {
@@ -1188,28 +1233,37 @@ pub const Store = struct {
             self.stats.collection_plan_outside_lock_ns += elapsed;
             return;
         }
-        if (collection.validated.items.len == collection.staged.items.len) return;
-        collection.validated.ensureUnusedCapacity(self.alloc, 1) catch |err| {
+        const sealed = collection.sealed orelse return;
+        const prepare_reader = self.detached_collection;
+        if (prepare_reader) collection.validated.ensureUnusedCapacity(self.alloc, 1) catch |err| {
             collection.validation_error = err;
             return err;
         };
-        const staged = collection.staged.items[collection.validated.items.len];
         collection.validation_running = true;
         self.mutex.unlock();
         const start = time.monotonicNs();
-        const result = blk: {
+        const PreparedBlock = struct { receipt: native.StagedBlock, reader: ?native.ValidatedBlock };
+        const result: anyerror!PreparedBlock = blk: {
             if (comptime @import("builtin").is_test) if (self.collection_reader_test_hook) |hook| {
-                hook(self) catch |err| break :blk @as(anyerror!native.ValidatedBlock, err);
+                hook(self) catch |err| break :blk err;
             };
-            break :blk native.validateStagedBlock(&collection.input.store, staged);
+            const receipt = sealed.verify(&collection.input.store, .none) catch |err| break :blk err;
+            const reader = if (prepare_reader) native.validateStagedBlock(&collection.input.store, receipt) catch |err| break :blk err else null;
+            break :blk .{ .receipt = receipt, .reader = reader };
         };
         const elapsed = time.monotonicNs() -| start;
         self.lock();
         collection.validation_running = false;
         recordDuration(&self.stats.collection_reader_prepare_ns, &self.stats.collection_max_reader_prepare_ns, elapsed);
         if (result) |validated| {
-            collection.validated.appendAssumeCapacity(validated);
-            self.stats.collection_readers_prepared += 1;
+            collection.staged.appendAssumeCapacity(validated.receipt);
+            if (validated.reader) |reader| {
+                collection.validated.appendAssumeCapacity(reader);
+                self.stats.collection_readers_prepared += 1;
+            }
+            collection.sealed = null;
+            collection.bytes_written += validated.receipt.bytes;
+            self.stats.collection_bytes_written += validated.receipt.bytes;
         } else |err| {
             // The serialized collector owns abort/cleanup. It will discard
             // unpublished files before another builder may reuse the generation.
@@ -1271,9 +1325,7 @@ pub const Store = struct {
     }
 
     pub fn recordBatchLockWait(self: *Store, elapsed_ns: u64) void {
-        self.lock();
-        defer self.mutex.unlock();
-        self.stats.outer_db_batch_lock_wait_ns += elapsed_ns;
+        _ = self.outer_db_batch_lock_wait_ns.fetchAdd(elapsed_ns, .monotonic);
     }
 
     pub fn collectionPending(self: *Store) bool {
@@ -1315,7 +1367,6 @@ pub const Store = struct {
             return;
         }
         self.unlocked_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_UNLOCKED_CHECKPOINT");
-        self.background_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT");
         self.positional_batch_reads = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_POSITIONAL_BATCH_READS", true);
         self.coalesce_directory = experimentEnabled("ANTFLY_SOURCE_VECTOR_COALESCE_DIRECTORY");
         self.mark_outside_lock = experimentEnabled("ANTFLY_SOURCE_VECTOR_MARK_OUTSIDE_LOCK");
@@ -1391,6 +1442,7 @@ pub const Store = struct {
         directory_parent: ?*const lsm.WalProtection = null,
         checkpoint_receipts: bool = false,
         inventory_read_only: bool = true,
+        managed_checkpoint: bool = false,
         pub fn fromEnvironment() OpenPolicy {
             return .{ .checkpoint_receipts = experimentEnabled("ANTFLY_SOURCE_VECTOR_GC_RECEIPTS") };
         }
@@ -1467,6 +1519,7 @@ pub const Store = struct {
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         const has_receipt = try result.loadCheckpointReceipt();
         if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
+        result.background_checkpoint = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT", policy.managed_checkpoint);
         const inventory_end = if (profile_open) time.monotonicNs() else 0;
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
@@ -1538,6 +1591,14 @@ pub const Store = struct {
                 // Shards have disjoint hash spaces. Most reopened stores have
                 // a checkpointed WAL, so only one shard's cursors are needed.
                 for (opened.shard_offsets[0 .. opened.shard_offsets.len - 1], opened.shard_offsets[1..]) |lo, hi| {
+                    if (hi == lo + 1) {
+                        const reader = opened.readers[opened.reader_order[lo]];
+                        if (reader.distinct_digest_vector_bytes) |bytes| {
+                            m.totals.count += reader.count;
+                            m.totals.bytes += bytes;
+                            continue;
+                        }
+                    }
                     try m.addBlocks(opened.reader_order[lo..hi]);
                     try m.drain(rows_scanned);
                 }
@@ -1744,8 +1805,8 @@ pub const Store = struct {
     }
 
     pub fn interface(self: *Store) payload.Store {
-        const normal: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit };
-        const scheduled: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit, .retired_payloads = retiredPayloads };
+        const normal: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .prepare_without_checkpoint = prepareWithoutCheckpoint, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit };
+        const scheduled: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .prepare_without_checkpoint = prepareWithoutCheckpoint, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit, .retired_payloads = retiredPayloads };
         return .{ .ptr = self, .vtable = if (self.debt_scheduling) &scheduled else &normal };
     }
 
@@ -1753,7 +1814,7 @@ pub const Store = struct {
         return @ptrCast(@alignCast(ptr));
     }
     fn lock(self: *Store) void {
-        while (!self.mutex.tryLock()) @import("antfly_platform").time.yieldNow();
+        self.mutex.lock();
     }
     fn retain(ptr: *anyopaque) void {
         const self = cast(ptr);
@@ -1882,7 +1943,7 @@ pub const Store = struct {
         return true;
     }
 
-    fn reservePreparationLocked(self: *Store, record_count: usize, payload_bytes: u64) !?resources.BudgetedAllocator.ScratchReservation {
+    fn reservePreparationLocked(self: *Store, record_count: usize, payload_bytes: u64, allow_checkpoint: bool) !?resources.BudgetedAllocator.ScratchReservation {
         const budget = self.budget orelse return null;
         // Eligibility already totals float32 payload bytes. Reuse that total
         // instead of scanning every record again. This is the same admission
@@ -1895,6 +1956,7 @@ pub const Store = struct {
         ));
         return budget.reserveScratch(bytes) catch |err| {
             if (err != error.ResourceBudgetExceeded or !self.discardCollectionForPressureLocked()) return err;
+            if (!allow_checkpoint and (self.checkpoint_running or self.walNeedsAdmissionCheckpoint())) return error.VectorPayloadAdmissionPending;
             if (self.checkpoint_running) self.waitCheckpointLocked();
             if (self.poisoned) return error.VectorPayloadStorePoisoned;
             // A cancelled mark no longer prevents flushing its growing WAL.
@@ -1976,7 +2038,17 @@ pub const Store = struct {
         }
     }
 
+    fn prepareWithoutCheckpoint(ptr: *anyopaque, prepared: []const payload.Prepared) !void {
+        const self = cast(ptr);
+        _ = self.prepare_requests.fetchAdd(1, .monotonic);
+        return self.prepareBatchMode(prepared, false);
+    }
+
     fn prepareBatch(self: *Store, prepared: []const payload.Prepared) !void {
+        return self.prepareBatchMode(prepared, true);
+    }
+
+    fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
         if (self.read_only) return error.ReadOnly;
         const reserve = self.migration_disk_reserve.load(.acquire);
         if (reserve != 0) {
@@ -2004,9 +2076,35 @@ pub const Store = struct {
             vector.* = (try codec.denseEmbeddingVectorView(item.artifact)) orelse try codec.decodeDenseEmbeddingAlloc(decode_arena.allocator(), item.artifact);
         };
         const lock_started = time.monotonicNs();
-        self.lock();
+        @import("db/write_stall_trace.zig").sourcePhase("source_admission");
+        var wake: ?CheckpointWake = null;
+        defer if (wake) |target| target.notify(target.ptr);
+        if (allow_checkpoint) {
+            self.lock();
+        } else if (!self.mutex.tryLock()) {
+            return error.VectorPayloadAdmissionPending;
+        }
         defer self.mutex.unlock();
+        @import("db/write_stall_trace.zig").sourcePhase("source_locked");
+        // Checkpoint publication preserves all durable identities. A retry
+        // whose references already exist consumes no suffix capacity. GC
+        // and migration still require the normal rescue/admission protocol.
+        if (self.checkpointBlocksAppend() and !self.poisoned and self.marking == null and
+            self.collection == null and self.migration_temporary_limit.load(.acquire) == 0)
+        {
+            for (prepared) |item| {
+                const found = try self.opened.locateHashed(&item.reference.digest, vector_block.keyHash(&item.reference.digest), std.math.maxInt(u64), null);
+                if (found != .vector) break;
+                verifyLiveLocatedValue(found.vector, item.reference.dims) catch break;
+            } else {
+                self.stats.prepare_batches += 1;
+                return;
+            }
+        }
+        @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint_admission");
+        if (!allow_checkpoint and self.checkpointBlocksAppend()) return error.VectorPayloadAdmissionPending;
         self.waitWriteAdmissionLocked();
+        @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         const limit = self.migration_temporary_limit.load(.acquire);
         if (limit != 0) {
@@ -2084,8 +2182,14 @@ pub const Store = struct {
             const prior_sequence = self.opened.store.covered_source_sequence;
             const prior_generation = self.opened.store.manifest.?.latest_generation;
             const prior_epoch = self.checkpoint_epoch.load(.acquire);
-            scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes);
-            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked(false);
+            @import("db/write_stall_trace.zig").sourcePhase("source_reserve");
+            if (!allow_checkpoint and self.walNeedsAdmissionCheckpoint()) return error.VectorPayloadAdmissionPending;
+            scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes, allow_checkpoint);
+            if (self.walNeedsAdmissionCheckpoint()) {
+                @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint");
+                try self.checkpointLocked(false);
+                @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint_done");
+            }
             if (self.opened.store.covered_source_sequence != prior_sequence or
                 self.opened.store.manifest.?.latest_generation != prior_generation or
                 self.checkpoint_epoch.load(.acquire) != prior_epoch)
@@ -2124,15 +2228,22 @@ pub const Store = struct {
         // Prepare all reader allocations before the durable append. This sync
         // establishes payload durability before ANY subsequent primary commit
         // or asynchronous primary checkpoint can persist its reference.
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_sync");
         const append_started = time.monotonicNs();
+        const was_at_checkpoint_target = self.walAtCheckpointTarget();
         self.opened.store.appendEncodedBatch(&encoded, records.items, .{ .sync = true }) catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
         };
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_synced");
         self.stats.durable_append_ns += time.monotonicNs() -| append_started;
         self.opened.deinit();
         self.opened = successor;
         self.publishReadView(publication);
+        // An idle maintenance worker can be asleep while a write burst
+        // crosses the soft bound. Wake once per crossing, outside SourceLock.
+        if (self.background_checkpoint and !was_at_checkpoint_target and self.walAtCheckpointTarget())
+            wake = self.checkpoint_wake;
         if (self.collection) |collection| {
             for (records.items) |record| collection.tail.putAssumeCapacity(record.key[0..32].*, @intCast(record.vector.len));
         }
@@ -2302,6 +2413,14 @@ pub const Store = struct {
         const actual = try payload.Reference.forArtifact(key, result);
         if (!std.mem.eql(u8, &actual.digest, &reference.digest)) return error.VectorReferenceIdentityMismatch;
         return result;
+    }
+
+    /// A threshold crossing wakes maintenance. Poll faster only if that
+    /// work is still due, for example while a collection owns publication.
+    pub fn checkpointPending(self: *Store) bool {
+        if (!self.background_checkpoint or self.read_only or !self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        return self.walAtCheckpointTarget();
     }
 
     /// Called by the existing lifecycle-owned maintenance worker, outside
@@ -2483,6 +2602,8 @@ pub const Store = struct {
             break :blk total;
         } else input.store.wal_committed_bytes;
         self.checkpoint_running = true;
+        if (@import("db/write_stall_trace.zig").enabled()) self.checkpoint_trace_id = @import("db/write_stall_trace.zig").nextId();
+        const trace_id = self.checkpoint_trace_id;
         var locked = true;
         const started = time.monotonicNs();
         defer {
@@ -2492,6 +2613,7 @@ pub const Store = struct {
             self.checkpoint_publishing = false;
             self.checkpoint_running = false;
             self.notifyCheckpointChange();
+            self.checkpoint_trace_id = 0;
             self.stats.checkpoint_ns += time.monotonicNs() -| started;
         }
         self.mutex.unlock();
@@ -2528,11 +2650,32 @@ pub const Store = struct {
         if (base_shards) |shards| {
             // Searches resolve exact vectors from this base as soon as it is published.
             // Let the kernel reclaim online output under normal memory pressure.
+            traceCheckpointStage(trace_id, "stage_base");
             base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
             if (base_build == null) return;
         } else {
+            traceCheckpointStage(trace_id, "stage_wal");
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
             if (wal_build == null) return;
+        }
+        // The staged files are immutable. Check their contents before closing
+        // write admission. Publication below still binds the current WAL suffix
+        // and verifies each descriptor against its retained reader.
+        const build = if (base_build) |*value| value else &wal_build.?.build;
+        const validated = try self.alloc.alloc(native.ValidatedBlock, build.staged.len);
+        var validated_count: usize = 0;
+        defer {
+            for (validated[0..validated_count]) |*block| block.deinit(self.alloc);
+            self.alloc.free(validated);
+        }
+        traceCheckpointStage(trace_id, "validate_blocks");
+        for (build.staged, validated) |block, *reader| {
+            if (stage.cancelled()) return error.Canceled;
+            if (@import("builtin").is_test and validated_count == 0) {
+                if (self.checkpoint_test_hook) |hook| try hook(self, .validating);
+            }
+            reader.* = try native.validateStagedBlock(&input.store, block);
+            validated_count += 1;
         }
         const staged_at = time.monotonicNs();
         self.lock();
@@ -2544,19 +2687,23 @@ pub const Store = struct {
         // Fence the final WAL snapshot. New writers wait without holding
         // SourceLock; read acquisition and completion remain independent.
         self.checkpoint_publishing = true;
+        traceCheckpointStage(trace_id, "snapshot_suffix");
         var latest = try self.opened.clone(self.alloc);
         defer latest.deinit();
         self.mutex.unlock();
         locked = false;
         if (@import("builtin").is_test) if (self.checkpoint_test_hook) |hook| try hook(self, .publication);
-        var prepared = if (base_build) |*build|
+        traceCheckpointStage(trace_id, "prepare_publication");
+        var prepared = if (base_build != null)
             try latest.store.prepareStagedBaseBuild(build, .{ .flatten_prefix = cut })
         else
             try latest.store.prepareStagedWalCheckpoint(&wal_build.?);
         defer prepared.deinit();
-        var next = try prepared.openReaders(self.alloc, &latest);
+        traceCheckpointStage(trace_id, "open_readers");
+        var next = try prepared.openReadersValidated(self.alloc, &latest, validated);
         var next_owned = true;
         defer if (next_owned) next.deinit();
+        traceCheckpointStage(trace_id, "prepare_read_view");
         const publication = try self.prepareReadPublication(&next);
         var publication_owned = true;
         defer if (publication_owned) if (publication) |view| view.release();
@@ -2564,9 +2711,10 @@ pub const Store = struct {
         self.lock();
         locked = true;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
+        traceCheckpointStage(trace_id, "prepare_inventory");
         try self.prepareOpened(&next);
         errdefer if (self.incremental_inventory) self.inventory.deinit(self.alloc);
-        const build = if (base_build) |*value| value else &wal_build.?.build;
+        traceCheckpointStage(trace_id, "commit_manifest");
         self.opened.store.commitPrepared(&prepared) catch |err| {
             if (self.opened.store.poisoned) {
                 build.disarmCleanup();
@@ -2580,6 +2728,7 @@ pub const Store = struct {
         next_owned = false;
         self.publishReadView(publication);
         publication_owned = false;
+        traceCheckpointStage(trace_id, "refresh_directory");
         self.refreshDirectory(false, false);
         self.stats.checkpoint_bytes_read += input_bytes;
         for (build.staged) |block| self.stats.checkpoint_bytes_written += block.bytes;
@@ -2590,11 +2739,16 @@ pub const Store = struct {
         self.notifyCheckpointChange();
         self.mutex.unlock();
         locked = false;
+        traceCheckpointStage(trace_id, "retire");
         previous.deinit();
         prepared.reclaimObsolete();
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
+    }
+
+    fn traceCheckpointStage(id: u64, comptime phase: []const u8) void {
+        if (id != 0) std.log.info("antfly_stall_checkpoint checkpoint={d} phase={s} at_ns={d}", .{ id, phase, time.monotonicNs() });
     }
 
     pub fn statsSnapshot(self: *Store) Stats {
@@ -2611,6 +2765,7 @@ pub const Store = struct {
 
     fn statsLocked(self: *Store) Stats {
         var stats = self.stats;
+        stats.outer_db_batch_lock_wait_ns = self.outer_db_batch_lock_wait_ns.load(.monotonic);
         stats.active_sessions = self.active_sessions.load(.acquire);
         inline for (comptime std.meta.fieldNames(ReadStats)) |reflected_name| {
             @field(stats, reflected_name) += @field(self.read_stats, reflected_name).load(.monotonic);
@@ -2675,11 +2830,34 @@ pub const Store = struct {
     /// after 30 seconds, subject to the normal reader and memory fences.
     pub fn collectBackgroundStepDeferredMark(self: *Store, primary: *erased.Store, budget_bytes: u64) !bool {
         self.lock();
+        self.background_admission_deferred_ns = null;
         const defer_scan = self.shouldDeferMark(time.monotonicNs());
         if (defer_scan) self.stats.collection_debt_deferrals += 1;
         self.mutex.unlock();
         if (defer_scan) return false;
         return self.collectStepWithPolicy(primary, budget_bytes, true);
+    }
+
+    /// A periodic mark with no known garbage may wait for a gap between
+    /// readers. Actual debt and a collection already in progress keep their
+    /// normal admission, including persisted reclaim deadlines.
+    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, required } {
+        if (self.backgroundCollectionStepBytes() == 0) return .idle;
+        self.lock();
+        defer self.mutex.unlock();
+        const now = time.monotonicNs();
+        if (self.shouldDeferMark(now)) {
+            self.background_admission_deferred_ns = null;
+            return .idle;
+        }
+        if (self.poisoned or self.collection != null or self.marking != null or self.retiring != null or
+            self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
+            self.stats.unreferenced_payload_bytes_at_collection != 0) return .required;
+        // Even an audit with no previously recorded debt eventually runs
+        // under continuous serving. Use the existing storage GC age budget.
+        const first = self.background_admission_deferred_ns orelse now;
+        self.background_admission_deferred_ns = first;
+        return if (now -| first >= self.garbage_max_age_ns) .required else .opportunistic;
     }
 
     fn shouldDeferMark(self: *const Store, now: u64) bool {
@@ -3279,6 +3457,7 @@ pub const Store = struct {
             self.collection = null;
         }
         if (collection.validation_error) |err| return err;
+        if (collection.sealed != null) return false;
         const initial_bytes = collection.bytes_read;
         while (collection.shard < collection.shards) {
             if (collection.selected != null and collection.output == null and
@@ -3311,6 +3490,15 @@ pub const Store = struct {
                     (self.detached_collection and time.monotonicNs() -| copy_started >= 2 * std.time.ns_per_ms)) return false;
             }
             try collection.staged.ensureUnusedCapacity(self.alloc, 1);
+            if (self.background_gc or self.detached_collection) {
+                // Hand off the immutable file before scanning its contents.
+                // The collection reservation owns the name until verification.
+                collection.sealed = try output.seal();
+                output.deinit();
+                collection.output = null;
+                collection.shard += 1;
+                return false;
+            }
             const receipt = try output.finish();
             collection.staged.appendAssumeCapacity(receipt);
             collection.bytes_written += receipt.bytes;
@@ -3318,9 +3506,7 @@ pub const Store = struct {
             output.deinit();
             collection.output = null;
             collection.shard += 1;
-            if (self.detached_collection and time.monotonicNs() -| copy_started >= 2 * std.time.ns_per_ms) return false;
         }
-        if (self.detached_collection and collection.validated.items.len != collection.staged.items.len) return false;
         publication_started = time.monotonicNs();
         const publication_scratch = if (self.budget) |budget|
             try budget.reserveScratch(try std.math.add(usize, 64 * 1024, try std.math.add(usize, try std.math.mul(usize, @intCast(self.opened.catalogMetadataBytes()), 2), try std.math.mul(usize, collection.staged.items.len, 1024))))
@@ -3485,6 +3671,36 @@ test "source vector payloads collection syncs primary WAL without flushing hot d
     const artifact = try store.get(alloc, key);
     defer alloc.free(artifact);
     try std.testing.expectEqualSlices(u8, second, artifact);
+}
+
+test "source vector payloads batch wait accounting progresses during source maintenance" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var source = try Store.open(alloc, memory.storage(), "/source", false);
+    defer source.deinit();
+
+    const Recorder = struct {
+        fn run(store: *Store, done: *std.atomic.Value(bool)) void {
+            store.recordBatchLockWait(7);
+            store.recordBatchLockWait(13);
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    {
+        source.lock();
+        const thread = std.Thread.spawn(.{}, Recorder.run, .{ &source, &done }) catch |err| {
+            source.mutex.unlock();
+            return err;
+        };
+        defer thread.join();
+        defer source.mutex.unlock();
+        try MarkInterleaving.awaitFlag(&done);
+    }
+    try std.testing.expectEqual(@as(u64, 20), source.statsSnapshot().outer_db_batch_lock_wait_ns);
 }
 
 test "source vector payloads survive restart and preserve independent model versions" {
@@ -3848,7 +4064,7 @@ test "source vector payloads physical inventory uses bounded scratch across segm
     try std.testing.expect(try second.checkpointWalToDeltaWithPolicy(true, true));
 
     const Check = struct {
-        fn run(snapshot: *const native.Opened, expected_count: u64, expected_bytes: u64) !void {
+        fn run(snapshot: *const native.Opened, expected_count: u64, expected_bytes: u64, expected_scans: u64) !void {
             // The previous full digest map needs tens of KiB for this corpus.
             var scratch: [4096]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&scratch);
@@ -3856,12 +4072,18 @@ test "source vector payloads physical inventory uses bounded scratch across segm
             const totals = try Store.InventoryMerge.count(fixed.allocator(), snapshot, &scanned);
             try std.testing.expectEqual(expected_count, totals.count);
             try std.testing.expectEqual(expected_bytes, totals.bytes);
-            try std.testing.expectEqual(@as(u64, 1025), scanned);
+            try std.testing.expectEqual(expected_scans, scanned);
         }
     };
     var immutable = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
     defer immutable.deinit();
-    try Check.run(&immutable, 1024, 8192);
+    // Only the shard containing the repeated identity requires a merge.
+    var merged_rows: u64 = 1;
+    const merged_shard = vector_block.keyHash(&keys[0]) & 1;
+    for (keys[0..rows.len]) |*key| {
+        if (vector_block.keyHash(key) & 1 == merged_shard) merged_rows += 1;
+    }
+    try Check.run(&immutable, 1024, 8192, merged_rows);
     try second.store.appendBatch(3, &.{
         .{ .kind = .upsert, .key = &keys[0], .source_sequence = 3, .revision = 1, .vector = &.{ 1, 2 } },
         .{ .kind = .tombstone, .key = &keys[1], .source_sequence = 3, .revision = 1 },
@@ -3869,10 +4091,10 @@ test "source vector payloads physical inventory uses bounded scratch across segm
     }, 3, .{});
     var flat = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
     defer flat.deinit();
-    try Check.run(&flat, 1025, 8204);
+    try Check.run(&flat, 1025, 8204, 1025);
     var tree = try flat.clone(a);
     defer tree.deinit();
-    try Check.run(&tree, 1025, 8204);
+    try Check.run(&tree, 1025, 8204, 1025);
 }
 
 test "source vector payloads physical inventory rejects conflicting dimensions for a digest" {
@@ -4471,7 +4693,7 @@ test "source vector payloads retain online consolidation output for serving" {
         source.requestConsolidation();
         try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
         try std.testing.expect(source.consolidation_requested.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), Probe.cached);
+        try std.testing.expectEqual(@as(usize, if (warm_all) 0 else 1), Probe.cached);
         const prior = try Store.resolve(&source, alloc, "model", ref);
         defer alloc.free(prior);
         try std.testing.expectEqualSlices(u8, artifact, prior);
@@ -4494,8 +4716,8 @@ test "source vector payloads retain online consolidation output for serving" {
             try std.testing.expectEqual(@as(usize, shards) + 1, Probe.normal);
             try std.testing.expectEqual(@as(usize, 0), Probe.cold + Probe.cached);
         } else {
-            try std.testing.expectEqual(@as(usize, shards), Probe.cached);
-            try std.testing.expectEqual(@as(usize, 1), Probe.cold); // Initial intent for the WAL delta.
+            try std.testing.expectEqual(@as(usize, shards) + 1, Probe.cached);
+            try std.testing.expectEqual(@as(usize, 0), Probe.cold);
         }
         const resolved = try Store.resolve(&source, alloc, "model", ref);
         defer alloc.free(resolved);
@@ -6331,6 +6553,26 @@ test "source vector payloads WAL admission cancels unpublished marks and retains
     }
 }
 
+test "source vector payloads checkpoint inventory reuses validated row totals" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var source = try Store.open(alloc, memory.storage(), "/validated-inventory", false);
+    defer source.deinit();
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const ref = try payload.Reference.forArtifact("model", artifact);
+    try Store.prepare(&source, &.{.{ .reference = ref, .artifact = artifact }});
+    try source.checkpoint();
+    var read = try Store.open(alloc, memory.storage(), "/validated-inventory", true);
+    defer read.deinit();
+    var scanned: u64 = 0;
+    const totals = try Store.InventoryMerge.count(alloc, &read.opened, &scanned);
+    try std.testing.expectEqual(@as(u64, 1), totals.count);
+    try std.testing.expectEqual(@as(u64, 12), totals.bytes);
+    try std.testing.expectEqual(@as(u64, 0), scanned);
+}
+
 test "source vector payloads inventory allocation failure discards partial cache and rebuilds" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -6934,6 +7176,8 @@ test "source vector payloads transaction index allocation failures retain prior 
 test "source vector payloads published readers and WAL suffix progress during checkpoint staging" {
     try checkPublishedCheckpointProgress(false, .stage, false, false);
     try checkPublishedCheckpointProgress(true, .stage, false, false);
+    try checkPublishedCheckpointProgress(false, .validating, false, false);
+    try checkPublishedCheckpointProgress(true, .validating, false, false);
     try checkPublishedCheckpointProgress(false, .publication, false, false);
     try checkPublishedCheckpointProgress(false, .stage, true, false);
     try checkPublishedCheckpointProgress(true, .stage, true, true);
@@ -7020,7 +7264,9 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         source: *Store,
         prepared: payload.Prepared,
         failure: ?anyerror = null,
+        finished: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
+            defer self.finished.store(true, .release);
             Store.prepare(self.source, &.{self.prepared}) catch |err| {
                 self.failure = err;
             };
@@ -7033,6 +7279,17 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         pending.join();
     };
     if (pause_phase == .publication or admission) {
+        // Reuse is already durable. A retry can acknowledge this payload
+        // while a distinct new identity still has to wait for publication.
+        var retry: Write = .{ .source = &source, .prepared = .{ .reference = ref1, .artifact = first } };
+        const retry_thread = try std.Thread.spawn(.{}, Write.run, .{&retry});
+        MarkInterleaving.awaitFlag(&retry.finished) catch |err| {
+            Interleave.resume_work.store(true, .release);
+            retry_thread.join();
+            return err;
+        };
+        retry_thread.join();
+        if (retry.failure) |err| return err;
         writer = try std.Thread.spawn(.{}, Write.run, .{&write});
         const wait_started = time.monotonicNs();
         while (source.checkpoint_write_waiters.load(.acquire) == 0) {
@@ -7048,7 +7305,11 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
     } else {
         // The staged prefix cannot include this later artifact. Publication
         // must preserve its WAL extent and reuse its immutable payload bytes.
-        try Store.prepare(&source, &.{.{ .reference = ref2, .artifact = second }});
+        writer = try std.Thread.spawn(.{}, Write.run, .{&write});
+        try MarkInterleaving.awaitFlag(&write.finished);
+        writer.?.join();
+        writer = null;
+        if (write.failure) |err| return err;
         const after_append = try Store.resolve(&source, alloc, "model-b", ref2);
         defer alloc.free(after_append);
         try std.testing.expectEqualSlices(u8, second, after_append);
@@ -7189,24 +7450,68 @@ test "source vector payloads metadata inventory does not validate cold payload b
     try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, Store.resolve(&store, a, "model", ref));
 }
 
+test "background collection admission preserves debt and bounds audit deferral" {
+    const a = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.openWithPolicy(a, memory.storage(), "/gc-admission", false, .float32, .{});
+    defer store.deinit();
+    store.background_gc = true;
+    store.debt_scheduling = false;
+    store.garbage_max_age_ns = std.math.maxInt(u64);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    try std.testing.expect(store.background_admission_deferred_ns != null);
+    store.obsolete_debt = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.obsolete_debt = 0;
+    store.garbage_deadline_seconds = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.garbage_deadline_seconds = null;
+    store.garbage_max_age_ns = 0;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.debt_scheduling = true;
+    store.last_mark_completed_ns = time.monotonicNs();
+    try std.testing.expect(store.backgroundCollectionAdmission() == .idle);
+    try std.testing.expect(store.background_admission_deferred_ns == null);
+}
+
 test "source vector payloads background checkpoint starts below hard admission without published reads" {
     const a = std.testing.allocator;
     var memory = lsm.MemoryStorage.init(a);
     defer memory.deinit();
-    var store = try Store.open(a, memory.storage(), "/soft-checkpoint", false);
+    var store = try Store.openWithPolicy(a, memory.storage(), "/soft-checkpoint", false, .float32, .{ .managed_checkpoint = true });
     defer store.deinit();
-    store.background_checkpoint = true;
+    try std.testing.expect(store.background_checkpoint);
+    try std.testing.expect(!store.checkpointPending());
+    const Wake = struct {
+        source: *Store,
+        calls: usize = 0,
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(self.source.mutex.tryLock());
+            self.source.mutex.unlock();
+            self.calls += 1;
+        }
+    };
+    var wake = Wake{ .source = &store };
+    store.checkpoint_wake = .{ .ptr = &wake, .notify = Wake.notify };
     const artifact = try codec.encodeDenseEmbeddingAlloc(a, 1, &.{ 1, 2, 3 });
     defer a.free(artifact);
     const ref = try payload.Reference.forArtifact("model", artifact);
     try Store.prepare(&store, &.{.{ .reference = ref, .artifact = artifact }});
     const wal_bytes = store.opened.store.wal_committed_bytes;
     store.wal_admission_bytes = wal_bytes * 2;
+    try std.testing.expect(!store.checkpointPending());
     try store.checkpointMaintenance();
     try std.testing.expect(store.opened.store.wal_has_mutations);
-    store.wal_admission_bytes = wal_bytes;
-    try std.testing.expect(store.walAtCheckpointTarget()); // cancel a competing mark before hard admission
+    try std.testing.expectEqual(@as(usize, 0), wake.calls);
+    const next = try payload.Reference.forArtifact("another-model", artifact);
+    try Store.prepare(&store, &.{.{ .reference = next, .artifact = artifact }});
+    try std.testing.expect(store.checkpointPending());
     try std.testing.expect(!store.walNeedsAdmissionCheckpoint());
+    try std.testing.expectEqual(@as(usize, 1), wake.calls);
+    try Store.prepare(&store, &.{.{ .reference = next, .artifact = artifact }});
+    try std.testing.expectEqual(@as(usize, 1), wake.calls);
     try store.checkpointMaintenance();
     try std.testing.expect(!store.opened.store.wal_has_mutations);
     const resolved = try Store.resolve(&store, a, "model", ref);
@@ -7551,7 +7856,12 @@ test "source vector payloads detached collection fences ambiguous CURRENT and re
     try std.testing.expectEqualSlices(u8, first, value);
 }
 
-test "source vector payloads detached reader failure retains authority and retries with a concurrent preparation" {
+test "source vector payloads detached readback failure retains authority and retries with a concurrent preparation" {
+    try testCollectionReadbackFailure(true);
+    try testCollectionReadbackFailure(false);
+}
+
+fn testCollectionReadbackFailure(detached: bool) !void {
     const a = std.testing.allocator;
     const docs = @import("docstore.zig");
     const backend_mod = @import("lsm_backend.zig");
@@ -7564,7 +7874,8 @@ test "source vector payloads detached reader failure retains authority and retri
     defer raw.deinit();
     var source = try Store.open(a, memory.storage(), "/copy-policy-source", false);
     defer source.deinit();
-    source.detached_collection = true;
+    if (!detached) source.enableBackgroundCollection();
+    source.detached_collection = detached;
     source.segment_sizing = .{ .target_bytes = 1024 * 1024, .min_shards = 1, .max_shards = 1 };
     var store = try docs.DocStore.openRuntime(a, &raw);
     defer store.close();
@@ -7579,20 +7890,28 @@ test "source vector payloads detached reader failure retains authority and retri
     try store.put(key, second);
 
     source.collection_reader_test_hook = struct {
-        fn fail(owner: *Store) !void {
+        fn corrupt(owner: *Store) !void {
             try std.testing.expect(owner.mutex.tryLock());
             owner.mutex.unlock();
-            return error.InjectedReaderFailure;
+            const input = &owner.collection.?.input.store;
+            const receipt = owner.collection.?.sealed.?.receipt;
+            const path = try std.fmt.allocPrint(owner.alloc, "{s}/block-{d}-{d}.afvb", .{ input.root_dir, receipt.generation, receipt.shard_id });
+            defer owner.alloc.free(path);
+            const bytes = try input.storage.readFileAlloc(owner.alloc, path, @intCast(receipt.bytes));
+            defer owner.alloc.free(bytes);
+            const reader = try vector_block.Reader.init(bytes);
+            bytes[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+            try input.storage.writeFileAbsolute(path, bytes);
         }
-    }.fail;
+    }.corrupt;
     const outcome = blk: {
         for (0..1024) |_| {
             _ = source.collectStep(&raw, 1) catch |err| break :blk err;
         }
         break :blk error.ExpectedReaderFailure;
     };
-    try std.testing.expectEqual(error.InjectedReaderFailure, outcome);
-    try std.testing.expectError(error.InjectedReaderFailure, source.collectStepDeferredMark(&raw, 1));
+    try std.testing.expectEqual(error.VectorBlockDescriptorMismatch, outcome);
+    try std.testing.expectError(error.VectorBlockDescriptorMismatch, source.collectStepDeferredMark(&raw, 1));
     try std.testing.expect(source.collection == null);
     try std.testing.expect(!source.poisoned);
     const current = try store.get(a, key);
@@ -8076,4 +8395,212 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     defer old.deinit();
     try Put.check(a, &old, key, refs[0], art);
     try std.testing.expectError(error.InvalidVectorBlockManifest, Store.openWithPolicy(a, storage, legacy_path, false, .float32, opts));
+}
+
+test "source checkpoint foreground write latency benchmark" {
+    const experiment = @import("dense_perf_experiments.zig");
+    if (@import("builtin").os.tag != .linux or !experiment.enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var disk = try lsm.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    var store = try Store.open(a, disk.storage(), path, false);
+    defer store.deinit();
+    store.positional_batch_reads = true;
+    store.group_commit = false;
+    var coords: [768]f32 = undefined;
+    for (&coords, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 768;
+    const artifact = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &coords);
+    defer a.free(artifact);
+    const Trial = struct {
+        var started: std.atomic.Value(bool) = .init(false);
+        var finished: std.atomic.Value(bool) = .init(false);
+        var elapsed: u64 = 0;
+        var failure: ?anyerror = null;
+        fn stage(_: *Store, phase: Store.CheckpointPhase) !void {
+            if (phase == .stage) started.store(true, .release);
+        }
+        fn run(owner: *Store) void {
+            const begin = time.monotonicNs();
+            defer {
+                elapsed = time.monotonicNs() - begin;
+                finished.store(true, .release);
+            }
+            owner.checkpointOnline() catch |err| {
+                failure = err;
+            };
+        }
+        fn batch(owner: *Store, bytes: []const u8, first: usize, n: usize) !u64 {
+            var values: [128]payload.Prepared = undefined;
+            for (values[0..n], first..) |*item, id| {
+                var key: [8]u8 = undefined;
+                std.mem.writeInt(u64, &key, id, .little);
+                item.* = .{ .reference = try payload.Reference.forArtifact(&key, bytes), .artifact = bytes };
+            }
+            const start = time.monotonicNs();
+            try Store.prepare(owner, values[0..n]);
+            return time.monotonicNs() - start;
+        }
+    };
+    const rows = 16384;
+    for (0..rows / 128) |i| _ = try Trial.batch(&store, artifact, i * 128, 128);
+    // Leave one batch of headroom below the hard suffix bound. This reaches
+    // the same capacity wait as a large ingest with only the preloaded WAL.
+    const pressure = experiment.enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT_PRESSURE");
+    if (pressure) {
+        const headroom = 8 * artifact.len;
+        store.wal_admission_bytes = (store.opened.store.wal_committed_bytes + headroom) * 4 / 5;
+        store.background_checkpoint = true;
+    }
+    const trace = @import("db/write_stall_trace.zig");
+    if (trace.enabled()) std.testing.log_level = .info;
+    store.checkpoint_test_hook = Trial.stage;
+    const thread = try std.Thread.spawn(.{}, Trial.run, .{&store});
+    var joined = false;
+    defer if (!joined) thread.join();
+    while (!Trial.started.load(.acquire) and !Trial.finished.load(.acquire)) time.yieldNow();
+    var durations: [256]u64 = undefined;
+    var n: usize = 0;
+    for (&durations, 0..) |*latency, i| {
+        if (Trial.finished.load(.acquire)) break;
+        const old_trace = trace.enter(if (trace.enabled()) i + 1 else null);
+        defer _ = trace.enter(old_trace);
+        latency.* = try Trial.batch(&store, artifact, rows + 8 * i, 8);
+        n += 1;
+    }
+    thread.join();
+    joined = true;
+    if (Trial.failure) |err| return err;
+    if (n == 0) {
+        std.debug.print("CHECKPOINT_RESULT n=0 pressure={} checkpoint_ns={d}\n", .{ pressure, Trial.elapsed });
+        return;
+    }
+    std.mem.sort(u64, durations[0..n], {}, std.sort.asc(u64));
+    const usage = std.posix.getrusage(std.posix.rusage.SELF);
+    std.debug.print("CHECKPOINT_RESULT n={d} pressure={} checkpoint_ns={d} p50_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, pressure, Trial.elapsed, durations[(n - 1) / 2], durations[(n * 95 + 99) / 100 - 1], durations[(n * 99 + 99) / 100 - 1], durations[n - 1], usage.maxrss });
+}
+
+test "durable passage writes during vector reads benchmark" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_PASSAGE_WAL")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const Backend = @import("lsm_backend.zig").Backend;
+    const DocStore = @import("docstore.zig").DocStore;
+    const keys = @import("internal_keys.zig");
+    const trace = @import("db/write_stall_trace.zig");
+    if (trace.enabled()) std.testing.log_level = .info;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const primary = try std.fs.path.join(a, &.{ root, "primary" });
+    defer a.free(primary);
+    const source = try std.fs.path.join(a, &.{ root, "vectors" });
+    defer a.free(source);
+    var disk = try lsm.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    var coords: [768]f32 = undefined;
+    for (&coords, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 768;
+    const artifact = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &coords);
+    defer a.free(artifact);
+    const Probe = struct {
+        db: *DocStore,
+        key: []const u8,
+        expected: []const u8,
+        reads: usize = 0,
+        failure: ?anyerror = null,
+        ready: std.Io.Event = .unset,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn serve(self: *@This()) void {
+            defer self.ready.set(std.testing.io);
+            while (!self.stop.load(.acquire)) {
+                const value = self.db.get(std.heap.smp_allocator, self.key) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                defer std.heap.smp_allocator.free(value);
+                if (!std.mem.eql(u8, value, self.expected)) {
+                    self.failure = error.WrongServingVector;
+                    return;
+                }
+                self.reads += 1;
+                self.ready.set(std.testing.io);
+            }
+        }
+    };
+    const seed = try keys.embeddingArtifactKeyForDocumentAlloc(a, "seed", "model");
+    defer a.free(seed);
+    var elapsed: [32]u64 = undefined;
+    const inline_wal = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_PASSAGE_INLINE_WAL");
+    for ([_]bool{ false, true }) |recover| {
+        const opening = time.monotonicNs();
+        var options = @import("db/config.zig").primary_lsm_options_default;
+        options.storage = disk.storage();
+        options.wal_sync_on_commit = true;
+        var backend = try Backend.open(a, primary, options);
+        defer if (recover) backend.close() else backend.abandonAfterCrash();
+        var raw = try backend.runtimeStore(a, .{ .name = "docs" });
+        defer raw.deinit();
+        var vectors = try Store.open(a, disk.storage(), source, false);
+        defer vectors.deinit();
+        var store = try DocStore.openRuntime(a, &raw);
+        defer store.close();
+        if (!inline_wal) store.payload_store = vectors.interface();
+        const open_ns = time.monotonicNs() - opening;
+        if (recover) std.debug.print("PASSAGE_WAL_RECOVERY inline_wal={} open_ns={d}\n", .{ inline_wal, open_ns });
+        if (!recover) try store.put(seed, artifact);
+        var probe = Probe{ .db = &store, .key = seed, .expected = artifact };
+        const primary_before = backend.snapshotWriteStats().wal_append_bytes;
+        const source_before = vectors.statsSnapshot().wal_bytes_written;
+        const thread = if (!recover) try std.Thread.spawn(.{}, Probe.serve, .{&probe}) else null;
+        {
+            defer if (thread) |t| {
+                probe.stop.store(true, .release);
+                t.join();
+            };
+            if (thread != null) probe.ready.waitUncancelable(std.testing.io);
+            const wave_start = time.monotonicNs();
+            for (&elapsed, 0..) |*duration, batch_id| {
+                const prior = trace.enter(if (trace.enabled() and !recover) batch_id + 1 else null);
+                defer _ = trace.enter(prior);
+                const start = time.monotonicNs();
+                var txn = if (!recover) try store.beginWriteTxn() else null;
+                errdefer if (txn) |*t| t.abort();
+                for (0..128) |i| {
+                    var buf: [32]u8 = undefined;
+                    const id = try std.fmt.bufPrint(&buf, "row-{d}", .{128 * batch_id + i});
+                    const k = try keys.embeddingArtifactKeyForDocumentAlloc(a, id, "model");
+                    defer a.free(k);
+                    if (txn) |*t| {
+                        try t.put(id, id);
+                        try t.put(k, artifact);
+                    } else {
+                        const doc = try store.get(a, id);
+                        defer a.free(doc);
+                        try std.testing.expectEqualStrings(id, doc);
+                        const vec = try store.get(a, k);
+                        defer a.free(vec);
+                        try std.testing.expectEqualSlices(u8, artifact, vec);
+                    }
+                }
+                if (txn) |*t| {
+                    try t.commit();
+                    txn = null;
+                    duration.* = time.monotonicNs() - start;
+                }
+            }
+            if (!recover) std.debug.print("PASSAGE_WAL_WRITE inline_wal={} elapsed_ns={d} primary_bytes={d} source_bytes={d}\n", .{
+                inline_wal,                                                     time.monotonicNs() - wave_start,
+                backend.snapshotWriteStats().wal_append_bytes - primary_before, vectors.statsSnapshot().wal_bytes_written - source_before,
+            });
+        }
+        if (probe.failure) |err| return err;
+        if (!recover) {
+            try std.testing.expect(probe.reads > 0);
+            std.mem.sort(u64, &elapsed, {}, std.sort.asc(u64));
+            std.debug.print("PASSAGE_WAL batches=32 rows=4096 reads={d} p95_ns={d} max_ns={d}\n", .{ probe.reads, elapsed[30], elapsed[31] });
+        }
+    }
 }

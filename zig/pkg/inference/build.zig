@@ -450,6 +450,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const host_ffn_check_step = b.step("test-metal-host-ffn", "Check quantized host FFN outputs, command traces and failure ownership");
+    const packed_projection_cache_check_step = b.step("test-metal-packed-projection-cache", "Check Metal Q4 projection and Q6 argmax cache ownership and failure recovery");
     if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const host_ffn = b.addExecutable(.{ .name = "metal-host-ffn-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
             .target = b.graph.host,
@@ -464,6 +465,9 @@ pub fn build(b: *std.Build) void {
         host_ffn.root_module.addCSourceFile(.{ .file = b.path("scripts/check_metal_host_ffn.m"), .flags = &.{"-fobjc-arc"} });
         const run_host_ffn = b.addRunArtifact(host_ffn);
         host_ffn_check_step.dependOn(&run_host_ffn.step);
+        const run_packed_projection_cache = b.addRunArtifact(host_ffn);
+        run_packed_projection_cache.addArg("--packed-projection-cache");
+        packed_projection_cache_check_step.dependOn(&run_packed_projection_cache.step);
         const ternary_attention = b.addExecutable(.{ .name = "metal-ternary-attention-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
             .target = b.graph.host,
             .optimize = .fast,
@@ -480,6 +484,7 @@ pub fn build(b: *std.Build) void {
         host_ffn_check_step.dependOn(&run_ternary_attention.step);
     } else {
         host_ffn_check_step.dependOn(&b.addFail("Metal host FFN checks require a macOS host and target.").step);
+        packed_projection_cache_check_step.dependOn(&b.addFail("The Metal packed projection check requires a macOS host and target.").step);
     }
 
     const row_families_step = b.step("test-metal-row-families", "Qualify native row, audio and rotary families against independent references");
@@ -1430,59 +1435,59 @@ pub fn build(b: *std.Build) void {
     }
 
     const q4_mmv_nr4_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg2");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg2");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr4_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     const q4_mmv_nr8_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg2");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg2");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr8_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr8_nsg2_route_check.step.dependOn(&q4_mmv_nr4_nsg2_route_check.step);
     const q4_mmv_nr4_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr4_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr4_nsg4_route_check.step.dependOn(&q4_mmv_nr8_nsg2_route_check.step);
     const q4_mmv_nr8_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr8_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr8_nsg4_route_check.step.dependOn(&q4_mmv_nr4_nsg4_route_check.step);
     const q4_mmv_auto_gate_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_gate_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "b4826b6e363a4695" });
     q4_mmv_auto_gate_route_check.step.dependOn(&q4_mmv_nr8_nsg4_route_check.step);
     const q4_mmv_auto_down_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "2b8a37cc63efcfec" });
     q4_mmv_auto_down_route_check.step.dependOn(&q4_mmv_auto_gate_route_check.step);
     const q4_mmv_kill_switch_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "1");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "1");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_kill_switch_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_kill_switch_route_check.step.dependOn(&q4_mmv_auto_down_route_check.step);
     const q4_mmv_fallback_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "1");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "1");
     q4_mmv_fallback_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-q4-mmv-fallbacks", "1", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_fallback_route_check.step.dependOn(&q4_mmv_kill_switch_route_check.step);
     const q4_mmv_ffn_workload_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT", "nr8-nsg4");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT", "nr8-nsg4");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
     q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "e48cf991af265cc9" });
     q4_mmv_ffn_workload_route_check.step.dependOn(&q4_mmv_fallback_route_check.step);
     const q4_mmv_route_check_step = b.step(
@@ -1503,26 +1508,26 @@ pub fn build(b: *std.Build) void {
     var q4_pair_route_tail: *std.Build.Step = undefined;
     for (q4_pair_mmv_variants, 0..) |variant, variant_index| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-        check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
         check.addArg("--skip-unless-apple-m4");
         check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", variant.name, "--expect-output-hash", variant.hash });
         if (variant_index != 0) check.step.dependOn(q4_pair_route_tail);
         q4_pair_route_tail = &check.step;
     }
     const q4_pair_mmv_auto_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
     q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-m4");
     q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "1b8993f8509b5da" });
     q4_pair_mmv_auto_route_check.step.dependOn(q4_pair_route_tail);
 
     const q4_pair_mmv_kill_switch_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
     q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-m4");
     q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "e48cf991af265cc9" });
     q4_pair_mmv_kill_switch_check.step.dependOn(&q4_pair_mmv_auto_route_check.step);
@@ -1537,9 +1542,9 @@ pub fn build(b: *std.Build) void {
     q4_pair_route_tail = &q4_pair_mmv_kill_switch_check.step;
     for (q4_pair_mm_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
-        check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
         check.addArg("--skip-unless-apple-m4");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mm-route", case.route, "--expect-output-hash", case.hash });
         check.step.dependOn(q4_pair_route_tail);
@@ -1566,8 +1571,8 @@ pub fn build(b: *std.Build) void {
     var e2b_prefill_route_tail: ?*std.Build.Step = null;
     for (e2b_q4_mm_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
         check.addArg("--skip-unless-apple-m4");
         check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
@@ -1581,8 +1586,8 @@ pub fn build(b: *std.Build) void {
     };
     for (e2b_q4_pair_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
         check.addArg("--skip-unless-apple-m4");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-pair-mm-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
@@ -2194,6 +2199,14 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(benchmark);
         run.has_side_effects = true;
         b.step("bench-linalg-" ++ entry[0], "Measure portable linalg " ++ entry[0] ++ " kernels").dependOn(&run.step);
+    }
+    {
+        const linalg_mod = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/src/mod.zig", .{shared_lib_root})), .target = target, .optimize = optimize });
+        linalg_mod.addImport("antfly_tile", runtime_graph.tile_mod);
+        const benchmark = b.addExecutable(.{ .name = "antfly-linalg-blas", .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/blas_benchmark.zig", .{shared_lib_root})), .target = target, .optimize = optimize, .link_libc = true }) });
+        benchmark.root_module.addImport("inference_linalg", linalg_mod);
+        runtime_build.addX86Kernels(b, benchmark.root_module, b.path(b.pathJoin(&.{ shared_lib_root, "lib/linalg" })), target, optimize);
+        b.step("build-linalg-blas", "Build the f32 GEMM comparison against a run-time loaded BLAS").dependOn(&b.addInstallArtifact(benchmark, .{}).step);
     }
 
     // Tokenizer-only tests

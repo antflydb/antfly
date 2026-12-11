@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("predicate.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 const aggregations_mod = @import("../aggregations.zig");
@@ -320,19 +321,27 @@ pub const SearchTextQueryExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
-    postprocess_controlled: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, types.SearchResult, bool, *const std.atomic.Value(bool)) anyerror!types.SearchResult = null,
-    postprocess: *const fn (
+    postprocess_with_visibility: ?*const fn (
+        ?*anyopaque,
+        Allocator,
+        types.SearchRequest,
+        types.SearchResult,
+        bool,
+        ?*const std.atomic.Value(bool),
+        bool,
+    ) anyerror!types.SearchResult = null,
+    postprocess: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
-    ) anyerror!types.SearchResult,
+    ) anyerror!types.SearchResult = null,
 
-    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool) !types.SearchResult {
-        if (self.worker_stop) |stop| if (self.postprocess_controlled) |run|
-            return run(self.ctx, a, req, raw, chunk_backed, stop);
-        return self.postprocess(self.ctx, a, req, raw, chunk_backed);
+    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, identity_visibility_proven: bool) !types.SearchResult {
+        if (self.postprocess_with_visibility) |run|
+            return run(self.ctx, a, req, raw, chunk_backed, self.worker_stop, identity_visibility_proven);
+        return self.postprocess.?(self.ctx, a, req, raw, chunk_backed);
     }
 };
 
@@ -803,7 +812,8 @@ pub const ComposedComponentBatch = struct {
 // source list prevents native point membership and ordered top-K admission.
 fn namedTextComponentRequest(req: types.SearchRequest, name: []const u8, query: types.TextQuery) types.SearchRequest {
     var child = req;
-    child.index_name = name;
+    // A list without its own index uses the request's (default) text index.
+    if (name.len > 0) child.index_name = name;
     child.full_text = query;
     child.full_text_queries = &.{};
     return child;
@@ -917,6 +927,15 @@ pub const ComposedSearchExecutor = struct {
         base: *types.SearchResult,
         named_sets: []const graph_exec.NamedResultSet,
     ) anyerror!void,
+    /// Runs one traversal seeded from `base_hits` and returns the reached
+    /// nodes as hits scored by path distance. Required by graph retrievers.
+    search_graph: ?*const fn (
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        query: @FieldType(types.NamedGraphRetriever, "query"),
+        base_hits: []const types.SearchHit,
+    ) anyerror!types.SearchResult = null,
 };
 
 const TextDocNumSet = union(enum) {
@@ -1131,12 +1150,21 @@ pub fn searchComposed(
         null;
     defer if (shared_text_filter) |*filter| filter.deinit(alloc);
 
+    var list_filters = ListFilterSet{ .alloc = alloc, .original = req };
+    defer list_filters.deinit();
+
     // Component bodies are not inputs to score fusion. The fusion executor
     // hydrates its final winners under the same pinned read authority. Keep
     // eager payloads where named graph inputs, highlights or hierarchy output
     // require those component-local bodies.
     const defer_component_bodies = composedDefersComponentBodies(req);
     var shared_req = req;
+    const capture = req.captured_relations.len > 0 and !req.fusion_union;
+    const capture_window = capture and req.relationAggregationsNeedWindow();
+    if (capture) {
+        shared_req.offset = 0;
+        shared_req.limit = req.offset +| req.limit;
+    }
     if (defer_component_bodies) shared_req.include_stored = false;
     if (shared_filter) |*filter| {
         shared_req.resolved_doc_filter = filter;
@@ -1155,7 +1183,9 @@ pub fn searchComposed(
 
     var component_batch: ?ComposedComponentBatch = null;
     defer if (component_batch) |*batch| batch.deinit();
-    if (executor.search_components) |run| {
+    // Batched components share one request; per-list filters need their own.
+    if (executor.search_components != null and shared_req.list_filters.len == 0) {
+        const run = executor.search_components.?;
         // The optional single-dense profile sink is caller-owned mutable state.
         // Its existing serial executor remains authoritative when enabled.
         if (executor.search_dense_profiled == null or executor.dense_profile_sink == null) {
@@ -1172,7 +1202,7 @@ pub fn searchComposed(
     if (shared_req.full_text_queries.len == 0) {
         if (shared_req.full_text) |text| {
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, shared_req, text);
+            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, try list_filters.request(executor, shared_req, "$full_text_results"), text);
             owned_results.appendAssumeCapacity(text_result);
             if (bench_query_profile) text_ns += if (component_batch) |*batch| batch.lastExecutionNs() orelse (platform_time.monotonicNs() - phase_start_ns) else platform_time.monotonicNs() - phase_start_ns;
             composed_candidate_count += text_result.hits.len;
@@ -1209,7 +1239,7 @@ pub fn searchComposed(
         }
     } else {
         for (shared_req.full_text_queries) |full_text_query| {
-            const text_req = namedTextComponentRequest(shared_req, full_text_query.index_name, full_text_query.query);
+            const text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, text_req, full_text_query.query);
             owned_results.appendAssumeCapacity(text_result);
@@ -1244,7 +1274,7 @@ pub fn searchComposed(
         const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
             alloc,
-            vector_req,
+            try list_filters.request(executor, vector_req, vector_req.index_name orelse ""),
             vector_req.dense.?,
             executor,
             profile_dense_component,
@@ -1262,7 +1292,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.dense_queries) |dense_query| {
-            var dense_req = vector_req;
+            var dense_req = try list_filters.request(executor, vector_req, dense_query.index_name);
             dense_req.index_name = dense_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
@@ -1302,7 +1332,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.sparse_queries) |sparse_query| {
-            var sparse_req = vector_req;
+            var sparse_req = try list_filters.request(executor, vector_req, sparse_query.index_name);
             sparse_req.index_name = sparse_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const sparse_result = if (component_batch) |*batch| try batch.take() else try executor.search_sparse(executor.ctx, alloc, sparse_req, sparse_query.query);
@@ -1320,12 +1350,32 @@ pub fn searchComposed(
         }
     }
 
+    if (shared_req.graph_retrievers.len > 0) {
+        try appendGraphRetrieverSets(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets, if (shared_filter) |*filter| filter else null, shared_text_filter != null);
+    }
+
     const fuse_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
     // Reranking and pruning are coordinator transforms. Keep their bounded
     // retrieval window through local fusion instead of truncating it to the
     // final page, and defer pruning until provider scores exist when present.
     var fusion_req = composedFusionRequest(shared_req);
     if (defer_component_bodies) fusion_req.include_stored = true;
+    if (shared_req.fusion_union) {
+        // The coordinator fuses globally from every shard's lists: keep each
+        // list's window, but return all its candidates with their per-list
+        // scores (`index_scores`) instead of a fused page.
+        var union_size: usize = 0;
+        for (named_sets.items) |set| union_size +|= set.hits.len;
+        fusion_req.offset = 0;
+        fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
+        fusion_req.pruner = null;
+    }
+    // In-process callers (Lite) capture the relations the request reads
+    // beyond the page; the fused window is the page plus its offset.
+    if (capture_window) {
+        fusion_req.offset = 0;
+        fusion_req.limit = shared_req.offset +| shared_req.limit;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1334,30 +1384,46 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
-
-    const fused_resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, base.hits);
-    try named_sets.append(alloc, .{
-        .name = "$fused_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-    try named_sets.append(alloc, .{
-        .name = "$query_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-
     try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
+    const window = if (capture) base.hits[0..@min(base.hits.len, shared_req.limit)] else base.hits;
+    const skip = if (capture) @min(window.len, req.offset) else 0;
+    const page = window[skip..];
+    if (capture) {
+        for (shared_req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) {
+                if (graph_exec.findNamedSetByRef(named_sets.items, name)) |set| try base.recordRelationMembers(name, set.hits);
+            } else {
+                try base.recordRelationMembers(name, window);
+            }
+        }
+    }
+
+    const fused_set: graph_exec.NamedResultSet = .{
+        .name = "$fused_results",
+        .hits = window,
+        .total_hits = if (capture_window) @intCast(window.len) else base.total_hits,
+        .total_hits_relation = base.total_hits_relation,
+        .resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, window),
+    };
+    try named_sets.append(alloc, fused_set);
+    if (shared_req.relation_aggregation_sources.candidates) {
+        var candidates = fused_set;
+        candidates.name = "$candidates";
+        try named_sets.append(alloc, candidates);
+    }
+    var page_set = fused_set;
+    page_set.name = "$query_results";
+    page_set.hits = page;
+    if (capture) page_set.total_hits = @intCast(page.len);
+    if (skip != 0) page_set.resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, page);
+    try named_sets.append(alloc, page_set);
 
     if (shared_req.graph_queries.len > 0) {
         const graph_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         try executor.attach_graph_results(executor.ctx, alloc, shared_req, &base, named_sets.items);
         if (bench_query_profile) graph_ns = platform_time.monotonicNs() - graph_start_ns;
     }
+    if (capture and page.len != base.hits.len) try pageCapturedWindow(&base, skip, window.len);
     if (collect_sort_profile) {
         try base.setOwnedSortProfile(if (requestHasSortPageOptions(shared_req))
             composedExactSortProfileOrFallback(shared_req, exact_component_sort_profile, composed_candidate_count, base.hits.len, platform_time.monotonicNs() - composed_start_ns)
@@ -1381,6 +1447,22 @@ pub fn searchComposed(
         );
     }
     return base;
+}
+
+/// Move the selected page after graph consumers release their window slices.
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+    const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
+    for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
+        for (discarded) |*hit| {
+            if (result.stored_data_allocator) |body_allocator| {
+                if (hit.stored_data) |body| body_allocator.free(body);
+                hit.stored_data = null;
+            }
+            hit.deinit(result.alloc);
+        }
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
@@ -1495,7 +1577,11 @@ fn appendEmbeddingsResultAlias(
     owned_results: *std.ArrayListUnmanaged(types.SearchResult),
     owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
 ) !void {
-    if (req.graph_queries.len == 0) return;
+    if (req.graph_queries.len == 0) {
+        for (req.captured_relations) |name| {
+            if (std.mem.eql(u8, name, "$embeddings_results")) break;
+        } else return;
+    }
     if (findComposedNamedSet(named_sets.items, "$embeddings_results") != null) return;
 
     var embedding_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;
@@ -1602,6 +1688,14 @@ fn approximateSortPageDiagnosticField(req: types.SearchRequest) []const u8 {
     }
     if (req.order_by.len > 0) return req.order_by[0].field;
     return "*";
+}
+
+/// `_score` descending, optionally followed by `_id` ascending: the order a
+/// top-k by score already defines, with ties broken by id.
+fn orderIsScoreOnly(order_by: []const types.SortField) bool {
+    if (order_by.len == 0 or order_by.len > 2) return false;
+    if (!sortFieldIsScore(order_by[0]) or !order_by[0].desc) return false;
+    return order_by.len == 1 or (sortFieldIsId(order_by[1]) and !order_by[1].desc);
 }
 
 fn sortFieldIsId(field: types.SortField) bool {
@@ -1726,12 +1820,178 @@ fn validateSortPageOptions(req: types.SearchRequest) !void {
     try validateSortCursorContract(req);
 }
 
+/// Resolves each per-list filter once, as the request filter AND the list's
+/// own filter, and hands out component requests that carry it.
+const ListFilterSet = struct {
+    alloc: Allocator,
+    original: types.SearchRequest,
+    resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
+    /// Composed parsed filters, alive as long as the filters resolved from them.
+    composed: std.ArrayListUnmanaged(*const filter_predicate.Parsed) = .empty,
+
+    fn deinit(self: *ListFilterSet) void {
+        for (self.resolved.items) |entry| {
+            entry.filter.deinit(self.alloc);
+            self.alloc.destroy(entry.filter);
+        }
+        self.resolved.deinit(self.alloc);
+        for (self.composed.items) |parsed| filter_predicate.destroyOwned(self.alloc, parsed);
+        self.composed.deinit(self.alloc);
+    }
+
+    fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
+        const own = for (self.original.list_filters) |entry| {
+            if (std.mem.eql(u8, entry.list, list)) break entry.filter_query_json;
+        } else return base;
+        for (self.resolved.items) |entry| if (std.mem.eql(u8, entry.list, list)) return withFilter(base, entry.filter);
+        const resolve = executor.resolve_structured_doc_filter orelse return error.UnsupportedQueryRequest;
+        var combined = self.original;
+        combined.filter_query_json = if (self.original.filter_query_json.len == 0)
+            own
+        else
+            try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
+        defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        // The combined filter's parsed form, built from the parsed parts.
+        const own_parsed = filter_predicate.lookup(self.original.parsed_filters, own);
+        const request_parsed = filter_predicate.cachedFor(self.original.parsed_filter, null, self.original.filter_query_json);
+        if (own_parsed) |list_part| {
+            if (self.original.filter_query_json.len == 0) {
+                combined.parsed_filter = list_part;
+            } else if (request_parsed) |request_part| {
+                const composed = try filter_predicate.composeAllOwned(self.alloc, combined.filter_query_json, &.{ request_part, list_part });
+                self.composed.append(self.alloc, composed) catch |err| {
+                    filter_predicate.destroyOwned(self.alloc, composed);
+                    return err;
+                };
+                combined.parsed_filter = composed;
+            }
+        }
+        const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
+        errdefer self.alloc.destroy(filter);
+        filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;
+        errdefer filter.deinit(self.alloc);
+        try self.resolved.append(self.alloc, .{ .list = list, .filter = filter });
+        return withFilter(base, filter);
+    }
+
+    fn withFilter(base: types.SearchRequest, filter: *doc_set.ResolvedDocFilter) types.SearchRequest {
+        var out = base;
+        out.resolved_doc_filter = filter;
+        out.resolved_doc_filter_owned = false;
+        out.filter_text = null;
+        out.exclusion_text = null;
+        out.filter_query_json = "";
+        out.exclusion_query_json = "";
+        return out;
+    }
+};
+
+/// A single named semantic arm also owns the public embeddings result alias.
+pub fn graphRetrieverSeedSet(req: types.SearchRequest, sets: []const graph_exec.NamedResultSet, ref: []const u8) ?graph_exec.NamedResultSet {
+    if (graph_exec.findNamedSetByRef(sets, ref)) |set| return set;
+    if (!std.mem.eql(u8, ref, "$embeddings_results") or composedEmbeddingSourceCount(req) != 1) return null;
+    if (req.dense_queries.len == 1) return findComposedNamedSet(sets, req.dense_queries[0].name);
+    if (req.sparse_queries.len == 1) return findComposedNamedSet(sets, req.sparse_queries[0].name);
+    return null;
+}
+
+/// Ranked traversals run before fusion: each starts from an earlier list, and
+/// a reached node scores 1 / (1 + path distance). Hits keep the request's
+/// membership filter, like every other retrieval list.
+fn appendGraphRetrieverSets(
+    alloc: Allocator,
+    shared_req: types.SearchRequest,
+    executor: anytype,
+    named_sets: *std.ArrayListUnmanaged(graph_exec.NamedResultSet),
+    owned_results: anytype,
+    owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
+    filter: ?*const doc_set.ResolvedDocFilter,
+    has_text_filter: bool,
+) !void {
+    const search_graph = executor.search_graph orelse return error.UnsupportedQueryRequest;
+    if (has_text_filter) return error.UnsupportedQueryRequest;
+    if (filter) |value| {
+        if (value.hasLegacy() or value.include == .doc_keys or value.exclude == .doc_keys) return error.UnsupportedQueryRequest;
+    }
+    try owned_results.ensureUnusedCapacity(alloc, shared_req.graph_retrievers.len);
+    for (shared_req.graph_retrievers) |retriever| {
+        const start = graphRetrieverSeedSet(shared_req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        var graph_req = shared_req;
+        graph_req.graph_retrievers = &.{};
+        graph_req.clearGraphQueries();
+        // The seeds arrive as `base_hits`; the seeded traversal reads them
+        // through the `$query_results` selector whatever list they came from.
+        var query = retriever.query;
+        switch (query.start_nodes) {
+            .result_ref => |selector| {
+                var seeded = selector;
+                seeded.ref = "$query_results";
+                query.start_nodes = .{ .result_ref = seeded };
+            },
+            else => {},
+        }
+        // Reached nodes take the retriever's `score`, seeded by the start list.
+        const scoring = try @import("../../../api/traverse_score.zig").NodeScoring.create(alloc, retriever.score_json, start.hits);
+        defer scoring.destroy(alloc);
+        query.retriever_score = scoring.callback();
+        var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
+        errdefer result.deinit();
+        var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
+        errdefer {
+            for (kept.items) |*hit| hit.deinit(result.alloc);
+            kept.deinit(result.alloc);
+        }
+        try kept.ensureTotalCapacity(result.alloc, result.hits.len);
+        for (result.hits) |*hit| {
+            const admitted = hit.source_table == null and if (filter) |value| blk: {
+                const ordinal = hit.doc_ordinal orelse break :blk false;
+                break :blk value.include.containsOrdinal(ordinal) and !value.exclude.containsOrdinal(ordinal);
+            } else true;
+            if (!admitted) {
+                hit.deinit(result.alloc);
+                continue;
+            }
+            kept.appendAssumeCapacity(hit.*);
+        }
+        // Every hit moved into `kept` or was released; retire the old array.
+        if (result.hits.len > 0) result.alloc.free(result.hits);
+        result.hits = &.{};
+        result.hits = try kept.toOwnedSlice(result.alloc);
+        const kept_len = result.hits.len;
+        std.mem.sort(types.SearchHit, result.hits, {}, struct {
+            fn less(_: void, left: types.SearchHit, right: types.SearchHit) bool {
+                const l = left.score orelse 0;
+                const r = right.score orelse 0;
+                if (l != r) return l > r;
+                return std.mem.lessThan(u8, left.id, right.id);
+            }
+        }.less);
+        result.total_hits = @intCast(kept_len);
+        result.total_hits_relation = .exact;
+        const resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, owned_resolved_sets, result.hits);
+        try named_sets.append(alloc, .{
+            .name = retriever.name,
+            .hits = result.hits,
+            .total_hits = result.total_hits,
+            .total_hits_relation = result.total_hits_relation,
+            .resolved_doc_set = resolved_doc_set,
+        });
+        owned_results.appendAssumeCapacity(result);
+    }
+}
+
 pub fn composedDefersComponentBodies(req: types.SearchRequest) bool {
     return req.include_stored and
         composedTextSourceCount(req) + composedEmbeddingSourceCount(req) > 1 and
         req.graph_queries.len == 0 and req.highlight == null and !req.hasHitEvaluation() and
         req.return_mode == .parent and !req.hierarchy_include_source and !req.hierarchy_include_unit and
         !req.hierarchy_grouped_matches and req.aggregations_json.len == 0;
+}
+
+/// Ranked lists a composed search fuses (text, dense and sparse), before
+/// any traversal retrievers.
+pub fn composedListCount(req: types.SearchRequest) usize {
+    return composedTextSourceCount(req) + composedEmbeddingSourceCount(req);
 }
 
 fn composedTextSourceCount(req: types.SearchRequest) usize {
@@ -1984,7 +2244,7 @@ pub const PrimaryResidualPopulation = struct {
         self.legacy.deinit(alloc);
     }
 };
-pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl) anyerror!?PrimaryResidualPopulation;
+pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl, ?u64) anyerror!?PrimaryResidualPopulation;
 
 pub const StructuredFilterResolverExecutor = struct {
     open_logical_sources: ?LogicalSourceOpener = null,
@@ -2406,8 +2666,8 @@ fn deriveNativeDocIdConstraintsArena(
     var out = NativeDocIdConstraints{};
 
     if (req.filter_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_filter, req.filter_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectPositiveDocIdSuperset(alloc, compiled, &doc_ids)) {
                 out.filter_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2421,8 +2681,8 @@ fn deriveNativeDocIdConstraintsArena(
     }
 
     if (req.exclusion_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_exclusion, req.exclusion_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectExactDocIds(alloc, compiled, &doc_ids)) {
                 const exclusion_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2732,9 +2992,9 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 const exact = active_executor.exact_doc_id_filters and try collectExactDocIds(arena_alloc, compiled, &doc_ids);
@@ -2758,8 +3018,8 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var excluded_doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer excluded_doc_ids.deinit(arena_alloc);
                 try collectBoolMustNotExactDocIds(arena_alloc, compiled, &excluded_doc_ids);
@@ -2829,9 +3089,9 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.exclusion_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_exclusion, req.exclusion_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 if (try collectExactDocIds(arena_alloc, compiled, &doc_ids)) {
@@ -8027,7 +8287,9 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
-    owned_hit.sort_values = try values.toOwnedSlice(alloc);
+    const sort_values = try values.toOwnedSlice(alloc);
+    types.freeJsonValues(alloc, owned_hit.sort_values);
+    owned_hit.sort_values = sort_values;
     return .{ .hit = owned_hit, .keys = keys };
 }
 
@@ -8088,14 +8350,14 @@ fn sortAndPageSearchResultInPlace(
     observeSortCandidateSource(if (collect_sort_profile) &profile else null, "existing_hits");
     const alloc = result.alloc;
     const input_hits = result.hits;
-    result.hits = &.{};
-    const window_capacity = sortWindowCapacity(effective_req);
+    const window_capacity = @min(input_hits.len, sortWindowCapacity(effective_req));
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
     var window: []DecoratedSortHit = if (window_capacity > 0)
         try alloc.alloc(DecoratedSortHit, window_capacity)
     else
         &.{};
+    result.hits = &.{};
     var window_len: usize = 0;
     var processed_hits: usize = 0;
     var input_owned = true;
@@ -11762,18 +12024,109 @@ fn ordinalResidualScope(identity: ResidualIdentityContext, set: *const doc_set.R
     return rows;
 }
 
+fn verifyPrimaryResidualBatch(
+    identity: ResidualIdentityContext,
+    req: types.SearchRequest,
+    work: ?*value_query.Work,
+    keys: []const []const u8,
+    accepted: []bool,
+    predicate: ?*const graph_exec.PreparedPatternFilter,
+    policy: ?*const graph_exec.PreparedPatternFilter,
+) !void {
+    const executor = identity.executor;
+    const load = executor.load_many_stored_values.?;
+    const memory = @import("../../../sql/memory_budget.zig");
+    const scratch = memory.reclaimingAllocator(identity.alloc);
+    if (work) |budget| try value_query.Work.charge(&budget.documents, keys.len, req.value_search_execution.max_documents);
+
+    // Preserve batched reads for small rows. A large payload shrinks the batch
+    // before it can keep many large values live together. Only a single row
+    // can require the ordinary request allocator to read before charging bytes.
+    var width = keys.len;
+    var offset: usize = 0;
+    while (offset < keys.len) {
+        try identity.control.check();
+        const count = @min(width, keys.len - offset);
+        const end = offset + count;
+        var window: memory = .{ .backing = scratch, .limit = 8 * 1024 * 1024 };
+        const bounded_window = work != null and count > 1;
+        var batch = std.heap.ArenaAllocator.init(if (bounded_window) window.allocator() else scratch);
+        defer batch.deinit();
+        const stored = load(executor.ctx, batch.allocator(), keys[offset..end]) catch |err| {
+            if (err != error.OutOfMemory or !bounded_window or !window.allocationFailureIsLocal()) return err;
+            width = count / 2;
+            continue;
+        };
+        if (stored.len != count) return error.InvalidData;
+        if (work) |budget| {
+            var bytes: u64 = 0;
+            for (stored) |maybe_value| if (maybe_value) |value| {
+                bytes +|= value.len;
+            };
+            try value_query.Work.charge(&budget.bytes, bytes, req.value_search_execution.max_bytes);
+        }
+        for (keys[offset..end], stored, accepted[offset..end]) |key, maybe_value, *keep| {
+            try identity.control.check();
+            keep.* = false;
+            const value = maybe_value orelse continue;
+            var row = std.heap.ArenaAllocator.init(scratch);
+            defer row.deinit();
+            if (policy) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            if (predicate) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            keep.* = true;
+        }
+        offset = end;
+    }
+}
+
+test "bounded stored residual retries smaller loads without charging documents again" {
+    const alloc = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        fn load(ctx: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (keys.len > 1) {
+                // Force this window to shrink without consuming any byte budget.
+                const oversized = try a.alloc(u8, 9 * 1024 * 1024);
+                defer a.free(oversized);
+                return error.TestUnexpectedResult;
+            }
+            const values = try a.alloc(?[]u8, keys.len);
+            values[0] = try a.dupe(u8, if (std.mem.eql(u8, keys[0], "a")) "{}" else "null");
+            return values;
+        }
+    };
+    var loader: Loader = .{};
+    const identity: ResidualIdentityContext = .{
+        .alloc = alloc,
+        .executor = .{ .ctx = &loader, .text_index_entry = undefined, .load_many_stored_values = Loader.load },
+        .control = .{},
+    };
+    var work: value_query.Work = .{};
+    defer work.deinit(alloc);
+    const req: types.SearchRequest = .{ .value_search_execution = .{ .allow_scan = true, .max_documents = 2, .max_bytes = 6 } };
+    const keys = &.{ "a", "b" };
+    var accepted: [2]bool = undefined;
+    try verifyPrimaryResidualBatch(identity, req, &work, keys, &accepted, null, null);
+    try std.testing.expectEqual(@as(usize, 3), loader.calls);
+    try std.testing.expectEqual(@as(u64, 2), work.documents.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 6), work.bytes.load(.monotonic));
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, &accepted);
+}
+
 fn collectPrimaryResidualKeys(
     identity: ResidualIdentityContext,
     req: types.SearchRequest,
     seed: *const doc_set.ResolvedDocSet,
     already_visible: bool,
+    work: ?*value_query.Work,
     predicate: ?*const graph_exec.PreparedPatternFilter,
     policy: ?*const graph_exec.PreparedPatternFilter,
 ) !doc_set.ResolvedDocSet {
     const alloc = identity.alloc;
     const executor = identity.executor;
     const resolve = executor.resolve_doc_set_doc_ids.?;
-    const load = executor.load_many_stored_values.?;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -11829,15 +12182,14 @@ fn collectPrimaryResidualKeys(
         const visible = if (already_visible) requested else try executor.live_filter_doc_set.?(executor.ctx, a, &requested, executor.identity_read_generation);
         const ids = (try resolve(executor.ctx, a, &visible, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
         if (req.graph_work_budget) |budget| try budget.consumeAnchors(ids.len);
-        const stored = if (predicate != null or policy != null or !already_visible) try load(executor.ctx, a, ids) else null;
-        if (stored) |values| if (values.len != ids.len) return error.InvalidData;
-        for (ids, 0..) |id, index| {
+        if (ids.len > count) return error.InvalidData;
+        var accepted: [64]bool = @splat(true);
+        if (predicate != null or policy != null or !already_visible) {
+            try verifyPrimaryResidualBatch(identity, req, work, ids, accepted[0..ids.len], predicate, policy);
+        }
+        for (ids, accepted[0..ids.len]) |id, keep| {
             try identity.control.check();
-            if (stored) |values| {
-                const value = values[index] orelse continue;
-                if (policy) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
-                if (predicate) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
-            }
+            if (!keep) continue;
             const copy = try alloc.dupe(u8, id);
             errdefer alloc.free(copy);
             try matches.append(alloc, copy);
@@ -11847,7 +12199,7 @@ fn collectPrimaryResidualKeys(
     return .{ .doc_keys = try matches.toOwnedSlice(alloc) };
 }
 
-fn collectPrimaryResidualRange(
+fn collectPrimaryResidualFilter(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: StructuredFilterResolverExecutor,
@@ -11855,7 +12207,7 @@ fn collectPrimaryResidualRange(
     filter_json: []const u8,
 ) anyerror!?doc_set.ResolvedDocSet {
     if (req.resolved_text_doc_filter != null) return null;
-    const load = executor.load_many_stored_values orelse return null;
+    if (executor.load_many_stored_values == null) return null;
     const resolve = executor.resolve_doc_set_doc_ids orelse return null;
     const live = executor.live_filter_doc_set orelse return null;
     const identity = ResidualIdentityContext{
@@ -11868,9 +12220,13 @@ fn collectPrimaryResidualRange(
         else => return null,
     };
     defer predicate.deinit();
-    if (!predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues()) return null;
-
+    // A sorted page needs the entire eligible set before it can apply its cursor.
+    // Permit stored verification only under the caller's shared scan budget.
     const policy_json = req.authorization_filter_query_json;
+    const scan_allowed = policy_json.len != 0 and requestHasSortPageOptions(req) and
+        req.value_search_execution.allow_scan and req.value_search_work != null;
+    const predicate_needs_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
+    if (predicate_needs_scan and !scan_allowed) return null;
     var policy_parse = std.heap.ArenaAllocator.init(alloc);
     defer policy_parse.deinit();
     const scratch = policy_parse.allocator();
@@ -11885,7 +12241,6 @@ fn collectPrimaryResidualRange(
             error.OutOfMemory => return err,
             else => return null,
         };
-        if (policy.?.compiled.hasLogicalValues()) return null;
         if (std.mem.eql(u8, filter_json, req.filter_query_json)) {
             if (try stripInjectedPolicyAlloc(scratch, filter_json, policy_json)) |original| {
                 user = try graph_exec.PreparedPatternFilter.init(alloc, original);
@@ -11899,18 +12254,35 @@ fn collectPrimaryResidualRange(
     defer broad.deinit(alloc);
     const user_predicate = if (user) |*prepared| prepared else &predicate;
     const policy_predicate = if (policy) |*prepared| prepared else null;
+    const policy_needs_scan = if (policy_predicate) |prepared| prepared.compiled.hasLogicalValues() else false;
+    if (policy_needs_scan and !scan_allowed) return null;
+    const scan_work = if (predicate_needs_scan or policy_needs_scan) req.value_search_work else null;
+    if (scan_work) |work| {
+        try user_predicate.compiled.bindValueWork(work, req.value_search_execution, .scan);
+        if (policy_predicate) |prepared| try prepared.compiled.bindValueWork(work, req.value_search_execution, .scan);
+    }
     const seed = if (explicit) &positive else if (prior != null and prior.?.include != .all) &prior.?.include else broad_seed: {
         const open = executor.primary_residual_scope orelse return null;
-        broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return null;
+        // Exact exclusions can remove at most their cardinality. Stop opening
+        // the population when even that reduction cannot fit the remaining
+        // budget. Stored reads reserve their actual candidate count below.
+        const max_population: ?u64 = limit: {
+            const work = scan_work orelse break :limit null;
+            const excluded = if (prior) |filter| filter.exclude.estimatedCardinality() orelse return .none else 0;
+            if (req.filter_prefix.len != 0 or req.native_key_predicate != null) break :limit null;
+            const remaining = req.value_search_execution.max_documents -| work.documents.load(.monotonic);
+            break :limit remaining +| excluded +| req.exclude_doc_ids.len;
+        };
+        broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, max_population)) orelse return null;
         if (broad.legacy != .none) {
-            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, user_predicate, policy_predicate);
+            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, scan_work, user_predicate, policy_predicate);
             errdefer legacy.deinit(alloc);
             if (broad.rows == .none or broad.rows.estimatedCardinality() == 0) return legacy;
             var known_req = req;
             var known_scope = if (prior) |filter| filter.* else doc_set.ResolvedDocFilter{};
             known_scope.include = broad.rows;
             known_req.resolved_doc_filter = &known_scope;
-            var known = (try collectPrimaryResidualRange(alloc, known_req, executor, parsed, filter_json)) orelse return error.UnsupportedQueryRequest;
+            var known = (try collectPrimaryResidualFilter(alloc, known_req, executor, parsed, filter_json)) orelse return error.UnsupportedQueryRequest;
             errdefer known.deinit(alloc);
             if (legacy == .none) return known;
             const combined = try mergeResidualPopulationMatches(alloc, scratch, executor, &known, &legacy);
@@ -11921,7 +12293,7 @@ fn collectPrimaryResidualRange(
         break :broad_seed &broad.rows;
     };
     var domain = ordinalResidualScope(identity, seed) catch |err| switch (err) {
-        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, user_predicate, policy_predicate),
+        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, scan_work, user_predicate, policy_predicate),
         else => return err,
     };
     defer domain.deinit();
@@ -11962,13 +12334,10 @@ fn collectPrimaryResidualRange(
         const requested = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
         const keys = (try resolve(executor.ctx, row_alloc, &requested, executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
         if (keys.len != count) return error.InvalidData;
-        const stored = try load(executor.ctx, row_alloc, keys);
-        if (stored.len != count) return error.InvalidData;
-        for (keys, ordinals[0..count], stored) |key, ordinal, maybe_value| {
-            try identity.control.check();
-            const value = maybe_value orelse continue;
-            if (policy) |*prepared| if (!try prepared.matchesStored(row_alloc, key, value)) continue;
-            if (try user_predicate.matchesStored(row_alloc, key, value)) try matches.add(ordinal);
+        var accepted: [64]bool = undefined;
+        try verifyPrimaryResidualBatch(identity, req, scan_work, keys, accepted[0..count], user_predicate, policy_predicate);
+        for (ordinals[0..count], accepted[0..count]) |ordinal, keep| {
+            if (keep) try matches.add(ordinal);
         }
     }
     return .{ .ordinal_bitmap = matches };
@@ -12048,7 +12417,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
         }
     }
     if (has_match) return null;
-    const residual = collectPrimaryResidualRange(alloc, req, executor, parsed, filter_query_json) catch |err| switch (err) {
+    const residual = collectPrimaryResidualFilter(alloc, req, executor, parsed, filter_query_json) catch |err| switch (err) {
         error.UnsupportedQueryRequest => null,
         else => return err,
     };
@@ -12216,7 +12585,7 @@ fn collectMixedStructuredFilterAlloc(
         const seed = if (explicit) &positive else if (finite) &prior_filter.?.include else seed: {
             const open = executor.primary_residual_scope orelse
                 break :domain try user_matcher.executeIndexedClause(.{ .match_all = {} }, null, "/universe");
-            population = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return error.UnsupportedQueryRequest;
+            population = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, null)) orelse return error.UnsupportedQueryRequest;
             if (population.legacy != .none) {
                 var key_req = req;
                 key_req.filter_doc_ids = population.legacy.doc_keys;
@@ -12241,7 +12610,7 @@ fn collectMixedStructuredFilterAlloc(
         if (ordinalResidualScope(identity, seed)) |ordinals| {
             break :domain ordinals;
         } else |err| if (err != error.UnsupportedQueryRequest) return err;
-        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null);
+        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null, null);
         if (owned_keys == .none) return .none;
         var slots = roaring.RoaringBitmap.init(alloc);
         errdefer slots.deinit();
@@ -12993,7 +13362,11 @@ fn collectStructuredFilterTextDocNumsAlloc(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (patternFilterValueHasRole(parsed)) return null;
     const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
 
@@ -13085,7 +13458,11 @@ fn collectStructuredFilterDocIdsAlloc(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (patternFilterValueHasRole(parsed)) return null;
     const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
 
@@ -13249,7 +13626,7 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+    const coverage = snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         snapshot,
         field,
         mapping,
@@ -13261,7 +13638,16 @@ fn searchQueryCanUseMappedDocValues(
             .sort_or_legacy_filter
         else
             numeric_range_mode,
-    );
+    ) catch |err| switch (err) {
+        // Another reader can be loading the immutable range witness or the
+        // typed column coverage. Leave predicate evaluation to the existing
+        // fallback until that proof is published.
+        error.StorageReadTemporarilyUnavailable => {
+            try control.check();
+            return false;
+        },
+        else => return err,
+    };
     return coverage.status == .covered;
 }
 
@@ -13784,6 +14170,14 @@ fn validateStructuredFilterGrammar(
         try validateStandardRangeGrammar(range_query);
         return;
     }
+    if (value.object.get("reachable")) |reachable| {
+        try validateReachableGrammar(reachable);
+        return;
+    }
+    if (value.object.get("similar")) |similar| {
+        try validateSimilarGrammar(similar);
+        return;
+    }
     inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |compound| {
         if (value.object.get(compound)) |children| {
             try validateStructuredFilterChildren(
@@ -13891,6 +14285,80 @@ fn validateStructuredMatchGrammar(value: std.json.Value) !void {
     }
     var recognized: usize = 2;
     if (value.object.get("analyzer") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+const reachable_grammar_max_depth: u8 = 8;
+const reachable_grammar_max_leaf_values: usize = 16_384;
+
+/// Structural admission for `{"reachable": {...}}`. Resolution against a
+/// live graph index happens later, under the DB lock
+/// (`db.rewriteMembershipPredicatesLocked`); admission only bounds shape so
+/// malformed requests fail before any traversal work is scheduled.
+fn validateReachableGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const start = value.object.get("start") orelse return error.InvalidArgument;
+    if (start != .object or start.object.count() != 1) return error.InvalidArgument;
+    const keys = start.object.get("keys") orelse return error.InvalidArgument;
+    if (keys != .array or keys.array.items.len == 0 or keys.array.items.len > reachable_grammar_max_leaf_values) {
+        return error.InvalidArgument;
+    }
+    for (keys.array.items) |key| if (key != .string or key.string.len == 0) return error.InvalidArgument;
+    if (value.object.get("edge_types")) |edge_types| {
+        if (edge_types != .array or edge_types.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (edge_types.array.items) |edge_type| {
+            if (edge_type != .string or edge_type.string.len == 0) return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("direction")) |direction| {
+        if (direction != .string) return error.InvalidArgument;
+        if (!std.mem.eql(u8, direction.string, "out") and
+            !std.mem.eql(u8, direction.string, "in") and
+            !std.mem.eql(u8, direction.string, "both"))
+        {
+            return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("max_depth")) |max_depth| {
+        const depth = jsonU8(max_depth) orelse return error.InvalidArgument;
+        if (depth < 1 or depth > reachable_grammar_max_depth) return error.InvalidArgument;
+    }
+    if (value.object.get("include_start")) |include_start| {
+        if (include_start != .bool) return error.InvalidArgument;
+    }
+    var recognized: usize = 2; // index, start
+    if (value.object.get("edge_types") != null) recognized += 1;
+    if (value.object.get("direction") != null) recognized += 1;
+    if (value.object.get("max_depth") != null) recognized += 1;
+    if (value.object.get("include_start") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+/// Structural admission for `{"similar": {...}}`. `vector` or `text` must be
+/// present (never both); dense resolution happens later, under the DB lock.
+fn validateSimilarGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const vector = value.object.get("vector");
+    const text = value.object.get("text");
+    if ((vector == null) == (text == null)) return error.InvalidArgument;
+    if (vector) |v| {
+        if (v != .array or v.array.items.len == 0 or v.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (v.array.items) |item| _ = try jsonOptionalF64Strict(item) orelse return error.InvalidArgument;
+    }
+    if (text) |t| {
+        if (t != .string or t.string.len == 0) return error.InvalidArgument;
+    }
+    const max_distance = try jsonOptionalF64Strict(value.object.get("max_distance") orelse return error.InvalidArgument) orelse return error.InvalidArgument;
+    if (max_distance < 0) return error.InvalidArgument;
+    const recognized: usize = 3; // index, vector|text, max_distance
     if (recognized != value.object.count()) return error.InvalidArgument;
 }
 
@@ -15067,6 +15535,7 @@ fn jsonU8(value: std.json.Value) ?u8 {
             const parsed: i64 = @intFromFloat(number);
             break :blk std.math.cast(u8, parsed);
         },
+        .number_string => |text| std.fmt.parseInt(u8, text, 10) catch null,
         else => null,
     };
 }
@@ -15323,15 +15792,25 @@ pub fn exactStructuredFilterDocIdsAlloc(
     alloc: Allocator,
     filter_query_json: []const u8,
 ) !?[]const []const u8 {
+    return exactStructuredFilterDocIdsCachedAlloc(alloc, filter_query_json, null);
+}
+
+/// `exactStructuredFilterDocIdsAlloc` reading the request's parsed filter
+/// when it belongs to `filter_query_json`.
+pub fn exactStructuredFilterDocIdsCachedAlloc(
+    alloc: Allocator,
+    filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
+) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch |err| switch (err) {
+    const parsed_tree = filter_predicate.treeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed.value)) orelse return null;
+    if (patternFilterValueHasRole(parsed_tree)) return null;
+    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed_tree)) orelse return null;
     var ids = std.ArrayListUnmanaged([]const u8).empty;
     defer ids.deinit(arena_alloc);
     if (try collectExactDocIds(arena_alloc, compiled, &ids)) return try dupeDocIdSliceAlloc(alloc, ids.items);
@@ -16836,6 +17315,33 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Keep the ranked prefix and its boundary ties. The DB sort resolves public
+/// IDs within each tie. An unordered scorer result takes the full sort path.
+fn scoreWindowCandidates(
+    hits: []const search_mod.ScoredHit,
+    window: usize,
+    req: types.SearchRequest,
+    worker_stop: ?*const std.atomic.Value(bool),
+) ![]const search_mod.ScoredHit {
+    if (hits.len <= window) return hits;
+    const control: QueryExecutionControl = .{
+        .worker_stop = worker_stop,
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+    };
+    const boundary = hits[window - 1].score;
+    var kept = window;
+    var previous = hits[0].score;
+    for (hits, 0..) |hit, i| {
+        if (i % 1024 == 0) try control.check();
+        // Leave invalid scores to the same validation as an untrimmed page.
+        if (!std.math.isFinite(hit.score) or hit.score > previous) return hits;
+        if (i >= window and hit.score == boundary) kept = i + 1;
+        previous = hit.score;
+    }
+    return hits[0..kept];
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -16927,6 +17433,9 @@ pub fn searchTextQuery(
     var apply_broad_live_all_docs = can_apply_live_all_docs;
     var live_visibility: ?TextLiveVisibilityProducer = null;
     defer if (live_visibility) |*visibility| visibility.deinit();
+    // Identity proves every candidate visible at the read generation: all
+    // documents are visible, or the live identity filter constrains scoring.
+    var identity_visibility_proven = false;
     if (can_apply_live_all_docs and executor.live_filter_doc_set != null and !executor.native_count_visibility_exact) {
         const needs_full_visibility = if (executor.requires_full_candidate_visibility_filter) |requires|
             try requires(executor.ctx, effective_req.identity_read_generation)
@@ -16939,7 +17448,9 @@ pub fn searchTextQuery(
                 false;
             if (all_visible) {
                 apply_broad_live_all_docs = false;
+                identity_visibility_proven = true;
             } else if (try snapshot.hasDocOrdinalCoverage()) {
+                identity_visibility_proven = true;
                 live_visibility = .{
                     .alloc = alloc,
                     .snapshot = snapshot,
@@ -17145,7 +17656,7 @@ pub fn searchTextQuery(
             .total_hits = 0,
             .sort_profile = score_profile,
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, false);
     }
     const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
         executor,
@@ -17356,6 +17867,15 @@ pub fn searchTextQuery(
     var execute_ns: u64 = 0;
     var hits_ns: u64 = 0;
     var postprocess_ns: u64 = 0;
+    // A score-only order (`_score` desc, optionally `_id` asc) needs no field
+    // values: order the scored candidates in memory and verify stored
+    // presence for the requested window, growing it when rows are missing,
+    // as the unordered top-k does, instead of for every candidate. Composed
+    // reciprocal-rank fusion orders each source this way.
+    var score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
+        !chunk_backed and !group_chunk_parents and !effective_req.count_only and effective_req.limit != 0 and
+        effective_req.aggregations_json.len == 0 and effective_req.graph_queries.len == 0 and doc_predicate == null;
+    var score_window: u32 = @max(@as(u32, 16), (requested_visible_end +| 1) *| 2);
 
     while (true) {
         try checkSearchRequestDeadline(effective_req);
@@ -17411,8 +17931,13 @@ pub fn searchTextQuery(
         else
             null;
 
+        const candidate_hits = if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0)
+            try scoreWindowCandidates(result.hits, score_window, effective_req, executor.worker_stop)
+        else
+            result.hits;
+
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var hits = try alloc.alloc(types.SearchHit, result.hits.len);
+        var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
         var initialized: usize = 0;
         var owns_hits = true;
         errdefer {
@@ -17422,7 +17947,7 @@ pub fn searchTextQuery(
             }
         }
 
-        for (result.hits, 0..) |hit, i| {
+        for (candidate_hits, 0..) |hit, i| {
             if (i % 256 == 0) {
                 try (QueryExecutionControl{ .worker_stop = executor.worker_stop }).check();
             }
@@ -17484,6 +18009,20 @@ pub fn searchTextQuery(
         if (collect_score_timing) hits_ns += platform_time.monotonicNs() - hits_start_ns;
 
         owns_hits = false;
+        var skipped_score_candidates = false;
+        var score_window_full = false;
+        if (score_only_window) {
+            // Consumes `hits`: the cursor applies, then the window is kept.
+            var window: types.SearchResult = .{ .alloc = alloc, .hits = hits, .total_hits = result.total_hits, .graph_results = &.{} };
+            errdefer window.deinit();
+            var window_req = effective_req;
+            window_req.offset = 0;
+            window_req.limit = score_window;
+            try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
+            skipped_score_candidates = window.hits.len < result.hits.len;
+            score_window_full = window.hits.len >= score_window;
+            hits = window.hits;
+        }
         const postprocess_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         const exhaustive_candidate_window = candidate_limit >= full_candidate_limit and
             result.hits.len == @as(usize, result.total_hits);
@@ -17500,11 +18039,23 @@ pub fn searchTextQuery(
                 .gte => .gte,
             },
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, identity_visibility_proven and effective_req.aggregation_doc_value_scan and !chunk_backed);
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
         const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
+        if (skipped_score_candidates and out.hits.len < requested_visible_end) {
+            // A short page needs an exhaustion proof. Grow while the limit
+            // cut the window. If only the cursor cut it, verify the corpus
+            // once so the final page reports a consistent total.
+            out.deinit();
+            if (score_window_full) score_window = score_window *| 2 else score_only_window = false;
+            continue;
+        }
+        if (skipped_score_candidates) {
+            out.total_hits = visible_candidate_count;
+            out.total_hits_relation = .gte;
+        }
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
             paging,
             out,
@@ -17966,10 +18517,10 @@ pub fn collectSearchRequestTextStats(
             text_entry.lockAnalysisShared();
             defer text_entry.unlockAnalysisShared();
             if (req.filter_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, req.parsed_filter, text_entry.text_analysis, text_entry.runtime_schema);
             }
             if (req.exclusion_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, req.parsed_exclusion, text_entry.text_analysis, text_entry.runtime_schema);
             }
         }
     }
@@ -18511,9 +19062,11 @@ fn collectPatternFilterQueryTerms(
     stats_map: *std.StringHashMapUnmanaged(SearchRequestTextStatEntry),
     index_name: ?[]const u8,
     filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
     text_analysis: introducer_mod.TextAnalysisConfig,
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return;
     defer parsed.deinit();
     try collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
@@ -18822,6 +19375,7 @@ fn searchDenseInternal(
     while (true) {
         var score_exactness = SortPlanExactness.approximate;
         var projected_source_profile = ProjectedSourceLoadProfile{};
+        defer profile.projected_document_batches +|= projected_source_profile.batch_count;
         const hbc_effective_k: u32 = if (full_candidate_window) candidate_window else score_order_k;
         // Adaptive hierarchy grouping can grow k well beyond the original
         // query page. Calibrate recall for the window actually sent to HBC on
@@ -24726,24 +25280,10 @@ const ValueExecution = struct {
         errdefer producer.matcher.deinit();
         producer.matcher.work = self.req.value_search_work orelse &self.local_work;
         producer.matcher.policy = self.req.value_search_execution;
-        var candidate: ?search_mod.SearchQuery = null;
-        if (spec.case_sensitive and spec.text.len != 0) {
-            if (spec.kind == .equals) {
-                if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "keyword")) |field| {
-                    candidate = .{ .term = .{ .field = field, .term = spec.text } };
-                    producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, field);
-                }
-            } else {
-                const literal = if (spec.kind == .contains) spec.text else producer.matcher.pattern.?.prefilter;
-                if (longestAsciiFragment(literal)) |fragment| {
-                    if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "substring")) |field| {
-                        const folded = try arena.dupe(u8, fragment);
-                        for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
-                        candidate = .{ .prefix = .{ .field = field, .prefix = folded } };
-                    }
-                }
-            }
-        }
+        const candidate = try valueIndexCandidate(arena, self.scope, schema, analysis, &producer.matcher);
+        if (candidate) |query| if (query == .term) {
+            producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, query.term.field);
+        };
         if (candidate) |query| {
             producer.candidate = try search_mod.searchQueryToFilterArena(arena, query);
         } else if (!self.req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -25471,6 +26011,28 @@ pub fn longestAsciiFragment(text: []const u8) ?[]const u8 {
     return best[0..@min(best.len, 32)];
 }
 
+/// Use only candidates that cover every match of the original value predicate.
+pub fn valueIndexCandidate(
+    a: Allocator,
+    scope: index_manager_mod.ValueProjectionScope,
+    schema: ?runtime_schema_mod.TableSchema,
+    analysis: introducer_mod.TextAnalysisConfig,
+    matcher: *const value_query.Matcher,
+) !?search_mod.SearchQuery {
+    const spec = matcher.spec;
+    if (!spec.case_sensitive or spec.text.len == 0) return null;
+    if (spec.kind == .equals) {
+        const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "keyword")) orelse return null;
+        return .{ .term = .{ .field = field, .term = spec.text } };
+    }
+    const literal = if (spec.kind == .contains) spec.text else matcher.pattern.?.prefilter;
+    const fragment = longestAsciiFragment(literal) orelse return null;
+    const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "substring")) orelse return null;
+    const folded = try a.dupe(u8, fragment);
+    for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return .{ .prefix = .{ .field = field, .prefix = folded } };
+}
+
 /// Resolve by source mapping and analyzer, never by a guessed suffix. Every
 /// document schema must agree; otherwise use the explicitly permitted scan.
 pub fn valueRepresentation(a: Allocator, scope: index_manager_mod.ValueProjectionScope, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
@@ -25496,6 +26058,12 @@ fn textQueryToSearchQueryWithValues(
     runtime_schema: ?runtime_schema_mod.TableSchema,
     values: ?*ValueExecution,
 ) anyerror!search_mod.SearchQuery {
+    if (try expandUnfedAllAlloc(alloc, text_query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return textQueryToSearchQueryWithValues(alloc, expanded, text_analysis, runtime_schema, values);
+    }
     return switch (text_query) {
         .value => |spec| if (values) |execution| try execution.prepare(alloc, spec, text_analysis, runtime_schema) else return error.UnsupportedQueryRequest,
         .autocomplete => |query| blk: {
@@ -25660,6 +26228,82 @@ fn textQueryToSearchQueryWithValues(
     };
 }
 
+/// `_all` collects text a table's schema opts in (`x-antfly-include-in-all`);
+/// schemaless tables put every string there. When a declared schema feeds it
+/// nothing, a query on `_all` would match nothing, so it means what it does
+/// for a schemaless table: every declared text field. The expansion is a
+/// `should` over those fields plus the original `_all` clause, so an index
+/// that does hold `_all` postings (selected-field and member indexes) still
+/// matches. Nothing is reindexed; null leaves the query as written.
+/// Set while lowering an expansion: its own `_all` clause lowers as written.
+threadlocal var expanding_all = false;
+
+fn expandUnfedAllAlloc(alloc: Allocator, query: types.TextQuery, runtime_schema: ?runtime_schema_mod.TableSchema) !?types.TextQuery {
+    if (expanding_all) return null;
+    const field = switch (query) {
+        .match => |leaf| leaf.field,
+        .match_phrase => |leaf| leaf.field,
+        .prefix => |leaf| leaf.field,
+        .term => |leaf| leaf.field,
+        .fuzzy => |leaf| leaf.field,
+        .phrase => |leaf| leaf.field,
+        .multi_phrase => |leaf| leaf.field,
+        .wildcard => |leaf| leaf.field,
+        .regexp => |leaf| leaf.field,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field, "_all")) return null;
+    const schema = runtime_schema orelse return null;
+    if (!allFieldUnfed(schema)) return null;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
+    for (schema.full_text_documents) |document| for (document.fields) |text_field| {
+        // Roots only: companions (`.keyword`, `._2gram`, ...) never join `_all`.
+        if (!std.mem.eql(u8, text_field.emitted_name, text_field.path)) continue;
+        if (std.mem.eql(u8, text_field.emitted_name, "_all") or std.mem.eql(u8, text_field.analyzer, "keyword")) continue;
+        try names.put(alloc, text_field.emitted_name, {});
+    };
+    if (names.count() == 0) return null;
+    const clauses = try alloc.alloc(types.TextQuery, names.count() + 1);
+    for (names.keys(), clauses[0..names.count()]) |name, *clause| clause.* = withField(query, name);
+    clauses[names.count()] = withField(query, "_all");
+    return .{ .bool_query = .{ .should = clauses, .min_should = 1, .boost = textQueryBoost(query) } };
+}
+
+/// True when nothing in a declared schema writes into `_all` (see the
+/// document mapper's `_all` producers).
+fn allFieldUnfed(schema: runtime_schema_mod.TableSchema) bool {
+    if (!mapper_mod.runtimeHasSchemaDrivenText(schema)) return false;
+    for (schema.exact_fields) |exact| if (exact.mapping.include_in_all) return false;
+    for (schema.dynamic_templates) |template| if (template.mapping.include_in_all) return false;
+    for (schema.full_text_documents) |document| {
+        if (document.open_dynamic_paths.len != 0 or document.infer_type_dynamic_paths.len != 0) return false;
+        for (document.fields) |text_field| if (text_field.include_in_all) return false;
+        for (document.dynamic_rules) |rule| for (rule.variants) |variant| if (variant.include_in_all) return false;
+    }
+    return true;
+}
+
+fn textQueryBoost(query: types.TextQuery) f32 {
+    return switch (query) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.boost,
+        else => 1,
+    };
+}
+
+/// The same leaf on another field; the outer `should` carries its boost.
+fn withField(query: types.TextQuery, field: []const u8) types.TextQuery {
+    var copy = query;
+    switch (copy) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |*leaf| {
+            leaf.field = field;
+            leaf.boost = 1;
+        },
+        else => unreachable,
+    }
+    return copy;
+}
+
 // A missing clause means analysis removed its entire text. Keep actual
 // match-none queries and terms with no postings in the Boolean expression.
 fn lowerQueryStringClause(
@@ -25704,6 +26348,13 @@ fn lowerQueryStringClause(
         } };
     }
 
+    // Expand before pruning so each field's clause is pruned by its own analysis.
+    if (try expandUnfedAllAlloc(alloc, query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return lowerQueryStringClause(alloc, expanded, text_analysis, runtime_schema);
+    }
     var lowered = try textQueryToSearchQuery(alloc, query, text_analysis, runtime_schema);
     switch (lowered) {
         inline .match, .phrase => |*clause| {
@@ -27657,6 +28308,48 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
+}
+
+test "text on _all searches declared text fields when the schema feeds _all nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const text_analysis: introducer_mod.TextAnalysisConfig = .{};
+    const fields = [_]runtime_schema_mod.FullTextField{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
+        .{ .path = "body", .emitted_name = "body.keyword", .analyzer = "keyword" },
+        .{ .path = "title", .emitted_name = "title", .analyzer = "standard" },
+        .{ .path = "sku", .emitted_name = "sku", .analyzer = "keyword" },
+    };
+    const documents = [_]runtime_schema_mod.FullTextDocument{
+        .{ .name = "doc", .fields = &fields },
+        .{ .name = "other", .fields = fields[0..1] },
+    };
+    const declared: runtime_schema_mod.TableSchema = .{ .full_text_documents = &documents };
+    const query: types.TextQuery = .{ .match = .{ .field = "_all", .text = "computer", .boost = 2 } };
+
+    const expanded = try textQueryToSearchQuery(alloc, query, text_analysis, declared);
+    try std.testing.expect(expanded == .bool_query);
+    const should = expanded.bool_query.should;
+    // Root text fields, then `_all` itself; companions and keyword roots are out.
+    try std.testing.expectEqual(@as(usize, 3), should.len);
+    try std.testing.expectEqualStrings("body", should[0].match.field);
+    try std.testing.expectEqualStrings("title", should[1].match.field);
+    try std.testing.expectEqualStrings("_all", should[2].match.field);
+    try std.testing.expectEqual(@as(f32, 2), expanded.bool_query.boost);
+    try std.testing.expectEqual(@as(f32, 1), should[0].match.boost);
+
+    // A schema that opts fields into `_all`, and schemaless tables, keep `_all`.
+    var opted_fields = fields;
+    opted_fields[0].include_in_all = true;
+    const opted_documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &opted_fields }};
+    const opted = try textQueryToSearchQuery(alloc, query, text_analysis, .{ .full_text_documents = &opted_documents });
+    try std.testing.expectEqualStrings("_all", opted.match.field);
+    const schemaless = try textQueryToSearchQuery(alloc, query, text_analysis, null);
+    try std.testing.expectEqualStrings("_all", schemaless.match.field);
+    // Named fields are never rewritten.
+    const named = try textQueryToSearchQuery(alloc, .{ .match = .{ .field = "body", .text = "x" } }, text_analysis, declared);
+    try std.testing.expectEqualStrings("body", named.match.field);
 }
 
 test "multi_match bool_prefix index prefix uses trailing shingle window" {
@@ -31848,6 +32541,12 @@ test "score sort uses hit score and implicit id cursor" {
     defer first_page.deinit();
 
     const order_by = [_]types.SortField{.{ .field = "_score", .desc = true }};
+    try sortAndPageSearchResultInPlace(&first_page, .{
+        .order_by = &order_by,
+        .include_stored = false,
+        .limit = 2,
+    }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
+
     try sortAndPageSearchResultInPlace(&first_page, .{
         .order_by = &order_by,
         .include_stored = false,
@@ -42836,6 +43535,35 @@ test "time series exact keyword filters admit empty shards without accepting mis
     defer a.free(bytes);
     try writer.addSegment(bytes);
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+}
+
+test "cold numeric range proof contention declines the indexed plan" {
+    const a = std.testing.allocator;
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "retention_years", .source_field = "retention_years", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "match", .value = "{\"body\":\"page\",\"retention_years\":6}" },
+        .{ .key = "other", .value = "{\"body\":\"page\",\"retention_years\":2}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "retention_years", .min = 6, .max = 6, .inclusive_max = true } };
+    {
+        const directory = snapshot.segments[0].reader.encoded().numeric_range_directory.?;
+        try std.testing.expect(directory.lock.tryLock());
+        defer directory.lock.unlock();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
+        try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    }
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
+    defer a.free(matches);
+    try std.testing.expectEqualSlices(u32, &.{0}, matches);
 }
 
 test "optional numeric range coverage survives compaction and rejects unproven inputs" {

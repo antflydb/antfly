@@ -66,6 +66,30 @@ export function selectWhisperToken(logits, vocabSize, { suppressed, beginSuppres
   return eos.has(best) ? null : best;
 }
 
+// Bound text before trimming, encoding, or copying it to a worker.
+const WHISPER_PROMPT_MAX_CHARS = 8192;
+
+export function normalizeWhisperPrompt(prompt) {
+  if (prompt === undefined) return '';
+  if (typeof prompt !== 'string') throw new TypeError('prompt must be a string');
+  let start = Math.max(0, prompt.length - WHISPER_PROMPT_MAX_CHARS);
+  if (start > 0 && /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(prompt.slice(start - 1, start + 1))) start++;
+  return prompt.slice(start).trim();
+}
+
+// OpenAI Whisper keeps at most half the decoder context, including the token
+// that opens the previous-text slot. Leave room for the model prefix and one output token.
+export function whisperPromptIds(ids, { prefix, startOfPrev, control, timestampStart }, maxTargetPositions) {
+  if (startOfPrev === undefined) throw new Error('This Whisper checkpoint has no <|startofprev|> token; prompt is unsupported');
+  if (ids.some(id => id < 0 || id >= timestampStart || control.has(id))) {
+    throw new Error('prompt must not contain Whisper control tokens such as <|endoftext|>');
+  }
+  if (!ids.length) return [];
+  const limit = Math.min(Math.floor(maxTargetPositions / 2) - 1, maxTargetPositions - prefix.length - 2);
+  if (limit < 1) throw new RangeError('This Whisper checkpoint has no room for a prompt');
+  return [startOfPrev, ...ids.slice(Math.max(0, ids.length - limit))];
+}
+
 // Instantiated only on the thread that owns the model and linear memory.
 export class WhisperSession {
   constructor(abi) {
@@ -183,16 +207,34 @@ export class WhisperSession {
     });
   }
 
-  transcribe({ samples, sampleRate, channels }, maxTokens) {
+  #promptIds(prompt) {
+    const { tok, controls, config } = this.bundle;
+    const abi = this.abi;
+    // Whisper text tokens carry their leading space; a prompt reads as text before the transcript.
+    const bytes = encoder.encode(` ${prompt}`);
+    return withBuffers(abi, alloc => {
+      // Byte-level BPE emits at most one token per byte before merges.
+      // Leave a sentinel slot to detect truncation by a checkpoint's normalizer.
+      const capacity = bytes.length + 1;
+      const out = alloc(capacity * 4);
+      const input = alloc(bytes.length, Uint8Array, bytes);
+      const count = abi.invoke('tokenize_raw', [tok, input, abi.size(bytes.length), out, capacity]);
+      if (count === capacity) throw new RangeError('Whisper tokenizer expanded the prompt beyond its tokenization budget');
+      return whisperPromptIds(abi.view(Int32Array, out, count), controls, config.max_target_positions);
+    });
+  }
+
+  transcribe({ samples, sampleRate, channels }, maxTokens, prompt) {
     const abi = this.abi;
     if (!this.bundle) throw new Error('Load a Whisper bundle before transcribing');
     const { model, tok, controls, config } = this.bundle;
-    const available = config.max_target_positions - controls.prefix.length;
+    const start = performance.now();
+    const initial = prompt ? [...this.#promptIds(prompt), ...controls.prefix] : controls.prefix;
+    const available = config.max_target_positions - initial.length;
     const budget = maxTokens === undefined ? Math.min(96, available) : maxTokens;
     if (!Number.isInteger(budget) || budget <= 0 || budget > available) {
       throw new RangeError(`max_tokens must be an integer between 1 and ${available}`);
     }
-    const start = performance.now();
     const text = withBuffers(abi, alloc => {
       let request = 0;
       try {
@@ -207,11 +249,11 @@ export class WhisperSession {
           }
           return abi.invoke('whisper_request_create', [model, mel, abi.size(melCount), frames]);
         });
-        const tokens = alloc(controls.prefix.length * 8, BigInt64Array, int64(controls.prefix));
+        const tokens = alloc(initial.length * 8, BigInt64Array, int64(initial));
         const logits = alloc(checkedElements(config.vocab_size) * 4);
         const outputIds = [];
         for (let step = 0; step < budget; step++) {
-          const rows = step === 0 ? controls.prefix.length : 1;
+          const rows = step === 0 ? initial.length : 1;
           const written = abi.invoke('whisper_request_step', [model, request, tokens, abi.size(rows), logits, abi.size(config.vocab_size)]);
           const token = selectWhisperToken(abi.view(Float32Array, logits, written), config.vocab_size, controls, step === 0);
           if (token === null) break;

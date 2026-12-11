@@ -442,6 +442,22 @@ pub const StreamingWriter = struct {
     }
 };
 
+fn updateSegmentChecksum(crc: *Crc32, bytes: []const u8, mapped: bool) void {
+    const advice = @import("mapped_checksum_read.zig");
+    if (!mapped or bytes.len < std.heap.page_size_min or @import("builtin").os.tag != .linux) {
+        crc.update(bytes);
+        return;
+    }
+    var rest = bytes;
+    while (rest.len != 0) {
+        const count = @min(advice.max_advice_bytes, rest.len);
+        var hint = advice.advise(rest[0..count]);
+        crc.update(rest[0..count]);
+        hint.release();
+        rest = rest[count..];
+    }
+}
+
 pub const Reader = struct {
     data: []const u8,
     index_offset: usize,
@@ -449,6 +465,7 @@ pub const Reader = struct {
     range: ?Range = null,
     index_crc: Crc32,
     entry_count: usize,
+    mapped_checksums: bool = false,
 
     pub const Range = struct {
         context: *anyopaque,
@@ -474,14 +491,19 @@ pub const Reader = struct {
         }
         try range.read_into(range.context, region.offset, data[0..region.len]);
         @memcpy(data[region.len..], &footer);
-        return initParts(data, range);
+        return initParts(data, range, false);
     }
 
     pub fn init(data: []const u8) !Reader {
-        return initParts(data, null);
+        return initWithMappedChecksums(data, false);
     }
 
-    fn initParts(data: []const u8, range: ?Range) !Reader {
+    /// Set mapped only for pinned, immutable file-backed bytes.
+    pub fn initWithMappedChecksums(data: []const u8, mapped: bool) !Reader {
+        return initParts(data, null, mapped);
+    }
+
+    fn initParts(data: []const u8, range: ?Range, mapped: bool) !Reader {
         if (data.len < footer_size) return error.CorruptedPostingSegment;
         const footer = data[data.len - footer_size ..];
         if (!std.mem.eql(u8, footer[footer_size - magic.len ..], &magic)) return error.BadPostingSegmentMagic;
@@ -501,7 +523,7 @@ pub const Reader = struct {
         ) catch return error.CorruptedPostingSegment;
         var index_crc = Crc32.init();
         const directory_offset = data.len - footer_size - index_region.len;
-        index_crc.update(data[directory_offset..][0..index_region.len]);
+        updateSegmentChecksum(&index_crc, data[directory_offset..][0..index_region.len], mapped);
         if (readU32(footer[16..20]) != index_crc.final()) return error.PostingSegmentChecksumMismatch;
         const reader: Reader = .{
             .data = data,
@@ -509,6 +531,7 @@ pub const Reader = struct {
             .directory_offset = directory_offset,
             .range = range,
             .index_crc = index_crc,
+            .mapped_checksums = mapped,
             .entry_count = entry_count,
         };
         try reader.validateIndex();
@@ -689,6 +712,25 @@ pub fn admissionChecksum(data: []const u8) !u32 {
     return reader.admissionChecksum();
 }
 
+/// Resolve immutable metadata newest first. Already resolved positions belong
+/// to a newer generation. A deletion resolves its position to null.
+pub fn resolveMetadataDeltas(deltas: []VerifiedReader, ids: []const u64, values: []?[]const u8, resolved: []bool) !void {
+    std.debug.assert(ids.len == values.len and ids.len == resolved.len);
+    var remaining = deltas.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        for (ids, 0..) |id, i| {
+            if (resolved[i]) continue;
+            if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
+                values[i] = value;
+            } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
+                values[i] = null;
+            } else continue;
+            resolved[i] = true;
+        }
+    }
+}
+
 pub const VerifiedReader = struct {
     const Verification = std.atomic.Value(u8);
     const unknown: u8 = 0;
@@ -833,7 +875,9 @@ pub const VerifiedReader = struct {
             corrupt => return error.PostingSegmentChecksumMismatch,
             else => {},
         }
-        if (Crc32.hash(bytes) != entry.checksum) {
+        var crc = Crc32.init();
+        updateSegmentChecksum(&crc, bytes, self.reader.mapped_checksums);
+        if (crc.final() != entry.checksum) {
             self.verification[index].store(corrupt, .release);
             return error.PostingSegmentChecksumMismatch;
         }
@@ -1270,4 +1314,33 @@ test "posting segment streaming writer is byte-compatible and admission-safe" {
     try std.testing.expectEqual(expected.len, finish.bytes);
     try std.testing.expectEqualSlices(u8, expected, sink.out.items);
     try std.testing.expectEqual(try admissionChecksum(expected), finish.admission_checksum);
+}
+
+test "immutable metadata overlays preserve deletion, resurrection and newer pinned values" {
+    const alloc = std.testing.allocator;
+    var first = Writer.init(alloc);
+    defer first.deinit();
+    try first.appendValueBorrowedAt(1, .vector_metadata, 1, "old");
+    try first.appendValueBorrowedAt(2, .vector_metadata_tombstone, 1, "");
+    var second = Writer.init(alloc);
+    defer second.deinit();
+    try second.appendValueBorrowedAt(1, .vector_metadata_tombstone, 2, "");
+    try second.appendValueBorrowedAt(2, .vector_metadata, 2, "new");
+    const older = try first.build();
+    defer alloc.free(older);
+    const newer = try second.build();
+    defer alloc.free(newer);
+    var readers: [2]VerifiedReader = undefined;
+    readers[0] = try VerifiedReader.init(alloc, older);
+    defer readers[0].deinit();
+    readers[1] = try VerifiedReader.init(alloc, newer);
+    defer readers[1].deinit();
+    const ids = [_]u64{ 1, 2, 2, 3, 4 };
+    var values = [_]?[]const u8{ null, null, "wal", null, null };
+    var resolved = [_]bool{ false, false, true, false, true };
+    try resolveMetadataDeltas(&readers, &ids, &values, &resolved);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, true }, &resolved);
+    try std.testing.expect(values[0] == null and values[3] == null and values[4] == null);
+    try std.testing.expectEqualStrings("new", values[1].?);
+    try std.testing.expectEqualStrings("wal", values[2].?);
 }

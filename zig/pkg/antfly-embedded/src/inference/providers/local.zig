@@ -956,7 +956,7 @@ pub const Provider = struct {
 
         const url = try std.fmt.allocPrint(self.allocator, "{s}/generate", .{self.base_url});
         defer self.allocator.free(url);
-        const json_body = try inference.chatRequestJsonWithOptionsAlloc(self.allocator, model, messages, .termite_native, .{
+        const json_body = try inference.chatRequestJsonWithOptionsAlloc(self.allocator, model, messages, .antfly_native, .{
             .response_format_json = self.response_format_json,
             .logprobs = self.logprobs,
             .top_logprobs = 64,

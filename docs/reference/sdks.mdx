@@ -184,21 +184,21 @@ The bearer token is an API key encoded as `base64(key_id:key_secret)`, the same 
 <CodeTabs persistKey="sdk-lang" samples={[
   {
     language: "Go",
-    code: `import "github.com/antflydb/antfly/go/pkg/sdk/query"\n\nfullText := query.NewQueryString("laptop")\nresults, err := client.Query(ctx, antfly.QueryRequest{\n\tTable:          "products",\n\tFullTextSearch: &fullText,\n\tLimit:          10,\n})\nif err != nil {\n\tlog.Fatal(err)\n}\n\nfor _, hit := range results.Responses[0].Hits.Hits {\n\tfmt.Printf("%s: %v\\n", hit.ID, hit.Source)\n}`
+    code: `results, err := client.Query(ctx, antfly.QueryRequest{\n\tTable: "products",\n\tRetrievers: map[string]antfly.QueryRetriever{\n\t\t"text": {Text: antfly.TextRetriever{Query: map[string]any{\n\t\t\t"match": map[string]any{"field": "name", "text": "laptop"},\n\t\t}}},\n\t},\n\tLimit: 10,\n})\nif err != nil {\n\tlog.Fatal(err)\n}\n\nfor _, hit := range results.Responses[0].Hits.Hits {\n\tfmt.Printf("%s: %v\\n", hit.ID, hit.Source)\n}`
   },
   {
     language: "TypeScript",
-    code: `const results = await client.query({\n  table: 'products',\n  full_text_search: { query: 'laptop' },\n  limit: 10,\n});\n\nfor (const hit of results?.hits?.hits ?? []) {\n  console.log(hit._id, hit._source);\n}`
+    code: `const results = await client.query({\n  table: 'products',\n  retrievers: { text: { text: { query: { match: { field: 'name', text: 'laptop' } } } } },\n  limit: 10,\n});\n\nfor (const hit of results?.hits?.hits ?? []) {\n  console.log(hit._id, hit._source);\n}`
   },
   {
     language: "Python",
-    code: `results = client.query(\n    table='products',\n    full_text_search={'query': 'laptop'},\n    limit=10,\n)\n\nfor hit in results.responses[0].hits.hits:\n    print(hit.field_id, hit.field_source)`
+    code: `results = client.query(\n    table='products',\n    retrievers={'text': {'text': {'query': {'match': {'field': 'name', 'text': 'laptop'}}}}},\n    limit=10,\n)\n\nfor hit in results.responses[0].hits.hits:\n    print(hit.field_id, hit.field_source)`
   }
 ]} />
 
 Rust has no query sample. Its client is generated straight from the OpenAPI
 spec by progenitor, and the generated `QueryRequest` cannot express
-`full_text_search` or `semantic_search`. It implements `Default`; deserializing
+`retrievers` or the older `full_text_search` and `semantic_search`. It implements `Default`; deserializing
 JSON into it silently discards unknown fields. Send search requests over HTTP
 directly as shown in the [Rust SDK README](https://github.com/antflydb/antfly/blob/main/rs/crates/sdk/README.md#usage)
 until the generated request type covers them.

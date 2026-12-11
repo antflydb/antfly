@@ -1,0 +1,691 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `retrievers.<name>.traverse` (`SearchRequest.graph_retrievers`) on a
+//! multi-shard table. The shard-local executor
+//! (`search_exec.appendGraphRetrieverSets`) seeds each traversal from its
+//! own shard's local named list and fuses locally, so a global top-k seed
+//! that lives on another shard is invisible, and nodes reached only through
+//! edges on another shard are never found. This module runs the same
+//! named-list/traversal/fusion pipeline at the coordinator instead: one
+//! fanout returns every shard's lists (`fusion_union`), the coordinator
+//! rebuilds each list's global ranking, each traversal runs across every
+//! shard from the global list through
+//! `distributed_graph.executeCrossRangeGraphRetriever`, and the named sets
+//! are fused once, globally, with `graph_exec.fuseNamedSets`. Requests that
+//! fuse several lists without traversals take the same path.
+//!
+//! This only runs for `group_count > 1`; a single group keeps the
+//! shard-local fast path (`requiresCoordinatorFusion`).
+
+const std = @import("std");
+const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
+const graph_query_mod = @import("antfly_local_sources").graph_query;
+const member_identity = @import("antfly_local_sources").storage_db_query_member_identity;
+const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
+const table_catalog = @import("table_catalog.zig");
+const distributed_graph = @import("distributed_graph.zig");
+const raft_mod = @import("../raft/mod.zig");
+const search_exec = @import("antfly_local_sources").storage_db_query_search_exec;
+pub const control_contract = @import("antfly_local_sources").storage_db_query_control_contract;
+
+/// Routes a per-shard-group fanout call (`queryProvisionedAcrossGroups` or
+/// `queryHostedAcrossGroups`) through a type-erased callback so this module
+/// does not need to know which table-read source owns the request.
+pub const AcrossGroupsFanout = struct {
+    ctx: ?*anyopaque,
+    func: *const fn (
+        ctx: ?*anyopaque,
+        alloc: std.mem.Allocator,
+        group_ids: []const u64,
+        req: db_mod.types.SearchRequest,
+        table_name: []const u8,
+        consistency: raft_mod.ReadConsistency,
+    ) anyerror!db_mod.types.SearchResult,
+
+    fn call(
+        self: AcrossGroupsFanout,
+        alloc: std.mem.Allocator,
+        group_ids: []const u64,
+        req: db_mod.types.SearchRequest,
+        table_name: []const u8,
+        consistency: raft_mod.ReadConsistency,
+    ) !db_mod.types.SearchResult {
+        return self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+    }
+};
+
+/// Several groups fuse at the coordinator: every request with traversal
+/// retrievers, and every request that fuses more than one ranked list (each
+/// shard otherwise ranks lists over its own documents only, so per-shard
+/// fusion can rank a document differently than one node would). A single
+/// group keeps the shard-local path, which already fuses correctly.
+///
+/// `graph` operations and grouped hierarchy matches take their own
+/// coordinators, which fuse their base retrieval through this module
+/// (`graphCoordinatorBaseRequest`, `requiresGroupedSelectionFusion`).
+pub fn requiresCoordinatorFusion(group_count: usize, req: db_mod.types.SearchRequest) bool {
+    if (req.hierarchy_grouped_matches) return false;
+    // A retriever's whole list exists only inside fusion, on one group too.
+    if (req.relationAggregationsNeedLists() and unionFusionSupported(req)) return true;
+    if (group_count <= 1) return false;
+    if (req.graph_retrievers.len > 0) return true;
+    return search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
+}
+
+/// Grouped hierarchy matches on several groups select their parent page with
+/// global fusion of the parent-level lists, then expand the selected groups.
+pub fn requiresGroupedSelectionFusion(group_count: usize, req: db_mod.types.SearchRequest) bool {
+    return group_count > 1 and req.hierarchy_grouped_matches and req.graph_retrievers.len == 0 and
+        search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
+}
+
+/// Shapes the union fusion runs. The rest never reach per-shard fusion of
+/// several lists either: shards refuse field sorts and cursors with more than
+/// one list or any vector list, sequential hierarchy reads with any
+/// retriever, and text filters with traversals; `graph` operations go
+/// through the graph coordinator; `count_only` sums each shard's count of
+/// its own documents, which does not depend on ranking.
+fn unionFusionSupported(req: db_mod.types.SearchRequest) bool {
+    if (req.graph_queries.len != 0 or req.hierarchy_children != null or req.count_only) return false;
+    if (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0) return false;
+    if (req.graph_retrievers.len > 0 and (req.filter_text != null or req.exclusion_text != null)) return false;
+    return true;
+}
+
+/// Coordinator stages that consume a candidate window rather than the page.
+pub fn hasCoordinatorStages(req: db_mod.types.SearchRequest) bool {
+    return req.hasHitEvaluation() or req.graph_metric_rerank != null or req.reranker != null or req.pruner != null or
+        req.relationAggregationsNeedWindow();
+}
+
+/// The request the coordinator post-processes after global fusion: a
+/// leading graph metric blend runs there, since no shard saw the fused
+/// window to blend it in retrieval.
+pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
+    var copy = req;
+    if (req.graph_metric_rerank != null) copy.rerank_order.graph_metric_at_coordinator = true;
+    return copy;
+}
+
+/// The union fanout's request: each shard keeps the coordinator's candidate
+/// window for every list and returns its whole fused union with per-list
+/// scores. Coordinator stages run once, after global fusion, so none ride to
+/// the shards.
+fn unionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
+    var union_req = req;
+    union_req.fusion_union = true;
+    // Weights may reference traversal lists that only the coordinator builds.
+    if (union_req.merge_config) |*config| config.weights = &.{};
+    union_req.graph_retrievers = &.{};
+    union_req.graph_retrievers_json = "";
+    // Aggregations run in the ordinary tail over the final result.
+    union_req.aggregations_json = "";
+    if (hasCoordinatorStages(req)) {
+        union_req.offset = 0;
+        union_req.limit = control_contract.distributedShardLimit(req);
+        union_req.reranker = null;
+        union_req.reranker_query_text = "";
+        union_req.pruner = null;
+        union_req.graph_metric_rerank = null;
+        union_req.evaluation_json = "";
+        union_req.evaluation_limit = 0;
+        union_req.evaluation_matches = false;
+        union_req.evaluation_graph = false;
+    }
+    return union_req;
+}
+
+/// A fresh, minimal sub-request carrying only the fields one retrieval
+/// component or the final hydration pass needs. Starting from a zero value
+/// instead of `req` keeps every other field (reranker, pruner, graph
+/// operations, aggregations, hierarchy, highlighting, ...) off the wire for
+/// these internal fanouts; this coordinator path does not support them (see
+/// the guards in `executeDistributedGraphRetrievers`).
+fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.types.SearchRequest {
+    return .{
+        .query = req.query,
+        .index_name = req.index_name,
+        .index_alias_fences = req.index_alias_fences,
+        .privacy_policy_version = req.privacy_policy_version,
+        .prepared_read_table_id = req.prepared_read_table_id,
+        .remote_snapshot = req.remote_snapshot,
+        .native_query_cut = req.native_query_cut,
+        .identity_read_generation = req.identity_read_generation,
+        .lake_read = req.lake_read,
+        .doc_filter_bindings = req.doc_filter_bindings,
+        .parsed_filters = req.parsed_filters,
+        .parsed_filter = req.parsed_filter,
+        .parsed_exclusion = req.parsed_exclusion,
+        .filter_query_json = req.filter_query_json,
+        .exclusion_query_json = req.exclusion_query_json,
+        .filter_prefix = req.filter_prefix,
+        .filter_doc_ids = req.filter_doc_ids,
+        .filter_doc_ids_positive = req.filter_doc_ids_positive,
+        .exclude_doc_ids = req.exclude_doc_ids,
+        .authorization_filter_query_json = req.authorization_filter_query_json,
+        .return_mode = req.return_mode,
+        .cancellation = req.cancellation,
+        .execution_deadline_ns = req.execution_deadline_ns,
+        .offset = 0,
+        .limit = window,
+        .include_stored = false,
+    };
+}
+
+fn requestHasMembershipFilter(req: db_mod.types.SearchRequest) bool {
+    return req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or
+        req.filter_prefix.len > 0 or req.filter_doc_ids_positive or req.filter_doc_ids.len > 0 or
+        req.exclude_doc_ids.len > 0 or req.authorization_filter_query_json.len > 0;
+}
+
+/// Keeps the reached nodes that satisfy the request's membership filter, as
+/// the shard path does with its resolved filter. The filter applies to the
+/// returned nodes only, never to the hops between them, so it cannot ride
+/// on the traversal as a node filter; one id lookup across the groups
+/// answers it instead.
+fn admitReachedMembers(
+    alloc: std.mem.Allocator,
+    fanout: AcrossGroupsFanout,
+    group_ids: []const u64,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+    result: *db_mod.types.GraphSearchResult,
+) !void {
+    if (result.hits.len == 0 or !requestHasMembershipFilter(req)) return;
+    var candidates = std.ArrayListUnmanaged([]const u8).empty;
+    defer candidates.deinit(alloc);
+    var allowed = std.StringHashMapUnmanaged(void).empty;
+    defer allowed.deinit(alloc);
+    for (req.filter_doc_ids) |key| try allowed.put(alloc, key, {});
+    var excluded = std.StringHashMapUnmanaged(void).empty;
+    defer excluded.deinit(alloc);
+    for (req.exclude_doc_ids) |key| try excluded.put(alloc, key, {});
+    for (result.hits) |hit| {
+        if ((req.filter_doc_ids_positive or allowed.count() > 0) and !allowed.contains(hit.id)) continue;
+        if (excluded.contains(hit.id)) continue;
+        try candidates.append(alloc, hit.id);
+    }
+    var admitted = std.StringHashMapUnmanaged(void).empty;
+    defer admitted.deinit(alloc);
+    var lookup: ?db_mod.types.SearchResult = null;
+    defer if (lookup) |*value| value.deinit();
+    if (candidates.items.len > 0) {
+        var member_req = baseComponentRequest(req, @intCast(candidates.items.len));
+        member_req.query = .match_all;
+        member_req.filter_doc_ids = candidates.items;
+        member_req.filter_doc_ids_positive = true;
+        member_req.exclude_doc_ids = &.{};
+        lookup = try fanout.call(alloc, group_ids, member_req, table_name, consistency);
+        for (lookup.?.hits) |hit| try admitted.put(alloc, hit.id, {});
+    }
+    var kept: usize = 0;
+    for (result.hits) |hit| {
+        if (admitted.contains(hit.id)) kept += 1;
+    }
+    if (kept < result.hits.len) {
+        // Allocate before moving ownership so failure leaves the result intact.
+        const retained = try alloc.alloc(db_mod.types.SearchHit, kept);
+        var next: usize = 0;
+        for (result.hits) |*hit| {
+            if (admitted.contains(hit.id)) {
+                retained[next] = hit.*;
+                next += 1;
+            } else {
+                hit.deinit(alloc);
+            }
+        }
+        alloc.free(result.hits);
+        result.hits = retained;
+    }
+    result.total_hits = @intCast(kept);
+}
+
+fn unusedLoadProjectedDocument(ctx: ?*anyopaque, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, key: []const u8) anyerror!?[]u8 {
+    _ = ctx;
+    _ = alloc;
+    _ = req;
+    _ = key;
+    // Fusion below always runs with include_stored = false; this callback
+    // only exists to satisfy the executor contract and is never invoked.
+    return error.UnsupportedQueryRequest;
+}
+
+/// Fusion keeps the page, or, ahead of coordinator stages (evaluation, the
+/// graph metric blend, a model reranker, pruning), the candidate window
+/// those stages consume; post-processing prunes and pages afterwards.
+fn graphRetrieverFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
+    var copy = req;
+    copy.include_stored = false;
+    if (!hasCoordinatorStages(req)) return copy;
+    copy.offset = 0;
+    copy.limit = control_contract.distributedShardLimit(req);
+    copy.pruner = null;
+    return copy;
+}
+
+/// Runs the globally fused result's final page through one more fanout that
+/// looks hits up by id, and copies their stored bodies back onto `base`.
+/// Fusion above always runs with `include_stored = false` (named sets never
+/// carry bodies before fusion decides the winners), so this is the one place
+/// bodies are fetched, bounded by the final page size rather than every
+/// candidate across every list.
+fn hydrateFinalPage(
+    alloc: std.mem.Allocator,
+    fanout: AcrossGroupsFanout,
+    group_ids: []const u64,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+    base: *db_mod.types.SearchResult,
+) !void {
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer missing.deinit(alloc);
+    for (base.hits) |hit| if (hit.stored_data == null) try missing.append(alloc, hit.id);
+    if (missing.items.len == 0) return;
+    const ids = missing.items;
+
+    var hydrate_req = baseComponentRequest(req, @intCast(ids.len));
+    hydrate_req.query = .match_all;
+    hydrate_req.filter_doc_ids = ids;
+    hydrate_req.filter_doc_ids_positive = true;
+    hydrate_req.exclude_doc_ids = &.{};
+    hydrate_req.limit = @intCast(ids.len);
+    hydrate_req.include_stored = req.include_stored;
+    hydrate_req.fields = req.fields;
+    hydrate_req.field_projection_json = req.field_projection_json;
+    hydrate_req.field_projection_plan = req.field_projection_plan;
+    hydrate_req.field_projection_transport = req.field_projection_transport;
+    hydrate_req.defer_stored_projection = req.defer_stored_projection;
+    hydrate_req.include_all_fields = req.include_all_fields;
+
+    var hydrated = try fanout.call(alloc, group_ids, hydrate_req, table_name, consistency);
+    defer hydrated.deinit();
+
+    var bodies = std.StringHashMapUnmanaged([]const u8).empty;
+    defer bodies.deinit(alloc);
+    for (hydrated.hits) |candidate| {
+        if (candidate.stored_data) |body| try bodies.put(alloc, candidate.id, body);
+    }
+    for (base.hits) |*hit| {
+        if (hit.stored_data == null) {
+            if (bodies.get(hit.id)) |body| hit.stored_data = try alloc.dupe(u8, body);
+        }
+    }
+}
+
+/// The name a shard gives its only ranked list (`search_exec.searchComposed`),
+/// which carries no per-list scores because nothing was fused.
+fn singleListName(req: db_mod.types.SearchRequest) []const u8 {
+    if (req.full_text_queries.len == 1) return req.full_text_queries[0].name;
+    if (req.dense_queries.len == 1) return req.dense_queries[0].name;
+    if (req.sparse_queries.len == 1) return req.sparse_queries[0].name;
+    if (req.dense != null) return "$embeddings_results";
+    if (req.sparse != null) return "$embeddings_results";
+    return "full_text";
+}
+
+/// How many candidates one node keeps for a list: the component window of
+/// `control_contract.componentPaging`, widened to a vector query's own `k`.
+fn listWindow(public_req: db_mod.types.SearchRequest, name: []const u8) u32 {
+    // Each shard kept this window for the list; the global list keeps the same.
+    const req = unionRequest(public_req);
+    const window = control_contract.pagingCandidateWindow(control_contract.componentPaging(req));
+    for (req.dense_queries) |query| if (std.mem.eql(u8, query.name, name)) return control_contract.scoreOrderCandidateWindowK(query.query.k, control_contract.componentPaging(req));
+    for (req.sparse_queries) |query| if (std.mem.eql(u8, query.name, name)) return control_contract.scoreOrderCandidateWindowK(query.query.k, control_contract.componentPaging(req));
+    if (std.mem.eql(u8, name, "dense") or (std.mem.eql(u8, name, "$embeddings_results") and req.dense != null)) {
+        if (req.dense) |dense| return control_contract.scoreOrderCandidateWindowK(dense.k, control_contract.componentPaging(req));
+    }
+    if (std.mem.eql(u8, name, "sparse") or (std.mem.eql(u8, name, "$embeddings_results") and req.sparse != null)) {
+        if (req.sparse) |sparse| return control_contract.scoreOrderCandidateWindowK(sparse.k, control_contract.componentPaging(req));
+    }
+    return window;
+}
+
+const ListBuilder = struct {
+    name: []const u8,
+    hits: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty,
+};
+
+fn hitLess(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
+    const l = left.score orelse 0;
+    const r = right.score orelse 0;
+    if (l != r) return l > r;
+    return std.mem.lessThan(u8, left.id, right.id);
+}
+
+/// Rebuilds every list's global ranking from the shards' fused unions: each
+/// union hit carries its raw score in every list it came from.
+fn globalListsAlloc(
+    arena: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    union_hits: []const db_mod.types.SearchHit,
+) ![]graph_exec.NamedResultSet {
+    var lists: std.ArrayListUnmanaged(ListBuilder) = .empty;
+    // Empty arms still participate in weight validation and can seed a
+    // traversal. Shard index_scores only identify arms with hits.
+    for (req.full_text_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.full_text_queries.len == 0 and (req.full_text != null or
+        (!search_exec.isDefaultMatchAll(req.query) and search_exec.isTextQuery(req.query))))
+        try lists.append(arena, .{ .name = "full_text" });
+    for (req.dense_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.dense_queries.len == 0 and req.dense != null)
+        try lists.append(arena, .{ .name = if (req.sparse == null) "$embeddings_results" else "dense" });
+    for (req.sparse_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.sparse_queries.len == 0 and req.sparse != null)
+        try lists.append(arena, .{ .name = if (req.dense == null) "$embeddings_results" else "sparse" });
+    const single = search_exec.composedListCount(req) == 1;
+    for (union_hits) |hit| {
+        if (single or hit.index_scores.len == 0) {
+            try appendListHit(arena, &lists, singleListName(req), hit, hit.score orelse 0);
+            continue;
+        }
+        for (hit.index_scores) |entry| try appendListHit(arena, &lists, entry.index_name, hit, @floatCast(entry.score));
+    }
+    const sets = try arena.alloc(graph_exec.NamedResultSet, lists.items.len);
+    for (lists.items, sets) |*list, *set| {
+        std.mem.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
+        const total = list.hits.items.len;
+        const kept = @min(total, listWindow(req, list.name));
+        set.* = .{
+            .name = list.name,
+            .hits = list.hits.items[0..kept],
+            .total_hits = @intCast(total),
+            .total_hits_relation = .gte,
+        };
+    }
+    return sets;
+}
+
+fn appendListHit(arena: std.mem.Allocator, lists: *std.ArrayListUnmanaged(ListBuilder), name: []const u8, hit: db_mod.types.SearchHit, score: f32) !void {
+    const list = for (lists.items) |*list| {
+        if (std.mem.eql(u8, list.name, name)) break list;
+    } else blk: {
+        try lists.append(arena, .{ .name = try arena.dupe(u8, name) });
+        break :blk &lists.items[lists.items.len - 1];
+    };
+    // The merged result owns the payload until global fusion finishes.
+    var candidate = hit;
+    candidate.score = score;
+    // Ordinals belong to individual shards. Global document fusion uses ids.
+    candidate.doc_ordinal = null;
+    try list.hits.append(arena, candidate);
+}
+
+/// Fusion at the coordinator for a multi-group table: one fanout in which
+/// every shard keeps its list windows but returns its whole fused union
+/// with per-list scores (`SearchRequest.fusion_union`); the coordinator
+/// rebuilds each list's global ranking, runs every `traverse` retriever
+/// across shards from those global lists (chaining in the wire's
+/// topological order, as the shard executor does), and fuses once. Bodies
+/// come from the union; only nodes reached by traversal alone are read
+/// again. The result is ready for the ordinary aggregation and
+/// post-processing tail.
+///
+/// With traversal retrievers, request shapes shards refuse alongside them
+/// (field sorts and cursors, text filters, hierarchy children) fail closed
+/// with `error.UnsupportedQueryRequest`. Post-process the result with
+/// `postFusionRequest(req)`.
+pub fn executeCoordinatorFusion(
+    alloc: std.mem.Allocator,
+    fanout: AcrossGroupsFanout,
+    catalog: table_catalog.CatalogSource,
+    worker: distributed_graph.Worker,
+    group_ids: []const u64,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+) !db_mod.types.SearchResult {
+    if (req.graph_retrievers.len > 0 and !unionFusionSupported(req)) return error.UnsupportedQueryRequest;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var merged = try fanout.call(alloc, group_ids, unionRequest(req), table_name, consistency);
+    defer merged.deinit();
+
+    var named_sets: std.ArrayListUnmanaged(graph_exec.NamedResultSet) = .empty;
+    try named_sets.appendSlice(arena, try globalListsAlloc(arena, req, merged.hits));
+
+    var owned_graph_results = std.ArrayListUnmanaged(db_mod.types.GraphSearchResult).empty;
+    defer {
+        for (owned_graph_results.items) |*result| result.deinit(alloc);
+        owned_graph_results.deinit(alloc);
+    }
+    const stamp = db_mod.types.SearchResult{
+        .alloc = alloc,
+        .hits = &.{},
+        .total_hits = 0,
+        .identity_read_generation = merged.identity_read_generation,
+        .shard_identity_read_generations = merged.shard_identity_read_generations,
+    };
+    try owned_graph_results.ensureTotalCapacity(alloc, req.graph_retrievers.len);
+    for (req.graph_retrievers) |retriever| {
+        const start = search_exec.graphRetrieverSeedSet(req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        const graph_result = try distributed_graph.executeCrossRangeGraphRetriever(
+            alloc,
+            catalog,
+            worker,
+            table_name,
+            req,
+            stamp,
+            retriever.query,
+            retriever.name,
+            retriever.score_json,
+            start.hits,
+            consistency,
+        );
+        owned_graph_results.appendAssumeCapacity(graph_result);
+        const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
+        try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stored);
+        try named_sets.append(arena, .{
+            .name = retriever.name,
+            .hits = stored.hits,
+            .total_hits = stored.total_hits,
+            .total_hits_relation = .exact,
+        });
+    }
+
+    const fusion_req = graphRetrieverFusionRequest(req);
+    // Storage preserves the raw scores of a single list. Observing that list
+    // for an aggregation must not turn its results into reciprocal ranks.
+    const single_list = named_sets.items.len == 1 and req.graph_retrievers.len == 0;
+    var base = if (single_list) single: {
+        var set = named_sets.items[0];
+        set.total_hits = merged.total_hits;
+        set.total_hits_relation = merged.total_hits_relation;
+        const start = @min(@as(usize, fusion_req.offset), set.hits.len);
+        set.hits = set.hits[start..][0..@min(fusion_req.limit, set.hits.len - start)];
+        break :single try graph_exec.cloneNamedSetAsResult(alloc, set, req.include_stored or req.fields.len > 0);
+    } else try graph_exec.fuseNamedSets(alloc, fusion_req, named_sets.items, .{
+        .ctx = null,
+        .load_projected_document = unusedLoadProjectedDocument,
+    });
+    errdefer base.deinit();
+    base.identity_read_generation = merged.identity_read_generation;
+    base.shard_identity_read_generations = try alloc.dupe(db_mod.types.ShardIdentityReadGeneration, merged.shard_identity_read_generations);
+
+    // The union and fused result share the caller's allocator. Move selected
+    // payloads and their receipts instead of cloning large stored documents.
+    const wants_bodies = req.include_stored or req.fields.len > 0;
+    if (!single_list and (wants_bodies or req.highlight != null)) {
+        std.debug.assert(merged.alloc.ptr == alloc.ptr and merged.alloc.vtable == alloc.vtable);
+        var by_member: std.HashMapUnmanaged(member_identity.Identity, *db_mod.types.SearchHit, member_identity.Context, std.hash_map.default_max_load_percentage) = .empty;
+        for (merged.hits) |*hit| try by_member.put(arena, member_identity.Identity.fromHit(hit.*), hit);
+        var missing = false;
+        for (base.hits) |*hit| {
+            const source = by_member.get(member_identity.Identity.fromHit(hit.*)) orelse {
+                missing = true;
+                continue;
+            };
+            if (wants_bodies) {
+                hit.stored_data = source.stored_data;
+                source.stored_data = null;
+                hit.finalized_source = source.finalized_source;
+                source.finalized_source = null;
+                hit.source_value = source.source_value;
+                source.source_value = null;
+                hit.column_source = source.column_source;
+                source.column_source = null;
+                hit.computed_json = source.computed_json;
+                source.computed_json = null;
+                hit.computed_receipt = source.computed_receipt;
+                source.computed_receipt = null;
+            }
+            hit.highlights = source.highlights;
+            source.highlights = &.{};
+        }
+        if (missing and wants_bodies) try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+    }
+    // Graph metric retrievers run per node and were merged across shards.
+    base.graph_metric_results = merged.graph_metric_results;
+    merged.graph_metric_results = &.{};
+    try recordFusionRelations(req, named_sets.items, &base);
+    return base;
+}
+
+/// Captures the relations aggregations read that only fusion sees: each
+/// referenced retriever's global list and the fused window.
+fn recordFusionRelations(req: db_mod.types.SearchRequest, named_sets: []const graph_exec.NamedResultSet, base: *db_mod.types.SearchResult) !void {
+    for (req.captured_relations) |name| {
+        if (!db_mod.types.isRetrieverListRelation(name)) continue;
+        if (graph_exec.findNamedSetByRef(named_sets, name)) |set| try base.recordRelationMembers(name, set.hits);
+    }
+}
+
+// The table-read consumer owns these tests. The implementation inventory
+// imports this module as well when the linked suites run together.
+pub const ConsumerTests = struct {
+    test "requiresCoordinatorFusion gates on group count, retrievers and list count" {
+        const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
+            .name = "near",
+            .start_set = "$full_text_results",
+            .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
+        }};
+        const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
+        try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
+        try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
+        try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
+        // Hybrid text + vector fuses globally on several groups only.
+        const hybrid = db_mod.types.SearchRequest{
+            .full_text = .{ .match_all = {} },
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
+        };
+        try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
+        try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
+        // Highlighting, text filters, evaluation and the graph metric blend
+        // fuse globally too.
+        var highlighted = hybrid;
+        highlighted.highlight = .{};
+        try std.testing.expect(requiresCoordinatorFusion(3, highlighted));
+        var text_filtered = hybrid;
+        text_filtered.filter_text = .{ .match_all = {} };
+        try std.testing.expect(requiresCoordinatorFusion(3, text_filtered));
+        var evaluated = hybrid;
+        evaluated.evaluation_limit = 20;
+        try std.testing.expect(requiresCoordinatorFusion(3, evaluated));
+        var blended = hybrid;
+        blended.graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" };
+        try std.testing.expect(requiresCoordinatorFusion(3, blended));
+        // Graph operations and grouped matches use their own coordinators.
+        var grouped = hybrid;
+        grouped.hierarchy_grouped_matches = true;
+        try std.testing.expect(!requiresCoordinatorFusion(3, grouped));
+        try std.testing.expect(requiresGroupedSelectionFusion(3, grouped));
+        try std.testing.expect(!requiresGroupedSelectionFusion(1, grouped));
+        // Shards refuse text filters alongside traversals.
+        var traversal_filtered = with_retrievers;
+        traversal_filtered.filter_text = .{ .match_all = {} };
+        try std.testing.expect(!unionFusionSupported(traversal_filtered));
+    }
+
+    test "union requests keep the coordinator window and strip coordinator stages" {
+        const req = db_mod.types.SearchRequest{
+            .full_text = .{ .match_all = {} },
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
+            .offset = 5,
+            .limit = 10,
+            .evaluation_limit = 40,
+            .graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" },
+        };
+        const union_req = unionRequest(req);
+        try std.testing.expect(union_req.fusion_union);
+        try std.testing.expectEqual(@as(u32, 0), union_req.offset);
+        try std.testing.expectEqual(@as(u32, 40), union_req.limit);
+        try std.testing.expect(!union_req.hasHitEvaluation());
+        try std.testing.expect(union_req.graph_metric_rerank == null);
+        const fusion_req = graphRetrieverFusionRequest(req);
+        try std.testing.expectEqual(@as(u32, 0), fusion_req.offset);
+        try std.testing.expectEqual(@as(u32, 40), fusion_req.limit);
+        // The coordinator runs the leading blend after fusion.
+        try std.testing.expect(req.rerank_order.graphMetricInRetrieval(req));
+        const post = postFusionRequest(req);
+        try std.testing.expect(!post.rerank_order.graphMetricInRetrieval(post));
+    }
+
+    test "global lists rebuild each list's ranking from shard unions" {
+        const IndexScore = @typeInfo(@FieldType(db_mod.types.SearchHit, "index_scores")).pointer.child;
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const req = db_mod.types.SearchRequest{
+            .full_text = .{ .match_all = {} },
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
+            .limit = 2,
+        };
+        var a_scores = [_]IndexScore{ .{ .index_name = "full_text", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
+        var b_scores = [_]IndexScore{.{ .index_name = "full_text", .score = 5 }};
+        var c_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.4 }};
+        var d_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.95 }};
+        const hits = [_]db_mod.types.SearchHit{
+            .{ .id = @constCast("a"), .score = 1, .index_scores = &a_scores },
+            .{ .id = @constCast("b"), .score = 1, .index_scores = &b_scores },
+            .{ .id = @constCast("c"), .score = 1, .index_scores = &c_scores },
+            .{ .id = @constCast("d"), .score = 1, .index_scores = &d_scores },
+        };
+        const empty = try globalListsAlloc(arena, req, &.{});
+        try std.testing.expectEqual(@as(usize, 2), empty.len);
+        try std.testing.expect(graph_exec.findNamedSetByRef(empty, "$full_text_results") != null);
+        const sets = try globalListsAlloc(arena, req, &hits);
+        try std.testing.expectEqual(@as(usize, 2), sets.len);
+        for (sets) |set| {
+            if (std.mem.eql(u8, set.name, "full_text")) {
+                try std.testing.expectEqualStrings("b", set.hits[0].id);
+                try std.testing.expectEqualStrings("a", set.hits[1].id);
+            } else {
+                // The vector list keeps its own window of two: d, a (not c).
+                try std.testing.expectEqual(@as(usize, 2), set.hits.len);
+                try std.testing.expectEqualStrings("d", set.hits[0].id);
+                try std.testing.expectEqualStrings("a", set.hits[1].id);
+                try std.testing.expectEqual(@as(u32, 3), set.total_hits);
+            }
+        }
+    }
+
+    test "graphRetrieverFusionRequest widens the window only for a reranker or pruner" {
+        const plain = graphRetrieverFusionRequest(.{ .offset = 5, .limit = 10 });
+        try std.testing.expectEqual(@as(u32, 5), plain.offset);
+        try std.testing.expectEqual(@as(u32, 10), plain.limit);
+        try std.testing.expect(!plain.include_stored);
+
+        // Coordinator transforms keep the window every shard keeps.
+        const pruned: db_mod.types.SearchRequest = .{ .offset = 5, .limit = 10, .pruner = .{ .min_score_ratio = 0.5 } };
+        const widened = graphRetrieverFusionRequest(pruned);
+        try std.testing.expectEqual(@as(u32, 0), widened.offset);
+        try std.testing.expectEqual(control_contract.distributedShardLimit(pruned), widened.limit);
+        try std.testing.expect(widened.pruner == null);
+    }
+};

@@ -522,3 +522,36 @@ func TestQueryRequestMarshalPreservesDirectGraphMetricQuery(t *testing.T) {
 		t.Fatalf("unexpected graph_metric payload: %#v", metric)
 	}
 }
+
+func TestQueryRequestStageFieldsRoundTrip(t *testing.T) {
+	input := []byte(`{"table":"docs",
+		"query":{"term":{"field":"status","value":"published"}},
+		"retrievers":{"text":{"text":{"query":{"match":{"field":"body","text":"raft"}}}},
+			"vec":{"semantic":{"index":"body_embedding","text":"raft","k":50}}},
+		"fusion":{"method":"rrf","k":60,"weights":{"text":2}},
+		"rerank":[{"model":{"provider":"antfly","field":"body"}}],
+		"computed":{"title_lc":{"call":"lower","args":[{"field":"title"}]}},
+		"graph":{"near":{"index":"cites","traverse":{"start":{"result_ref":"$retrievers.text"}}}},
+		"execution":{"timeout_ms":500}}`)
+	var req QueryRequest
+	if err := json.Unmarshal(input, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Retrievers) != 2 || req.Fusion == nil || len(req.Rerank) != 1 || len(req.Computed) != 1 || len(req.Graph) != 1 || req.Execution == nil || len(req.Query) == 0 {
+		t.Fatalf("stage fields lost during unmarshal: %+v", req)
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"retrievers":`, `"fusion":`, `"rerank":`, `"computed":`, `"graph":`, `"execution":`, `"query":`, `"k":50`, `"timeout_ms":500`} {
+		if !bytes.Contains(body, []byte(want)) {
+			t.Fatalf("%s missing from marshalled request: %s", want, body)
+		}
+	}
+	for _, legacy := range []string{`"graph_queries"`, `"merge_config"`, `"full_text_search"`} {
+		if bytes.Contains(body, []byte(legacy)) {
+			t.Fatalf("unexpected %s in marshalled request: %s", legacy, body)
+		}
+	}
+}

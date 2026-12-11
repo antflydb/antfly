@@ -88,8 +88,9 @@ one expanded semantic query:
 {
   "tableName": "docs",
   "queryRequest": {
-    "semantic_search": "EXPANDED CONCEPTUAL QUESTION",
-    "indexes": ["docs_vectors"],
+    "retrievers": {
+      "meaning": {"semantic": {"index": "docs_vectors", "text": "EXPANDED CONCEPTUAL QUESTION"}}
+    },
     "hierarchy": {},
     "limit": 5
   }
@@ -101,10 +102,11 @@ full-text and semantic search and fuse them:
 {
   "tableName": "docs",
   "queryRequest": {
-    "full_text_search": {"match": "RELEVANT KEYWORDS", "field": "text"},
-    "semantic_search": "EXPANDED VERSION OF THE QUESTION",
-    "indexes": ["docs_vectors"],
-    "merge_config": {"strategy": "rrf"},
+    "retrievers": {
+      "keywords": {"text": {"query": {"match": {"field": "text", "text": "RELEVANT KEYWORDS"}}}},
+      "meaning": {"semantic": {"index": "docs_vectors", "text": "EXPANDED VERSION OF THE QUESTION"}}
+    },
+    "fusion": {"method": "rrf"},
     "hierarchy": {},
     "limit": 5
   }
@@ -126,7 +128,7 @@ Use only read tools. Business actions such as opening a ticket are separate n8n
 tools, not Antfly ones.
 ```
 
-Replace `docs`, `docs_vectors`, and `text` with your own table, embeddings index, and text field. Two details carry weight: `semantic_search` is rejected with a `422` when `indexes` is missing, and `hierarchy: {}` asks for direct chunk-level matches rather than whole source documents.
+Replace `docs`, `docs_vectors`, and `text` with your own table, embeddings index, and text field. Two details carry weight: a `semantic` retriever must name its `index`, and `hierarchy: {}` asks for direct chunk-level matches rather than whole source documents.
 
 Set the chat model temperature to `0` or `0.1` and the agent's maximum iterations between 4 and 6. That is tight enough to suppress speculative tool calls while allowing the one focused fallback.
 

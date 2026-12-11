@@ -797,6 +797,8 @@ pub const BatchProfile = struct {
     identity_upsert_keys: u64 = 0,
     identity_delete_keys: u64 = 0,
     store_write_ns: u64 = 0,
+    store_prepare_ns: u64 = 0,
+    primary_submit_ns: u64 = 0,
     store_write_count: u64 = 0,
     store_delete_count: u64 = 0,
     split_delta_ns: u64 = 0,
@@ -848,6 +850,7 @@ pub const BatchProfile = struct {
     hbc_split_leaf_input_overflow_members_total: u64 = 0,
     hbc_save_node_calls: u64 = 0,
     hbc_split_leaf_calls: u64 = 0,
+    hbc_nonroot_split_leaf_calls: u64 = 0,
     hbc_split_internal_calls: u64 = 0,
     hbc_range_put_calls: u64 = 0,
     hbc_range_delete_calls: u64 = 0,
@@ -1275,6 +1278,8 @@ test "a cloned replacement continuation owns its targets" {
 pub const PreparedCommitDisposition = struct {
     pub const State = enum(u8) { preparing, primary_committed };
     state: State = .preparing,
+    deferred_source: ?*@import("../artifact_payload.zig").Session = null,
+    source_mutation: ?snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
 
     pub fn markPrimaryCommitted(self: *@This()) void {
         self.state = .primary_committed;
@@ -1524,6 +1529,7 @@ pub const LocalExecutionState = struct {
     vector_migration_reopen_required: std.atomic.Value(bool) = .init(false),
     graph_merge_import_recovery_pending: std.atomic.Value(bool) = .init(false),
     source_vectors: std.atomic.Value(?*vector_payload_store_mod.Store) = .init(null),
+    source_checkpoint_owner: std.atomic.Value(?*@import("independent_maintenance.zig").Owner) = .init(null),
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?ReplicationAsyncMetadataMirror = null,

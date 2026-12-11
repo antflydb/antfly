@@ -5,9 +5,12 @@ to the published output of a specific generation. Grepstein uses this data to
 explain which reader produced a searchable match, even after an alias changes
 or an inference trace expires.
 
-For whole-page OCR, `/read` returns `reader_attribution` when the accepted
-candidate came from an immutable Antfly reader binding. The model includes
-the configured variant and the revision has the evidence level `configured`.
+For whole-page OCR, `/read` returns `reader_attribution` when the serving
+runtime can identify the installed revision or the accepted candidate came
+from an immutable Antfly reader binding. The model includes the concrete variant.
+The evidence level is `verified_installation` for a verified serving receipt and
+`configured` for attribution from a binding. Grepstein uses managed model
+selectors, so the published revision comes from execution when available.
 The caller can use the page's `model` field to display the configured alias.
 The OCR writer transfers the concrete model and revision into the existing
 unit provenance fields only when it publishes the matching, complete OCR text.
@@ -62,6 +65,24 @@ readable with unknown attribution. When an extractor artifact is seeded,
 Antfly records supplied revision and identity evidence as `user_declared`
 for the producer and each verifier. This also applies to batch envelopes.
 Seeds without attribution remain unknown.
+
+## Reuse by consumers
+
+The unit fingerprint still covers the complete published unit. A change to
+reader evidence therefore advances the unit revision and remains visible to
+consumers that read the evidence. Text embeddings identify their computation
+by the exact input text, embedding recipe, provider revision and reprocess
+generation. An unchanged computation can publish the existing vector under
+the new causal receipt. An externally stored vector is loaded only after
+its metadata matches the computation. Its exact key-bound digest must match
+the reference captured with the publication guard.
+
+Full-text publication still produces a current source revision and coverage
+obligation. Both prepared and streaming publication can reuse cached
+contributions for identical text and analyzer settings. The bounded cache
+admits repeated inputs and rebuilds contributions on misses. A mapping that
+indexes provenance can consume the updated fields through the ordinary
+publication path.
 
 ## Shared contract
 

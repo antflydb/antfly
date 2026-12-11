@@ -32,6 +32,7 @@ const compiler = @import("quant_kernel_compiler.zig");
 const quant_kernel_op = @import("quant_kernel_op.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const attention_phases = @import("quant_kernel_metal_attention_phases.zig");
+const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
 const param_abi = @import("quant_kernel_metal_param_abi.zig");
 
 const Epilogue = compiler.Epilogue;
@@ -85,7 +86,7 @@ pub const helper_qk_gelu = HelperFragment{
 // ---- Attention helper fragments ------------------------------------------
 // The generated decode-attention kernel is self-contained: it emits its own
 // params struct + paging helper rather than referencing the hand-written
-// `termite_metal_paged_attention_params` / `termite_attention_page_token` in
+// `antfly_metal_paged_attention_params` / `antfly_attention_page_token` in
 // metal_kernels.m. This is mandatory, not stylistic — the runtime region
 // (`quant-kernel-codegen:begin..end`) and the hand-written attention kernels
 // compile into the SAME Metal library, and the hand-written `page_token` is
@@ -349,7 +350,7 @@ pub fn renderPrefillFlashKernel(
 /// The self-contained helper fragments an attention kernel references, in
 /// dependency order (the paging helper takes the params struct by reference, so
 /// the struct must be emitted first). The flash-prefill kernel binds and
-/// reinterprets the same `termite_metal_paged_attention_params` bytes at
+/// reinterprets the same `antfly_metal_paged_attention_params` bytes at
 /// buffer(6) as decode_1x, so it emits the same two self-contained fragments.
 pub const helper_attention_online_row32 = HelperFragment{
     .name = "antfly_attention_online_row32",
@@ -427,7 +428,7 @@ fn renderAttentionBody(
 ) !void {
     try validateAttentionSchedule(kind, schedule);
     switch (kind) {
-        .decode_1x => try renderPagedAttention1xBody(allocator, out, kernel_id, schedule, .standalone),
+        .decode_1x => try renderPagedAttention1xBody(allocator, out, kernel_id, schedule, .standalone, false),
         .prefill_flash => if (schedule.threads_per_threadgroup == 256)
             try renderPrefillFlashHd512Body(allocator, out, kernel_id)
         else
@@ -435,7 +436,7 @@ fn renderAttentionBody(
     }
 }
 
-/// Paged decode attention (`termite_paged_attention_kv_1x`): one threadgroup per
+/// Paged decode attention (`antfly_paged_attention_kv_1x`): one threadgroup per
 /// (query, head). Grid `(q_len, num_heads)`, NT threads. NSG = NT/32 simdgroups
 /// each score a strided subset of KV tokens (32 lanes reduce the head_dim dot
 /// with `simd_sum`); a threadgroup tree finds the softmax max, a second tree the
@@ -452,10 +453,11 @@ fn renderPagedAttention1xBody(
     kernel_id: []const u8,
     schedule: KernelSchedule,
     abi: AttentionSourceAbi,
+    window_scratch: bool,
 ) !void {
-    const params_name = if (abi == .runtime) "termite_metal_paged_attention_params" else "antfly_paged_attention_1x_params";
+    const params_name = if (abi == .runtime) "antfly_metal_paged_attention_params" else "antfly_paged_attention_1x_params";
     try appendFmt(allocator, out, "kernel void {s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant {s} &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{\n", .{ kernel_id, params_name });
-    try appendFmt(allocator, out, "    antfly_paged_decode_body<{s}, {d}u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n", .{ params_name, schedule.threads_per_threadgroup });
+    try appendFmt(allocator, out, "    antfly_paged_decode_body<{s}, {d}u{s}>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n", .{ params_name, schedule.threads_per_threadgroup, if (window_scratch) ", true" else "" });
     try out.appendSlice(allocator, "}\n");
 }
 
@@ -465,8 +467,8 @@ const compatibility_prefill_source = @embedFile("templates/metal_paged_prefill_c
 fn renderCompatibilityPrefillBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), kernel_id: []const u8, abi: AttentionSourceAbi) !void {
     try appendFmt(allocator, out, "#define ANTFLY_COMPAT_PREFILL_KERNEL {s}\n#define ANTFLY_COMPAT_PREFILL_PARAMS {s}\n#define ANTFLY_COMPAT_PAGE_TOKEN {s}\n", .{
         kernel_id,
-        if (abi == .runtime) "termite_metal_paged_attention_params" else "antfly_paged_attention_1x_params",
-        if (abi == .runtime) "termite_attention_page_token" else "antfly_paged_attention_1x_page_token",
+        if (abi == .runtime) "antfly_metal_paged_attention_params" else "antfly_paged_attention_1x_params",
+        if (abi == .runtime) "antfly_attention_page_token" else "antfly_paged_attention_1x_page_token",
     });
     const body = try attention_phases.expand(allocator, compatibility_prefill_source);
     defer allocator.free(body);
@@ -482,7 +484,7 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
     var names = EmittedNames{};
     for (attentionHelpers(kind)) |helper| try emitHelper(allocator, &out, &names, helper);
     switch (kind) {
-        .decode_1x => try renderPagedAttention1xBody(allocator, &out, kernel_id, .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .standalone),
+        .decode_1x => try renderPagedAttention1xBody(allocator, &out, kernel_id, .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .standalone, false),
         .prefill_flash => try renderCompatibilityPrefillBody(allocator, &out, kernel_id, .standalone),
     }
     return out.toOwnedSlice(allocator);
@@ -491,12 +493,23 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
 pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try renderPagedAttention1xBody(allocator, &out, "termite_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
-    try renderCompatibilityPrefillBody(allocator, &out, "termite_paged_attention_kv_prefill_sg", .runtime);
+    try renderPagedAttention1xBody(allocator, &out, "paged_attention_f16_compact_window", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, true);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
+    try out.appendSlice(allocator,
+        \\kernel void antfly_paged_prefill_f16_hd256_ordered_query_pair(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+        \\    threadgroup float4 scores[870];
+        \\    threadgroup uint physical[870];
+        \\    threadgroup float4 partials[256];
+        \\    antfly_paged_ordered_query_pair(q, encoded_key, v_bytes, block_table, output, p, scores, physical, partials, tid, lane, sgitg, tg);
+        \\}
+        \\
+    );
+    try renderCompatibilityPrefillBody(allocator, &out, "antfly_paged_attention_kv_prefill_sg", .runtime);
     return out.toOwnedSlice(allocator);
 }
 
-/// Flash-style paged prefill attention (`termite_paged_attention_kv_prefill_sg`):
+/// Flash-style paged prefill attention (`antfly_paged_attention_kv_prefill_sg`):
 /// an 8-query tile per threadgroup, 4 simdgroups / 128 threads, simdgroup-MMA for
 /// Q·Kᵀ and P·V with an online (running max/sum) softmax. f16 paged KV
 /// (`format==3`), GQA, causal + sliding masking; no sinks, no softcap. For
@@ -527,6 +540,46 @@ pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
 // Both schedules expose the same wire signature; storage and bodies stay local.
 const flash_prefill_signature = "kernel void {s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{\n";
 
+// A cache tile starts on an eight-token boundary, and flash admission
+// requires pages that are multiples of eight. Every row in a tile therefore
+// shares one physical page base. Contiguous caches also skip publication.
+const flash_page_address =
+    \\#ifndef ANTFLY_FLASH_PAGE_ADDRESS_DEFINED
+    \\#define ANTFLY_FLASH_PAGE_ADDRESS_DEFINED
+    \\template<typename Params>
+    \\inline bool antfly_flash_direct_page_address(constant Params &p) {
+    \\#if defined(ANTFLY_FLASH_PAGE_BASES)
+    \\    return p.contiguous_blocks != 0u;
+    \\#else
+    \\    return false;
+    \\#endif
+    \\}
+    \\template<typename Params>
+    \\inline uint antfly_flash_page_address(constant Params &p, threadgroup const uint *physical,
+    \\                                      uint first, uint index) {
+    \\#if defined(ANTFLY_FLASH_PAGE_BASES)
+    \\    const uint token = first + index;
+    \\    if (token >= p.kv_tokens) return 0xffffffffu;
+    \\    if (antfly_flash_direct_page_address(p)) return p.contiguous_base_token + token;
+    \\    const uint base = physical[index / 8u];
+    \\    return base == 0xffffffffu ? base : base + index % 8u;
+    \\#else
+    \\    return physical[index];
+    \\#endif
+    \\}
+    \\#endif
+    \\
+;
+
+const flash_stage_page_bases =
+    \\#if defined(ANTFLY_FLASH_PAGE_BASES)
+    \\        if (!direct_page_address && tid < {d}u) {{ uint ki = kc + uint(tid) * 8u; sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }}
+    \\#else
+    \\        if (tid < {d}u) {{ uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }}
+    \\#endif
+    \\
+;
+
 fn renderPrefillFlashBody(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -548,6 +601,7 @@ fn renderPrefillFlashBody(
     const so_off = diag_off + 256;
 
     // ---- signature + prologue ----
+    try out.appendSlice(allocator, flash_page_address);
     try appendFmt(allocator, out, flash_prefill_signature, .{kernel_id});
     try out.appendSlice(allocator, "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n");
     try out.appendSlice(allocator, "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n");
@@ -558,6 +612,7 @@ fn renderPrefillFlashBody(
     try out.appendSlice(allocator, "    threadgroup float *ss = (threadgroup float *)fb;\n");
     try appendFmt(allocator, out, "    threadgroup half *sp = (threadgroup half *)(fb + {d}u);\n", .{sp_off});
     try appendFmt(allocator, out, "    threadgroup uint *sphys = (threadgroup uint *)(fb + {d}u);\n", .{sphys_off});
+    try out.appendSlice(allocator, "    const bool direct_page_address = antfly_flash_direct_page_address(p);\n");
     try appendFmt(allocator, out, "    threadgroup float *sM = (threadgroup float *)(fb + {d}u);\n", .{sm_off});
     try appendFmt(allocator, out, "    threadgroup float *sS = (threadgroup float *)(fb + {d}u);\n", .{ss_off});
     if (skip) try appendFmt(allocator, out, "    threadgroup atomic_uint *schanged = (threadgroup atomic_uint *)(fb + {d}u);\n", .{changed_off});
@@ -577,25 +632,29 @@ fn renderPrefillFlashBody(
     // are biased or permuted. The boundary chunk remains in the loop so the
     // existing per-key mask removes its expired prefix exactly as before.
     try out.appendSlice(allocator, "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n");
-    try appendFmt(allocator, out, "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) {{ const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) {{ const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / {d}u) * {d}u; }} }}\n", .{ kc, kc });
+    try appendFmt(allocator, out, CausalWindow.metal_tile_start_fmt, .{ kc, kc });
     try appendFmt(allocator, out, "    for (uint kc = kc_start; kc < p.kv_tokens; kc += {d}u) {{\n", .{kc});
-    try out.appendSlice(allocator, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     try appendFmt(allocator, out, "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + {d}u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n", .{kc - 1});
-    try appendFmt(allocator, out, "        if (tid < {d}u) {{ uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }}\n", .{kc});
-    if (skip) try out.appendSlice(allocator, "        if (tid == 0u) atomic_store_explicit(schanged, 0u, memory_order_relaxed);\n");
     try out.appendSlice(allocator, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    try appendFmt(allocator, out, flash_stage_page_bases, .{ kc / 8, kc });
+    if (skip) {
+        try out.appendSlice(allocator, "        if (tid == 0u) atomic_store_explicit(schanged, 0u, memory_order_relaxed);\n" ++
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    } else {
+        try out.appendSlice(allocator, "        if (!direct_page_address) threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    }
 
     // Q·Kᵀ: page_size is a multiple of 8, so each 8-token matrix load is
     // physically contiguous even when the page table itself is not.
     if (kc == 32) {
         try out.appendSlice(allocator, "        simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n");
-        try out.appendSlice(allocator, "        uint phys = sphys[uint(sgitg) * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n");
+        try out.appendSlice(allocator, "        uint phys = antfly_flash_page_address(p, sphys, kc, uint(sgitg) * 8u); const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n");
         try out.appendSlice(allocator, "        simdgroup_store(ms, ss + uint(sgitg) * 8u, 32u, 0, false);\n");
     } else {
         try appendFmt(allocator, out, "        for (uint kt = 0u; kt < {d}u; ++kt) {{\n", .{tiles_per_sg});
         try out.appendSlice(allocator, "            uint ktile = uint(sgitg) + kt * 4u;\n");
         try out.appendSlice(allocator, "            simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n");
-        try out.appendSlice(allocator, "            uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n");
+        try out.appendSlice(allocator, "            uint phys = antfly_flash_page_address(p, sphys, kc, ktile * 8u); const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n");
         try appendFmt(allocator, out, "            simdgroup_store(ms, ss + ktile * 8u, {d}u, 0, false);\n", .{kc});
         try out.appendSlice(allocator, "        }\n");
     }
@@ -607,7 +666,7 @@ fn renderPrefillFlashBody(
     if (kc == 32) {
         try out.appendSlice(allocator, "        for (uint jj = 0u; jj < 2u; ++jj) {\n");
         try out.appendSlice(allocator, "            uint j = uint(sgitg) + jj * 4u; uint qi = q0 + j; uint query_pos = p.query_position_offset + qi; uint kk = uint(lane); uint ki = kc + kk;\n");
-        try out.appendSlice(allocator, "            bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n");
+        try out.appendSlice(allocator, "            bool allowed = ki < p.kv_tokens && qi < p.q_len && antfly_flash_page_address(p, sphys, kc, kk) != 0xffffffffu;\n");
         try out.appendSlice(allocator, attention_phases.row32_update);
         if (skip) {
             try out.appendSlice(allocator, "            if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; if (m_new > m_old) atomic_fetch_or_explicit(schanged, 1u, memory_order_relaxed); }\n");
@@ -621,7 +680,7 @@ fn renderPrefillFlashBody(
         try appendFmt(allocator, out, "            float m_old = sM[j]; float row_max = -3.402823466e+38f; float scs[{d}];\n", .{keys_per_lane});
         try appendFmt(allocator, out, "            for (uint kl = 0u; kl < {d}u; ++kl) {{\n", .{keys_per_lane});
         try out.appendSlice(allocator, "                uint kk = uint(lane) + kl * 32u; uint ki = kc + kk;\n");
-        try out.appendSlice(allocator, "                bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n");
+        try out.appendSlice(allocator, "                bool allowed = ki < p.kv_tokens && qi < p.q_len && antfly_flash_page_address(p, sphys, kc, kk) != 0xffffffffu;\n");
         try out.appendSlice(allocator, "                if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; }\n");
         try appendFmt(allocator, out, "                float sc = allowed ? ss[j * {d}u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f;\n", .{kc});
         try out.appendSlice(allocator, "                scs[kl] = sc; row_max = max(row_max, sc);\n");
@@ -667,6 +726,7 @@ fn renderPrefillFlashBody(
     try appendFmt(allocator, out, attention_phases.flash_full_output, .{256});
     try appendFmt(allocator, out, attention_phases.flash_tail_output, .{ 4, 128, 256 });
     try out.appendSlice(allocator, "}\n");
+    if (kc == 32 and !skip) try renderPrefillFlashPairedHeads(allocator, out, kernel_id, 256, 32);
 }
 
 /// Gemma4 global-attention specialization: 8 queries, head_dim=512, KC=64,
@@ -678,6 +738,7 @@ fn renderPrefillFlashHd512Body(
     out: *std.ArrayListUnmanaged(u8),
     kernel_id: []const u8,
 ) !void {
+    try out.appendSlice(allocator, flash_page_address);
     try appendFmt(allocator, out, flash_prefill_signature, .{kernel_id});
     try out.appendSlice(allocator, "    const uint hd = p.head_dim; const uint q0 = tg.x * 8u; const uint h = tg.y;\n" ++
         "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || hd != 512u) return;\n" ++
@@ -688,6 +749,7 @@ fn renderPrefillFlashHd512Body(
         "    threadgroup float *ss = (threadgroup float *)fb;\n" ++
         "    threadgroup half *sp = (threadgroup half *)(fb + 2048u);\n" ++
         "    threadgroup uint *sphys = (threadgroup uint *)(fb + 3072u);\n" ++
+        "    const bool direct_page_address = antfly_flash_direct_page_address(p);\n" ++
         "    threadgroup float *sM = (threadgroup float *)(fb + 3328u);\n" ++
         "    threadgroup float *sS = (threadgroup float *)(fb + 3360u);\n" ++
         "    threadgroup float *sdiag = (threadgroup float *)(fb + 3392u);\n" ++
@@ -698,13 +760,13 @@ fn renderPrefillFlashHd512Body(
         "    const uint dslice = uint(sgitg) * 64u; simdgroup_float8x8 mo[8]; for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n");
 
     try out.appendSlice(allocator, "    for (uint kc = 0u; kc < p.kv_tokens; kc += 64u) {\n" ++
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "        uint q_last = min(q0 + 7u, p.q_len - 1u); uint tile_first_q = p.query_position_offset + q0; uint tile_last_q = p.query_position_offset + q_last; uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 63u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n" ++
-        "        if (tid < 64u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n" ++
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    try appendFmt(allocator, out, flash_stage_page_bases, .{ 8, 64 });
+    try out.appendSlice(allocator, "        if (!direct_page_address) threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "        uint ktile = uint(sgitg); uint phys = antfly_flash_page_address(p, sphys, kc, ktile * 8u); const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < 512u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 512u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 64u, 0, false);\n" ++
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
-        "        uint ktile = uint(sgitg); uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < 512u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 512u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 64u, 0, false);\n" ++
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
-        "        uint j = uint(sgitg); uint qi = q0 + j; uint query_pos = p.query_position_offset + qi; float scores[2]; float row_max = -3.402823466e+38f; for (uint kl = 0u; kl < 2u; ++kl) { uint kk = uint(lane) + kl * 32u; uint ki = kc + kk; bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 64u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; scores[kl] = sc; row_max = max(row_max, sc); } row_max = simd_max(row_max); float m_old = sM[j]; float m_new = max(m_old, row_max); float corr = 1.0f; if (m_new > -3.0e+38f) corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; float row_sum_local = 0.0f; for (uint kl = 0u; kl < 2u; ++kl) { uint kk = uint(lane) + kl * 32u; float sc = scores[kl]; float e = (m_new > -3.0e+38f && sc > -3.0e+38f) ? exp(sc - m_new) : 0.0f; sp[j * 64u + kk] = half(e); row_sum_local += e; } float row_sum = simd_sum(row_sum_local); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; }\n" ++
+        "        uint j = uint(sgitg); uint qi = q0 + j; uint query_pos = p.query_position_offset + qi; float scores[2]; float row_max = -3.402823466e+38f; for (uint kl = 0u; kl < 2u; ++kl) { uint kk = uint(lane) + kl * 32u; uint ki = kc + kk; bool allowed = ki < p.kv_tokens && qi < p.q_len && antfly_flash_page_address(p, sphys, kc, kk) != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 64u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; scores[kl] = sc; row_max = max(row_max, sc); } row_max = simd_max(row_max); float m_old = sM[j]; float m_new = max(m_old, row_max); float corr = 1.0f; if (m_new > -3.0e+38f) corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; float row_sum_local = 0.0f; for (uint kl = 0u; kl < 2u; ++kl) { uint kk = uint(lane) + kl * 32u; float sc = scores[kl]; float e = (m_new > -3.0e+38f && sc > -3.0e+38f) ? exp(sc - m_new) : 0.0f; sp[j * 64u + kk] = half(e); row_sum_local += e; } float row_sum = simd_sum(row_sum_local); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; }\n" ++
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "        simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u); for (uint i = 0u; i < 8u; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; }\n");
     try appendFmt(allocator, out, attention_phases.flash_value_accumulation, .{ 8, "phys_v", 64, "phys_v" });
@@ -715,6 +777,25 @@ fn renderPrefillFlashHd512Body(
     try appendFmt(allocator, out, attention_phases.flash_full_output, .{512});
     try appendFmt(allocator, out, attention_phases.flash_tail_output, .{ 8, 256, 512 });
     try out.appendSlice(allocator, "}\n");
+    try renderPrefillFlashPairedHeads(allocator, out, kernel_id, 512, 64);
+}
+
+fn renderPrefillFlashPairedHeads(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    kernel_id: []const u8,
+    comptime head_dim: usize,
+    comptime key_chunk: usize,
+) !void {
+    const pair_id = try std.fmt.allocPrint(allocator, "{s}_paired_heads", .{kernel_id});
+    defer allocator.free(pair_id);
+    try appendFmt(allocator, out, flash_prefill_signature, .{pair_id});
+    try appendFmt(allocator, out, "    constexpr uint hd = {d}u, key_chunk = {d}u, threads = {d}u;\n", .{ head_dim, key_chunk, key_chunk * 4 });
+    try out.appendSlice(allocator, attention_phases.flash_paired_prologue);
+    try appendFmt(allocator, out, flash_stage_page_bases, .{ key_chunk / 8, key_chunk });
+    try out.appendSlice(allocator, attention_phases.flash_paired_body);
+    try out.appendSlice(allocator, if (key_chunk == 32) attention_phases.flash_paired_hd256_rows else attention_phases.flash_paired_hd512_rows);
+    try out.appendSlice(allocator, attention_phases.flash_paired_value_and_output);
 }
 
 /// One generated Metal kernel to emit into the shared runtime region: its
@@ -741,7 +822,7 @@ pub const RegionKernel = struct {
 pub fn renderFlorenceNr4Compatibility(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "kernel void termite_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n");
+    try out.appendSlice(allocator, "kernel void antfly_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n");
     try renderMatmulComputation(allocator, &out, decoderFor(.q4_k).?, .{
         .threads_per_threadgroup = 128,
         .cols_per_threadgroup = 16,
@@ -1066,7 +1147,7 @@ test "metal renderer renders every production route and passes structure checks"
             else => return error.UnsupportedEpilogueForTest,
         }
         // No leftover per-format gelu/half duplication: v2 uses shared vocabulary.
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_q8_0_block_scale"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_q8_0_block_scale"));
     }
 }
 
@@ -1287,22 +1368,23 @@ test "metal renderer renders the decode-1x paged attention kernel self-contained
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "device const uint *block_table [[buffer(3)]]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "constant antfly_paged_attention_1x_params &p [[buffer(6)]]"));
     // Self-contained: emits its own params struct + paging helper (no external
-    // dependency on the hand-written termite_* copies), each exactly once.
+    // dependency on the hand-written antfly_* copies), each exactly once.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float softcap; uint swa_scan_clamp;"));
     // Never references the hand-written names (would collide in the shared library
     // and would use-before-declaration in the runtime region).
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_attention_page_token"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_attention_page_token"));
     // f16 paged KV + causal/sliding mask + softmax structure markers.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (qi >= p.q_len || h >= p.num_heads || p.format != 3u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simd_sum(acc) * scale"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - scratch_begin]) * p.v_row_stride]), 0.0f, weight == 0.0f)"));
     // NT/NSG parametrized to the schedule (256 threads -> 8 simdgroups).
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = shmem + p.kv_tokens + NT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials = scores + scratch_keys"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = partials + NT"));
     // No matmul artefacts leak into the attention kernel.
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "weight_q4_0"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "out_dim"));
@@ -1321,7 +1403,8 @@ test "metal renderer parametrizes the decode-1x attention NSG from the thread co
     defer allocator.free(source);
     // 128 threads -> 4 simdgroups, partials array sized to NT.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 128u>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = shmem + p.kv_tokens + NT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials = scores + scratch_keys"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "phys_tokens = partials + NT"));
 }
 
 test "metal renderer rejects invalid attention schedules" {
@@ -1346,8 +1429,8 @@ test "metal renderer renders the low-memory flash-prefill baseline self-containe
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
     // Never references the hand-written names.
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_attention_page_token"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_attention_page_token"));
     // This production candidate is specialized for Gemma4's 256-wide local
     // heads; K/V load directly from page-local tiles with no KC*hd gather.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "p.head_dim != 256u"));
@@ -1501,7 +1584,7 @@ test "metal renderer compatibility attention retains standalone ABI and legacy p
         defer a.free(source);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
         switch (kind) {
             .decode_1x => {
                 try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>"));

@@ -29,7 +29,7 @@
             unsigned int k_base = (b * kv_seq_len + ki) * kv_hidden + kv_head * head_dim;
             partial = q[q_base + lane] * k[k_base + lane];
         }
-        float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u) {
             float score = dot * scale;
             float next_max = fmaxf(shared_max_score, score);

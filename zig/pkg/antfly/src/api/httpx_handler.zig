@@ -3357,6 +3357,7 @@ pub const AntflyApiHandler = struct {
             error.GraphMetricPersonalizationUnsupported => textResponse(ctx, 422, "distributed graph metric personalization unsupported"),
             error.GraphExploredEdgesBudgetExceeded => textResponse(ctx, 422, "graph explored edges budget exceeded"),
             error.GraphExploredEdgeBytesBudgetExceeded => textResponse(ctx, 422, "graph explored edge bytes budget exceeded"),
+            error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan => textResponse(ctx, 422, @errorName(err)),
             else => textResponse(ctx, 500, "internal server error"),
         };
     }
@@ -8323,6 +8324,7 @@ pub const AntflyApiHandler = struct {
             error.TableNotFound => textResponse(ctx, 404, "not found"),
             error.InvalidBatchRequest,
             error.InvalidArgument,
+            error.InvalidGraphEdges,
             error.UnsupportedOperation,
             error.RelationalCheckViolation,
             error.UnsupportedTransformOperation,
@@ -10576,7 +10578,12 @@ pub const AntflyApiHandler = struct {
             return err;
         };
         defer encoding_budget.allocator().free(encoded);
-        const response_status: u16 = if (output.catalog_receipt) |receipt| if (receipt.state == .unknown or receipt.state == .rejected) 409 else if (receipt.state == .pending) 202 else 200 else if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
+        // Report the least settled part: a committed catalog record must not
+        // mask a table whose activation is still pending (or vice versa).
+        const catalog_status: u16 = if (output.catalog_receipt) |receipt| if (receipt.state == .unknown or receipt.state == .rejected) 409 else if (receipt.state == .pending) 202 else 200 else 200;
+        const ddl_status: u16 = if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
+        const outcome_status: u16 = if (output.mutation_outcome) |outcome| (if (outcome == .committed_pending) 202 else 200) else 200;
+        const response_status: u16 = @max(catalog_status, ddl_status, outcome_status);
         return jsonResponse(ctx, response_status, encoded) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
@@ -14116,8 +14123,9 @@ pub const AntflyApiHandler = struct {
         if (http_server_mod.permissionsAllow(principal.permissions, .table, table, .admin)) return true;
         const reads = self.api_server.table_reads orelse return true;
         if (reads.vtable.privacy_policy_version == null) return true;
-        const native_context = try operationContext(ctx, identity).platformDeadline();
-        const version = try reads.privacyPolicyVersion(ctx.allocator, table, native_context.deadline_ns);
+        const request = operationContext(ctx, identity);
+        try request.ensureActive();
+        const version = try reads.privacyPolicyVersionWithBudget(ctx.allocator, table, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
         return std.mem.allEqual(u8, &version, 0);
     }
 
@@ -19089,6 +19097,53 @@ test "httpx production path sheds 128 abandoned queries and preserves control re
     try std.testing.expectEqual(@as(u16, 200), recovered.status.code);
 }
 
+/// Exercise the public lookup against the test's paused group-local owner.
+pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void {
+    const alloc = std.testing.allocator;
+    var auth = try initTestAuthManager(alloc);
+    try bindTestAuthManager(alloc, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
+    defer permission.deinit(alloc);
+    var status = LookupStatusSource{};
+    var server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .deployment_mode = .standalone, .user_manager = &auth.manager }, status.iface(), reads, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    for ([_][]const u8{ "east", "west" }, [_][]const u8{ "last", "other" }) |tenant, own| {
+        var user = try auth.manager.createUser(tenant, tenant, &.{permission});
+        defer user.deinit(alloc);
+        const restriction = try std.fmt.allocPrint(alloc, "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+        defer alloc.free(restriction);
+        try auth.manager.setRowFilter(tenant, "docs", restriction);
+        var key = try auth.manager.createApiKey(tenant, "recovery", &.{permission}, &.{}, null);
+        defer key.deinit(alloc);
+        const header = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
+        defer alloc.free(header);
+        for ([_][]const u8{ "last", "other", "absent" }) |id| {
+            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}?consistency=stale", .{id});
+            defer alloc.free(url);
+            var request = try httpx.Request.init(alloc, .GET, url);
+            defer request.deinit();
+            try request.headers.append("authorization", header);
+            var ctx = httpx.Context.init(alloc, undefined, &request);
+            defer ctx.deinit();
+            var result = try handler.lookupKey(&ctx, "docs", id, .{});
+            defer result.deinit();
+            if (std.mem.eql(u8, own, id)) {
+                try std.testing.expectEqual(@as(u16, 200), result.status.code);
+                var row = try std.json.parseFromSlice(struct { tenant: []const u8 }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                defer row.deinit();
+                try std.testing.expectEqualStrings(tenant, row.value.tenant);
+            } else {
+                try std.testing.expectEqual(@as(u16, 404), result.status.code);
+                try std.testing.expectEqualStrings("not found", result.body.?);
+            }
+        }
+    }
+}
+
 test "httpx antfly routes require auth and enforce admin middleware" {
     const alloc = std.testing.allocator;
 
@@ -20374,7 +20429,10 @@ fn documentMutationCampaign(reference_bytes: []const u8) !void {
                 if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "docs")) return error.UnexpectedCatalogCall;
                 const name = try (system_catalog.Target{ .table = "docs" }).resourceNameAlloc(a);
                 defer a.free(name);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name} }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "docs", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null }};
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &bindings else &.{} }, .{});
             }
             if (input.resolve_many.targets.len == 0) return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{} }, .{});
             const tables = try a.alloc(?system_catalog.ResolvedTable, input.resolve_many.targets.len);
@@ -20449,7 +20507,16 @@ test "httpx SQL LATERAL original campaign executes captured native table relatio
                     a.free(names);
                 }
                 for (input.resolve_many.storage_names, names) |name, *logical| logical.* = try (system_catalog.Target{ .table = name }).resourceNameAlloc(a);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = names }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try a.alloc(?system_catalog.ResolvedTable, if (input.resolve_many.include_storage_bindings) input.resolve_many.storage_names.len else 0);
+                defer a.free(bindings);
+                for (bindings, 0..) |*binding, i| {
+                    const name = input.resolve_many.storage_names[i];
+                    const id: u64 = if (std.mem.eql(u8, name, "usage_records")) 7 else if (std.mem.eql(u8, name, "balance_records")) 8 else return error.TableNotFound;
+                    binding.* = .{ .table_id = id, .name = name, .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = id, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null };
+                }
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = names, .storage_tables = bindings }, .{});
             }
             const tables = try a.alloc(?system_catalog.ResolvedTable, input.resolve_many.targets.len);
             defer a.free(tables);
@@ -21686,11 +21753,10 @@ fn postgresNativeMutationCampaignsWithReadPolicy(comptime selected: []const []co
         }
         try parity.runPostgresMutations(alloc, &handler, &tables, &source.records, reference, if (selected.len != 0) selected else campaign.ids);
         if (comptime selected.len == 2 and std.mem.eql(u8, selected[0], "sql-1432") and std.mem.eql(u8, selected[1], "sql-1462")) {
-            // A single-owner source uses one retained native range view, not
-            // the multi-relation statement-capture callback. VALUES conflict
-            // resolution must not add a full source/table read.
-            try std.testing.expectEqual(@as(usize, 0), source.captures);
-            try std.testing.expectEqual(@as(usize, 1), source.unbounded_reads.load(.monotonic));
+            // A single-owner source reads its table once, through either one
+            // retained native range view or a one-scan statement snapshot.
+            // VALUES conflict resolution must not add a full source/table read.
+            try std.testing.expectEqual(@as(usize, 1), source.captures + source.unbounded_reads.load(.monotonic));
             try std.testing.expect(source.lookup_calls.load(.monotonic) > 0);
         }
         completed_campaigns += 1;
@@ -21756,7 +21822,10 @@ test "httpx SQL executes one relational page with exact integer parameters" {
                 if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "usage_records")) return error.UnexpectedCatalogCall;
                 const name = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(a);
                 defer a.free(name);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name} }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "usage_records", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null }};
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &bindings else &.{} }, .{});
             }
             if (input.resolve_many.targets.len == 0) return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{} }, .{});
             if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
@@ -23375,8 +23444,15 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
             if (input == .policy_publication_status) return a.dupe(u8, "null");
             if (input == .write_validation) return std.json.Stringify.valueAlloc(a, .{ .schema_json = schema_json }, .{});
             if (input != .resolve_many) return error.UnexpectedCatalogCall;
-            if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
             const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "usage_records", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = schema_json, .read_schema_json = "", .indexes_json = "{}" } else null }};
+            if (input.resolve_many.storage_names.len != 0) {
+                // Batch preparation resolves the physical table's binding.
+                if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "usage_records")) return error.UnexpectedCatalogCall;
+                const name = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(a);
+                defer a.free(name);
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &tables else &.{} }, .{});
+            }
+            if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
             return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &tables }, .{});
         }
         fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
@@ -23460,7 +23536,7 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
     var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
     defer backend_runtime.deinit();
     var native_reads = table_reads.BoundTableReadSource.init("usage_records", 8, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
-    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr() }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .open_relational_read = Fixture.openRead, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .commit_batch = Fixture.commit } });
+    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr() }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .open_relational_read = Fixture.openRead, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .supports_transaction_producers = true, .vtable = &.{ .batch = Fixture.batch, .commit_batch = Fixture.commit } });
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
     const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
@@ -28230,6 +28306,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         calls: usize = 0,
         chunk: bool = false,
         expected_model: []const u8 = "backend",
+        expected_mime: []const u8 = "image/png",
+        expected_bytes: []const u8 = "binary\x00payload",
         fn invoke(context: *const inference_connection_abi.InvokeContext) callconv(.c) inference_connection_abi.Status {
             check(context) catch |err| return inference_connection_abi.statusFromError(err);
             return .ok;
@@ -28243,8 +28321,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
             var envelope = try httpx.attachment_envelope.parseAlloc(a, context.body.slice(), .{});
             defer envelope.deinit();
             try std.testing.expectEqual(@as(usize, 1), envelope.attachments.len);
-            try std.testing.expectEqualStrings("image/png", envelope.attachments[0].mime_type);
-            try std.testing.expectEqualStrings("binary\x00payload", envelope.attachments[0].data);
+            try std.testing.expectEqualStrings(self.expected_mime, envelope.attachments[0].mime_type);
+            try std.testing.expectEqualStrings(self.expected_bytes, envelope.attachments[0].data);
             const parsed = try std.json.parseFromSlice(std.json.Value, a, envelope.metadata, .{});
             defer parsed.deinit();
             const model = if (self.chunk) parsed.value.object.get("config").?.object.get("model").? else parsed.value.object.get("model").?;
@@ -28262,7 +28340,15 @@ test "httpx inference gateway preserves framed media through raw and named nativ
     var server = ApiHttpServer.init(a, .{ .node_config = &config, .local_inference_connection_target = .{ .capabilities = inference_connection_abi.Capability.streaming_response, .context = &state, .invoke = State.invoke } }, source.iface(), null, null);
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
-    const Case = struct { path: []const u8, operation: []const u8, body: []const u8, model: []const u8 = "backend" };
+    const Case = struct {
+        path: []const u8,
+        operation: []const u8,
+        body: []const u8,
+        model: []const u8 = "backend",
+        sent_mime: []const u8 = "image/png",
+        expected_mime: []const u8 = "image/png",
+        bytes: []const u8 = "binary\x00payload",
+    };
     for ([_]Case{
         .{ .path = "read", .operation = "read", .model = "transcribers/speech", .body = "{\"model\":\"transcribers/speech\",\"audio\":\"attachment:0\",\"retain_artifact\":true}" },
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}" },
@@ -28271,16 +28357,42 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\",\"audio_options\":{\"timestamps\":true}}" },
         .{ .path = "extract", .operation = "extract", .body = "{\"model\":\"extractors/entities\",\"input\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}" },
         .{ .path = "chunk", .operation = "chunk", .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}}" },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\"}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "audio/wav",
+            .bytes = "RIFF\x24\x00\x00\x00WAVE",
+        },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}",
+            .sent_mime = "application/octet-stream",
+            .bytes = "\x89PNG\r\n\x1a\n",
+        },
+        .{
+            .path = "chunk",
+            .operation = "chunk",
+            .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\"}}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "video/webm",
+            .bytes = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" ++
+                "\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01",
+        },
         .{ .path = "generate", .operation = "generate", .body = "{\"model\":\"generators/native\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}]}" },
     }) |case| {
         state.expected_model = case.model;
+        state.expected_mime = case.expected_mime;
+        state.expected_bytes = case.bytes;
         state.operation = case.operation;
         state.chunk = std.mem.eql(u8, case.path, "chunk");
         const url = try std.fmt.allocPrint(a, "http://localhost/ai/v1/{s}", .{case.path});
         defer a.free(url);
         var request = try httpx.Request.init(a, .POST, url);
         defer request.deinit();
-        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = "image/png", .data = "binary\x00payload" }});
+        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = case.sent_mime, .data = case.bytes }});
         defer a.free(framed);
         request.body = framed;
         try request.headers.set("content-type", "Application/Vnd.Antfly.Attachments.V1; version=1");
@@ -29493,7 +29605,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     {
         var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
         defer request.deinit();
-        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"https://example.invalid/receipt.pdf\",\"media_type\":\"application/pdf\"}]},\"retention_seconds\":60}";
+        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"data:application/octet-stream;base64,JVBERi0xLjc=\"}]},\"retention_seconds\":60}";
         var ctx = httpx.Context.init(a, std.testing.io, &request);
         defer ctx.deinit();
         var response = try handler.documentReadCreate(&ctx);
@@ -29511,6 +29623,13 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     defer arena.deinit();
     const work = arena.allocator();
     try std.testing.expectError(error.DocumentRunNotFound, store.load(work, id, "bob"));
+    const queued_read = try store.load(work, id, "anonymous");
+    const saved_read = try store.read(work, queued_read.inputs[0], 1024 * 1024);
+    const read_request = try std.json.parseFromSliceLeaky(std.json.Value, work, saved_read, .{});
+    const document = read_request.object.get("documents").?.array.items[0].object;
+    try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
+
     try server.scheduleDocumentsOnce();
     const until = research_jobs.nowMillis() + 5000;
     while (target.calls.load(.acquire) == 0 and research_jobs.nowMillis() < until) try std.testing.io.sleep(.fromMilliseconds(5), .awake);

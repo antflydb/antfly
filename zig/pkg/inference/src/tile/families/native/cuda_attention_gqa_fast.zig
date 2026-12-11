@@ -20,7 +20,7 @@ const cuda_phases = @import("cuda_phases.zig");
 
 pub const source_0 =
     program.render(
-        \\extern "C" __global__ void termite_gqa_attention_decode_scalars_fast_f32(
+        \\extern "C" __global__ void antfly_gqa_attention_decode_scalars_fast_f32(
         \\{{dense_gqa_parameters}}
         \\    unsigned int bias_mode,
         \\    const unsigned int* decode_scalars
@@ -55,7 +55,7 @@ pub const source_0 =
         \\#include "../kernels/dense_fast_attention_online.cuh"
         \\}
         \\
-        \\extern "C" __global__ void termite_gqa_attention_prefill_fast_f32(
+        \\extern "C" __global__ void antfly_gqa_attention_prefill_fast_f32(
         \\{{dense_gqa_parameters}}
         \\    unsigned int bias_mode
         \\) {

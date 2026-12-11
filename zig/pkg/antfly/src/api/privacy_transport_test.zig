@@ -96,11 +96,11 @@ test "privacy receivers fence legacy lookups and reject superseded assertions be
         version: [64]u8,
         calls: usize = 0,
         last: types.LookupOptions = .{},
-        captured_deadline: ?u64 = null,
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, deadline: ?u64) ![64]u8 {
+        captured: local.api_routing_budget.RoutingBudget = .{},
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, budget: local.api_routing_budget.RoutingBudget) ![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.captured_deadline = deadline;
-            if (deadline) |end| if (end <= @import("antfly_platform").time.monotonicNs()) return error.DeadlineExceeded;
+            self.captured = budget;
+            if (budget.deadline_ns) |end| if (end <= budget.nowNs()) return error.DeadlineExceeded;
             return self.version;
         }
         fn lookup(raw: *anyopaque, a: std.mem.Allocator, table: []const u8, key: []const u8, opts: types.LookupOptions, consistency: Consistency) !?source.LookupResponse {
@@ -146,15 +146,13 @@ test "privacy receivers fence legacy lookups and reject superseded assertions be
         .execution_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
     };
     for ([_]bool{ false, true }) |group_local| {
-        const before = @import("antfly_platform").time.monotonicNs();
         if (group_local) {
             _ = try reads.lookupGroupLocal(std.testing.allocator, 7, "docs", "doc", options, .read_index);
         } else {
             _ = try reads.lookup(std.testing.allocator, "docs", "doc", options, .read_index);
         }
-        const after = @import("antfly_platform").time.monotonicNs();
-        try std.testing.expect(fake.captured_deadline.? >= before + std.time.ns_per_s);
-        try std.testing.expect(fake.captured_deadline.? <= after + std.time.ns_per_s);
+        try std.testing.expectEqual(options.execution_deadline_ns, fake.captured.deadline_ns);
+        try std.testing.expectEqual(options.execution_io.?.userdata, fake.captured.io.?.userdata);
         try std.testing.expectEqual(options.execution_deadline_ns, fake.last.execution_deadline_ns);
         try std.testing.expectEqual(options.execution_io.?.userdata, fake.last.execution_io.?.userdata);
     }
@@ -179,7 +177,7 @@ test "privacy SQL statement scans carry a current policy assertion before openin
     const Fake = struct {
         version: [64]u8,
         calls: usize = 0,
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) ![64]u8 {
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) ![64]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.version;
         }
@@ -206,7 +204,7 @@ test "privacy policy capture preserves errors through the foreign runtime dispat
     const abi = @import("antfly_runtime_abi");
     const Boundary = abi.callback_abi.Boundary(api.TableReadSource.VTable);
     const Fake = struct {
-        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) ![64]u8 {
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: @import("antfly_local_sources").api_routing_budget.RoutingBudget) ![64]u8 {
             const err: *anyerror = @ptrCast(@alignCast(raw));
             return err.*;
         }

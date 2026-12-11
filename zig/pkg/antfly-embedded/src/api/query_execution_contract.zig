@@ -16,6 +16,7 @@
 //! Local-query request and response contracts shared by routing and storage.
 
 const std = @import("std");
+const filter_predicate = @import("../storage/db/query/predicate.zig");
 const graph_mod = @import("../graph/graph.zig");
 const query_api = @import("query.zig");
 const query_contract = @import("query_contract.zig");
@@ -690,6 +691,30 @@ pub fn appendJsonFieldName(
     first.* = false;
     try appendJsonString(alloc, out, name);
     try out.append(alloc, ':');
+}
+
+fn appendFilterWireField(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    first: *bool,
+    binary_name: []const u8,
+    json_name: []const u8,
+    json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
+    has_bindings: bool,
+) !void {
+    if (json.len == 0) return;
+    const parsed = cached orelse return appendJsonFieldString(alloc, out, first, json_name, json);
+    // Shards expand doc-filter bindings over JSON filters only.
+    if (has_bindings) return appendJsonFieldString(alloc, out, first, json_name, json);
+    if (!parsed.matches(json)) return appendJsonFieldString(alloc, out, first, json_name, json);
+    const bytes = try filter_predicate.encodeTreeAlloc(alloc, parsed.exact);
+    defer alloc.free(bytes);
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const text = try alloc.alloc(u8, encoder.calcSize(bytes.len));
+    defer alloc.free(text);
+    _ = encoder.encode(text, bytes);
+    try appendJsonFieldString(alloc, out, first, binary_name, text);
 }
 
 pub fn appendJsonFieldString(
@@ -1490,9 +1515,10 @@ pub fn algebraicConstraintsForRequestAlloc(
     }
 
     if (req.filter_query_json.len > 0) {
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{}) catch return null;
-        defer parsed.deinit();
-        if (!(collectAlgebraicFilterConstraints(alloc, parsed.value, &out) catch return null)) return null;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+        if (!(collectAlgebraicFilterConstraints(alloc, tree, &out) catch return null)) return null;
     }
 
     return try out.toOwnedSlice(alloc);
@@ -3337,6 +3363,11 @@ pub fn parseStorageKernelDocumentArtifactManifestsResponse(alloc: std.mem.Alloca
     };
 }
 
+pub fn hasPrincipalScopedValueVerification(req: db_mod.types.SearchRequest) bool {
+    return req.value_search_execution.allow_scan and req.authorization_filter_query_json.len != 0 and
+        (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0);
+}
+
 pub fn encodeQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
     return try encodeQueryRequestWithOptions(alloc, req, false, false);
 }
@@ -3493,6 +3524,10 @@ pub fn encodeQueryRequestWithOptions(
             try appendJsonFieldNames(alloc, &out, &first, "indexes", &index_names);
         }
     }
+    if (req.doc_value_aggregations_json.len != 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_doc_value_aggregations");
+        try out.appendSlice(alloc, req.doc_value_aggregations_json);
+    }
     if (req.primary_text_index_name orelse if (req.full_text != null or req.filter_text != null or req.exclusion_text != null)
         req.index_name
     else
@@ -3535,12 +3570,21 @@ pub fn encodeQueryRequestWithOptions(
     if (req.doc_filter_bindings.len > 0) {
         try appendDocFilterBindingsField(alloc, &out, &first, req.doc_filter_bindings);
     }
-    if (req.filter_query_json.len > 0) {
-        try appendJsonFieldString(alloc, &out, &first, "_filter_query_json", req.filter_query_json);
+    if (req.fusion_union) try appendJsonFieldBool(alloc, &out, &first, "_fusion_union", true);
+    if (!req.rerank_order.isDefault()) {
+        const order = try req.rerank_order.writeAlloc(alloc);
+        defer alloc.free(order);
+        try appendJsonFieldString(alloc, &out, &first, "_rerank_order", order);
     }
-    if (req.exclusion_query_json.len > 0) {
-        try appendJsonFieldString(alloc, &out, &first, "_exclusion_query_json", req.exclusion_query_json);
+    // Filters travel in their binary parsed form when the request carries
+    // one for its current string, so shards never re-tokenize them.
+    try appendFilterWireField(alloc, &out, &first, "_filter_predicate", "_filter_query_json", req.filter_query_json, req.parsed_filter, req.doc_filter_bindings.len > 0);
+    // Exact paging can verify a principal's stored predicate on the owner.
+    // Carry the policy separately so it can be evaluated before user filters.
+    if (hasPrincipalScopedValueVerification(req)) {
+        try appendJsonFieldString(alloc, &out, &first, "_authorization_filter_query_json", req.authorization_filter_query_json);
     }
+    try appendFilterWireField(alloc, &out, &first, "_exclusion_predicate", "_exclusion_query_json", req.exclusion_query_json, req.parsed_exclusion, req.doc_filter_bindings.len > 0);
     if (req.require_algebraic_filter_resolution) {
         try appendJsonFieldBool(alloc, &out, &first, "_require_algebraic_filter_resolution", true);
     }
@@ -3581,21 +3625,50 @@ pub fn encodeQueryRequestWithOptions(
         try appendEmbeddingsField(alloc, &out, &first, dense_queries, sparse_queries);
         try appendEmbeddingLimits(alloc, &out, &first, dense_queries, sparse_queries, req.limit);
     }
+    if (req.graph_retrievers_json.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_graph_retrievers");
+        try out.appendSlice(alloc, req.graph_retrievers_json);
+    }
+    if (req.list_filters.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_list_filters");
+        try out.append(alloc, '{');
+        for (req.list_filters, 0..) |filter, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try appendJsonString(alloc, &out, filter.list);
+            try out.append(alloc, ':');
+            try out.appendSlice(alloc, filter.filter_query_json);
+        }
+        try out.append(alloc, '}');
+    }
     if (req.hierarchy_children != null) {
         // Child traversal is an ordered hierarchy scan rather than a relevance
         // query. Keeping the query clause out of the internal wire request also
         // lets the public parser reject accidental mixed-mode requests.
+    } else if (req.full_text_queries.len > 1 or
+        (req.full_text_queries.len == 1 and !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results")))
+    {
+        // Several named text lists (from `retrievers`) keep their names, which
+        // fusion weights and graph references depend on.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
+        try appendJsonFieldName(alloc, &out, &first, "_full_text_queries");
+        try out.append(alloc, '[');
+        for (req.full_text_queries, 0..) |named, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "{\"name\":");
+            try appendJsonString(alloc, &out, named.name);
+            if (named.index_name.len > 0) {
+                try out.appendSlice(alloc, ",\"index\":");
+                try appendJsonString(alloc, &out, named.index_name);
+            }
+            try out.appendSlice(alloc, ",\"query\":");
+            try appendTextQueryValue(alloc, &out, named.query);
+            try out.append(alloc, '}');
+        }
+        try out.append(alloc, ']');
     } else if (req.full_text_queries.len > 0) {
         // The public selector is intentionally singular. Preserve its stable
-        // result name while forwarding coordinator requests to data shards;
-        // arbitrary internal multi-query plans cannot be represented by the
-        // public wire contract without losing result-set identity.
-        if (req.full_text != null or
-            req.full_text_queries.len != 1 or
-            !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results"))
-        {
-            return error.UnsupportedQueryRequest;
-        }
+        // result name while forwarding coordinator requests to data shards.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
         try appendJsonFieldString(
             alloc,
             &out,
@@ -7297,6 +7370,32 @@ pub fn replaceOwnedCapabilityState(alloc: std.mem.Allocator, state: *[]const u8,
     state.* = owned;
 }
 
+test "local query contract principal-scoped verification policy survives private shard query encoding" {
+    const alloc = std.testing.allocator;
+    const policy =
+        \\{"term":{"path":"/tenant","value":"allowed"}}
+    ;
+    const filter =
+        \\{"conjuncts":[{"value":{"kind":"equals","field":"/source_id","text":"drive"}},{"term":{"path":"/tenant","value":"allowed"}}]}
+    ;
+    const req: db_mod.types.SearchRequest = .{
+        .authorization_filter_query_json = policy,
+        .filter_query_json = filter,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 4, .max_bytes = 4096 },
+    };
+    const encoded = try encodeQueryRequest(alloc, req);
+    defer alloc.free(encoded);
+    var remote = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+    defer remote.deinit(alloc);
+    try std.testing.expectEqualStrings(policy, remote.req.authorization_filter_query_json);
+    try std.testing.expectEqualDeep(req.value_search_execution, remote.req.value_search_execution);
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs", encoded));
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"\u005fauthorization_filter_query_json":"{}"}
+    ));
+}
+
 test "ancestors-only hierarchy survives the internal wire re-encode without a stray group_by (issue #930)" {
     const alloc = std.testing.allocator;
     // Every public query - even one served entirely by a single local
@@ -7781,9 +7880,10 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
         if (!try collectTemporalTextPredicate(a, text, field, range.?, &found, &constraints)) return null;
     }
     if (req.filter_query_json.len > 0) {
-        var json = std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{}) catch return null;
-        defer json.deinit();
-        if (!try collectTemporalMaterializedPredicate(a, json.value, field, range.?, &found, &constraints)) return null;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+        if (!try collectTemporalMaterializedPredicate(a, tree, field, range.?, &found, &constraints)) return null;
     }
     if (!found) return null;
     try constraints.append(a, .{ .field = try a.dupe(u8, field), .value = try a.dupe(u8, ""), .time_range = range });
@@ -7793,9 +7893,10 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
 fn temporalSourceRangeAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest, field: []const u8) !?db_mod.algebraic.ir.TimeRange {
     if (req.filter_text) |text| if (temporalSourceTextRange(text, field)) |range| return range;
     if (req.filter_query_json.len == 0) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{}) catch return null;
-    defer parsed.deinit();
-    return temporalSourceJsonRange(parsed.value, field);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+    return temporalSourceJsonRange(tree, field);
 }
 
 fn temporalSourceTextRange(query: db_mod.types.TextQuery, field: []const u8) ?db_mod.algebraic.ir.TimeRange {

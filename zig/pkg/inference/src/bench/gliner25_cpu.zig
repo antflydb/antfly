@@ -255,10 +255,10 @@ pub fn main(init: std.process.Init) !void {
     if (comptime on_cuda) {
         if (backend.kernels.gliner25_boundary_f32 == null) return error.CudaKernelUnavailable;
         backend.strict_f32_weights = true;
-        backend.gliner_boundary_inference = true;
+        backend.gliner.boundary_inference = true;
         // Diagnostic mixed math leaves the authenticated FP32 weight storage
         // and task heads unchanged. Encoder projection mirrors are optional.
-        backend.gliner_mixed_attention = options.precision == .fp16;
+        backend.gliner.mixed_attention = options.precision == .fp16;
         var it = store.resident_weights.iterator();
         while (it.next()) |entry| {
             const name = try a.dupe(u8, entry.key_ptr.*);

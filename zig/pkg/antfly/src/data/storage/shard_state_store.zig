@@ -2860,7 +2860,7 @@ pub fn appendOperationEffects(
     defer if (split_state) |state| freeSplitState(alloc, state);
     var needs_split_ack = false;
     for (operations) |op| switch (op) {
-        .acknowledge_split => needs_split_ack = true,
+        .acknowledge_split, .finalize_split => needs_split_ack = true,
         else => {},
     };
     var split_acknowledgement = if (needs_split_ack)
@@ -2893,7 +2893,7 @@ pub fn appendOperationEffects(
     defer if (merge_receiver_state) |*state| state.deinit(alloc);
     var needs_raft_batch_protocol = false;
     for (operations) |op| switch (op) {
-        .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
+        .start_split, .finalize_split, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
         else => {},
     };
     var raft_batch_protocol_version: u16 = if (needs_raft_batch_protocol)
@@ -2928,12 +2928,17 @@ pub fn appendOperationEffects(
     }
 
     var merge_copy_allowed = true;
+    var topology_index: ?u64 = null;
     var topology_rejected = false;
     for (operations) |op| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
         switch (op) {
-            .topology_end => topology_rejected = false,
+            .topology_end => {
+                topology_rejected = false;
+                topology_index = null;
+            },
             .topology_guard => |guard| {
+                topology_index = guard.index;
                 topology_rejected = false;
                 const ordinary_active = split_state != null or
                     (merge_source_state != null and merge_source_state.?.phase != .rolled_back) or
@@ -2941,12 +2946,7 @@ pub fn appendOperationEffects(
                 const before = online_reservation;
                 if (try arbitration.decide(&online_reservation, guard, ordinary_active)) |rejection| {
                     topology_rejected = true;
-                    var rejection_buf: [176]u8 = undefined;
-                    const owned_key = try alloc.dupe(u8, try arbitration.rejectionKey(&rejection_buf, group_id, guard.index));
-                    errdefer alloc.free(owned_key);
-                    const owned_value = try alloc.dupe(u8, &.{@backingInt(rejection)});
-                    errdefer alloc.free(owned_value);
-                    try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
+                    try appendTopologyRejection(alloc, group_id, guard.index, rejection, writes);
                 } else if (!std.meta.eql(before, online_reservation)) {
                     var online_key_buf: [160]u8 = undefined;
                     const key = try arbitration.reservationKey(&online_key_buf, group_id);
@@ -3201,6 +3201,7 @@ pub fn appendOperationEffects(
                 errdefer alloc.free(split_delta_seq_key);
                 removeOwnedWriteByKey(alloc, writes, split_delta_seq_key);
                 removeDeleteByKey(alloc, deletes, split_delta_seq_key);
+                if (raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version) source_delta_sequence = 0;
                 var zero_seq: [8]u8 = undefined;
                 std.mem.writeInt(u64, &zero_seq, 0, .little);
                 const zero_seq_value = try alloc.dupe(u8, &zero_seq);
@@ -3252,7 +3253,22 @@ pub fn appendOperationEffects(
                     .original_range_end = state.original_range_end,
                 } else null;
                 try shard_mod.validateFinalizeSplit(shard_split_state);
-                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, deletes);
+                // Replay pre-barrier entries with their original semantics. After
+                // activation all replicas consume the same refusal receipt,
+                // including the native document-store apply delegate.
+                if (raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version) {
+                    const caught_up = if (split_acknowledgement) |ack|
+                        ack.transition_id == finalize.transition_id and ack.attempt_epoch == finalize.attempt_epoch and
+                            ack.destination_group_id == finalize.new_shard_id and ack.delta_sequence == source_delta_sequence
+                    else
+                        false;
+                    if (!caught_up or delta_writes.items.len != 0 or delta_deletes.items.len != 0) {
+                        try appendTopologyRejection(alloc, group_id, topology_index orelse return error.SplitInProgress, .busy, writes);
+                        topology_rejected = true;
+                        continue;
+                    }
+                }
+                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, writes, deletes, raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version);
                 try appendSplitDeltaClears(store, alloc, group_id, deletes);
                 const split_state_key = try groupSplitStateKeyAlloc(alloc, group_id);
                 defer alloc.free(split_state_key);
@@ -4106,30 +4122,51 @@ test "split state codecs preserve multi-kibibyte boundaries" {
     try std.testing.expectEqualSlices(u8, split_key, terminal.split_key);
 }
 
+fn appendTopologyRejection(alloc: std.mem.Allocator, group_id: u64, index: u64, rejection: @import("online_topology_arbitration.zig").Rejection, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    const arbitration = @import("online_topology_arbitration.zig");
+    var rejection_buf: [176]u8 = undefined;
+    const owned_key = try alloc.dupe(u8, try arbitration.rejectionKey(&rejection_buf, group_id, index));
+    errdefer alloc.free(owned_key);
+    const owned_value = try alloc.dupe(u8, &.{@backingInt(rejection)});
+    errdefer alloc.free(owned_value);
+    try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
+}
+
 fn appendFinalizeSplitDeletes(
     store: *docstore.DocStore,
     alloc: std.mem.Allocator,
     group_id: u64,
     split_state: AppliedSplitState,
+    writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
+    reclaim_staged: bool,
 ) !void {
     const lower = try groupDocumentLowerBoundAlloc(alloc, group_id, split_state.split_key);
     defer alloc.free(lower);
-    const upper = try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end);
-    defer if (upper) |bound| alloc.free(bound);
+    const upper = (try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end)) orelse blk: {
+        const prefix = try groupDocumentPrefixAlloc(alloc, group_id);
+        defer alloc.free(prefix);
+        break :blk (try internal_keys.documentRangeUpperAlloc(alloc, prefix)) orelse return error.InvalidAppliedDataRange;
+    };
+    defer alloc.free(upper);
 
-    const to_delete = try store.scanRange(alloc, lower, if (upper) |bound| bound else "");
-    defer {
-        for (to_delete) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
+    // Earlier entries in this Ready may have staged rows absent from the store.
+    var i: usize = 0;
+    while (reclaim_staged and i < writes.items.len) {
+        const key = writes.items[i].key;
+        if (std.mem.order(u8, key, lower) == .lt or std.mem.order(u8, key, upper) != .lt) {
+            i += 1;
+            continue;
         }
-        alloc.free(to_delete);
+        const removed = writes.swapRemove(i);
+        alloc.free(removed.key);
+        alloc.free(removed.value);
     }
 
-    for (to_delete) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
-    }
+    const keys = try store.scanRangeKeys(alloc, lower, upper);
+    defer alloc.free(keys);
+    errdefer for (keys) |key| alloc.free(key);
+    try deletes.appendSlice(alloc, keys);
 }
 
 fn appendSplitDeltaClears(
@@ -4140,21 +4177,16 @@ fn appendSplitDeltaClears(
 ) !void {
     const prefix = try groupSplitDeltaPrefixAlloc(alloc, group_id);
     defer alloc.free(prefix);
-    const deltas = try store.scanPrefix(alloc, prefix);
-    defer {
-        for (deltas) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
-        }
-        alloc.free(deltas);
-    }
-    for (deltas) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
+    {
+        const keys = try store.scanPrefixKeysPage(alloc, prefix, null, std.math.maxInt(usize));
+        defer alloc.free(keys);
+        errdefer for (keys) |key| alloc.free(key);
+        try deletes.appendSlice(alloc, keys);
     }
 
     const seq_key = try groupSplitDeltaSeqKeyAlloc(alloc, group_id);
-    defer alloc.free(seq_key);
-    try deletes.append(alloc, try alloc.dupe(u8, seq_key));
+    errdefer alloc.free(seq_key);
+    try deletes.append(alloc, seq_key);
 }
 
 test "data raft history control protocol guard follows ordered activation without row effects" {

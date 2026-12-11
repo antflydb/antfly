@@ -24,7 +24,7 @@ const std = @import("std");
 
 // The merged graph/document detail inventories share the original prefix and
 // append both extensions under one new independently compiled boundary.
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 
 test "proved aborted graph policy denial retains its stable boundary identity" {
     const value = statusFromError(error.TransactionPrepareAbortedRowPolicyDenied);
@@ -1319,11 +1319,11 @@ pub const Detail = enum(c_int) {
     transaction_prepare_aborted_graph_cycle = 1227,
     external_transaction_decision_changed = 1228,
     body_buffer_allocation_failed = 1229,
-    managed_write_outcome_unknown = 1230,
-    invalid_managed_apply_identity = 1231,
-    managed_row_outside_range = 1232,
-    invalid_managed_row_command = 1233,
-    invalid_protected_row = 1234,
+    unsupported_hierarchy_grouping = 1230,
+    graph_metric_global_materialization_required = 1231,
+    semantic_index_required = 1232,
+    ambiguous_semantic_index = 1233,
+    ambiguous_text_index = 1234,
     invalid_protected_document_key = 1235,
     protected_field_required = 1236,
     unsupported_protected_document = 1237,
@@ -1339,6 +1339,11 @@ pub const Detail = enum(c_int) {
     incomplete_checkpoint_activation = 1247,
     invalid_checkpoint_proof_policy = 1248,
     checkpoint_proof_downgrade = 1249,
+    managed_write_outcome_unknown = 1250,
+    invalid_managed_apply_identity = 1251,
+    managed_row_outside_range = 1252,
+    invalid_managed_row_command = 1253,
+    invalid_protected_row = 1254,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2265,7 +2270,11 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidTableIndexMetadata => status(.invalid_argument, .invalid_table_index_metadata),
         error.InvalidEnrichmentConfig => status(.invalid_argument, .invalid_enrichment_config),
         error.UnsupportedQueryRequest, error.UnsupportedAggregation => status(.unsupported, .unsupported_query_request),
-        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_query_request),
+        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_hierarchy_grouping),
+        error.GraphMetricGlobalMaterializationRequired => status(.unsupported, .graph_metric_global_materialization_required),
+        error.SemanticIndexRequired => status(.invalid_argument, .semantic_index_required),
+        error.AmbiguousSemanticIndex => status(.invalid_argument, .ambiguous_semantic_index),
+        error.AmbiguousTextIndex => status(.invalid_argument, .ambiguous_text_index),
         error.UnsupportedNodeFilterQuery => status(.invalid_argument, .unsupported_node_filter_query),
         error.UnsupportedFilterQueryRequest => status(.unsupported, .unsupported_filter_query_request),
         error.UnsupportedExclusionQueryRequest => status(.unsupported, .unsupported_exclusion_query_request),
@@ -3795,6 +3804,11 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_protected_document => "UnsupportedProtectedDocument",
         .protected_field_too_large => "ProtectedFieldTooLarge",
         .managed_primary_key_policy_unavailable => "ManagedPrimaryKeyPolicyUnavailable",
+        .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
+        .graph_metric_global_materialization_required => "GraphMetricGlobalMaterializationRequired",
+        .semantic_index_required => "SemanticIndexRequired",
+        .ambiguous_semantic_index => "AmbiguousSemanticIndex",
+        .ambiguous_text_index => "AmbiguousTextIndex",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4794,7 +4808,7 @@ test "SQL extension lifecycle callback identities retain exact behavior" {
 }
 
 test "merged runtime error details preserve the common prefix under ABI two" {
-    try std.testing.expectEqual(@as(u32, 2), abi_version);
+    try std.testing.expectEqual(@as(u32, 3), abi_version);
     try std.testing.expectEqual(@as(c_int, 674), @backingInt(Detail.inference_worker_executable_not_configured));
     try std.testing.expectEqual(@as(c_int, 675), @backingInt(Detail.inference_worker_unavailable));
     try std.testing.expectEqual(@as(c_int, 676), @backingInt(Detail.model_chunk_audio_too_large));

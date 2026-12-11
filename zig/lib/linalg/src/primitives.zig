@@ -21,7 +21,7 @@ const builtin = @import("builtin");
 //   - x86_64 with AVX-512F: 512-bit zmm = 16 lanes
 //   - else (AVX/AVX2, NEON): 256-bit = 8 lanes
 // Mirrors pkg/inference/src/web/profile.zig::simd_f32_lanes; kept here so
-// lib/linalg has no termite import dependency.  termite's activations.zig
+// lib/linalg has no inference import dependency.  The inference runtime's activations.zig
 // re-exports `vec_len` and `expVec` from this file so the two sides cannot
 // diverge.
 pub const vec_len = blk: {
@@ -87,13 +87,10 @@ pub fn axpyPtrs(alpha: f32, x: [*]const f32, y: [*]f32, len: usize) void {
 // attention scores at -inf underflow cleanly to 0 instead of producing NaN).
 //
 // Mirrors pkg/inference/src/backends/activations.zig::expVec; copied here so
-// lib/linalg stays free of termite imports.  Used by softmaxRow and
+// lib/linalg stays free of inference imports.  Used by softmaxRow and
 // expSubtractAndSum on the attention hot path where @exp(@Vector) currently
 // lowers to per-lane libm expf.
 pub inline fn expVec(x_in: F32xN) F32xN {
-    const I32xN = @Vector(vec_len, i32);
-    const ln2: F32xN = @splat(0.69314718055994530942);
-    const inv_ln2: F32xN = @splat(1.4426950408889634074);
     const exp_hi: F32xN = @splat(88.7228);
     const zero_threshold: F32xN = @splat(-87.34);
     const zero_v: F32xN = @splat(0.0);
@@ -107,8 +104,28 @@ pub inline fn expVec(x_in: F32xN) F32xN {
     const clamped = @select(f32, underflow_mask, zero_threshold, clamped_hi);
     const x = @select(f32, nan_mask, zero_v, clamped);
 
+    const finite_result = expReduced(x, false);
+    const saturated = @select(f32, underflow_mask, zero_v, finite_result);
+    const overflowed = @select(f32, overflow_mask, inf_v, saturated);
+    return @select(f32, nan_mask, nan_v, overflowed);
+}
+
+// Subtracting the row maximum bounds every ordered lane at zero. Keep the
+// same reduction and polynomial as expVec, including its underflow cutoff.
+inline fn expNonpositive(x: F32xN) F32xN {
+    const cutoff: F32xN = @splat(-87.34);
+    const finite = expReduced(@max(x, cutoff), true);
+    const small = @select(f32, x != x, @as(F32xN, @splat(std.math.nan(f32))), @as(F32xN, @splat(0)));
+    return @select(f32, x >= cutoff, finite, small);
+}
+
+inline fn expReduced(x: F32xN, comptime nonpositive: bool) F32xN {
+    const I32xN = @Vector(vec_len, i32);
+    const ln2: F32xN = @splat(0.69314718055994530942);
+    const inv_ln2: F32xN = @splat(1.4426950408889634074);
     const half: F32xN = @splat(0.5);
-    const ki: I32xN = @intFromFloat(x * inv_ln2 + @select(f32, x < zero_v, -half, half));
+    const offset = if (nonpositive) -half else @select(f32, x < @as(F32xN, @splat(0)), -half, half);
+    const ki: I32xN = @intFromFloat(x * inv_ln2 + offset);
     const k: F32xN = @floatFromInt(ki);
     const r = x - k * ln2;
 
@@ -130,17 +147,34 @@ pub inline fn expVec(x_in: F32xN) F32xN {
     const pow2_bits: I32xN = (ki + bias) << @splat(23);
     const pow2: F32xN = @bitCast(pow2_bits);
 
-    const finite_result = p * pow2;
-    const saturated = @select(f32, underflow_mask, zero_v, finite_result);
-    const overflowed = @select(f32, overflow_mask, inf_v, saturated);
-    return @select(f32, nan_mask, nan_v, overflowed);
+    return p * pow2;
 }
 
 /// Numerically-stable in-place softmax over `row` using vectorized exp.
 /// -inf inputs (masked positions) collapse to 0 cleanly.
 pub fn softmaxRow(row: []f32) void {
-    if (row.len == 0) return;
+    const inv = softmaxRowWeights(row);
+    const inv_splat: F32xN = @splat(inv);
+    var i: usize = 0;
+    while (i + vec_len <= row.len) : (i += vec_len) {
+        const rv: F32xN = row[i..][0..vec_len].*;
+        row[i..][0..vec_len].* = rv * inv_splat;
+    }
+    while (i < row.len) : (i += 1) {
+        row[i] *= inv;
+    }
+}
 
+inline fn storeSoftmaxWeights(block: *[vec_len]f32, maximum: F32xN) F32xN {
+    const weights = expNonpositive(@as(F32xN, block.*) - maximum);
+    block.* = weights;
+    return weights;
+}
+
+/// Writes exp(score - max) and returns the multiplier for the final
+/// probabilities. Packed attention applies this multiplier while narrowing.
+pub fn softmaxRowWeights(row: []f32) f32 {
+    if (row.len == 0) return 1;
     var max_vec: F32xN = @splat(row[0]);
     var i: usize = 0;
     while (i + vec_len <= row.len) : (i += vec_len) {
@@ -153,17 +187,24 @@ pub fn softmaxRow(row: []f32) void {
     }
     if (max_val == -std.math.inf(f32)) {
         @memset(row, 0.0);
-        return;
+        return 1;
     }
 
     const max_splat: F32xN = @splat(max_val);
     var sum_acc: F32xN = @splat(0.0);
     i = 0;
+    // Interleave four independent exponential polynomials on ARM while
+    // accumulating vectors in the same order as the remainder loop.
+    if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        while (i + 4 * vec_len <= row.len) : (i += 4 * vec_len) {
+            inline for (0..4) |j| {
+                const pos = i + j * vec_len;
+                sum_acc += storeSoftmaxWeights(row[pos..][0..vec_len], max_splat);
+            }
+        }
+    }
     while (i + vec_len <= row.len) : (i += vec_len) {
-        const v: F32xN = row[i..][0..vec_len].*;
-        const e = expVec(v - max_splat);
-        row[i..][0..vec_len].* = e;
-        sum_acc += e;
+        sum_acc += storeSoftmaxWeights(row[i..][0..vec_len], max_splat);
     }
     var sum: f32 = @reduce(.Add, sum_acc);
     while (i < row.len) : (i += 1) {
@@ -171,18 +212,7 @@ pub fn softmaxRow(row: []f32) void {
         row[i] = e;
         sum += e;
     }
-    if (sum == 0.0) return;
-
-    const inv = 1.0 / sum;
-    const inv_splat: F32xN = @splat(inv);
-    i = 0;
-    while (i + vec_len <= row.len) : (i += vec_len) {
-        const rv: F32xN = row[i..][0..vec_len].*;
-        row[i..][0..vec_len].* = rv * inv_splat;
-    }
-    while (i < row.len) : (i += 1) {
-        row[i] *= inv;
-    }
+    return if (sum == 0.0) 1 else 1.0 / sum;
 }
 
 /// Block step of a streaming flash-attention softmax: overwrites
@@ -292,4 +322,17 @@ test "expSubtractAndSum matches scalar reference for flash softmax block" {
     const got_sum = expSubtractAndSum(b, new_max);
     try std.testing.expect(@abs(ref_sum - got_sum) < 1e-3);
     for (a, b) |sc, vc| try std.testing.expect(@abs(sc - vc) < 5e-6);
+}
+
+test "nonpositive softmax exponential preserves the general polynomial and exceptional lanes" {
+    const inputs = [_]f32{ 0, -0.0, -1e-7, -0.3465736, -12.3, -87.34, -87.35, -std.math.inf(f32), std.math.nan(f32) };
+    var x: F32xN = undefined;
+    for (0..inputs.len) |i| {
+        inline for (0..vec_len) |j| x[j] = inputs[(i + j) % inputs.len];
+        const expected = expVec(x);
+        const got = expNonpositive(x);
+        inline for (0..vec_len) |j| {
+            if (std.math.isNan(expected[j])) try std.testing.expect(std.math.isNan(got[j])) else try std.testing.expectEqual(expected[j], got[j]);
+        }
+    }
 }

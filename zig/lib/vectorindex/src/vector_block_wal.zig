@@ -216,6 +216,15 @@ pub const Replay = struct {
     pub fn parse(alloc: Allocator, bytes: []const u8) !Replay {
         var replay: Replay = .{ .alloc = alloc };
         errdefer replay.deinit();
+        try replay.appendExtent(bytes);
+        return replay;
+    }
+
+    /// Append bytes borrowed from the same retained buffer. A sealed extent
+    /// must end at a commit before the caller appends the next one.
+    pub fn appendExtent(self: *Replay, bytes: []const u8) !void {
+        const base = self.committed_bytes;
+        if (self.valid_bytes != base) return error.InvalidVectorWalCommit;
         var offset: usize = 0;
         var open_batch: ?u64 = null;
         var open_batch_start: usize = 0;
@@ -228,9 +237,9 @@ pub const Replay = struct {
             if (record.kind == .commit) {
                 if (open_batch == null or open_batch.? != record.batch_id or open_batch_records == 0) return error.InvalidVectorWalCommit;
                 if (record.source_sequence < open_batch_max_sequence) return error.InvalidVectorWalCommit;
-                replay.last_committed_batch = record.batch_id;
-                replay.covered_source_sequence = record.source_sequence;
-                replay.committed_bytes = next_offset;
+                self.last_committed_batch = record.batch_id;
+                self.covered_source_sequence = record.source_sequence;
+                self.committed_bytes = base + next_offset;
                 open_batch = null;
                 open_batch_records = 0;
                 open_batch_max_sequence = 0;
@@ -239,20 +248,19 @@ pub const Replay = struct {
                     if (record.batch_id != batch_id) return error.InterleavedVectorWalBatch;
                     if (record.source_sequence < open_batch_max_sequence) return error.OutOfOrderVectorWalSequence;
                 } else {
-                    if (replay.last_committed_batch) |last| if (record.batch_id <= last) return error.OutOfOrderVectorWalBatch;
-                    if (record.source_sequence < replay.covered_source_sequence) return error.OutOfOrderVectorWalSequence;
+                    if (self.last_committed_batch) |last| if (record.batch_id <= last) return error.OutOfOrderVectorWalBatch;
+                    if (record.source_sequence < self.covered_source_sequence) return error.OutOfOrderVectorWalSequence;
                     open_batch = record.batch_id;
-                    open_batch_start = replay.records.items.len;
+                    open_batch_start = self.records.items.len;
                 }
-                try replay.records.append(alloc, record);
+                try self.records.append(self.alloc, record);
                 open_batch_records += 1;
                 open_batch_max_sequence = @max(open_batch_max_sequence, record.source_sequence);
             }
             offset = next_offset;
-            replay.valid_bytes = offset;
+            self.valid_bytes = base + offset;
         }
-        if (open_batch != null) replay.records.shrinkRetainingCapacity(open_batch_start);
-        return replay;
+        if (open_batch != null) self.records.shrinkRetainingCapacity(open_batch_start);
     }
 
     pub fn deinit(self: *Replay) void {
@@ -392,6 +400,32 @@ test "vector WAL commits coverage-only source batches" {
     defer replay.deinit();
     try std.testing.expectEqual(@as(u64, 42), replay.covered_source_sequence);
     try std.testing.expectEqual(Kind.coverage, replay.records.items[0].kind);
+}
+
+test "sealed vector WAL preserves batch order and source sequence across extents" {
+    const a = std.testing.allocator;
+    var first = Writer.init(a);
+    defer first.deinit();
+    try first.appendCoverage(7, 42);
+    try first.commit(7, 42);
+    var replay = try Replay.parse(a, first.bytes());
+    defer replay.deinit();
+    try std.testing.expectError(error.OutOfOrderVectorWalBatch, replay.appendExtent(first.bytes()));
+    var stale = Writer.init(a);
+    defer stale.deinit();
+    try stale.appendCoverage(8, 41);
+    try stale.commit(8, 41);
+    try std.testing.expectError(error.OutOfOrderVectorWalSequence, replay.appendExtent(stale.bytes()));
+    var suffix = Writer.init(a);
+    defer suffix.deinit();
+    try suffix.appendTombstone(8, 43, 1, "a");
+    try suffix.commit(8, 43);
+    const committed = first.bytes().len + suffix.bytes().len;
+    try suffix.appendCoverage(9, 44);
+    try replay.appendExtent(suffix.bytes());
+    try std.testing.expectEqual(committed, replay.committed_bytes);
+    try std.testing.expectEqual(@as(usize, 2), replay.records.items.len);
+    try std.testing.expectEqual(@as(?u64, 8), replay.last_committed_batch);
 }
 
 test "vector WAL rejects corruption in complete frames" {

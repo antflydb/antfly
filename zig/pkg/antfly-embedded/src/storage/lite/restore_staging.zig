@@ -1455,6 +1455,7 @@ fn readFileAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) ![]u8
 }
 
 fn searchJson(allocator: Allocator, db: *db_mod.DB, body: []const u8) ![]u8 {
+    try query_api.validateStoragePublicQueryRequest(allocator, body);
     var owned = try query_api.parsePublicQueryRequest(
         allocator,
         null,

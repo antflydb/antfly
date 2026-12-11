@@ -1169,8 +1169,8 @@ pub const AdminSource = struct {
     fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
-        try request.ensureActive();
-        return svc.privacyPolicyBinding(table_name, request.deadline_ns);
+        const native = try request.platformDeadline();
+        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
     }
 
     fn metadataServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -1729,8 +1729,8 @@ pub const AdminSource = struct {
     fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
-        try request.ensureActive();
-        return svc.privacyPolicyBinding(table_name, request.deadline_ns);
+        const native = try request.platformDeadline();
+        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
     }
 
     fn metadataHttpServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -2857,24 +2857,28 @@ pub const MetadataHttpServer = struct {
         return self.trackedJson(ctx, result);
     }
 
+    fn routingTimeoutMs(ctx: *const httpx.Context) !u64 {
+        const raw = ctx.header(routes.routing_remaining_ms_header) orelse return max_routing_request_budget_ms;
+        const remaining_ms = std.fmt.parseUnsigned(u64, raw, 10) catch return error.InvalidArgument;
+        if (remaining_ms == 0) return error.CatalogRoutingSnapshotTimeout;
+        return @min(remaining_ms, max_routing_request_budget_ms);
+    }
+
     fn applyRoutingBudget(ctx: *httpx.Context) !void {
         const now_ns = platform_time.monotonicNs();
-        var deadline_ns = now_ns +| max_routing_request_budget_ms * std.time.ns_per_ms;
-        if (@import("../request_deadline.zig").platformDeadline(ctx)) |ingress_deadline_ns| {
-            deadline_ns = @min(deadline_ns, ingress_deadline_ns);
-        }
-        if (ctx.header(routes.routing_remaining_ms_header)) |raw| {
-            const remaining_ms = std.fmt.parseUnsigned(u64, raw, 10) catch return error.InvalidArgument;
-            if (remaining_ms == 0) return error.CatalogRoutingSnapshotTimeout;
-            const bounded_remaining_ms: u64 = @min(remaining_ms, max_routing_request_budget_ms);
-            deadline_ns = @min(
-                deadline_ns,
-                now_ns +| bounded_remaining_ms * std.time.ns_per_ms,
-            );
-        }
+        const routed_deadline = now_ns +| (try routingTimeoutMs(ctx)) * std.time.ns_per_ms;
+        const deadline_ns = @min(routed_deadline, @import("../request_deadline.zig").platformDeadline(ctx) orelse routed_deadline);
         if (platform_time.monotonicNs() >= deadline_ns) return error.CatalogRoutingSnapshotTimeout;
         ctx.application_deadline_ns = deadline_ns;
         ctx.application_deadline_io = null;
+    }
+
+    fn privacyPolicyRequestContext(ctx: *httpx.Context) !operation.RequestContext {
+        @import("../request_deadline.zig").tighten(ctx, try routingTimeoutMs(ctx));
+        var request = requestContext(ctx);
+        request.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&ctx.io);
+        try request.ensureActive();
+        return request;
     }
 
     fn metadataLinearizableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3084,10 +3088,9 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataPrivacyPolicyBinding(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = privacyPolicyRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid privacy binding request");
         defer parsed.deinit();
-        const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.privacy_policy_binding orelse return ctx.status(503).text("privacy binding unavailable");
         const binding = capture(self.source.ptr, parsed.value.table_name, request) catch |err| return metadataReadError(ctx, err);
@@ -9734,6 +9737,16 @@ test "public execution routing budgets translate the ingress executor clock" {
     @import("../request_deadline.zig").tighten(&ctx, 50);
     try clock.advance(50 * std.time.ns_per_ms);
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyRoutingBudget(&ctx));
+
+    ctx.application_deadline_ns = null;
+    try request.headers.append(routes.routing_remaining_ms_header, "250");
+    @import("../request_deadline.zig").tighten(&ctx, 100);
+    const privacy_request = try MetadataHttpServer.privacyPolicyRequestContext(&ctx);
+    try std.testing.expect(privacy_request.deadline_io != null);
+    try std.testing.expectEqual(@as(?u64, 7150 * std.time.ns_per_ms), privacy_request.deadline_ns);
+    try clock.advance(100 * std.time.ns_per_ms);
+    try std.testing.expectError(error.DeadlineExceeded, privacy_request.ensureActive());
+    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.privacyPolicyRequestContext(&ctx));
 }
 
 test "SQL pgwire native metadata handler distinguishes preflight from accepted failures" {

@@ -1,0 +1,282 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import hashlib
+import json
+import threading
+import time
+import unittest
+from io import BytesIO
+from types import SimpleNamespace
+from concurrent.futures import Future
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from passage_write_stall import (
+    LATENCY_METRICS,
+    Server,
+    run,
+    await_ack,
+    check_budgets,
+    probe_restart,
+    verify_replacement,
+    write_trace,
+)
+
+
+class ReplacementTest(unittest.TestCase):
+    def test_requires_last_vector_and_a_live_replacement_reader(self):
+        seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
+        last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}}
+
+        for expected in ("last", "wrong"):
+
+            def request(path, body=None, *, timeout):
+                self.assertGreater(timeout, 0)
+                if body is None:
+                    return {
+                        "status": {
+                            "dense_replay_applied_sequence": 9,
+                            "dense_replay_target_sequence": 9,
+                            "total_indexed": 2,
+                        }
+                    }
+                key = "seed" if "filter_query" in json.loads(body) else expected
+                return {"hits": {"hits": [{"_id": key}]}}
+
+            server = SimpleNamespace(
+                args=SimpleNamespace(timeout=2),
+                process=SimpleNamespace(pid=10, poll=lambda: None),
+                request=request,
+            )
+            receipt = {}
+            if expected == "last":
+                verify_replacement(server, seed, last, 8, 2, receipt)
+                self.assertEqual(receipt["last_ack_rank"], 1)
+                self.assertGreater(receipt["reads"], 0)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "expected top hit"):
+                    verify_replacement(server, seed, last, 8, 2, receipt)
+                self.assertNotIn("last_ack_rank", receipt)
+
+
+class LatencyBudgetTest(unittest.TestCase):
+    def test_apply_wait_includes_prior_holder_and_exact_capacity_wake(self):
+        lines = [
+            "antfly_stall_apply event=acquired lock=2 batch=70 operation=derived_worker",
+            "antfly_stall_apply event=queued lock=2 batch=12",
+            "antfly_stall_apply event=released lock=2 batch=70",
+            "antfly_stall_apply event=acquired lock=2 batch=12",
+            "antfly_stall_capacity batch=12 event=waiting checkpoint=4 epoch=5",
+            "antfly_stall_capacity_wake checkpoint=4 epoch=6",
+            "antfly_stall_capacity_wake checkpoint=4 epoch=5",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), lines[:5] + lines[6:])
+
+    def test_worst_batch_joins_only_its_group_holder_release(self):
+        lines = [
+            "antfly_stall_group_holder batch=12 group=7 holder=apply",
+            "antfly_stall_group_release group=8 holder=apply held_ms=345",
+            "antfly_stall_group_release group=7 holder=apply held_ms=456",
+            "antfly_stall_group_release group=7 holder=apply held_ms=789",
+            "antfly_stall_phase batch=123 phase=other",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), [lines[0], lines[2]])
+
+    def test_partial_final_log_record_preserves_failure_trace(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            dispatch = "antfly_stall_phase batch=12 phase=source_prepare"
+            for partial in (
+                "antfly_stall_apply event=queued",
+                "antfly_stall_group_release group=7",
+                "antfly_stall_capacity_wake checkpoint=4",
+            ):
+                path.write_text(dispatch + "\n" + partial)
+                self.assertEqual(write_trace(path, 12), [dispatch])
+
+    def test_maximum_and_missing_restart_probe_fail_independently(self):
+        receipt = {
+            "write_ms": {"max": 138654},
+            "read_ms": {"p95": 25920},
+            "restart_probes": {"dense": {"first_success_ms": 2000}},
+        }
+        failures = check_budgets(
+            receipt,
+            {
+                "write_max": 10000,
+                "dense_p95": 25920,
+                "document_ready": 1000,
+                "dense_ready": 2000,
+            },
+        )
+        self.assertEqual(set(failures), {"write_max", "document_ready"})
+        self.assertEqual(failures["write_max"]["measured_ms"], 138654)
+        self.assertIsNone(failures["document_ready"]["measured_ms"])
+
+
+class OutstandingWriteTest(unittest.TestCase):
+    def test_timed_out_batch_has_its_own_trace_and_is_never_counted_as_acked(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "trial"
+            args = SimpleNamespace(
+                output=root,
+                binary=Path(__file__),
+                rows=3,
+                preload=1,
+                batch=1,
+                dims=2,
+                seed=1,
+                filtered=False,
+                dense_embeddings="vector_store",
+                read_start_after_batches=2,
+                **{k + "_ms": None for k in LATENCY_METRICS},
+            )
+            failed_key = "build_vec-000000002"
+            token = int.from_bytes(
+                hashlib.sha256(failed_key.encode()).digest()[:8], "big"
+            )
+            holder = f"antfly_stall_group_holder batch={token} group=7 holder=startup"
+
+            def request(path, body=None):
+                if path == "/build_vec/indexes/build_vec" and body is None:
+                    return {"status": {"dense_replay_applied_sequence": 0}}
+                if (
+                    path == "/build_vec/batch"
+                    and failed_key in json.loads(body)["inserts"]
+                ):
+                    (root / "server.log").write_text(holder)
+                    raise TimeoutError("batch deadline")
+                return {}
+
+            with (
+                patch("passage_write_stall.Server") as server,
+                patch("passage_write_stall.serving_query"),
+                patch("passage_write_stall.schedule_reads"),
+            ):
+                server.return_value.request.side_effect = request
+                server.return_value.phases = {}
+                server.return_value.admission_blockers = {}
+                with self.assertRaisesRegex(TimeoutError, "batch deadline"):
+                    run(args)
+            report = json.loads((root / "summary.json").read_text())
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["acknowledged_batches"], 1)
+            self.assertEqual(report["worst_write"]["first_key"], "build_vec-000000001")
+            self.assertEqual(report["failed_write"]["first_key"], failed_key)
+            self.assertEqual(report["failed_write"]["trace"], [holder])
+
+    def test_reports_while_write_is_pending(self):
+        future = Future()
+        observations = []
+
+        def observe():
+            observations.append(future.done())
+            future.set_result("ack")
+
+        self.assertEqual(await_ack(future, observe, interval=0), "ack")
+        self.assertEqual(observations, [False])
+
+    def test_propagates_request_timeout(self):
+        future = Future()
+        future.set_exception(TimeoutError("client timeout"))
+        with self.assertRaisesRegex(TimeoutError, "client timeout"):
+            await_ack(future, self.fail, interval=0)
+
+
+class ServerRequestTest(unittest.TestCase):
+    def test_http_error_uses_the_stable_code_or_legacy_error(self):
+        server = Server(SimpleNamespace(port=19836, timeout=2))
+        for body in (
+            b'{"code":"storage_read_temporarily_unavailable","message":"try again"}',
+            b'{"error":"storage_read_temporarily_unavailable"}',
+        ):
+            with self.subTest(body=body):
+                failure = HTTPError(
+                    server.base, 503, "Service Unavailable", {}, BytesIO(body)
+                )
+                with patch("passage_write_stall.urlopen", side_effect=failure):
+                    with self.assertRaises(RuntimeError) as raised:
+                        server.request()
+                self.assertEqual(
+                    str(raised.exception),
+                    "GET : HTTP 503: storage_read_temporarily_unavailable",
+                )
+
+
+class RestartProbeTest(unittest.TestCase):
+    def test_document_can_serve_while_catalog_and_dense_probe_are_pending(self):
+        point_read = threading.Event()
+
+        def request(path, body, timeout):
+            if "/documents/" in path:
+                self.assertEqual(path, "/build_vec/documents/known?fields=label")
+                point_read.set()
+                return {"label": "known"}
+            self.assertTrue(point_read.wait(timeout))
+            return {"hits": {"hits": [1]}} if body else [{"name": "serve_vec"}]
+
+        server = SimpleNamespace(
+            started_at=time.monotonic(),
+            args=SimpleNamespace(timeout=2),
+            process=SimpleNamespace(poll=lambda: None),
+            request=request,
+        )
+        receipts = {}
+        probe_restart(server, "known", b"{}", receipts)
+        self.assertEqual(set(receipts), {"catalog", "document", "dense"})
+        for record in receipts.values():
+            self.assertIsNotNone(record["first_success_ms"])
+            self.assertEqual(record["errors"], {})
+
+    def test_ready_response_arriving_after_deadline_is_not_counted(self):
+        clock = threading.local()
+        all_requests = threading.Barrier(3)
+
+        def request(path, body, timeout):
+            self.assertEqual(timeout, 2)
+            all_requests.wait(timeout)
+            clock.received = True
+            if "/documents/" in path:
+                return {"label": "known"}
+            return {"hits": {"hits": [1]}} if body else [{"name": "serve_vec"}]
+
+        server = SimpleNamespace(
+            started_at=10,
+            args=SimpleNamespace(timeout=2),
+            process=SimpleNamespace(poll=lambda: None),
+            request=request,
+        )
+        receipts = {}
+        with patch(
+            "passage_write_stall.time.monotonic",
+            side_effect=lambda: 13 if getattr(clock, "received", False) else 10,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "restart catalog probe failed"):
+                probe_restart(server, "known", b"{}", receipts)
+        for record in receipts.values():
+            self.assertIsNone(record["first_success_ms"])
+            self.assertEqual(
+                record["errors"], {"response arrived after the restart deadline": 1}
+            )

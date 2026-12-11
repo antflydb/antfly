@@ -822,6 +822,7 @@ pub const Writer = struct {
 /// shard payload allocation or a corpus-sized temporary file. Each page keeps
 /// its projection and residual arenas contiguous for sequential maintenance.
 pub const StreamingWriter = struct {
+    file_hash: std.hash.XxHash64 = std.hash.XxHash64.init(0),
     cluster_projections: bool = false,
     alloc: Allocator,
     page: Writer,
@@ -838,8 +839,14 @@ pub const StreamingWriter = struct {
         if (sink.len() != 0) return error.InvalidVectorBlockBuildOutput;
         var page = try Writer.initWithEncoding(alloc, generation, shard_id, shard_count, sequence, encoding);
         errdefer page.deinit();
-        try sink.appendSlice(page.data.items);
-        return .{ .alloc = alloc, .page = page, .header_checksum = readU32(page.data.items[36..40]) };
+        var self: StreamingWriter = .{ .alloc = alloc, .page = page, .header_checksum = readU32(page.data.items[36..40]) };
+        try self.emit(sink, page.data.items);
+        return self;
+    }
+
+    fn emit(self: *StreamingWriter, sink: anytype, bytes: []const u8) !void {
+        self.file_hash.update(bytes);
+        try sink.appendSlice(bytes);
     }
     pub fn deinit(self: *StreamingWriter) void {
         self.page.deinit();
@@ -862,10 +869,11 @@ pub const StreamingWriter = struct {
         const reader = try Reader.init(bytes);
         const aligned = std.mem.alignForward(usize, sink.len(), @alignOf(u64));
         var zeros: [@alignOf(u64)]u8 = @splat(0);
-        try sink.appendSlice(zeros[0 .. aligned - sink.len()]);
+        try self.emit(sink, zeros[0 .. aligned - sink.len()]);
         const bias = sink.len() - header_size;
         try self.index.ensureUnusedCapacity(self.alloc, @intCast(reader.count * index_entry_size));
         for (0..@intCast(reader.count)) |i| {
+            _ = try reader.entryAt(i);
             var entry: [index_entry_size]u8 = bytes[reader.index_offset + i * index_entry_size ..][0..index_entry_size].*;
             writeU64(entry[8..16], try std.math.add(u64, readU64(entry[8..16]), bias));
             if (readU32(entry[52..56]) & tombstone_flag == 0) {
@@ -875,7 +883,7 @@ pub const StreamingWriter = struct {
             }
             self.index.appendSliceAssumeCapacity(&entry);
         }
-        try sink.appendSlice(bytes[header_size..reader.index_offset]);
+        try self.emit(sink, bytes[header_size..reader.index_offset]);
         self.count += reader.count;
         self.exact_residuals = self.exact_residuals and reader.hasExactResiduals();
         var next = try Writer.initWithEncoding(self.alloc, self.page.generation, self.page.shard_id, self.page.shard_count, self.page.covered_source_sequence, self.page.encoding);
@@ -889,7 +897,7 @@ pub const StreamingWriter = struct {
         try self.flush(sink);
         self.finished = true;
         const index_offset = sink.len();
-        try sink.appendSlice(self.index.items);
+        try self.emit(sink, self.index.items);
         var footer: [footer_size]u8 = @splat(0);
         writeU64(footer[0..8], @intCast(index_offset));
         writeU64(footer[8..16], self.count);
@@ -904,7 +912,7 @@ pub const StreamingWriter = struct {
         const footer_checksum = Crc32.hash(footer[0..48]);
         writeU32(footer[48..52], footer_checksum);
         @memcpy(footer[52..], &magic);
-        try sink.appendSlice(&footer);
+        try self.emit(sink, &footer);
         var identity: [12]u8 = undefined;
         writeU32(identity[0..4], self.header_checksum);
         writeU32(identity[4..8], index_checksum);
@@ -1127,6 +1135,9 @@ pub const Reader = struct {
     shard_count: u32,
     covered_source_sequence: u64,
     encoding: Encoding,
+    /// Logical float32 bytes when every row has a distinct 32-byte key and
+    /// is a live vector. Computed during immutable block admission.
+    distinct_digest_vector_bytes: ?u64 = null,
 
     const Entry = struct {
         hash: u64,
@@ -1258,7 +1269,7 @@ pub const Reader = struct {
         ) catch return error.CorruptedVectorBlock;
         const count = std.math.cast(usize, count_raw) orelse return error.CorruptedVectorBlock;
         if (range_source == null and readU32(footer[32..36]) != Crc32.hash(index_region.slice(data))) return error.VectorBlockIndexChecksumMismatch;
-        const reader: Reader = .{
+        var reader: Reader = .{
             .data = data,
             .index_offset = index_region.offset,
             .directory_offset = data.len - footer_size - index_region.len,
@@ -1270,7 +1281,7 @@ pub const Reader = struct {
             .covered_source_sequence = covered_source_sequence,
             .encoding = encoding,
         };
-        try reader.validate();
+        reader.distinct_digest_vector_bytes = try reader.validateAndCount();
         return reader;
     }
 
@@ -1525,6 +1536,11 @@ pub const Reader = struct {
     }
 
     pub fn validate(self: Reader) !void {
+        _ = try self.validateAndCount();
+    }
+
+    fn validateAndCount(self: Reader) !?u64 {
+        var unique_bytes: ?u64 = 0;
         var previous: ?Writer.OrderingKey = null;
         for (0..self.count) |i| {
             const current = try self.entry(i);
@@ -1538,8 +1554,18 @@ pub const Reader = struct {
                 .revision = current.revision,
             };
             if (previous) |old| if (compareOrdering(old, ordering) != .lt) return error.CorruptedVectorBlock;
+            if (unique_bytes) |bytes| {
+                // Equal hashes (including distinct colliding keys) use the
+                // source store's full-key merge, as do overlays and tombstones.
+                unique_bytes = if (current_key.len == 32 and current.flags & tombstone_flag == 0 and
+                    (previous == null or previous.?.hash != current.hash))
+                    std.math.add(u64, bytes, @as(u64, current.dims) * 4) catch null
+                else
+                    null;
+            }
             previous = ordering;
         }
+        return unique_bytes;
     }
 
     /// True when every live float16 entry can reconstruct its authoritative

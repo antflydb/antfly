@@ -436,6 +436,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db public artifact lookup strips private hierarchy metadata without changing internal records",
         "db hierarchy navigation seeks only the descriptor blocks needed by the page",
         "db hierarchy cursor binds every unit artifact revision under its source",
+        "db artifact member navigation reads selected logical chunks without whole-source completion",
+        "db _hierarchy graph traverses _contains edges in position order with edge properties",
+        "db query.bool.filter reachable and similar membership predicates lower to doc_id",
         "enrichment provider deadlines and progress cross native clock boundaries",
         "db merge artifact import holds both apply locks through copy failure",
         // Preserve the additional selections from the former focused DB root.
@@ -743,6 +746,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "asset producer runtime accepts an unrequested boundary-model schema_version upgrade",
         "asset producer runtime batch path accepts an unrequested boundary-model schema_version upgrade",
         "graph artifact mappings can project accepted extractor identity",
+        "streamed full text projection reuses analyzed text across OCR proof revisions",
         "artifact seed extractor evidence is declared for row and envelope imports",
         "db artifact seed stores extractor provenance as user declared without inference",
         "document reader provenance marker is installed only for the v10 catalog floor",
@@ -756,6 +760,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "WS5 runUntilIdle drains journal retirement to completion at credit capacity",
     });
     const lib_db_enrichment_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = compileFiltersWithAnchors(b, &.{"api module compiles"}, db_enrichment_filters),
     });
@@ -768,6 +773,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "(#1095)",
         "db query drops full text hits whose stored document row was deleted directly from the store",
         "db native document filters preserve paged totals across representations",
+        "db document SQL sessions deliver typed timestamp cells and compare pushed conditions",
+        "db aggregation reruns read declared doc-value columns instead of stored documents",
         "db text totals require presence proof beyond the requested page",
         "db document extraction chunks units through source artifact enrichment",
         "composed fusion preserves the coordinator reranker window",
@@ -894,15 +901,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addCuratedTestRunArtifact(b, parent_match_all_tests, &parent_match_all_filters).step);
     const logical_db_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "logical query primary", "logical query sort", "logical source certificates" },
+        .filters = &.{
+            "logical query primary",
+            "logical query sort",
+            "logical source certificates",
+            "bounded stored residual",
+            "prepared pattern filters retain lazy regex allocator ownership",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const logical_db_step = b.step("logical-field-db-test", "Run logical-field native primary and indexed query contracts");
     logical_db_step.dependOn(&addFilteredTestRunArtifact(b, logical_db_tests).step);
-    const source_proof_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const source_proof_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_proof_registry.zig"),
         .target = antfly_test_mod.resolved_target,
         .optimize = antfly_test_mod.optimize,
+        .imports = &.{.{ .name = "antfly_platform", .module = antfly_test_mod.import_table.get("antfly_platform").? }},
     }) });
     const source_proof_run = b.addRunArtifact(source_proof_tests);
     logical_db_step.dependOn(&source_proof_run.step);
@@ -945,6 +959,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_text_query_step.dependOn(&run_lib_db_text_query_tests.step);
 
     const native_artifact_stream_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{ "native asset members hydrate source authority and revision identity", "native unit ancestry uses its configured producer name", "native member logical filters use parent values and shared verification budgets", "missing modality producers and transcription failures remain incomplete" },
     });
@@ -1010,6 +1025,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&alias_provenance_run.step);
 
     const lib_db_reopen_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{
             "storage.db.db.test.db reopens persisted",
@@ -1032,6 +1048,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_reopen_step.dependOn(&run_lib_db_reopen_tests.step);
 
     const lib_db_txn_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = selectTestFilters(b, &.{
             "storage.db.db.test.db writes and reads timestamp",

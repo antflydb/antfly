@@ -358,17 +358,20 @@ def _serialize_graph_queries(graph_queries: GraphQueriesInput) -> dict[str, Any]
             if isinstance(start, Mapping) and "result_ref" in start:
                 path = f"graph_queries[{name!r}].traverse.start"
                 result_ref = start.get("result_ref")
-                if result_ref != "$query_results":
-                    prefix = "$graph_results."
-                    if not isinstance(result_ref, str) or not result_ref.startswith(prefix):
-                        raise AntflyException(
-                            f"{path}.result_ref must be $query_results or $graph_results.<query-name>"
-                        )
-                    _require_graph_identifier(result_ref[len(prefix) :], f"{path}.result_ref query name")
+                if not isinstance(result_ref, str):
+                    raise AntflyException(f"{path}.result_ref must be a string")
+                prefix, separator, ref_name = result_ref.partition(".")
+                graph_ref = separator and prefix in ("$graph", "$graph_results")
+                if graph_ref:
+                    _require_graph_identifier(ref_name, f"{path}.result_ref query name")
+                elif result_ref not in ("$hits", "$fused", "$query_results") and not (
+                    prefix == "$retrievers" and ref_name and "." not in ref_name
+                ):
+                    raise AntflyException(f"{path}.result_ref is invalid")
                 binding = start.get("binding")
                 if binding is not None:
-                    if result_ref == "$query_results":
-                        raise AntflyException(f"{path}.binding requires a $graph_results.<query-name> reference")
+                    if not graph_ref:
+                        raise AntflyException(f"{path}.binding requires a $graph_results or $graph reference")
                     _require_graph_identifier(binding, f"{path}.binding")
             _validate_graph_hydration(traverse, f"graph_queries[{name!r}].traverse")
         for operation in ("shortest_path", "k_shortest_paths"):
@@ -1756,7 +1759,16 @@ class AntflyClient:
         self,
         table: str,
         *,
+        text: str | None = None,
+        vector: list[float] | None = None,
         query: dict[str, Any] | None = None,
+        retrievers: dict[str, Any] | None = None,
+        fusion: dict[str, Any] | None = None,
+        rerank: list[dict[str, Any]] | None = None,
+        computed: dict[str, Any] | None = None,
+        post_filter: dict[str, Any] | None = None,
+        graph: GraphQueriesInput | None = None,
+        execution: dict[str, Any] | None = None,
         full_text_search: dict[str, Any] | None = None,
         full_text_index: str | None = None,
         semantic_search: str | None = None,
@@ -1783,9 +1795,7 @@ class AntflyClient:
         count: bool | None = None,
         profile: bool | None = None,
         reranker: dict[str, Any] | None = None,
-        analyses: dict[str, Any] | None = None,
         graph_queries: GraphQueriesInput | None = None,
-        document_renderer: str | None = None,
         pruner: dict[str, Any] | None = None,
         join: dict[str, Any] | None = None,
         foreign_sources: dict[str, Any] | None = None,
@@ -1795,23 +1805,40 @@ class AntflyClient:
 
         Args:
             table: Table name
-            query: Canonical public query AST
-            full_text_search: Full-text query object
-            full_text_index: Named full-text index used by the scoring text query
-            semantic_search: Natural-language vector search query
-            embedding_template: Optional multimodal embedding template
-            indexes: Vector index names for semantic search
+            text: Shorthand for one text retriever named ``text`` matching every
+                text field. To scope a field, use ``retrievers``.
+            vector: Shorthand for one semantic retriever named ``vector`` over the
+                table's only embeddings index of its dimension. With ``text``, the
+                two lists are fused. To name the index, use ``retrievers``.
+            query: Canonical public query AST. With ``retrievers`` it decides
+                membership only.
+            retrievers: Named ranked sources (``text``, ``semantic``,
+                ``graph_metric``); replaces the full-text and semantic fields.
+            fusion: Fusion of retriever lists (``method``, ``k``, ``weights``
+                keyed by retriever name); replaces ``merge_config``.
+            rerank: Ordered rerank stages (``graph_metric``, ``model``,
+                ``evaluate``); replaces ``reranker`` and ``graph_metric_rerank``.
+            computed: Named computed values returned in ``_computed``.
+            post_filter: Predicate over computed values applied after ranking.
+            graph: Named graph operations; replaces ``graph_queries``.
+            execution: Execution controls (``timeout_ms``, ``profile``,
+                ``value_verification``).
+            full_text_search: Deprecated v0.4 alias; use ``retrievers`` (``text``) or ``text``.
+            full_text_index: Deprecated v0.4 alias; use a text retriever's ``index``.
+            semantic_search: Deprecated v0.4 alias; use a ``semantic`` retriever.
+            embedding_template: Deprecated v0.4 alias; use a semantic retriever's ``template``.
+            indexes: Deprecated v0.4 alias; name each index in a ``semantic`` retriever.
             hierarchy: Select document hierarchy nodes, such as the units of a source document
             filter_prefix: Key prefix filter
-            filter_query: Structured or full-text filter query
-            exclusion_query: Structured or full-text exclusion query
+            filter_query: Deprecated v0.4 alias; use ``query``.
+            exclusion_query: Deprecated v0.4 alias; use ``query`` with ``bool.must_not``.
             aggregations: Aggregation requests keyed by aggregation name
-            embeddings: Pre-computed embeddings keyed by index name
-            search_effort: Vector recall/latency tradeoff
+            embeddings: Deprecated v0.4 alias; use a semantic retriever's ``vector`` or ``vector``.
+            search_effort: Deprecated v0.4 alias; use a semantic retriever's ``effort``.
             fields: Source fields to include
             limit: Maximum number of hits
             offset: Offset for shallow pagination
-            timeout_ms: Query deadline in milliseconds
+            timeout_ms: Deprecated v0.4 alias; use ``execution`` (``timeout_ms``).
             order_by: Exact sort fields. Returned hit ``_sort`` values can be
                 passed back through ``search_after`` or ``search_before``.
             search_after: Forward cursor tuple copied from the previous page's
@@ -1819,17 +1846,14 @@ class AntflyClient:
             search_before: Backward cursor tuple copied from the current page's
                 first hit ``_sort`` value.
             remote_snapshot: Replay the ordered response snapshot with its cursor.
-            distance_under: Maximum semantic distance
-            distance_over: Minimum semantic distance
-            merge_config: Hybrid merge configuration
+            distance_under: Deprecated v0.4 alias; use a semantic retriever's ``max_distance``.
+            distance_over: Deprecated v0.4 alias; use a semantic retriever's ``min_distance``.
+            merge_config: Deprecated v0.4 alias; use ``fusion``.
             count: Return only total count when true
-            profile: Include execution profile when true
-            reranker: Reranker configuration
-            analyses: Analysis configuration
-            graph_queries: Named canonical graph operations. Accepts generated graph query models,
-                ``GraphQueries``, or raw mappings.
-            document_renderer: Not supported on queries; set it on a retrieval
-                agent request instead
+            profile: Deprecated v0.4 alias; use ``execution`` (``profile``).
+            reranker: Deprecated v0.4 alias; use ``rerank`` (``model``).
+            graph_queries: Deprecated v0.4 alias; use ``graph``. Accepts generated graph query
+                models, ``GraphQueries``, or raw mappings.
             pruner: Result pruning configuration
             join: Join configuration
             foreign_sources: Query-time foreign source configuration
@@ -1840,12 +1864,24 @@ class AntflyClient:
         Raises:
             AntflyException: If the query fails.
         """
+        if graph is not None and graph_queries is not None:
+            raise ValueError("pass either graph or graph_queries, not both")
+        encoded_graph = _serialize_graph_queries(graph) if graph is not None else None
         encoded_graph_queries = _serialize_graph_queries(graph_queries) if graph_queries is not None else None
 
         body: dict[str, Any] = {}
 
         query_fields = {
+            "text": text,
+            "vector": vector,
             "query": query,
+            "retrievers": retrievers,
+            "fusion": fusion,
+            "rerank": rerank,
+            "computed": computed,
+            "post_filter": post_filter,
+            "graph": encoded_graph,
+            "execution": execution,
             "full_text_search": full_text_search,
             "full_text_index": full_text_index,
             "semantic_search": semantic_search,
@@ -1872,9 +1908,7 @@ class AntflyClient:
             "count": count,
             "profile": profile,
             "reranker": reranker,
-            "analyses": analyses,
             "graph_queries": encoded_graph_queries,
-            "document_renderer": document_renderer,
             "pruner": pruner,
             "join": join,
             "foreign_sources": foreign_sources,
@@ -1885,10 +1919,10 @@ class AntflyClient:
 
         response = self._request("POST", f"/db/v1/tables/{quote(table, safe='')}/query", json=body)
         expected_graph_queries = None
-        if encoded_graph_queries is not None:
+        if encoded_graph_queries is not None or encoded_graph is not None:
             graph_dialect = "canonical"
             expected_graph_operations = None
-            expected_graph_queries = encoded_graph_queries
+            expected_graph_queries = encoded_graph_queries if encoded_graph_queries is not None else encoded_graph
         else:
             graph_dialect = "none"
             # Absence of graph_queries means graph validation is disabled, not

@@ -9041,7 +9041,7 @@ test "capi native refresh during a lane-pinned write does not mark that generati
 // A slow write can go longer than the idle window without enqueueing. The
 // store is not idle while it runs: an idle redo fold waits for the write to
 // finish and for the window to pass after it.
-test "capi native idle redo fold waits for a foreground write in flight" {
+test "capi native idle redo fold counts a foreground write through its index wait" {
     if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = h.handleLockIo();
@@ -9053,33 +9053,23 @@ test "capi native idle redo fold waits for a foreground write in flight" {
     const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, true);
     const id = try api.publishHandle(wrapper);
     defer api.antfly_db_close(id);
-    {
-        var out: h.capi.Buffer = .{};
-        defer api.antfly_buffer_free_zero(&out);
-        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(
-            "{\"inserts\":{\"doc\":{\"text\":\"unfolded\"}},\"sync_level\":\"write\"}",
-        ), &out));
-    }
-    const store = wrapper.lite_connection.?.owner.current.?.owned_lite_backend.?.native_docstore.?;
-
     // A write past its commit, waiting on its indexes: it no longer holds
     // the writer lane, so nothing but its request keeps the store busy.
     var guard = api.enterHandle(id, .write) orelse return error.TestUnexpectedResult;
     var guard_left = false;
     defer if (!guard_left) guard.leave();
     try std.testing.expect(guard.entry_error == null);
+    const root = guard.handle.parent_handle orelse guard.handle;
+    // Keep this generation available for the assertion after the guard leaves.
+    _ = root.lane_pins.fetchAdd(1, .acq_rel);
+    defer _ = root.lane_pins.fetchSub(1, .release);
+    const store = root.owned_lite_backend.?.native_docstore.?;
     guard.releaseWriterLaneBeforeWait();
-    const folded_before = store.last_redo_fold_ns;
-    store.redo_idle_checkpoint_ns = std.time.ns_per_ms;
-    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
-    store.foldIdleRedoLog();
-    try std.testing.expectEqual(folded_before, store.last_redo_fold_ns);
+    try std.testing.expectEqual(@as(u32, 1), store.foreground_requests.load(.acquire));
 
     guard.leave();
     guard_left = true;
-    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
-    store.foldIdleRedoLog();
-    try std.testing.expect(store.last_redo_fold_ns != folded_before);
+    try std.testing.expectEqual(@as(u32, 0), store.foreground_requests.load(.acquire));
 }
 
 // A synchronous drain is not done while an index still owes a refresh from

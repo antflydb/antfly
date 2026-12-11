@@ -988,6 +988,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_leaf_input_overflow_members_total += profileDelta(after.split_leaf_input_overflow_members_total, before.split_leaf_input_overflow_members_total);
             total.hbc_save_node_calls += profileDelta(after.save_node_calls, before.save_node_calls);
             total.hbc_split_leaf_calls += profileDelta(after.split_leaf_calls, before.split_leaf_calls);
+            total.hbc_nonroot_split_leaf_calls += profileDelta(after.nonroot_split_leaf_calls, before.nonroot_split_leaf_calls);
             total.hbc_split_internal_calls += profileDelta(after.split_internal_calls, before.split_internal_calls);
             total.hbc_range_put_calls += profileDelta(after.range_put_calls, before.range_put_calls);
             total.hbc_range_delete_calls += profileDelta(after.range_delete_calls, before.range_delete_calls);
@@ -6788,7 +6789,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try filtered.toOwnedSlice(alloc);
         }
 
-        pub fn collectManagedIndexCandidates(
+        /// Candidates borrow catalog entries until the owning result has been built.
+        fn collectManagedIndexCandidatesLocked(
             alloc: Allocator,
             index_manager: *index_manager_mod.IndexManager,
             classify_generated_dependencies: bool,
@@ -6866,7 +6868,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 });
             }
             for (index_manager.status_only_index_configs) |*cfg| {
-                if (index_manager.loadFailure(cfg.name) != null) continue;
+                if (index_manager.failed_index_loads.contains(cfg.name)) continue;
                 candidates.appendAssumeCapacity(.{
                     .ref = .{ .name = cfg.name, .kind = cfg.kind },
                     .config = cfg,
@@ -6882,7 +6884,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             record: change_journal_mod.Record,
         ) !ManagedSyncTargets {
             const generated_source_advanced = replayRecordHasTargetHint(record, .enrichment);
-            const managed_indexes = try collectManagedIndexCandidates(
+            index_manager.catalog_mutex.lockShared();
+            defer index_manager.catalog_mutex.unlockShared();
+            const managed_indexes = try collectManagedIndexCandidatesLocked(
                 alloc,
                 index_manager,
                 generated_source_advanced,
@@ -6956,11 +6960,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, replayRecordHasTargetHint(record, .enrichment));
         }
 
+        fn batchContainsSourceUpsert(batch: derived_types.DerivedBatch) bool {
+            for (batch.documents) |doc| {
+                if (doc.action == .upsert) return true;
+            }
+            return false;
+        }
+
         pub fn collectManagedSyncTargetsWithGeneratedSource(
             alloc: Allocator,
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
-            generated_source_advanced: bool,
+            journal_enrichment_hint: ?bool,
         ) !ManagedSyncTargets {
             // Decode artifact identities once for the commit plan. Previously every
             // dense and sparse index reparsed and allocated the same identity for every
@@ -6976,7 +6987,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try changed_embedding_names.put(alloc, try routing_arena.allocator().dupe(u8, identity.embedding_name), {});
             }
 
-            const managed_indexes = try collectManagedIndexCandidates(
+            // Publication metadata needs the same durable target as projection
+            // rows. Otherwise the executor may consider this lane caught up
+            // before the manifest's repair-ledger effect has been applied.
+            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
+                if (internal_keys.isAssetArtifactKey(key)) break true;
+            } else false;
+            const source_upsert = journal_enrichment_hint == null and batchContainsSourceUpsert(batch);
+
+            index_manager.catalog_mutex.lockShared();
+            defer index_manager.catalog_mutex.unlockShared();
+            const generated_source_advanced = journal_enrichment_hint orelse
+                (source_upsert and index_manager.hasGeneratedEnrichmentTargets());
+            const managed_indexes = try collectManagedIndexCandidatesLocked(
                 alloc,
                 index_manager,
                 generated_source_advanced,
@@ -6999,12 +7022,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 target_identities.deinit(alloc);
             }
 
-            // Publication metadata needs the same durable target as projection
-            // rows. Otherwise the executor may consider this lane caught up
-            // before the manifest's repair-ledger effect has been applied.
-            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
-                if (internal_keys.isAssetArtifactKey(key)) break true;
-            } else false;
             var target_scope_known = true;
             for (managed_indexes) |candidate| {
                 const applicability = if (has_asset_publication)
@@ -12706,7 +12723,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (sources.len == 0) return try alloc.alloc([]u8, 0);
 
             var changed = std.ArrayListUnmanaged([]u8).empty;
-            errdefer freeOwnedKeySlice(alloc, changed.items);
+            errdefer {
+                for (changed.items) |key| alloc.free(key);
+                changed.deinit(alloc);
+            }
             var changed_set = std.StringHashMapUnmanaged(void).empty;
             defer changed_set.deinit(alloc);
 
@@ -12753,10 +12773,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     continue;
                 };
 
-                const raw = store.get(alloc, artifact_key) catch |err| switch (err) {
+                const raw = if (try graphSourceHasLiveGroupUnit(alloc, store, artifact_ref.document_id)) store.get(alloc, artifact_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
-                };
+                } else null;
                 defer if (raw) |value| alloc.free(value);
 
                 var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
@@ -12939,10 +12959,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(parsed_key.doc_key);
             defer alloc.free(parsed_key.artifact_name);
 
-            const raw_resolution = store.get(alloc, resolution_key) catch |err| switch (err) {
+            const raw_resolution = if (try graphSourceHasLiveGroupUnit(alloc, store, parsed_key.doc_key)) store.get(alloc, resolution_key) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
-            };
+            } else null;
             defer if (raw_resolution) |raw| alloc.free(raw);
             if (raw_resolution) |raw| {
                 if (raw.len > options.max_input_bytes) {
@@ -14985,6 +15005,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             alloc.free(existing);
             return true;
+        }
+
+        /// Older local owners can leave artifacts behind after retiring a
+        /// virtual source. Use the source row to decide whether to project
+        /// those artifacts, even if the retirement cursor already advanced.
+        pub fn graphSourceHasLiveGroupUnit(alloc: Allocator, store: *docstore_mod.DocStore, doc_key: []const u8) !bool {
+            if (!@import("group_source_identity.zig").isAnchor(doc_key)) return true;
+            const key = try internal_keys.documentKeyAlloc(alloc, doc_key);
+            defer alloc.free(key);
+            var read = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            return try read.contains(key);
         }
 
         pub fn storeDocumentValueForGraphSource(

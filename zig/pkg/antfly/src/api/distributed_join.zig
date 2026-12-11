@@ -4776,19 +4776,23 @@ fn supportedJoinFiltersFromOpenApi(
     filters: ?metadata_openapi.JoinFilters,
 ) !?SupportedJoinFilters {
     const value = filters orelse return null;
+    const limit = if (value.limit) |n| std.math.cast(usize, n) orelse return error.InvalidQueryRequest else null;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const legacy = if (value.filter_query) |query| try std.json.parseFromSliceLeaky(std.json.Value, a, query.bytes, .{}) else null;
+    const structured = if (value.query) |query| try query_contract.joinMembershipFilter(a, query) else null;
+    var filter_query: ?std.json.Value = if (structured) |filter|
+        try combineFilterQueryValues(alloc, legacy, filter)
+    else if (legacy) |filter|
+        try cloneJsonValue(alloc, filter)
+    else
+        null;
+    errdefer if (filter_query) |*owned| deinitJsonValue(alloc, owned);
     return .{
-        .filter_query = if (value.filter_query) |query|
-            try std.json.parseFromSliceLeaky(std.json.Value, alloc, query.bytes, .{})
-        else
-            null,
+        .filter_query = filter_query,
         .filter_prefix = if (value.filter_prefix) |prefix| try alloc.dupe(u8, prefix) else null,
-        .limit = if (value.limit) |limit|
-            if (limit < 0)
-                return error.InvalidQueryRequest
-            else
-                std.math.cast(usize, limit) orelse return error.InvalidQueryRequest
-        else
-            null,
+        .limit = limit,
     };
 }
 
@@ -7027,6 +7031,39 @@ pub fn deinitJsonValue(alloc: std.mem.Allocator, value: *std.json.Value) void {
 
 pub fn jsonValuesEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
     return json_helpers.jsonValuesEqual(lhs, rhs);
+}
+
+test "distributed join filters accept the structured query" {
+    const alloc = std.testing.allocator;
+    const leaf = try std.json.parseFromSlice(std.json.Value, alloc, "{\"term\":{\"field\":\"tier\",\"value\":\"premium\"}}", .{});
+    defer leaf.deinit();
+    var only = (try supportedJoinFiltersFromOpenApi(alloc, .{ .query = leaf.value })).?;
+    defer only.deinit(alloc);
+    const json = try stringifyJsonValueAlloc(alloc, only.filter_query.?);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"term\":{\"field\":\"tier\",\"value\":\"premium\"}}", json);
+
+    // Both spellings constrain the right table.
+    var both = (try supportedJoinFiltersFromOpenApi(alloc, .{
+        .query = leaf.value,
+        .filter_query = .{ .bytes = "{\"term\":{\"field\":\"tenant\",\"value\":\"acme\"}}" },
+    })).?;
+    defer both.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), both.filter_query.?.object.get("conjuncts").?.array.items.len);
+
+    try std.testing.expectError(error.InvalidQueryRequest, supportedJoinFiltersFromOpenApi(alloc, .{
+        .filter_prefix = "docs:",
+        .query = leaf.value,
+        .limit = -1,
+    }));
+    try std.testing.expectError(error.UnexpectedEndOfInput, supportedJoinFiltersFromOpenApi(alloc, .{
+        .filter_query = .{ .bytes = "{\"term\": {" },
+    }));
+
+    // Joins have no exclusion stage.
+    const exclusion = try std.json.parseFromSlice(std.json.Value, alloc, "{\"bool\":{\"must_not\":[{\"term\":{\"field\":\"tier\",\"value\":\"free\"}}]}}", .{});
+    defer exclusion.deinit();
+    try std.testing.expectError(error.UnsupportedQueryRequest, supportedJoinFiltersFromOpenApi(alloc, .{ .query = exclusion.value }));
 }
 
 test "distributed join applies auth row filter to right table filter query" {

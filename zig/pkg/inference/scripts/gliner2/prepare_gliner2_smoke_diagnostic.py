@@ -72,7 +72,7 @@ def main() -> int:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/private/tmp/termite-gliner2-smoke-diagnostic"),
+        default=Path("/private/tmp/antfly-inference-gliner2-smoke-diagnostic"),
     )
     parser.add_argument(
         "--profile",

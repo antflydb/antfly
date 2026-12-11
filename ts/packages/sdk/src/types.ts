@@ -71,15 +71,17 @@ export type Fuzziness = QueryComponents["schemas"]["Fuzziness"];
 // Request/Response types - Override with proper Antfly query types
 export type QueryRequest = Omit<
   components["schemas"]["QueryRequest"],
-  "full_text_search" | "filter_query" | "exclusion_query" | "graph_queries"
+  "full_text_search" | "filter_query" | "exclusion_query" | "graph_queries" | "graph"
 > & {
-  /** Full JSON Antfly search query with proper type checking */
+  /** Named graph operations with non-scoring, stored-document node filters. */
+  graph?: Record<string, GraphQuery>;
+  /** @deprecated v0.4 alias; use `retrievers` (`text`) or the `text` shorthand. */
   full_text_search?: AntflyQuery;
-  /** Full JSON Antfly filter query with proper type checking */
+  /** @deprecated v0.4 alias; use `query`. */
   filter_query?: AntflyQuery;
-  /** Full JSON Antfly exclusion query with proper type checking */
+  /** @deprecated v0.4 alias; use `query` with `bool.must_not`. */
   exclusion_query?: AntflyQuery;
-  /** Named graph queries with non-scoring, stored-document node filters. */
+  /** @deprecated v0.4 alias; use `graph`. */
   graph_queries?: Record<string, GraphQuery>;
 };
 /** Query body for the global endpoint, where the target table is part of the body. */

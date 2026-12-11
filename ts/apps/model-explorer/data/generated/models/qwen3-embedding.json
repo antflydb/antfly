@@ -97,7 +97,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [
-      "termite_embedding_lookup"
+      "antfly_embedding_lookup"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -185,7 +185,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q8_0_linear_mm_sg"
+      "antfly_q8_0_linear_mm_sg"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -291,7 +291,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [
-      "termite_apply_rope"
+      "antfly_apply_rope"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -402,11 +402,11 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_attention_f32_dense_causal_sg_q16_f16kv_gqa2"
+      "antfly_attention_f32_dense_causal_sg_q16_f16kv_gqa2"
      ],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16",
-      "TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
+      "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16",
+      "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
      ],
      "backend": "metal",
      "fusedOps": []
@@ -444,7 +444,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q8_0_linear_mm_sg"
+      "antfly_q8_0_linear_mm_sg"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -517,7 +517,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q8_0_linear_mm_sg"
+      "antfly_q8_0_linear_mm_sg"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -559,7 +559,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q8_0_linear_mm_sg"
+      "antfly_q8_0_linear_mm_sg"
      ],
      "envFlagNames": [],
      "backend": "metal",

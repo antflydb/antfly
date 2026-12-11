@@ -514,6 +514,7 @@ extern "C" __global__ void termite_gliner25_listwise_vjp_v1(
  out[target]=__fadd_rn(negative,__fmul_rn(seed,expf(__fsub_rn(x[i],all_lse))));
 }
 
+#define ANTFLY_GLINER25_TRAINING_MATH_IMAGE
 #include "../kernels/training_row_softmax.cuh"
 
 extern "C" __global__ void termite_gliner25_record_target_exp_v1(

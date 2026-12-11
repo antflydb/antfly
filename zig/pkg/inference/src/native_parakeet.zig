@@ -1,0 +1,831 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native Parakeet: model directory discovery, precision variants,
+//! transcription, and GGUF variant export.
+//!
+//! A Parakeet model directory is a Hugging Face `transformers` export
+//! (`config.json`, `tokenizer.json`, `model.safetensors`, and
+//! `preprocessor_config.json` or `processor_config.json`). Reduced-precision
+//! variants live beside it as `model.<FORMAT>.gguf` (for example
+//! `model.F16.gguf`, `model.Q4_0.gguf`) and keep the checkpoint's tensor
+//! names, so one loader and one architecture serve every precision.
+
+const std = @import("std");
+const platform = @import("antfly_platform");
+const c_file = @import("util/c_file.zig");
+const parakeet = @import("models/parakeet.zig");
+const parakeet_arch = @import("architectures/parakeet.zig");
+const features_mod = @import("pipelines/parakeet_features.zig");
+const audio = @import("pipelines/audio.zig");
+const native = @import("ops/native_compute.zig");
+const build_options = @import("build_options");
+const compute_factory = @import("backends/compute_factory.zig");
+const ops = @import("ops/ops.zig");
+const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
+const MetalCompute = if (build_options.enable_metal) @import("ops/metal_compute.zig").MetalCompute else void;
+const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
+const tensor_store_mod = @import("models/tensor_store.zig");
+const safetensors = @import("models/safetensors.zig");
+const gguf = @import("gguf/root.zig");
+const weight_source = @import("models/weight_source.zig");
+
+const print = std.debug.print;
+
+/// Whether `model_dir/config.json` names a Parakeet checkpoint.
+pub fn isModelDir(allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    const path = std.fs.path.join(allocator, &.{ model_dir, "config.json" }) catch return false;
+    defer allocator.free(path);
+    const bytes = c_file.readFile(allocator, path) catch return false;
+    defer allocator.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const model_type = parsed.value.object.get("model_type") orelse return false;
+    return model_type == .string and parakeet.isParakeetModel(model_type.string);
+}
+
+pub fn loadConfig(allocator: std.mem.Allocator, model_dir: []const u8) !parakeet.Config {
+    const config_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
+    defer allocator.free(config_path);
+    const config_bytes = try c_file.readFile(allocator, config_path);
+    defer allocator.free(config_bytes);
+    const processor = for ([_][]const u8{ "preprocessor_config.json", "processor_config.json" }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ model_dir, name });
+        defer allocator.free(path);
+        if (c_file.readFile(allocator, path)) |bytes| break bytes else |_| {}
+    } else null;
+    defer if (processor) |bytes| allocator.free(bytes);
+    return parakeet.parseConfig(allocator, config_bytes, processor);
+}
+
+/// Precision variants. `f32` is the checkpoint itself.
+pub const Precision = enum {
+    f32,
+    f16,
+    q8_0,
+    q4_0,
+    q4_k,
+
+    pub fn parse(text: []const u8) ?Precision {
+        const aliases = [_]struct { []const u8, Precision }{
+            .{ "f32", .f32 }, .{ "32", .f32 },    .{ "fp32", .f32 }, .{ "none", .f32 },
+            .{ "f16", .f16 }, .{ "16", .f16 },    .{ "fp16", .f16 }, .{ "q8_0", .q8_0 },
+            .{ "q8", .q8_0 }, .{ "q4_0", .q4_0 }, .{ "q4", .q4_0 },  .{ "q4_k", .q4_k },
+        };
+        for (aliases) |alias| if (std.ascii.eqlIgnoreCase(text, alias[0])) return alias[1];
+        return null;
+    }
+
+    pub fn suffix(self: Precision) []const u8 {
+        return switch (self) {
+            .f32 => "F32",
+            .f16 => "F16",
+            .q8_0 => "Q8_0",
+            .q4_0 => "Q4_0",
+            .q4_k => "Q4_K",
+        };
+    }
+};
+
+/// Quantized export tensors are all linear weights (see `tensorType`), and
+/// the native linears read their rows directly, so they load as quantized
+/// storage alone, without the dense f32 copy the generic GGUF loader would
+/// materialize. Pointwise convolution weights `[out, in, 1]` are viewed as
+/// `[out, in]` matrices. Null for tensors that are not quantized.
+fn loadQuantizedOnly(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore, ref: *const tensor_store_mod.LazyTensorRef) !?weight_source.LoadedWeight {
+    var storage = (try store.loadQuantizedStorageRef(ref)) orelse return null;
+    errdefer storage.deinit();
+    if (storage.shape.len == 3 and storage.shape[2] == 1) {
+        const matrix = try storage.allocator.dupe(i64, storage.shape[0..2]);
+        storage.allocator.free(storage.shape);
+        storage.shape = matrix;
+    }
+    if (storage.shape.len != 2) {
+        storage.deinit();
+        return null;
+    }
+    const shape = try allocator.dupe(i64, storage.shape);
+    return .{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = shape, .name = storage.source_name orelse "", .allocator = allocator, .owns_data = false, .owns_shape = true },
+        .quantized = true,
+        .quantized_storage = storage,
+    };
+}
+
+/// Resolve the weights file for a precision: the checkpoint for f32 when
+/// present, otherwise `model.<FORMAT>.gguf`.
+pub fn weightsPath(allocator: std.mem.Allocator, model_dir: []const u8, precision: Precision) ![]u8 {
+    if (precision == .f32) {
+        const st = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+        if (c_file.fileExists(allocator, st)) return st;
+        allocator.free(st);
+    }
+    const name = try std.fmt.allocPrint(allocator, "model.{s}.gguf", .{precision.suffix()});
+    defer allocator.free(name);
+    const path = try std.fs.path.join(allocator, &.{ model_dir, name });
+    if (!c_file.fileExists(allocator, path)) {
+        allocator.free(path);
+        return error.ParakeetVariantNotFound;
+    }
+    return path;
+}
+
+/// The read-only file mapping the resident weights borrow from, or null when
+/// they span several mappings. Weights held as private copies are skipped:
+/// they lie outside the mapping and are never released.
+fn checkpointMapping(store: *const native.WeightStore) ?[]const u8 {
+    var mapping: ?[]const u8 = null;
+    var entries = store.resident_weights.valueIterator();
+    while (entries.next()) |loaded| {
+        const full = if (loaded.quantized_storage) |storage| storage.raw_mmap_source_bytes else loaded.tensor.mmap_source_bytes;
+        const bytes = if (loaded.quantized_storage) |storage| storage.raw_bytes else loaded.tensor.data;
+        if (bytes.len == 0) continue;
+        const region = full orelse continue;
+        if (mapping) |seen| {
+            if (seen.ptr != region.ptr or seen.len != region.len) return null;
+        } else mapping = region;
+    }
+    return mapping;
+}
+
+pub const CheckpointFormat = enum { safetensors, gguf };
+
+pub const Backend = enum {
+    native,
+    metal,
+    cuda,
+
+    pub fn positionCacheLimit(self: Backend) usize {
+        return if (self == .native) 256 << 20 else 96 << 20;
+    }
+};
+
+const BackendOwner = union(Backend) {
+    native: *native.WeightStore,
+    metal: *MetalWeights,
+    cuda: *CudaCompute,
+
+    fn deinit(self: BackendOwner, allocator: std.mem.Allocator, backend: ops.ComputeBackend) void {
+        switch (self) {
+            .native => |store| {
+                backend.deinit();
+                store.deinitOwned();
+                allocator.destroy(store);
+            },
+            .metal => |store| if (comptime build_options.enable_metal) {
+                backend.deinit();
+                compute_factory.closeMetalWeights(allocator, store);
+                allocator.destroy(store);
+            },
+            .cuda => |compute| if (comptime build_options.enable_cuda) {
+                compute_factory.closeCuda(allocator, compute);
+            },
+        }
+    }
+};
+
+/// A loaded model and its backend. One caller transcribes at a time.
+pub const Model = struct {
+    allocator: std.mem.Allocator,
+    config: parakeet.Config,
+    vocab: parakeet.Vocab,
+    backend_owner: BackendOwner,
+    compute: ops.ComputeBackend,
+    host_decoder: ?OpenedBackend = null,
+    weight_bytes: usize,
+    /// Relative-position projections reused across transcriptions.
+    positions: parakeet_arch.PositionCache,
+    convolutions: parakeet_arch.ConvolutionCache = .{},
+    profile_sections: bool,
+
+    /// `io` lets the native kernels split work across threads; without it
+    /// every operation runs on the calling thread.
+    pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, weights_path: []const u8, backend: Backend, profile_sections: bool) !Model {
+        const config = try loadConfig(allocator, model_dir);
+        const tok_path = try std.fs.path.join(allocator, &.{ model_dir, "tokenizer.json" });
+        defer allocator.free(tok_path);
+        const tok_bytes = try c_file.readFile(allocator, tok_path);
+        defer allocator.free(tok_bytes);
+        const format: CheckpointFormat = if (std.mem.endsWith(u8, weights_path, ".gguf")) .gguf else .safetensors;
+        return loadCheckpoint(allocator, io, config, tok_bytes, weights_path, format, backend, profile_sections, null);
+    }
+
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: parakeet.Config, tok_bytes: []const u8, weights_path: []const u8, format: CheckpointFormat, backend: Backend, profile_sections: bool, control: ?@import("execution_control.zig").InferenceExecutionControl) !Model {
+        if (control) |active| try active.check();
+        var vocab = try parakeet.Vocab.parse(allocator, tok_bytes);
+        errdefer vocab.deinit();
+
+        const tensor_store = switch (format) {
+            .gguf => (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore(),
+            .safetensors => (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore(),
+        };
+
+        var source: ?tensor_store_mod.TensorStore = tensor_store;
+        defer if (source) |store| store.deinit();
+
+        const names = try tensorNames(allocator, tensor_store);
+        defer {
+            for (names) |name| allocator.free(name);
+            allocator.free(names);
+        }
+        const WeightNames = struct {
+            fn contains(items: [][]const u8, required: []const u8) bool {
+                for (items) |name| if (std.mem.eql(u8, name, required)) return true;
+                return false;
+            }
+        };
+        try parakeet_arch.validateWeights(config, names, WeightNames.contains);
+        const host_tdt = backend == .metal and config.head == .tdt;
+        const opened = switch (backend) {
+            .native => try openNative(allocator, io, tensor_store, &source, names, .all),
+            .metal => try openMetal(allocator, io, &source, names, host_tdt),
+            .cuda => try openCuda(allocator, tensor_store, names),
+        };
+        errdefer opened.owner.deinit(allocator, opened.compute);
+        const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
+        errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
+        var model: Model = .{
+            .allocator = allocator,
+            .config = config,
+            .vocab = vocab,
+            .backend_owner = opened.owner,
+            .compute = opened.compute,
+            .host_decoder = decoder,
+            .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
+            .positions = .{
+                .allocator = allocator,
+                .max_bytes = backend.positionCacheLimit(),
+                .warm_frames = if (backend == .native) 0 else 384,
+            },
+            .convolutions = .{ .owner_allocator = allocator },
+            .profile_sections = profile_sections,
+        };
+        errdefer model.convolutions.deinit(&model.compute, allocator);
+        errdefer model.positions.deinit(&model.compute);
+        const warmup = model.warmUp(control);
+        if (backend == .native and control == null) warmup catch {} else try warmup;
+        return model;
+    }
+
+    const OpenedBackend = struct { owner: BackendOwner, compute: ops.ComputeBackend, weight_bytes: usize };
+
+    const NativeWeights = enum { all, tdt_decoder };
+
+    fn decoderWeight(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "joint.") or
+            std.mem.startsWith(u8, name, "encoder_projector.");
+    }
+
+    /// A decoder borrows the mapping from the Metal encoder's WeightStore.
+    /// Model closes it first, after freeing all borrowed Native weights.
+    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, source: ?*?tensor_store_mod.TensorStore, names: [][]const u8, selection: NativeWeights) !OpenedBackend {
+        const store = try allocator.create(native.WeightStore);
+        errdefer allocator.destroy(store);
+        store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+        if (source) |owner| {
+            store.tensor_store = owner.*;
+            owner.* = null;
+        }
+        errdefer store.deinitOwned();
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            if (selection == .tdt_decoder and !decoderWeight(name)) continue;
+            var ref = try tensor_store.describeTensor(allocator, name);
+            defer ref.deinit(allocator);
+            weight_bytes += ref.byte_len;
+            var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
+            errdefer loaded.deinit();
+            const key = try allocator.dupe(u8, name);
+            errdefer allocator.free(key);
+            try store.resident_weights.put(allocator, key, loaded);
+        }
+        const cb = try compute_factory.createNative(allocator, store, null, io, .{ .prepare_native_weight_matrices = false });
+        const compute: *native.NativeCompute = @ptrCast(@alignCast(cb.ptr));
+        // Every rank-two F16 tensor in a Parakeet export is a linear weight
+        // (norms, biases, convolution kernels and LSTM weights stay F32), so
+        // linears read F16 rows in place instead of an F32 copy per call.
+        compute.borrow_typed_matrix_weights = true;
+        // The weights outlive the backend and only linears read matrices, so
+        // encoder matrices are rearranged once into the panel GEMM's column
+        // groups instead of on every call.
+        compute.prepack_matrix_weights = true;
+        // Quantized linears run the panel GEMM over the raw GGUF rows; a
+        // prepared copy of every quantized matrix would cost several times
+        // the file size.
+        // Prepacked matrices are the only copy linears read, so their
+        // checkpoint rows leave memory as each one is packed.
+        if (selection == .all) compute.prepack_release_mapping = checkpointMapping(store);
+        return .{ .owner = .{ .native = store }, .compute = cb, .weight_bytes = weight_bytes };
+    }
+
+    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8, host_tdt: bool) !OpenedBackend {
+        if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+        const store = try allocator.create(MetalWeights);
+        errdefer allocator.destroy(store);
+        const tensor_store = source.*.?;
+        store.* = .{
+            .allocator = allocator,
+            .prefix = "",
+            .lazy_weights = .empty,
+            .tensor_store = tensor_store,
+            .f32_weight_borrow = .canonical_mapped,
+        };
+        source.* = null;
+        errdefer compute_factory.closeMetalWeights(allocator, store);
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            if (host_tdt and decoderWeight(name)) continue;
+            var ref = try tensor_store.describeTensor(allocator, name);
+            errdefer ref.deinit(allocator);
+            const key = try allocator.dupe(u8, name);
+            errdefer allocator.free(key);
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+            weight_bytes += ref.byte_len;
+        }
+        store.resident_weight_estimate_bytes = weight_bytes;
+        try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        compute.upload_f32_inputs = true;
+        return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
+    }
+
+    fn openCuda(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+        const compute = try allocator.create(CudaCompute);
+        errdefer allocator.destroy(compute);
+        try compute.initInPlace(allocator);
+        errdefer compute.deinit();
+        compute.wide_f32_vendor = true;
+        compute.fused_residual_layer_norm = true;
+        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") == null and
+            platform.env.getenv("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") == null)
+        {
+            compute.runtime_policy.workspace_bytes = 32 << 20;
+        }
+        try compute.enableGraphBlas(false);
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            var ref = try tensor_store.describeTensor(allocator, name);
+            defer ref.deinit(allocator);
+            var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
+            defer loaded.deinit();
+            const key = try allocator.dupe(u8, name);
+            if (loaded.quantized_storage == null and loaded.tensor.dtype == .f16 and loaded.tensor.shape.len == 2) {
+                try compute.insertF16WeightFromTensor(key, &loaded.tensor);
+            } else try compute.insertWeightFromLoaded(key, &loaded);
+            weight_bytes += ref.byte_len;
+        }
+        return .{ .owner = .{ .cuda = compute }, .compute = compute.computeBackend(), .weight_bytes = weight_bytes };
+    }
+
+    /// Run two seconds of silence through the model so every encoder matrix
+    /// is prepacked during load rather than during the first transcription.
+    fn warmUp(self: *Model, control: ?@import("execution_control.zig").InferenceExecutionControl) !void {
+        const silence = try self.allocator.alloc(f32, 2 * @as(usize, self.config.sampling_rate));
+        defer self.allocator.free(silence);
+        @memset(silence, 0);
+        var result = try self.transcribePcmWithOptions(self.allocator, silence, 30, .{ .control = control });
+        result.deinit(self.allocator);
+    }
+
+    pub fn deinit(self: *Model) void {
+        self.convolutions.deinit(&self.compute, self.allocator);
+        self.positions.deinit(&self.compute);
+        if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
+        self.backend_owner.deinit(self.allocator, self.compute);
+        self.vocab.deinit();
+    }
+
+    pub const Result = struct {
+        text: []u8,
+        timing: parakeet_arch.Timing,
+        audio_seconds: f64,
+        tokens: usize,
+
+        pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
+            allocator.free(self.text);
+        }
+    };
+
+    /// Transcribe mono PCM at the model's sampling rate. Audio longer than
+    /// `max_chunk_seconds` is split into equal chunks transcribed in turn.
+    pub fn transcribePcm(self: *Model, samples: []const f32, max_chunk_seconds: u32) !Result {
+        return self.transcribePcmWithOptions(self.allocator, samples, max_chunk_seconds, .{});
+    }
+
+    pub fn transcribePcmWithOptions(self: *Model, allocator: std.mem.Allocator, samples: []const f32, max_chunk_seconds: u32, options: parakeet_arch.TranscribeOptions) !Result {
+        const rate: usize = self.config.sampling_rate;
+        const chunk_len = features_mod.chunkLength(self.config, samples.len, max_chunk_seconds);
+        const cb = &self.compute;
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer text.deinit(allocator);
+        var timing = parakeet_arch.Timing{};
+        var token_count: usize = 0;
+        var start: usize = 0;
+        while (start < samples.len) : (start += chunk_len) {
+            if (options.control) |active| try active.check();
+            const piece = samples[start..@min(samples.len, start + chunk_len)];
+            if (piece.len < features_mod.minChunkSamples(self.config)) continue;
+            const feature_start = platform.time.monotonicNs();
+            var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
+            defer features.deinit(allocator);
+            timing.features_ns += platform.time.monotonicNs() -| feature_start;
+            const positions = &self.positions;
+            const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
+            var transcript = try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb, .{
+                .control = options.control,
+                .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
+            });
+            defer transcript.deinit(allocator);
+            timing.encoder_ns += transcript.timing.encoder_ns;
+            timing.decode_ns += transcript.timing.decode_ns;
+            timing.encoder_frames += transcript.timing.encoder_frames;
+            timing.decode_steps += transcript.timing.decode_steps;
+            timing.joint_ns += transcript.timing.joint_ns;
+            timing.predictor_ns += transcript.timing.predictor_ns;
+            timing.sections.add(transcript.timing.sections);
+            token_count += transcript.tokens.len;
+            const ids = try allocator.alloc(u32, transcript.tokens.len);
+            defer allocator.free(ids);
+            for (ids, transcript.tokens) |*id, token| id.* = token.id;
+            const piece_text = try self.vocab.decode(allocator, ids);
+            defer allocator.free(piece_text);
+            if (piece_text.len == 0) continue;
+            if (text.items.len > 0) try text.append(allocator, ' ');
+            try text.appendSlice(allocator, piece_text);
+        }
+        return .{
+            .text = try text.toOwnedSlice(allocator),
+            .timing = timing,
+            .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(rate)),
+            .tokens = token_count,
+        };
+    }
+
+    pub fn transcribeEncoded(self: *Model, bytes: []const u8, max_chunk_seconds: u32) !Result {
+        var decoded = try audio.decode(self.allocator, bytes, .{});
+        defer decoded.deinit();
+        const pcm = try audio.copyOrResample(self.allocator, decoded.samples, decoded.sample_rate, self.config.sampling_rate);
+        defer self.allocator.free(pcm);
+        return self.transcribePcm(pcm, max_chunk_seconds);
+    }
+};
+
+fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore) ![][]const u8 {
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+    if (store.ggufFile()) |file| {
+        try names.ensureTotalCapacity(allocator, file.tensors.len);
+        for (file.tensors) |tensor| names.appendAssumeCapacity(try allocator.dupe(u8, tensor.name));
+    } else if (store.singleSafetensorsReader()) |reader| {
+        try names.ensureTotalCapacity(allocator, reader.header.tensors.count());
+        var it = reader.header.tensors.iterator();
+        while (it.next()) |entry| {
+            // BatchNorm step counters are training state.
+            if (std.mem.endsWith(u8, entry.key_ptr.*, "num_batches_tracked")) continue;
+            names.appendAssumeCapacity(try allocator.dupe(u8, entry.key_ptr.*));
+        }
+        // Checkpoint payload order also bounds cold file readahead when the
+        // CUDA loader copies each tensor into its final device allocation.
+        std.mem.sort([]const u8, names.items, &reader.header, struct {
+            fn less(header: *const safetensors.Header, lhs: []const u8, rhs: []const u8) bool {
+                return header.tensors.get(lhs).?.data_start < header.tensors.get(rhs).?.data_start;
+            }
+        }.less);
+    } else return error.UnsupportedParakeetWeights;
+    return names.toOwnedSlice(allocator);
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+
+pub const CliOptions = struct {
+    model_dir: []const u8,
+    audio_paths: []const []const u8,
+    precision: Precision = .f32,
+    backend: Backend = .native,
+    profile_sections: bool = false,
+    weights: ?[]const u8 = null,
+    /// Longer audio is split into equal chunks no longer than this. The
+    /// native subsampling convolution caps a chunk near 80 seconds.
+    max_chunk_seconds: u32 = 60,
+};
+
+/// `transcribe <parakeet-dir> <audio>... [--precision f32|f16|q8_0|q4_0|q4_k] [--weights <file>]`.
+/// Prints one JSON line per input.
+pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len < 2) return error.InvalidArguments;
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer paths.deinit(allocator);
+    var opts = CliOptions{ .model_dir = args[0], .audio_paths = &.{} };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--precision") or std.mem.eql(u8, arg, "--variant")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.precision = Precision.parse(args[i]) orelse return error.InvalidPrecision;
+        } else if (std.mem.eql(u8, arg, "--weights")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.weights = args[i];
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.backend = std.meta.stringToEnum(Backend, args[i]) orelse return error.InvalidBackend;
+        } else if (std.mem.eql(u8, arg, "--profile-sections")) {
+            opts.profile_sections = true;
+        } else if (std.mem.eql(u8, arg, "--max-chunk-seconds")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.max_chunk_seconds = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            return error.InvalidArguments;
+        } else try paths.append(allocator, arg);
+    }
+    if (paths.items.len == 0) return error.InvalidArguments;
+
+    const weights = if (opts.weights) |path| try allocator.dupe(u8, path) else try weightsPath(allocator, opts.model_dir, opts.precision);
+    defer allocator.free(weights);
+    const load_start = platform.time.monotonicNs();
+    const profile_sections = opts.profile_sections or opts.backend == .native;
+    var model = try Model.load(allocator, io, opts.model_dir, weights, opts.backend, profile_sections);
+    defer model.deinit();
+    const load_ms = @as(f64, @floatFromInt(platform.time.monotonicNs() -| load_start)) / 1e6;
+
+    for (paths.items) |path| {
+        const bytes = try c_file.readFile(allocator, path);
+        defer allocator.free(bytes);
+        const start = platform.time.monotonicNs();
+        var result = try model.transcribeEncoded(bytes, opts.max_chunk_seconds);
+        const elapsed_ns = platform.time.monotonicNs() -| start;
+        defer result.deinit(allocator);
+        try writeJson(allocator, path, weights, opts.backend, &result, elapsed_ns, load_ms, model.weight_bytes, profile_sections);
+    }
+}
+
+fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8, backend: Backend, result: *const Model.Result, elapsed_ns: u64, load_ms: f64, weight_bytes: usize, profile_sections: bool) !void {
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    const ms = struct {
+        fn f(ns: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / 1e6;
+        }
+    }.f;
+    const t = result.timing;
+    const total_ms = ms(t.features_ns + t.encoder_ns + t.decode_ns);
+    try std.json.Stringify.value(.{
+        .audio = path,
+        .weights = std.fs.path.basename(weights),
+        .backend = @tagName(backend),
+        .profile_sections = profile_sections,
+        .text = result.text,
+        .audio_seconds = result.audio_seconds,
+        .tokens = result.tokens,
+        .weight_bytes = weight_bytes,
+        .timing_ms = .{
+            .load = load_ms,
+            .features = ms(t.features_ns),
+            .encoder = ms(t.encoder_ns),
+            .decode = ms(t.decode_ns),
+            .joint = ms(t.joint_ns),
+            .predictor = ms(t.predictor_ns),
+            .total = total_ms,
+            .transcription = ms(elapsed_ns),
+            .encoder_frames = t.encoder_frames,
+            .decode_steps = t.decode_steps,
+            .subsampling = ms(t.sections.subsampling_ns),
+            .feed_forward = ms(t.sections.feed_forward_ns),
+            .attention = ms(t.sections.attention_ns),
+            .convolution = ms(t.sections.convolution_ns),
+            .linear = ms(t.sections.linear_ns),
+            .position_bias = ms(t.sections.position_bias_ns),
+            .attention_core = ms(t.sections.attention_core_ns),
+            .depthwise = ms(t.sections.depthwise_ns),
+        },
+        .rtf = total_ms / 1000.0 / result.audio_seconds,
+    }, .{}, &buf.writer);
+    print("{s}\n", .{buf.written()});
+}
+
+// ---------------------------------------------------------------------------
+// GGUF variant export
+
+/// Storage type for one tensor of a `precision` export.
+///
+/// Encoder projection matrices (the bulk of the parameters) take the
+/// requested format. Output heads and the small prediction network stay at
+/// Q8_0 for 4-bit exports, as Whisper keeps its token projection at Q8_0 or
+/// better. Convolution kernels, norms, biases and the embedding table stay
+/// F32: they are small and the conv/embedding kernels read dense values.
+pub fn tensorType(precision: Precision, name: []const u8, shape: []const i64) gguf.tensor_types.KnownTensorType {
+    if (precision == .f32 or !std.mem.endsWith(u8, name, ".weight")) return .F32;
+    const matrix = shape.len == 2 or (shape.len == 3 and shape[2] == 1);
+    if (!matrix) return .F32;
+    if (std.mem.indexOf(u8, name, "subsampling.layers.") != null or std.mem.endsWith(u8, name, "decoder.embedding.weight")) return .F32;
+    const in_dim = shape[1];
+    const head = std.mem.startsWith(u8, name, "ctc_head.") or std.mem.startsWith(u8, name, "joint.") or
+        std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "encoder_projector.");
+    return switch (precision) {
+        .f32 => .F32,
+        .f16 => .F16,
+        .q8_0 => if (@mod(in_dim, 32) == 0) .Q8_0 else .F16,
+        .q4_0, .q4_k => if (head)
+            (if (@mod(in_dim, 32) == 0) .Q8_0 else .F16)
+        else if (precision == .q4_k and @mod(in_dim, 256) == 0)
+            .Q4_K
+        else if (@mod(in_dim, 32) == 0)
+            .Q4_0
+        else
+            .F16,
+    };
+}
+
+/// Write `model.<FORMAT>.gguf` from `model.safetensors`. Returns the path.
+pub fn exportVariant(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, precision: Precision, output: ?[]const u8) ![]u8 {
+    _ = try loadConfig(allocator, model_dir);
+    const source_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+    defer allocator.free(source_path);
+    var reader = try safetensors.MMapReader.openFileAbsolute(allocator, source_path);
+    defer reader.deinit();
+
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer names.deinit(allocator);
+    var it = reader.header.tensors.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.endsWith(u8, entry.key_ptr.*, "num_batches_tracked")) continue;
+        try names.append(allocator, entry.key_ptr.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const specs = try a.alloc(gguf.writer.TensorSpec, names.items.len);
+    for (names.items, specs) |name, *spec| {
+        const meta = reader.header.tensors.get(name).?;
+        // GGUF dimensions run innermost first; trailing unit kernel axes
+        // of pointwise convolutions are dropped so they load as matrices.
+        var shape = meta.shape;
+        if (shape.len == 3 and shape[2] == 1) shape = shape[0..2];
+        const dims = try a.alloc(u64, shape.len);
+        for (shape, 0..) |dim, i| dims[shape.len - 1 - i] = @intCast(dim);
+        spec.* = .{ .name = name, .dimensions = dims, .tensor_type = .{ .known = tensorType(precision, name, meta.shape) } };
+    }
+    const metadata = [_]gguf.format.MetadataEntry{
+        .{ .key = "general.architecture", .value = .{ .string = "parakeet" } },
+    };
+    var layout = try gguf.writer.buildLayout(allocator, &metadata, specs);
+    defer layout.deinit(allocator);
+
+    const out_path = if (output) |path| try allocator.dupe(u8, path) else blk: {
+        const name = try std.fmt.allocPrint(allocator, "model.{s}.gguf", .{precision.suffix()});
+        defer allocator.free(name);
+        break :blk try std.fs.path.join(allocator, &.{ model_dir, name });
+    };
+    errdefer allocator.free(out_path);
+    const out_dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(out_path) orelse ".", .{});
+    defer out_dir.close(io);
+    const out_name = std.fs.path.basename(out_path);
+    if (out_dir.openFile(io, out_name, .{})) |existing| {
+        defer existing.close(io);
+        if (reader.mmap_region) |region| {
+            if (try c_file.sameOpenFile(existing.handle, region.fd)) return error.ConflictingExportPaths;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var staged = try out_dir.createFileAtomic(io, out_name, .{ .replace = true });
+    defer staged.deinit(io);
+    const file = staged.file;
+    try file.writeStreamingAll(io, layout.header_bytes);
+    var position: u64 = layout.header_bytes.len;
+    const data_start = std.mem.alignForward(u64, position, layout.alignment);
+    const zeros: [64]u8 = @splat(0);
+    try file.writeStreamingAll(io, zeros[0..@intCast(data_start - position)]);
+    position = data_start;
+
+    var quantized_bytes: usize = 0;
+    for (names.items, specs, layout.offsets) |name, spec, offset| {
+        const target = data_start + offset;
+        if (target - position > zeros.len) return error.InvalidGgufLayout;
+        try file.writeStreamingAll(io, zeros[0..@intCast(target - position)]);
+        position = target;
+        var tensor = try reader.readTensor(name);
+        defer tensor.deinit();
+        const values = try denseF32(allocator, &tensor);
+        defer allocator.free(values);
+        const bytes = try encode(allocator, spec.tensor_type.known, values);
+        defer allocator.free(bytes);
+        try file.writeStreamingAll(io, bytes);
+        position += bytes.len;
+        quantized_bytes += bytes.len;
+    }
+    try staged.replace(io);
+    print("parakeet-export precision={s} tensors={d} data_bytes={d} output={s}\n", .{ precision.suffix(), names.items.len, quantized_bytes, out_path });
+    return out_path;
+}
+
+fn denseF32(allocator: std.mem.Allocator, tensor: *const @import("backends/tensor.zig").Tensor) ![]f32 {
+    const count = tensor.elementCount();
+    const out = try allocator.alloc(f32, count);
+    errdefer allocator.free(out);
+    switch (tensor.dtype) {
+        .f32 => @memcpy(std.mem.sliceAsBytes(out), tensor.data[0 .. count * 4]),
+        .f16 => for (out, 0..) |*v, i| {
+            v.* = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, tensor.data[i * 2 ..][0..2], .little))));
+        },
+        .bf16 => for (out, 0..) |*v, i| {
+            v.* = @bitCast(@as(u32, std.mem.readInt(u16, tensor.data[i * 2 ..][0..2], .little)) << 16);
+        },
+        else => return error.UnsupportedDType,
+    }
+    return out;
+}
+
+fn encode(allocator: std.mem.Allocator, kind: gguf.tensor_types.KnownTensorType, values: []const f32) ![]u8 {
+    const codec = gguf.quant_codec;
+    return switch (kind) {
+        .F32 => allocator.dupe(u8, std.mem.sliceAsBytes(values)),
+        .F16 => blk: {
+            const out = try allocator.alloc(u8, values.len * 2);
+            for (values, 0..) |v, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
+            break :blk out;
+        },
+        .Q8_0 => codec.quantizeQ8_0FromF32(allocator, values),
+        .Q4_0 => codec.quantizeQ4_0FromF32(allocator, values),
+        .Q4_K => codec.quantizeQ4_KFromF32(allocator, values),
+        else => error.UnsupportedTensorType,
+    };
+}
+
+test "parakeet export keeps heads at q8_0 and kernels dense for 4-bit variants" {
+    const T = gguf.tensor_types.KnownTensorType;
+    try std.testing.expectEqual(T.Q4_0, tensorType(.q4_0, "encoder.layers.0.feed_forward1.linear1.weight", &.{ 4096, 1024 }));
+    try std.testing.expectEqual(T.Q4_0, tensorType(.q4_0, "encoder.layers.3.conv.pointwise_conv1.weight", &.{ 2048, 1024, 1 }));
+    try std.testing.expectEqual(T.F32, tensorType(.q4_0, "encoder.layers.3.conv.depthwise_conv.weight", &.{ 1024, 1, 9 }));
+    try std.testing.expectEqual(T.Q8_0, tensorType(.q4_0, "joint.head.weight", &.{ 8198, 640 }));
+    try std.testing.expectEqual(T.Q8_0, tensorType(.q4_0, "ctc_head.weight", &.{ 1025, 1024, 1 }));
+    try std.testing.expectEqual(T.F32, tensorType(.q4_0, "decoder.embedding.weight", &.{ 8193, 640 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.subsampling.layers.0.weight", &.{ 256, 1, 3, 3 }));
+    try std.testing.expectEqual(T.F16, tensorType(.f16, "encoder.subsampling.linear.weight", &.{ 1024, 4096 }));
+    try std.testing.expectEqual(T.Q4_K, tensorType(.q4_k, "encoder.layers.0.self_attn.q_proj.weight", &.{ 1024, 1024 }));
+    try std.testing.expectEqual(T.F32, tensorType(.f16, "encoder.layers.0.self_attn.bias_u", &.{ 8, 128 }));
+    try std.testing.expectEqual(Precision.q4_0, Precision.parse("q4").?);
+    try std.testing.expectEqual(Precision.f16, Precision.parse("16").?);
+}
+
+test "parakeet export preserves its source and publishes complete output" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(model_dir);
+    const source = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(source);
+    const config = "{\"model_type\":\"parakeet_ctc\",\"encoder_config\":{}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
+    const header =
+        \\{"ctc_head.bias":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}
+    ;
+    var bytes: [8 + header.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+    @memcpy(bytes[8..][0..header.len], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
+    try std.testing.expectError(error.ConflictingExportPaths, exportVariant(a, io, model_dir, .f32, source));
+    const original = try c_file.readFile(a, source);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, &bytes, original);
+
+    const output = try exportVariant(a, io, model_dir, .f32, null);
+    defer a.free(output);
+    const data = try c_file.readFile(a, output);
+    defer a.free(data);
+    var file = try gguf.format.parseStructure(a, data);
+    defer file.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), file.tensors.len);
+    try std.testing.expectEqualStrings("ctc_head.bias", file.tensors[0].name);
+}

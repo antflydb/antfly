@@ -600,59 +600,69 @@ tags:
       - How do I improve search relevance?
       - What's the difference between RAG and Retrieval Agent?
     description: |
-      Execute queries across tables using full-text search, vector similarity search,
-      or hybrid approaches combining both with Reciprocal Rank Fusion (RRF).
+      Execute queries across tables with text retrieval, vector similarity, graph
+      traversal, or several of them fused with Reciprocal Rank Fusion (RRF). A request
+      is a pipeline: `query` decides which documents may match, `retrievers` rank them,
+      `fusion` combines several rankings, `rerank` stages reorder the candidates, and
+      `post_filter` narrows the returned page.
 
-      ## Query Types
+      ## Retrievers
 
-      ### Full-Text Search
-      Uses Antfly query syntax for powerful text searching:
-      - Field-specific queries: `body:computer`
-      - Boolean operators: `AND`, `OR`, `NOT`
-      - Range queries: `year:>2020`
-      - Phrase queries: `"exact phrase"`
+      ### Text
+      Structured text queries scored with BM25:
+      ```json
+      {"retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}}}
+      ```
+      The shortest form is the `text` shorthand, which matches every text field:
+      ```json
+      {"text": "computer"}
+      ```
 
-      ### Semantic Search
-      Natural language queries using vector similarity:
-      - Searches across specified embedding indexes
-      - Returns semantically similar documents
-      - Supports multiple embedding models
+      ### Semantic
+      Natural-language queries ranked by vector similarity over an embedding index:
+      ```json
+      {"retrievers": {"meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}}}
+      ```
 
       ### Hybrid Search (RRF)
-      Combines full-text and semantic search using Reciprocal Rank Fusion:
+      Several retrievers fuse into one ranking:
       ```json
       {
-        "full_text_search": {"query": "body:computer"},
-        "semantic_search": "artificial intelligence",
-        "indexes": ["title_body_nomic"]
+        "retrievers": {
+          "keywords": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}},
+          "meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}
+        },
+        "fusion": {"method": "rrf", "weights": {"keywords": 1, "meaning": 2}}
       }
       ```
 
-      ## Filtering and Exclusion
+      ## Membership
 
-      Refine results with powerful filtering:
+      `query` decides membership with structured predicates and never scores when
+      retrievers are present:
+      ```json
+      {
+        "query": {
+          "bool": {
+            "filter": [
+              {"term": {"field": "category", "value": "technology"}},
+              {"range": {"year": {"gt": 2020}}}
+            ],
+            "must_not": [{"terms": {"field": "status", "values": ["deprecated", "archived"]}}]
+          }
+        },
+        "text": "computer"
+      }
+      ```
 
-      ### Filter Prefix
+      ### Key Prefix
       Only return documents whose keys start with a specific string:
       ```json
-      {"filter_prefix": "user:"}
+      {"query": {"prefix": {"field": "_id", "value": "user:"}}}
       ```
-      Returns only keys like "user:123", "user:456"
+      Returns only keys like "user:123", "user:456".
 
-      ### Filter Query
-      Apply an Antfly query as an AND condition:
-      ```json
-      {"filter_query": {"query": "+category:technology +year:>2020"}}
-      ```
-      Documents must match both the main query and filter query.
-
-      ### Exclusion Query
-      Exclude documents matching an Antfly query (NOT condition):
-      ```json
-      {"exclusion_query": {"query": "category:deprecated OR status:archived"}}
-      ```
-
-      **Performance Note**: All filters are applied before scoring and ranking, improving query performance.
+      **Performance Note**: Membership is resolved before scoring and ranking.
 
       ## RAG (Retrieval-Augmented Generation)
 
@@ -672,36 +682,29 @@ tags:
 
       ## Improving Search Relevance
 
-      Antfly provides several techniques to improve search result quality:
-
-      ### 1. Hybrid Search (Combine Full-Text + Semantic)
-      Use both `full_text_search` and `semantic_search` together. Results are merged using
-      Reciprocal Rank Fusion (RRF) to balance keyword matching and semantic similarity.
+      ### 1. Hybrid Search
+      Combine a text retriever and a semantic retriever. Their rankings fuse with RRF to
+      balance keyword matching and semantic similarity.
 
       ### 2. Reranking
-      Apply a cross-encoder model to re-score results based on query-document relevance.
-      Rerankers are more accurate than embedding models but slower, so use them on
-      already-filtered results (e.g., top 50-100).
-
+      A cross-encoder model re-scores the fused candidates. Rerankers are more accurate
+      than embedding models but slower, so give them a bounded window:
       ```json
       {
-        "semantic_search": "gaming laptops",
-        "limit": 10,
-        "reranker": {
-          "provider": "antfly",
-          "model": "mixedbread-ai/mxbai-rerank-base-v1",
-          "field": "description",
-          "candidate_count": 100
-        }
+        "retrievers": {"meaning": {"semantic": {"index": "description_embedding", "text": "gaming laptops"}}},
+        "rerank": [
+          {"model": {"provider": "antfly", "model": "mixedbread-ai/mxbai-rerank-base-v1", "field": "description", "candidate_count": 100}}
+        ],
+        "limit": 10
       }
       ```
+      Stages run in order; each one's `candidate_count` is the window it reranks.
 
       ### 3. Result Pruning
       Filter out low-quality results by detecting score gaps or setting minimum thresholds:
-
       ```json
       {
-        "semantic_search": "machine learning",
+        "retrievers": {"meaning": {"semantic": {"index": "body_embedding", "text": "machine learning"}}},
         "pruner": {
           "min_score_ratio": 0.5,
           "max_score_gap_percent": 30.0
@@ -712,20 +715,20 @@ tags:
       - `min_score_ratio`: Keep only results scoring at least X% of the top result
       - `max_score_gap_percent`: Stop when a consecutive score gap exceeds X% of the total score range
 
-      ### 4. Merge Strategies
-      Choose how full-text and semantic results are combined:
+      ### 4. Fusion Methods
+      Choose how retriever rankings combine with `fusion.method`:
       - `rrf` (default): Reciprocal Rank Fusion - balanced, works well in most cases
       - `rsf`: Relative Score Fusion - normalizes and weights scores differently
 
-      ### 5. Query Filtering
-      Use `filter_query` and `filter_prefix` to pre-filter before scoring, improving
-      both performance and relevance by removing irrelevant documents early.
+      ### 5. Membership First
+      Use `query` to remove irrelevant documents before scoring, improving both
+      performance and relevance.
 
       **Best Practice**: Combine techniques for optimal results:
-      1. Start with hybrid search (full-text + semantic)
-      2. Apply filters to narrow the domain
-      3. Use reranker on top results
-      4. Apply pruner to remove outliers
+      1. Start with hybrid retrieval (text + semantic)
+      2. Narrow the domain with `query`
+      3. Rerank the top candidates
+      4. Prune outliers
 
   - name: index_management
     x-displayName: Index Management
@@ -1082,11 +1085,11 @@ tags:
       **3. Query with bool-prefix multi-match:**
       ```json
       {
-        "full_text_search": {
-          "multi_match": {
-            "query": "lap",
-            "type": "bool_prefix",
-            "fields": ["name"]
+        "retrievers": {
+          "typeahead": {
+            "text": {
+              "query": {"multi_match": {"query": "lap", "type": "bool_prefix", "fields": ["name"]}}
+            }
           }
         }
       }
@@ -1888,7 +1891,12 @@ components:
         Ordinal result rows with corresponding logical column metadata. SQL NULL
         is JSON null; sql_nulls distinguishes it from a JSON column containing
         the JSON literal null. Integer-typed values are exact decimal strings; datetime
-        values are strings. Objects and arrays in JSON columns remain JSON.
+        values are strings in PostgreSQL ISO output, the same text pgwire returns
+        (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction
+        digits when present). Document properties declared as timestamps
+        (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or
+        `format: date-time`) are timestamptz columns. Objects and arrays in JSON
+        columns remain JSON.
         Array-typed columns contain SQLArrayValue envelopes, with their element
         descriptor in the corresponding SQLColumn. They are not JSON columns.
       properties:
@@ -2571,6 +2579,11 @@ components:
         code:
           type: string
           enum:
+            - index_not_found
+            - secret_not_found
+            - semantic_index_required
+            - ambiguous_semantic_index
+            - ambiguous_text_index
             - embedding_index_not_found
             - query_embedding_input_too_large
             - query_embedding_overloaded
@@ -2588,6 +2601,13 @@ components:
             - query_timeout
         message:
           type: string
+        index:
+          type: string
+          description: The index the request named that the table does not declare (`index_not_found` only).
+        candidates:
+          type: array
+          items: {type: string}
+          description: The indexes a retriever without `index` could use (`ambiguous_semantic_index` and `ambiguous_text_index`); name one.
         retryable:
           type: boolean
     HierarchyCursorStaleError:
@@ -5760,6 +5780,18 @@ components:
       properties:
         type:
           $ref: "#/components/schemas/AggregationType"
+        from:
+          type: string
+          pattern: '^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$'
+          description: |
+            Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default for `_computed.<name>` aggregations, which
+            also accept `$hits`), the candidate window the rerank stages and
+            `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
@@ -9539,16 +9571,27 @@ components:
             In pipeline mode (max_internal_iterations=0), these are executed directly.
             In agentic mode, these declare which table and indexes are available.
 
-            `filter_query` and `exclusion_query` are mandatory table predicates
-            for retrieval-agent execution. Predicates declared by any query for
+            Queries use the same stage shape as `/query` (`text`, `vector`, or one
+            `retrievers` list; the agent refines one ranked list per query, so put
+            fused lists in separate queries). `query` decides membership: its
+            `bool.filter` and `bool.must_not` clauses (and the v0.4 `filter_query`
+            and `exclusion_query` aliases) are mandatory table predicates for
+            retrieval-agent execution. Predicates declared by any query for
             a table are conjoined (or unioned for exclusions) and applied to
             every initial query, generated refinement, probe, aggregation,
             graph/tree traversal, root scan, and follow-up for that table.
             They cannot be weakened by generated operations.
           example:
             - table: "docs"
-              semantic_search: "How do I configure OAuth?"
-              indexes: ["doc_embeddings"]
+              retrievers:
+                docs:
+                  semantic:
+                    index: "doc_embeddings"
+                    text: "How do I configure OAuth?"
+              query:
+                bool:
+                  filter:
+                    - term: {field: "kind", value: "guide"}
               limit: 10
         messages:
           type: array
@@ -10356,8 +10399,9 @@ components:
           items:
             $ref: "#/components/schemas/QueryRequest"
           description: |
-            Authorized table scopes, as for the retrieval agent. `filter_query`
-            and `exclusion_query` are mandatory predicates for every researcher.
+            Authorized table scopes, as for the retrieval agent. A query's `query`
+            filter and exclusion clauses (or the v0.4 `filter_query` and
+            `exclusion_query` aliases) are mandatory predicates for every researcher.
             May be empty when web search is enabled.
         messages:
           type: array
@@ -10666,8 +10710,12 @@ components:
     HierarchyGroupBy:
       type: object
       additionalProperties: false
-      required: [level]
+      description: Specify exactly one of `field` or `level`.
       properties:
+        field:
+          type: string
+          enum: [_hierarchy.source, _hierarchy.unit]
+          description: Collapse matches on this hierarchy column; replaces `level`.
         level:
           type: string
           enum: [source, unit]
@@ -10862,21 +10910,197 @@ components:
       required: [table]
       additionalProperties: false
 
+    QueryRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers.
+      properties:
+        text:
+          $ref: "#/components/schemas/TextRetriever"
+        semantic:
+          $ref: "#/components/schemas/SemanticRetriever"
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricQuery"
+        traverse:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          required: [index, start]
+          description: |
+            Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+            `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
+            including another traversal (cycles are rejected). `score` orders the list,
+            which then fuses with the others: `path_cost` (the default, 1 / (1 + path
+            distance), the hop count for unweighted traversals), `inverse_depth`
+            (1 / (1 + hops)), or `{"expression": ...}`, a pure computed value over
+            `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` (the edge
+            that reached the node) and `_traverse.seed_score` (the score of the start node
+            it came from), for example
+            `{"expression": {"divide": [{"field": "_traverse.seed_score"}, {"add": [{"literal": 1}, {"field": "_traverse.depth"}]}]}}`.
+            `edge_weight` and `seed_score` need `include_paths: true` and are null without it;
+            an expression that yields null scores 0. Nodes keep
+            the request's `query` membership filter; nodes in other tables are dropped.
+            On a multi-shard table the coordinator runs it across every shard from the
+            global list and fuses once.
+        filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
+    TextRetriever:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool` with `should` and boosts). BM25 scores within one list add.
+        index:
+          type: string
+          minLength: 1
+          description: Full-text index; defaults to the table's active full-text index.
+    SemanticRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+      properties:
+        index:
+          type: string
+          minLength: 1
+          description: |
+            Embedding index to search. When omitted, Antfly binds the table's only eligible
+            embeddings index: for `text`, a non-external index with an `embedder`, dense
+            before sparse; for `vector`, an index whose `dimension` matches the vector. No
+            eligible index is 400 `semantic_index_required`; several are 400
+            `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
+            indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
+        text:
+          type: string
+          description: Query text embedded with the index's embedder.
+        vector:
+          type: array
+          items: {type: number, format: float}
+          description: Precomputed query vector.
+        k:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: Nearest neighbors this list contributes; defaults to the candidate window.
+        template:
+          type: string
+          description: Handlebars template for multimodal query embedding; replaces `embedding_template`.
+        effort:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: Recall and latency tradeoff; replaces `search_effort`.
+        max_distance:
+          type: number
+          format: float
+          description: Exclude results farther than this; replaces `distance_under`.
+        min_distance:
+          type: number
+          format: float
+          description: Exclude results closer than this; replaces `distance_over`.
+    QueryFusion:
+      type: object
+      additionalProperties: false
+      description: Combines retriever lists; replaces `merge_config`.
+      properties:
+        method:
+          $ref: "indexes.yaml#/components/schemas/MergeStrategy"
+        k:
+          type: number
+          format: double
+          description: RRF rank constant (1/(k+rank)); defaults to 60.
+        window_size:
+          type: integer
+          minimum: 1
+          description: RSF normalization window; defaults to `limit`.
+        weights:
+          type: object
+          additionalProperties: {type: number, format: double}
+          description: Weights keyed by retriever name; unspecified retrievers weigh 1.0.
+        sources:
+          $ref: "#/components/schemas/QuerySourceFusion"
+    QuerySourceFusion:
+      type: object
+      additionalProperties: false
+      description: |
+        Global queries over composed `source` lists only. Each source table fuses its
+        own retrievers with the rest of `fusion` and keeps its own ranking, because a
+        retriever names that table's index and its scores mean nothing to another
+        table. This stage then interleaves the per-source lists by reciprocal rank,
+        weight / (60 + rank), where rank counts visible hits in that source. Replaces
+        `source_ranking: "rrf"` (equal weights), which may not be combined with it.
+      properties:
+        method:
+          type: string
+          enum: [rrf]
+        weights:
+          type: object
+          additionalProperties: {type: number, format: double, minimum: 0}
+          description: Weights keyed by source table; unlisted sources weigh 1.
+          example: {current: 2, history: 1}
+    QueryRerankStage:
+      type: object
+      additionalProperties: false
+      description: |
+        Exactly one of `graph_metric`, `model` or `evaluate`. Stages run in list order and
+        each one's `candidate_count` is its window: the first stage's window is the
+        retrieval window, and each later stage reranks the top `candidate_count` of the
+        previous stage's output, dropping the rest. A first stage without
+        `candidate_count` covers what the stages after it need (a model before `evaluate`
+        orders every evaluated candidate); a later one reranks everything its predecessor
+        kept. A later stage whose
+        `candidate_count` exceeds its predecessor's window is rejected, so a cascade such
+        as `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20}}]`
+        is always explicit.
+      properties:
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricRerank"
+        model:
+          $ref: "reranking.yaml#/components/schemas/RerankerConfig"
+        evaluate:
+          $ref: "#/components/schemas/QueryEvaluationStage"
+    QueryEvaluationStage:
+      type: object
+      additionalProperties: false
+      required: [scope]
+      description: Inference over the candidates. Computed values that need it come from `computed`; `post_filter` and `_computed` orders and aggregations apply here.
+      properties:
+        scope: {type: string, enum: [candidates, matches]}
+        candidate_count: {type: integer, minimum: 1, maximum: 10000}
+        max_rows: {type: integer, minimum: 1, maximum: 10000}
+        graph_query:
+          type: string
+          description: Evaluate completed bindings of this named graph MATCH instead of hits.
     QueryEvaluation:
       type: object
       additionalProperties: false
-      required: [scope, compute]
+      required: [scope]
       description: |
         Evaluate expressions after global retrieval merging, before final
         offset/limit. Candidates require candidate_count; matches require
         max_rows and fail if the full qualifying population exceeds that budget.
-        Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-        be combined with evaluation. NULL inputs skip inference; errors fail.
+        Cursor pagination, pruning, and ordinary aggregations cannot be combined
+        with evaluation. A reranker may order the candidates first (candidates
+        scope only). NULL inputs skip inference; errors fail.
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+        fails with a decision limit error instead of returning partial results.
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
           description: Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
         scope: {type: string, enum: [candidates, matches]}
+        aggregation_scope:
+          type: string
+          enum: [accepted, evaluated]
+          description: Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
         candidate_count: {type: integer, minimum: 1, maximum: 10000}
         max_rows: {type: integer, minimum: 1, maximum: 10000}
         compute:
@@ -10885,6 +11109,13 @@ components:
           maxProperties: 64
           additionalProperties:
             $ref: "#/components/schemas/QueryExpression"
+        projection:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          additionalProperties:
+            $ref: "#/components/schemas/ProjectionExpression"
+          description: Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
         where:
           type: object
           description: Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL.
@@ -10906,8 +11137,12 @@ components:
             additionalProperties: false
             required: [type, expression]
             properties:
-              type: {type: string, enum: [terms, avg, sum, count]}
+              type: {type: string, enum: [terms, avg, sum, count, min, max]}
               expression: {$ref: "#/components/schemas/QueryExpression"}
+              scope:
+                type: string
+                enum: [candidates, hits]
+                description: Rows aggregated; `candidates` (default) every evaluated row, `hits` the returned page.
     QueryExpression:
       x-zig-type: std.json.Value
       x-go-type-skip-optional-pointer: false
@@ -11007,6 +11242,13 @@ components:
       additionalProperties: false
       description: Execution controls; these affect admitted work, never predicate meaning or read freshness.
       properties:
+        timeout_ms:
+          type: integer
+          minimum: 0
+          description: Query deadline in milliseconds; replaces top-level `timeout_ms`.
+        profile:
+          type: boolean
+          description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
     QueryRequest: # Based on remoteindex.Query
@@ -11107,6 +11349,13 @@ components:
                     required: [children]
               - anyOf:
                   - required: [query]
+                  - required: [retrievers]
+                  - required: [text]
+                  - required: [vector]
+                  - required: [fusion]
+                  - required: [rerank]
+                  - required: [post_filter]
+                  - required: [graph]
                   - required: [full_text_search]
                   - required: [full_text_index]
                   - required: [exclusion_query]
@@ -11126,11 +11375,9 @@ components:
                   - required: [reranker]
                   - required: [graph_metric]
                   - required: [graph_metric_rerank]
-                  - required: [analyses]
                   - required: [highlight]
                   - required: [aggregations]
                   - required: [graph_queries]
-                  - required: [document_renderer]
                   - required: [pruner]
                   - required: [evaluate]
                   - required: [join]
@@ -11181,7 +11428,98 @@ components:
               must_not:
                 - exists:
                     path: /deleted_at
+        text:
+          type: string
+          minLength: 1
+          description: |
+            Shorthand for one text retriever named `text` matching every text field:
+            `{"text": "raft snapshots"}` is
+            `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`.
+            May not be combined with `retrievers`; with `vector`, the two lists are fused
+            like any two retrievers. To scope a field or name an index, use the
+            `retrievers` form.
+          example: "raft snapshots"
+        vector:
+          type: array
+          minItems: 1
+          items:
+            type: number
+          description: |
+            Shorthand for one semantic retriever named `vector` over the table's only
+            embeddings index of the vector's dimension (400 `semantic_index_required`
+            when none fits, `ambiguous_semantic_index` when several do). May not be
+            combined with `retrievers`; to name the index, use the `retrievers` form.
+        retrievers:
+          type: object
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            $ref: "#/components/schemas/QueryRetriever"
+          description: |
+            Named ranked sources. Each retriever produces one ranked list; with several,
+            `fusion` combines them. When retrievers are present, `query` decides
+            membership only and never scores. Replaces `full_text_search`,
+            `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            not be combined with `retrievers`. Graph operations reference a
+            retriever's list as `$retrievers.<name>`.
+          example:
+            title_and_body:
+              text:
+                query: {match: {field: body, text: "raft snapshots"}}
+            body_vectors:
+              semantic: {index: body_embedding, text: "raft snapshots", k: 100}
+        fusion:
+          $ref: "#/components/schemas/QueryFusion"
+        rerank:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/QueryRerankStage"
+          description: |
+            Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
+        computed:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          x-zig-type: std.json.Value
+          x-go-type-skip-optional-pointer: false
+          additionalProperties:
+            type: object
+            x-zig-type: std.json.Value
+            additionalProperties: true
+          description: |
+            Named computed values returned in `_computed`, in the `select` grammar
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+            arguments of the SQL functions, for example
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+            that `post_filter`, `order_by` or an aggregation reference run over the
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path
+            `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+        post_filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: |
+            Predicate over computed values, applied after ranking and after
+            aggregations, as in Elasticsearch: hits are filtered, facet counts are
+            not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+            grammar.
+        graph:
+          $ref: "indexes.yaml#/components/schemas/GraphQueries"
+          description: |
+            Named graph operations; replaces `graph_queries`. Start selectors may
+            reference `$hits` (the final page), `$fused` (fused candidates before
+            reranking), `$retrievers.<name>` and `$graph.<name>`.
         full_text_search:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query for full-text search. Supports all Antfly query types.
@@ -11215,6 +11553,7 @@ components:
             from filter-only or exclusion-only trees.
           example: "document_text"
         semantic_search:
+          deprecated: true
           type: string
           x-antfly-max-utf8-bytes: 1048576
           description: |
@@ -11253,6 +11592,7 @@ components:
             When not specified, the semantic_search string is embedded as plain text.
           example: "{{remoteMedia url=this}}"
         indexes:
+          deprecated: true
           type: array
           items:
             type: string
@@ -11269,16 +11609,18 @@ components:
           example: ["title_body_nomic", "description_embedding"]
         filter_prefix:
           type: string
-          format: byte
           description: |
             Filter results by key prefix. Only returns documents whose keys start with this string.
-            Applied before scoring to improve performance.
+            Applied before scoring to improve performance. The prefix is the literal key text,
+            not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+            `query`, which lowers to this field.
 
             Common use cases:
             - Multi-tenant filtering: `"tenant:acme:"`
             - User-specific data: `"user:123:"`
             - Document type filtering: `"article:"`
         filter_query:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query applied as an AND condition. Documents must match both the main query
@@ -11298,6 +11640,7 @@ components:
             query: "+category:technology +year:>2020"
             boost: 1.0
         exclusion_query:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query applied as a NOT condition. Documents matching this query are excluded
@@ -11499,6 +11842,7 @@ components:
             Supported for exact text-backed, match_all, and filter-only requests;
             not supported for semantic_search or count-only requests.
         distance_under:
+          deprecated: true
           x-go-type-skip-optional-pointer: false
           type: number
           format: float
@@ -11509,6 +11853,7 @@ components:
             Useful for filtering out low-confidence matches.
           example: 0.5
         distance_over:
+          deprecated: true
           x-go-type-skip-optional-pointer: false
           type: number
           format: float
@@ -11519,6 +11864,7 @@ components:
             Useful for excluding near-exact duplicates or finding dissimilar documents.
           example: 0.1
         merge_config:
+          deprecated: true
           $ref: "indexes.yaml#/components/schemas/MergeConfig"
           description: |
             Configuration for merging full-text and semantic search results.
@@ -11540,6 +11886,7 @@ components:
             Has minor performance overhead — not recommended for production traffic.
           example: false
         reranker:
+          deprecated: true
           $ref: "reranking.yaml#/components/schemas/RerankerConfig"
           description: |
             Optional reranker configuration to improve result relevance.
@@ -11556,6 +11903,8 @@ components:
             (often 50-100) and use the query `limit` for the final page size. Antfly
             retrieves and globally merges that window, calls the reranker once, then
             applies pruning, offset, and limit at the coordinator.
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+            and reject `reranker`.
 
             Example:
             ```json
@@ -11588,9 +11937,8 @@ components:
             valid for pagerank metrics with metric_freshness=fresh.
             Caller-supplied seed_nodes always take precedence and are never
             overwritten.
-        analyses:
-          $ref: "#/components/schemas/Analyses"
         graph_queries:
+          deprecated: true
           $ref: "indexes.yaml#/components/schemas/GraphQueries"
           description: |
             Declarative graph matching, traversal, and path queries. A nested node
@@ -11602,12 +11950,6 @@ components:
             versioned policy published in the GraphIdentifier schema.
             Put multiple counts over one pattern in the same `match` return
             object so they share one complete anchor scan.
-        document_renderer:
-          type: string
-          description: |
-            Not supported on queries, which do not generate text; requests that
-            set it are rejected. Set `document_renderer` on a retrieval agent
-            request to control how documents appear in the generation prompt.
         pruner:
           $ref: "indexes.yaml#/components/schemas/Pruner"
           description: |
@@ -11617,6 +11959,7 @@ components:
             results that are significantly worse than top matches. It runs once
             on globally merged results, after optional reranking and before the
             final offset/limit page is selected.
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
             **Common patterns:**
             - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs
@@ -11653,7 +11996,7 @@ components:
             ```json
             {
               "table": "orders",
-              "full_text_search": {"query": "status:pending"},
+              "query": {"term": {"field": "status", "value": "pending"}},
               "join": {
                 "right_table": "customers",
                 "join_type": "inner",
@@ -11662,7 +12005,7 @@ components:
                   "right_field": "id"
                 },
                 "right_filters": {
-                  "filter_query": {"query": "tier:premium"}
+                  "query": {"term": {"field": "tier", "value": "premium"}}
                 }
               },
               "fields": ["order_id", "amount", "customers.name", "customers.email"]
@@ -11701,18 +12044,18 @@ components:
             This enables joining Antfly search results with structured relational data (customer records,
             product catalogs, etc.) without ingesting that data into Antfly.
 
-            **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+            **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix, field selection,
             order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
             and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
             SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
-            **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
-            graph_queries, reranker, search_after.
+            **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
+            stages (`fusion`, `rerank`), `graph`, search_after.
 
             **Example - Join Antfly products with Postgres customers:**
             ```json
             {
               "table": "products",
-              "full_text_search": {"query": "category:electronics"},
+              "query": {"term": {"field": "category", "value": "electronics"}},
               "join": {
                 "right_table": "pg_customers",
                 "on": {"left_field": "customer_id", "right_field": "id"}
@@ -11942,18 +12285,14 @@ components:
             source_ranking:
               type: string
               enum: [rrf]
-              description: Explicit reciprocal rank scoring across source lists after visibility resolution. Required for score ordering; shared corpus BM25 is not implemented. Constant 60, equal source weights.
+              description: >-
+                Explicit reciprocal rank scoring across source lists after visibility resolution,
+                with constant 60 and equal source weights. Alias of `fusion.sources` with method
+                rrf, which also takes per-source weights; the two may not be combined. Shared
+                corpus BM25 is not implemented.
             source_cursor:
               type: string
               description: Opaque composed continuation retaining per-leaf native generations or archive publications and accepted WAL cuts for the configured retention period from their creation (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization, policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before tuples are unsupported.
-    Analyses:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: boolean
-        tsne:
-          type: boolean
     JoinClause:
       type: object
       description: |
@@ -12054,13 +12393,23 @@ components:
       type: object
       description: Filters to apply to a table before joining.
       properties:
+        query:
+          x-go-type: json.RawMessage
+          x-zig-type: std.json.Value
+          type: object
+          additionalProperties: true
+          description: |
+            Structured query deciding which right-table rows join, in the same form as
+            `QueryRequest.query`. It filters without scoring; `bool.must_not` clauses are
+            not supported here.
+          example:
+            term: {field: tier, value: premium}
         filter_query:
           $ref: "#/components/schemas/RawQuery"
-          description: Antfly query to filter rows before joining.
+          description: Antfly query to filter rows before joining. Prefer `query`.
         filter_prefix:
           type: string
-          format: byte
-          description: Key prefix filter for the table.
+          description: Key prefix filter for the table, as literal key text.
         limit:
           type: integer
           description: Maximum number of rows to include from this table.
@@ -12513,22 +12862,6 @@ components:
         avg_size:
           type: integer
           description: Average size in bytes for variable-length fields.
-    AnalysesResult:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
-        tsne:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
     HierarchyArtifactSource:
       type: object
       additionalProperties: false
@@ -12797,8 +13130,10 @@ components:
         authorization and retained source revision as value reads. Metadata may
         accelerate them; unsupported/old metadata falls back to ordinary reads.
         Untaken CASE branches do not load fields or evaluate erroring calls.
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
         Expressions are limited to depth 64 including referenced aliases, and
         8192 nodes per request. Alias dependencies are acyclic; each alias is a
         requested output and is evaluated once per row.
@@ -12855,7 +13190,12 @@ components:
         subtract: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         multiply: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         divide: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        modulo: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         concat: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        like: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        ilike: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_get: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_text: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
     QueryHit:
       type: object
       description: A single query result hit
@@ -13085,11 +13425,6 @@ components:
           description: |
             Aggregation results keyed by the user-defined aggregation names from the request.
             Contains computed metrics or buckets depending on the aggregation type.
-        analyses:
-          type: object
-          additionalProperties:
-            $ref: "#/components/schemas/AnalysesResult"
-          description: Analysis results like PCA and t-SNE per index embeddings.
         graph_metric_results:
           type: object
           additionalProperties:
@@ -13672,6 +14007,22 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    QueryBadRequest:
+      description: The request is invalid; a semantic retriever without `index` that matches no embedding index (`semantic_index_required`) or several (`ambiguous_semantic_index`, listing `candidates`) returns a query dependency error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/QueryDependencyError"
+              - $ref: "#/components/schemas/Error"
+    QueryNotFound:
+      description: The table does not exist, the request names an index the table does not declare (`index_not_found`, naming it in `index`), or a `${secret:...}` reference names no configured secret (`secret_not_found`).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/QueryDependencyError"
+              - $ref: "#/components/schemas/Error"
     Conflict:
       description: Request conflicts with the current resource state
       content:
@@ -16455,11 +16806,20 @@ paths:
 
         ## Query Examples
 
-        **Full-text search:**
+        **Text search** across every text field:
         ```json
         {
           "table": "wikipedia",
-          "full_text_search": {"query": "body:computer"},
+          "text": "computer",
+          "limit": 10
+        }
+        ```
+
+        **Text search in one field:**
+        ```json
+        {
+          "table": "wikipedia",
+          "retrievers": {"body": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}},
           "limit": 10
         }
         ```
@@ -16468,8 +16828,9 @@ paths:
         ```json
         {
           "table": "articles",
-          "semantic_search": "artificial intelligence applications",
-          "indexes": ["title_body_embedding"],
+          "retrievers": {
+            "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence applications"}}
+          },
           "limit": 20
         }
         ```
@@ -16478,10 +16839,18 @@ paths:
         ```json
         {
           "table": "products",
-          "full_text_search": {"query": "laptop gaming"},
-          "semantic_search": "high performance gaming computers",
-          "indexes": ["product_embedding"],
-          "filter_query": {"query": "+price:<2000 +in_stock:true"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"range": {"price": {"lt": 2000}}},
+                {"term": {"field": "in_stock", "value": true}}
+              ]
+            }
+          },
+          "retrievers": {
+            "keywords": {"text": {"query": {"match": {"field": "name", "text": "laptop gaming"}}}},
+            "meaning": {"semantic": {"index": "product_embedding", "text": "high performance gaming computers"}}
+          },
           "fields": ["name", "price", "description"],
           "limit": 15
         }
@@ -16491,9 +16860,15 @@ paths:
         ```json
         {
           "table": "users",
-          "filter_prefix": "tenant:acme:",
-          "full_text_search": {"query": "active:true"},
-          "exclusion_query": {"query": "status:deleted"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"prefix": {"field": "_id", "value": "tenant:acme:"}},
+                {"term": {"field": "active", "value": true}}
+              ],
+              "must_not": [{"term": {"field": "status", "value": "deleted"}}]
+            }
+          },
           "limit": 50
         }
         ```
@@ -16502,8 +16877,8 @@ paths:
         For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
         Each line must end with `\n`:
         ```
-        {"table":"wiki","semantic_search":"AI","indexes":["emb"],"limit":5}
-        {"table":"docs","full_text_search":{"query":"tutorial"},"limit":10}
+        {"table":"wiki","retrievers":{"meaning":{"semantic":{"index":"emb","text":"AI"}}},"limit":5}
+        {"table":"docs","text":"tutorial","limit":10}
         ```
       operationId: globalQuery
       x-antfly-response-streaming: true
@@ -16525,11 +16900,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/QueryResponses"
         "400":
-          description: Invalid query request
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "413":
@@ -17194,7 +17565,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/QueryResponses"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "413":
@@ -17202,7 +17573,7 @@ paths:
         "422":
           $ref: "#/components/responses/QueryUnprocessable"
         "404":
-          $ref: "#/components/responses/NotFound" # If table doesn't exist
+          $ref: "#/components/responses/QueryNotFound"
         "429":
           $ref: "#/components/responses/QueryRateLimited"
         "502":
@@ -20500,11 +20871,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/QueryResponses"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "404":
-          $ref: "#/components/responses/NotFound"
+          $ref: "#/components/responses/QueryNotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "501":

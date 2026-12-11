@@ -4714,8 +4714,8 @@ test "data raft apply store captures split handoff and replays destination delta
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:b=left-0") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:doc:t=right-0") },
-        .{ .term = 1, .index = 4, .entry_type = .normal, .data = @constCast("split_prepare:90:1:90:doc:m") },
-        .{ .term = 1, .index = 5, .entry_type = .normal, .data = @constCast("split_start:90:1:90:doc:m") },
+        .{ .term = 1, .index = 4, .entry_type = .normal, .data = @constCast("split_prepare:90:1:92:doc:m") },
+        .{ .term = 1, .index = 5, .entry_type = .normal, .data = @constCast("split_start:90:1:92:doc:m") },
         .{ .term = 1, .index = 6, .entry_type = .normal, .data = @constCast("put:doc:u=right-1") },
     });
     defer std.testing.allocator.free(setup);
@@ -4730,27 +4730,70 @@ test "data raft apply store captures split handoff and replays destination delta
     try std.testing.expectEqual(setup_commit_index, handoff.base_delta_sequence);
     try dst.applySplitHandoff(std.testing.allocator, 92, handoff);
 
+    const alloc = std.testing.allocator;
+    const ack = db_types.SplitReplicationCheckpoint{
+        .kind = .source_ack,
+        .transition_id = 90,
+        .attempt_epoch = 1,
+        .source_group_id = 91,
+        .destination_group_id = 92,
+        .delta_sequence = handoff.base_delta_sequence,
+    };
+    const base_ack = try data_raft_batch.encode(alloc, "docs", .{ .split_checkpoint = ack });
+    defer alloc.free(base_ack);
+    const barrier = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", @import("../../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version);
+    defer alloc.free(barrier);
+    const finalize = try data_raft_batch.encode(alloc, "docs", .{ .split_transition = .{ .kind = .finalize, .transition_id = 90, .attempt_epoch = 1, .destination_group_id = 92, .split_key = "doc:m" } });
+    defer alloc.free(finalize);
     const catchup_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
-        .{ .term = 1, .index = 7, .entry_type = .normal, .data = @constCast("put:doc:c=left-1") },
-        .{ .term = 1, .index = 8, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
-        .{ .term = 1, .index = 9, .entry_type = .normal, .data = @constCast("del:doc:t") },
+        .{ .term = 1, .index = 7, .entry_type = .normal, .data = barrier },
+        .{ .term = 1, .index = 8, .entry_type = .normal, .data = base_ack },
+        .{ .term = 1, .index = 9, .entry_type = .normal, .data = @constCast("put:doc:c=left-1") },
+        .{ .term = 1, .index = 10, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
+        .{ .term = 1, .index = 11, .entry_type = .normal, .data = @constCast("del:doc:t") },
+        .{ .term = 1, .index = 12, .entry_type = .normal, .data = finalize },
     });
     defer std.testing.allocator.free(catchup_batch);
     try src.snapshotBuilder().applyBatch(.{
         .group_id = 91,
-        .commit_index = 9,
+        .commit_index = 12,
         .entries_bytes = catchup_batch,
     });
 
+    try std.testing.expectEqual(.busy, (try src.topologyRejection(alloc, 91, 12)).?);
+    try std.testing.expect((try src.currentSplitTerminal(alloc, 91)) == null);
     const deltas = try src.listSplitDeltasAfter(std.testing.allocator, 91, handoff.base_delta_sequence);
     defer shard_mod.freeDeltas(std.testing.allocator, deltas);
     // Split replication preserves the Raft-entry watermark, including source-
     // side writes that the destination range filter discards during apply.
     try std.testing.expectEqual(@as(usize, 3), deltas.len);
-    try std.testing.expectEqual(@as(u64, 7), deltas[0].sequence);
-    try std.testing.expectEqual(@as(u64, 8), deltas[1].sequence);
-    try std.testing.expectEqual(@as(u64, 9), deltas[2].sequence);
+    try std.testing.expectEqual(@as(u64, 9), deltas[0].sequence);
+    try std.testing.expectEqual(@as(u64, 10), deltas[1].sequence);
+    try std.testing.expectEqual(@as(u64, 11), deltas[2].sequence);
     try dst.applySplitDeltas(std.testing.allocator, 92, deltas);
+
+    var latest_ack = ack;
+    // Repeat a destination-visible value in the same Ready as its receipt
+    // and finalization. The source must reclaim the staged write as well.
+    latest_ack.delta_sequence = 13;
+    const caught_up = try data_raft_batch.encode(alloc, "docs", .{ .split_checkpoint = latest_ack });
+    defer alloc.free(caught_up);
+    const retry = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+        .{ .term = 1, .index = 13, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
+        .{ .term = 1, .index = 14, .entry_type = .normal, .data = caught_up },
+        .{ .term = 1, .index = 15, .entry_type = .normal, .data = finalize },
+    });
+    defer alloc.free(retry);
+    try src.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 15, .entries_bytes = retry });
+    const terminal = (try src.currentSplitTerminal(alloc, 91)).?;
+    defer shard_state_store.freeSplitTerminal(alloc, terminal);
+    try std.testing.expectEqual(.finalized, terminal.outcome);
+
+    const source_rows = try src.groupState(alloc, 91);
+    defer shard_state_store.freeGroupStateEntries(alloc, source_rows);
+    try std.testing.expectEqual(@as(usize, 2), source_rows.len);
+    try std.testing.expectEqualStrings("doc:b", source_rows[0].key);
+    try std.testing.expectEqualStrings("doc:c", source_rows[1].key);
 
     const byte_range = try dst.currentRange(std.testing.allocator, 92);
     defer {

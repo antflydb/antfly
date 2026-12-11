@@ -3388,6 +3388,97 @@ const PublicationMutex = struct {
 /// `native_catalog_sink.reserved_prefix`; that module imports this one.
 const native_catalog_sink_prefix = "\x00ncat/";
 
+test "lite writer session distinguishes abandoned and clean opens" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "writer-session.aflite");
+    defer a.free(path);
+
+    var created = try Store.createWithOptions(a, path, .{ .io = std.testing.io });
+    try std.testing.expectEqual(.unknown, created.file.previous_writer);
+    // Model process exit: release descriptors without the Store close barrier.
+    created.file.close();
+    var reader = try Store.openWithOptions(a, path, .{ .io = std.testing.io, .read_only = true });
+    try std.testing.expectEqual(.unknown, reader.file.previous_writer);
+    reader.close();
+    var recovered = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    try std.testing.expectEqual(.unclean, recovered.file.previous_writer);
+    recovered.close();
+    var clean = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    defer clean.close();
+    try std.testing.expectEqual(.clean, clean.file.previous_writer);
+}
+
+test "lite writer session preserves shutdown history across failed upgrade" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "writer-upgrade.aflite");
+    defer a.free(path);
+
+    const legacy = OpenOptions{ .io = std.testing.io, .reclamation = .{ .page_reuse = false } };
+    const upgrade = OpenOptions{ .io = std.testing.io, .reclamation = .{ .page_reuse = true, .max_storage_bytes = 4096 } };
+    var created = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .reclamation = .{ .page_reuse = false } });
+    created.close();
+    try std.testing.expectError(error.LiteStorageBudgetExceeded, Store.openWithOptions(a, path, upgrade));
+    var clean = try Store.openWithOptions(a, path, legacy);
+    try std.testing.expectEqual(.clean, clean.file.previous_writer);
+    // Leave the active marker in place while releasing all test resources.
+    clean.file.writer_session_marked = false;
+    clean.close();
+    try std.testing.expectError(error.LiteStorageBudgetExceeded, Store.openWithOptions(a, path, upgrade));
+    var recovered = try Store.openWithOptions(a, path, legacy);
+    defer recovered.close();
+    try std.testing.expectEqual(.unclean, recovered.file.previous_writer);
+}
+
+test "lite writer session marker sync failure preserves data and ownership" {
+    const Fault = struct {
+        var fail_inode: ?std.Io.File.INode = null;
+
+        fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            if (fail_inode) |inode| if ((file.stat(std.testing.io) catch return error.InputOutput).inode == inode) {
+                fail_inode = null;
+                return error.InputOutput;
+            };
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "handoff-marker.aflite");
+    defer a.free(path);
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Fault.sync;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const opts = CreateOptions{ .io = io };
+    var original = try Store.createWithOptions(a, path, opts);
+    try original.file.putDocument("original", "preserved");
+    const inode = (try original.file.writer_lock_file.?.stat(io)).inode;
+    original.close();
+    defer Fault.fail_inode = null;
+
+    Fault.fail_inode = inode;
+    try std.testing.expectError(error.InputOutput, Store.createWithOptions(a, path, opts));
+    try std.testing.expect(Fault.fail_inode == null);
+    var writer = try Store.openWithOptions(a, path, .{ .io = io });
+    defer writer.close();
+    try std.testing.expectEqual(.clean, writer.file.previous_writer);
+    const value = (try writer.file.getDocumentAlloc(a, "original")).?;
+    defer a.free(value);
+    try std.testing.expectEqualStrings("preserved", value);
+
+    Fault.fail_inode = inode;
+    try writer.file.releaseWriterOwnership();
+    try std.testing.expect(Fault.fail_inode == null);
+    try std.testing.expect(writer.file.writer_lock_file == null);
+    try std.testing.expect(!writer.file.writer_session_marked);
+    var next = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    defer next.close();
+}
+
 pub const Store = struct {
     score_cache_owner: u64 = 0,
     allocator: Allocator,
@@ -3833,6 +3924,12 @@ pub const Store = struct {
         if (opts.ride_along_idle_ns) |idle_ns| result.ride_along_idle_ns = idle_ns;
         if (opts.redo_idle_checkpoint_ns) |idle_ns| result.redo_idle_checkpoint_ns = idle_ns;
         errdefer result.close();
+        // Preserve an earlier crash across a failed upgrade. Otherwise the
+        // ordinary close barrier can finish this short-lived writer session.
+        errdefer if (result.file.previous_writer == .unclean) {
+            result.file.writer_session_marked = false;
+        };
+        try result.file.beginStoreWriterSession();
         // A standalone owner may live for only one CLI invocation, so reopen
         // services its debt. External owners schedule this work themselves:
         // their opens/refreshes run under a connection capture fence and must
@@ -3856,6 +3953,8 @@ pub const Store = struct {
             result.maintainOnce(false) catch |err| result.recordMaintenanceError(err);
         }
         result.maintenance_start_suppressed = opts.externally_locked;
+        if (result.file.previous_writer == .unclean)
+            std.log.info("lite writer opened after unclean shutdown path={s}", .{path});
         return result;
     }
 
@@ -3874,6 +3973,7 @@ pub const Store = struct {
             .no_sync = opts.no_sync,
             .resource_manager = opts.resource_manager,
             .writer_lock_marker = opts.writer_lock_marker,
+            .track_store_writer = !opts.externally_locked,
             .indexed_reclamation = opts.reclamation.page_reuse,
         };
         // Point 3: redo-log is the default for a new file now (see
@@ -4263,7 +4363,9 @@ pub const Store = struct {
         // stopped, nothing can land another non-durable commit behind this
         // sync and leave `durable_header` set again with nothing left to
         // clear it.
-        if (!self.read_only) self.syncIndexContents() catch |err| {
+        if (!self.read_only) if (self.syncIndexContents()) |_| {
+            self.file.finishStoreWriterSession() catch |err| std.log.warn("lite clean close marker failed path={s} err={s}", .{ self.file.path, @errorName(err) });
+        } else |err| {
             std.log.warn("lite close: final durability sync failed, closing anyway: {s}", .{@errorName(err)});
         };
         if (self.workspace_reclaimer) |identity| self.resource_manager.?.unregisterReclaimer(identity);
@@ -13499,7 +13601,7 @@ test "lite ride-along idle-flush timer alone makes N ride-alongs durable with ex
     try std.testing.expectEqualStrings("rode along", try read.get("idle-ride2"));
 }
 
-test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
+test "lite foreground requests and busy enqueue queues defer idle redo folds" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13513,14 +13615,27 @@ test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
     try write.put("doc", "value");
     try write.commit();
 
+    // Keep pending work below the pressure threshold and drive the actual
+    // fold inline. The background loop cannot consume the overlay first.
+    store.beginForegroundRequest();
+    store.foldIdleRedoLog();
+    try std.testing.expectEqual(@as(i96, 0), store.last_redo_fold_ns);
+    store.endForegroundRequest();
+    store.foldIdleRedoLog();
+    try std.testing.expect(store.last_redo_fold_ns > 0);
+    var next_write = try store.beginWrite();
+    try next_write.put("next", "value");
+    try next_write.commit();
+    const before = store.last_redo_fold_ns;
+
     const io = store.file.runtime();
     store.commit_mutex.lockUncancelable(io);
     defer store.commit_mutex.unlock(io);
     store.foldIdleRedoLog();
-    try std.testing.expectEqual(@as(i96, 0), store.last_redo_fold_ns);
+    try std.testing.expectEqual(before, store.last_redo_fold_ns);
     store.redo_idle_overlay_entry_ceiling = 1;
     store.foldIdleRedoLog();
-    try std.testing.expect(store.last_redo_fold_ns > 0);
+    try std.testing.expect(store.last_redo_fold_ns > before);
 }
 
 test "lite redo-log idle-flush timer checkpoints an uncheckpointed overlay without a foreground checkpoint call" {

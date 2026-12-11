@@ -5568,6 +5568,8 @@ pub const CreateOptions = struct {
     exclusive: bool = false,
     no_sync: bool = false,
     resource_manager: ?*resource_manager_mod.ResourceManager = null,
+    /// Track the lifetime writer before publishing a new Store generation.
+    track_store_writer: bool = false,
     writer_lock_marker: []const u8 = "",
     /// See `OpenOptions.full_fsync`.
     full_fsync: bool = false,
@@ -7244,6 +7246,9 @@ pub const NativeFile = struct {
     path: []u8,
     file: std.Io.File,
     shared_reader: ?*SharedReadHandle = null,
+    /// Previous lifetime Store writer observed under the exclusive path lock.
+    previous_writer: PreviousWriter = .unknown,
+    writer_session_marked: bool = false,
     writer_lock_file: ?std.Io.File = null,
     sidecar_registration: ?SidecarRegistration = null,
     lifetime_writer_region: ?*shared_lock_region.Region = null,
@@ -11448,7 +11453,9 @@ pub const NativeFile = struct {
         const writer_lock = try acquireWriterLock(allocator, io, path);
         var writer_lock_file = writer_lock.file;
         errdefer writer_lock_file.close(io);
-        if (!opts.exclusive) {
+        const exists = pathExists(io, path);
+        if (opts.exclusive and exists) return error.PathAlreadyExists;
+        if (exists) {
             if (try readReplacementHeader(io, path)) |raw| {
                 var previous = try ProtectedHeader.unlock(allocator, opts.file_key_provider orelse return error.LiteFileKeyRequired, &raw);
                 previous.cipher.deinit();
@@ -11474,7 +11481,7 @@ pub const NativeFile = struct {
             try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, envelope);
         } else encodeHeader(&encoded, initialized_header);
 
-        const replace_existing = !opts.exclusive and pathExists(io, path);
+        const replace_existing = exists;
         const replacement_path = if (replace_existing)
             try realPathAlloc(allocator, io, path)
         else
@@ -11493,10 +11500,19 @@ pub const NativeFile = struct {
         // concurrent read-only processes, whose shared lock intentionally
         // permits an append-only writer.
         const create_path = staging_path orelse create_target;
+        const previous_session = if (opts.track_store_writer and opts.writer_lock_marker.len == 0)
+            try activateWriterSession(writer_lock_file, io, opts.no_sync)
+        else
+            null;
+        var published = false;
+        errdefer if (!published) {
+            if (previous_session) |previous| restoreWriterSession(writer_lock_file, io, previous, opts.no_sync);
+        };
         var file = try createDataFile(io, create_path, .{
             .truncate = true,
             .exclusive = opts.exclusive,
         });
+        published = staging_path == null;
         var file_open = true;
         errdefer if (file_open) file.close(io);
 
@@ -11539,6 +11555,7 @@ pub const NativeFile = struct {
                 deleteFilePath(io, tmp_path) catch {};
                 return err;
             };
+            published = true;
             if (!opts.no_sync) try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
             file = (try openDataFile(io, path, .writer, false)).file;
             file_open = true;
@@ -11566,6 +11583,7 @@ pub const NativeFile = struct {
             .path = owned_path,
             .file = file,
             .writer_lock_file = writer_lock_file,
+            .writer_session_marked = previous_session != null,
             .inode_lock_ref = .init(inode_entry),
             .header = initialized_header,
             .read_only = false,
@@ -11646,6 +11664,59 @@ pub const NativeFile = struct {
         self.lifetime_writer_retry_ns = 0;
     }
 
+    // Ordinary writer locks start empty. Other users (e.g. portable
+    // generation leases) own their lock-file contents and keep them intact.
+    const session_active = "antfly-lite-session-v1:1";
+    const session_closed = "antfly-lite-session-v1:0";
+
+    const PreviousWriter = enum { unknown, clean, unclean };
+
+    fn writeWriterSession(lock: std.Io.File, io: std.Io, state: PreviousWriter, skip_sync: bool) !void {
+        switch (state) {
+            .unknown => try lock.setLength(io, 0),
+            .clean => try lock.writePositionalAll(io, session_closed, 0),
+            .unclean => try lock.writePositionalAll(io, session_active, 0),
+        }
+        if (!skip_sync) try lock.sync(io);
+    }
+
+    fn restoreWriterSession(lock: std.Io.File, io: std.Io, previous: PreviousWriter, skip_sync: bool) void {
+        writeWriterSession(lock, io, previous, skip_sync) catch |err|
+            std.log.warn("lite writer session rollback failed err={s}", .{@errorName(err)});
+    }
+
+    // Null identifies a foreign marker whose bytes the caller must preserve.
+    fn activateWriterSession(lock: std.Io.File, io: std.Io, skip_sync: bool) !?PreviousWriter {
+        var bytes: [session_active.len + 1]u8 = undefined;
+        const n = try lock.readPositionalAll(io, &bytes, 0);
+        const previous: PreviousWriter = if (n == 0)
+            .unknown
+        else if (std.mem.eql(u8, bytes[0..n], session_closed))
+            .clean
+        else if (std.mem.eql(u8, bytes[0..n], session_active))
+            .unclean
+        else
+            return null;
+        errdefer restoreWriterSession(lock, io, previous, skip_sync);
+        try writeWriterSession(lock, io, .unclean, skip_sync);
+        return previous;
+    }
+
+    pub fn beginStoreWriterSession(self: *NativeFile) !void {
+        const lock = self.writer_lock_file orelse return;
+        if (self.externally_locked) return;
+        self.previous_writer = try activateWriterSession(lock, self.runtime(), self.syncsSkipped()) orelse return;
+        self.writer_session_marked = true;
+    }
+
+    pub fn finishStoreWriterSession(self: *NativeFile) !void {
+        if (!self.writer_session_marked) return;
+        defer self.writer_session_marked = false;
+        if (self.transaction_header != null or self.checkpoint_publication_uncertain)
+            return error.OutcomeReconciliationRequired;
+        try writeWriterSession(self.writer_lock_file.?, self.runtime(), .clean, self.syncsSkipped());
+    }
+
     /// Seal pending commits before handing lifetime ownership back to the
     /// caller. A failed barrier leaves the lease held for retry or close.
     /// No mutation may run after handoff until the caller locks the path.
@@ -11656,6 +11727,9 @@ pub const NativeFile = struct {
         {
             try self.sync();
         }
+        // Once the clean marker write starts it may already be visible even
+        // if its sync fails. Complete the handoff after the data barrier.
+        self.finishStoreWriterSession() catch |err| std.log.warn("lite writer handoff marker failed path={s} err={s}", .{ self.path, @errorName(err) });
         unregisterOwnSidecarLock(self.runtimeIo(), self.sidecar_registration);
         self.sidecar_registration = null;
         if (self.writer_lock_file) |file| file.close(self.runtime());

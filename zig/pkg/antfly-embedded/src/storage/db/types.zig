@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
 /// enrichment and repair failures.
@@ -71,6 +72,7 @@ test "public sync level text accepts full_index and rejects removed aknn alias" 
     try std.testing.expectEqualStrings("full_index", publicSyncLevelText(.full_index));
 }
 
+pub const write_stall_trace = @import("write_stall_trace.zig");
 pub const BatchWrite = @import("mutation_values.zig").BatchWrite;
 pub const cloneJsonNullFields = @import("mutation_values.zig").cloneJsonNullFields;
 pub const TransformOpType = @import("mutation_values.zig").TransformOpType;
@@ -343,6 +345,41 @@ pub const SeedReportSink = struct {
 };
 
 pub const BatchRequest = struct {
+    // The default struct parser reserves temporaries for every control in
+    // one stack frame. Decode a single field per call so a small replay
+    // packet also fits on a normal storage-worker stack in checked builds.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !BatchRequest {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var result: BatchRequest = .{};
+        const Field = std.meta.FieldEnum(BatchRequest);
+        var seen: std.EnumSet(Field) = .{};
+        while (true) {
+            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const name = switch (token) {
+                .object_end => return result,
+                inline .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            const field = std.meta.stringToEnum(Field, name);
+            if (token == .allocated_string) alloc.free(token.allocated_string);
+            if (field) |key| {
+                const duplicate = seen.contains(key);
+                if (duplicate and options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                switch (key) {
+                    inline else => |tag| try parseField(@tagName(tag), &result, alloc, source, options, !duplicate or options.duplicate_field_behavior == .use_last),
+                }
+                seen.insert(key);
+            } else if (options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else return error.UnknownField;
+        }
+    }
+
+    noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
+        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        if (keep) @field(result, name) = value;
+    }
+
     /// See `SeedReportSink`; set only on a single-group public write.
     seed_report: ?SeedReportSink = null,
     graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
@@ -2498,6 +2535,14 @@ pub const SearchRequest = struct {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
 
+    pub fn relationAggregationsNeedWindow(self: @This()) bool {
+        return self.relation_aggregation_sources.candidates or self.relation_aggregation_sources.fused;
+    }
+
+    pub fn relationAggregationsNeedLists(self: @This()) bool {
+        return self.relation_aggregation_sources.retrievers;
+    }
+
     /// Private authoritative metadata assertion. Zero means no active masking;
     /// a nonzero value must match the installed policy before reading data.
     index_alias_fences: []const IndexAliasFence = &.{},
@@ -2594,6 +2639,14 @@ pub const SearchRequest = struct {
         through: ?struct { table_id: u64, object_generation: u64, wal_lsn: u64 } = null,
     } = null,
     aggregations_json: []const u8 = "",
+    /// Aggregations a caller will compute over this result's hits. When each
+    /// field they read is a typed doc-value column, hits carry those values
+    /// as their stored body instead of the stored document
+    /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
+    doc_value_aggregations_json: []const u8 = "",
+    /// Set by the local storage owner after selecting a column-backed
+    /// aggregation plan. Derived membership may then rely on live identity.
+    aggregation_doc_value_scan: bool = false,
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2605,6 +2658,14 @@ pub const SearchRequest = struct {
     exclusion_text: ?TextQuery = null,
     filter_query_json: []const u8 = "",
     exclusion_query_json: []const u8 = "",
+    /// Parse-once views of the two filter strings (`query/predicate.zig`),
+    /// set by admission and shard decode and borrowed like the strings.
+    /// Each serves only the exact string it was parsed from.
+    parsed_filter: ?*const filter_predicate.Parsed = null,
+    parsed_exclusion: ?*const filter_predicate.Parsed = null,
+    /// The request's other filters (per-list, bindings, graph node filters),
+    /// parsed once and found by content.
+    parsed_filters: ?*const filter_predicate.ParsedSet = null,
     /// Trusted request-local row authorization predicate. Public request
     /// parsing never populates this field. The HTTP authorization boundary
     /// records it separately from retrieval filters so canonical graph MATCH
@@ -2620,6 +2681,11 @@ pub const SearchRequest = struct {
     dense_queries: []const NamedDenseQuery = &.{},
     sparse_queries: []const NamedSparseQuery = &.{},
     graph_queries: []const NamedGraphQuery = &.{},
+    /// Ranked traversals fused with the other retrieval lists, and their
+    /// `_graph_retrievers` wire form, forwarded verbatim to shards.
+    graph_retrievers: []const NamedGraphRetriever = &.{},
+    graph_retrievers_json: []const u8 = "",
+    list_filters: []const ListFilter = &.{},
     graph_metric_queries: []const NamedGraphMetricQuery = &.{},
     graph_metric_rerank: ?GraphMetricRerank = null,
     /// Trusted operator-owned graph admission ceilings. Public request parsing
@@ -2635,6 +2701,20 @@ pub const SearchRequest = struct {
     merge_config: ?MergeConfig = null,
     reranker: ?reranking_mod.Config = null,
     reranker_query_text: []const u8 = "",
+    /// Order of the coordinator rerank stages, from the request's `rerank`
+    /// list. Matters only when both a `reranker` and an `evaluate` stage run.
+    rerank_order: RerankOrder = .{},
+    /// Internal: a shard returns its fused union with per-list scores so the
+    /// coordinator can fuse every shard's lists once (`_fusion_union`).
+    fusion_union: bool = false,
+    /// Coordinator only, never on the shard wire: aggregations over a named
+    /// relation (`aggregations.<name>.from`), as the `_relation_aggregations`
+    /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
+    relation_aggregations_json: []const u8 = "",
+    relation_aggregation_sources: RelationAggregationSources = .{},
+    /// Coordinator only: every relation beyond the page an aggregation `from`
+    /// or a graph `result_ref` reads, by result set name.
+    captured_relations: []const []const u8 = &.{},
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2652,6 +2732,8 @@ pub const SearchRequest = struct {
     /// Private coordinator proof: source predicates were evaluated on the
     /// same retained table cut before fanout to independent member owners.
     hierarchy_parent_admitted: bool = false,
+    /// Process-local continuation within a SQL cursor's still-held QueryReadLease.
+    hierarchy_lease_continuation: bool = false,
     defer_hierarchy_child_hydration: bool = false,
     hierarchy_source_fields: []const []const u8 = &.{},
     hierarchy_source_include_all_fields: bool = true,
@@ -2761,8 +2843,12 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_lookup_groups",
     "filter_query_json",
     "exclusion_query_json",
+    "parsed_filter",
+    "parsed_exclusion",
+    "parsed_filters",
     "authorization_filter_query_json",
     "hierarchy_parent_admitted",
+    "hierarchy_lease_continuation",
     "defer_hierarchy_child_hydration",
     "defer_stored_projection",
     "filter_doc_ids",
@@ -2794,6 +2880,8 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "primary_text_index_name",
     "lake_read",
     "aggregations_json",
+    "doc_value_aggregations_json",
+    "aggregation_doc_value_scan",
     "count_only",
     "profile",
     "full_text",
@@ -2809,8 +2897,16 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "graph_metric_queries",
     "graph_metric_rerank",
     "graph_query_transport",
+    "graph_retrievers",
+    "graph_retrievers_json",
+    "list_filters",
     "merge_config",
     "reranker",
+    "rerank_order",
+    "fusion_union",
+    "relation_aggregations_json",
+    "relation_aggregation_sources",
+    "captured_relations",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3119,9 +3215,165 @@ pub const HierarchyChildrenRequest = struct {
     level: HierarchyGroupLevel = .unit,
 };
 
+pub const RerankStage = enum { graph_metric, model, evaluate };
+
+/// The order of the rerank stages, from the request's `rerank` list. The
+/// graph metric blend runs inside retrieval when it precedes every other
+/// stage present; otherwise the coordinator applies it at its position.
+pub const RerankOrder = struct {
+    stages: [3]RerankStage = .{ .graph_metric, .model, .evaluate },
+    /// Coordinator only, never on the wire: retrieval fused globally, so a
+    /// leading graph metric blend runs after fusion at the coordinator
+    /// instead of inside each shard's retrieval.
+    graph_metric_at_coordinator: bool = false,
+
+    pub fn isDefault(self: RerankOrder) bool {
+        return std.meta.eql(self.stages, (RerankOrder{}).stages);
+    }
+
+    /// Parses a comma-separated stage list ("evaluate,model"); stages left
+    /// out follow in the default order.
+    pub fn parse(text: []const u8) ?RerankOrder {
+        var out: RerankOrder = .{};
+        var count: usize = 0;
+        var seen: [3]bool = @splat(false);
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |name| {
+            const stage = std.meta.stringToEnum(RerankStage, name) orelse return null;
+            if (seen[@backingInt(stage)] or count == 3) return null;
+            seen[@backingInt(stage)] = true;
+            out.stages[count] = stage;
+            count += 1;
+        }
+        for (RerankOrder.default_stages) |stage| if (!seen[@backingInt(stage)]) {
+            out.stages[count] = stage;
+            count += 1;
+        };
+        return out;
+    }
+
+    const default_stages = [_]RerankStage{ .graph_metric, .model, .evaluate };
+
+    pub fn writeAlloc(self: RerankOrder, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s},{s},{s}", .{ @tagName(self.stages[0]), @tagName(self.stages[1]), @tagName(self.stages[2]) });
+    }
+
+    /// The present stages, in order.
+    pub fn present(self: RerankOrder, req: anytype, out: *[3]RerankStage) []const RerankStage {
+        var n: usize = 0;
+        for (self.stages) |stage| {
+            const has = switch (stage) {
+                .graph_metric => req.graph_metric_rerank != null,
+                .model => req.reranker != null,
+                .evaluate => req.evaluation_limit > 0,
+            };
+            if (has) {
+                out[n] = stage;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
+    /// Each present stage's window: how many of its input it reranks. The
+    /// first stage's window is the retrieval window, and each later stage
+    /// reranks the top of its predecessor's output. A first stage without a
+    /// `candidate_count` covers what the stages after it need (so a model
+    /// reranker before `evaluate` orders every evaluated candidate); a later
+    /// one reranks everything its predecessor kept.
+    pub fn windows(self: RerankOrder, req: anytype, out: *[3]u32) []const u32 {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var specs: [3]Window = undefined;
+        for (stages, 0..) |stage, i| specs[i] = .{
+            .explicit = explicitStageWindow(req, stage),
+            .fallback = defaultStageWindow(req, stage),
+        };
+        return resolveWindows(specs[0..stages.len], out);
+    }
+
+    pub fn retrievalWindow(self: RerankOrder, req: SearchRequest) ?u32 {
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        var buf: [3]u32 = undefined;
+        const counts = self.windows(staged, &buf);
+        return if (counts.len > 0) counts[0] else null;
+    }
+
+    pub const Window = struct { explicit: ?u32, fallback: u32 };
+
+    pub fn resolveWindows(specs: []const Window, out: *[3]u32) []const u32 {
+        var i = specs.len;
+        while (i > 0) {
+            i -= 1;
+            const later = if (i + 1 < specs.len) out[i + 1] else 0;
+            out[i] = specs[i].explicit orelse @max(specs[i].fallback, later);
+        }
+        for (specs, 0..) |spec, j| {
+            if (j > 0 and spec.explicit == null) out[j] = out[j - 1];
+        }
+        return out[0..specs.len];
+    }
+
+    /// A later stage cannot rerank candidates an earlier stage dropped.
+    pub fn validateWindows(self: RerankOrder, req: anytype) !void {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var window_buf: [3]u32 = undefined;
+        const counts = self.windows(req, &window_buf);
+        if (stages.len > 1) for (stages[1..], 1..) |stage, j| {
+            if (explicitStageWindow(req, stage)) |count| if (count > counts[j - 1]) return error.InvalidQueryRequest;
+        };
+    }
+
+    fn explicitStageWindow(req: anytype, stage: RerankStage) ?u32 {
+        return switch (stage) {
+            .graph_metric => req.graph_metric_rerank.?.candidate_count,
+            .model => if (req.reranker.?.candidate_count) |count| std.math.cast(u32, count) orelse std.math.maxInt(u32) else null,
+            .evaluate => req.evaluation_limit,
+        };
+    }
+
+    fn defaultStageWindow(req: anytype, stage: RerankStage) u32 {
+        return switch (stage) {
+            .graph_metric => graphMetricRerankCandidateCount(req.graph_metric_rerank.?, req.offset, req.limit),
+            .model, .evaluate => req.offset +| req.limit,
+        };
+    }
+
+    /// Whether retrieval applies the graph metric blend (it is first).
+    pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
+        if (self.graph_metric_at_coordinator) return false;
+        var buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &buf);
+        return stages.len == 0 or stages[0] == .graph_metric;
+    }
+};
+
 pub const NamedGraphQuery = struct {
     name: []const u8,
     query: graph_query_mod.GraphQuery,
+};
+
+/// A structured filter that applies to one retrieval list only, on top of the
+/// request's shared filter. `list` is a named text list or `$full_text_results`
+/// for text, and the index name for dense and sparse lists.
+pub const ListFilter = struct {
+    list: []const u8,
+    filter_query_json: []const u8,
+};
+
+/// A traversal that ranks: it starts from another retrieval list, and each
+/// reached node scores 1 / (1 + path distance) (hop count when unweighted),
+/// so the list fuses with text and vector lists.
+pub const NamedGraphRetriever = struct {
+    name: []const u8,
+    /// Executor name of the ranked list the traversal starts from.
+    start_set: []const u8,
+    query: graph_query_mod.GraphQuery,
+    /// The retriever's `score` as JSON (`api/traverse_score.zig`); empty
+    /// for the default `path_cost`.
+    score_json: []const u8 = "",
 };
 
 pub const GraphMetricFreshness = enum {
@@ -3174,6 +3426,10 @@ pub const graph_metric_rerank_default_oversample: u32 = 4;
 
 pub fn graphMetricRerankCandidateCount(rerank: GraphMetricRerank, offset: u32, limit: u32) u32 {
     if (rerank.candidate_count) |count| return count;
+    return defaultGraphMetricWindow(offset, limit);
+}
+
+pub fn defaultGraphMetricWindow(offset: u32, limit: u32) u32 {
     const page_boundary = offset +| limit;
     const adaptive = offset +| (limit *| graph_metric_rerank_default_oversample);
     return @min(graph_metric_rerank_max_candidates, @max(page_boundary, adaptive));
@@ -3749,6 +4005,35 @@ pub const SearchResult = struct {
     graph_results: []GraphSearchResult = &.{},
     graph_metric_results: []GraphMetricResult = &.{},
     graph_metric_rerank_status: ?GraphMetricStatus = null,
+    /// Coordinator only: the members of relations that aggregations read
+    /// (`SearchRequest.relation_aggregations_json`), captured where each
+    /// relation exists, before later stages narrow the hits.
+    relation_members: []RelationMembers = &.{},
+
+    pub fn relationMembers(self: *const SearchResult, name: []const u8) ?[]const []const u8 {
+        for (self.relation_members) |members| if (std.mem.eql(u8, members.name, name)) return members.ids;
+        return null;
+    }
+
+    /// Records a relation's member ids once; the first capture wins.
+    pub fn recordRelationMembers(self: *SearchResult, name: []const u8, hits: []const SearchHit) !void {
+        if (self.relationMembers(name) != null) return;
+        const ids = try self.alloc.alloc([]u8, hits.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (ids[0..initialized]) |id| self.alloc.free(id);
+            self.alloc.free(ids);
+        }
+        for (hits, ids) |hit, *id| {
+            id.* = try self.alloc.dupe(u8, hit.id);
+            initialized += 1;
+        }
+        const owned_name = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned_name);
+        const grown = try self.alloc.realloc(self.relation_members, self.relation_members.len + 1);
+        grown[grown.len - 1] = .{ .name = owned_name, .ids = ids };
+        self.relation_members = grown;
+    }
 
     /// Clone all profile strings in one allocation. Reflection keeps future
     /// string fields in the ownership contract without a second field list.
@@ -3790,7 +4075,40 @@ pub const SearchResult = struct {
         if (self.graph_metric_results.len > 0) self.alloc.free(self.graph_metric_results);
         if (self.graph_metric_rerank_status) |*status| status.deinit(self.alloc);
         if (self.shard_identity_read_generations.len > 0) self.alloc.free(self.shard_identity_read_generations);
+        for (self.relation_members) |members| members.deinit(self.alloc);
+        if (self.relation_members.len > 0) self.alloc.free(self.relation_members);
         self.* = undefined;
+    }
+};
+
+pub const RelationAggregationSources = packed struct {
+    candidates: bool = false,
+    fused: bool = false,
+    retrievers: bool = false,
+};
+
+/// A retriever's list: `$full_text_results[.name]`, `$embeddings_results`,
+/// `$aknn_results.<index>` or `$retriever_results.<name>`.
+pub fn isRetrieverListRelation(name: []const u8) bool {
+    return std.mem.eql(u8, name, "$full_text_results") or std.mem.eql(u8, name, "$embeddings_results") or
+        std.mem.startsWith(u8, name, "$full_text_results.") or std.mem.startsWith(u8, name, "$aknn_results.") or
+        std.mem.startsWith(u8, name, "$retriever_results.");
+}
+
+/// Relations the coordinator captures for later readers: retriever lists,
+/// the fused window and the candidate window.
+pub fn isCapturedRelationName(name: []const u8) bool {
+    return isRetrieverListRelation(name) or std.mem.eql(u8, name, "$fused_results") or std.mem.eql(u8, name, "$candidates");
+}
+
+pub const RelationMembers = struct {
+    name: []u8,
+    ids: [][]u8,
+
+    pub fn deinit(self: RelationMembers, alloc: Allocator) void {
+        alloc.free(self.name);
+        for (self.ids) |id| alloc.free(id);
+        alloc.free(self.ids);
     }
 };
 
@@ -4622,6 +4940,33 @@ pub const ColumnarMaintenanceStats = struct {
 };
 
 pub const DBStats = struct {
+    /// Required owner facts for evaluating an alias milestone. Missing fields
+    /// must not acquire the idle/empty defaults of a diagnostic DBStats.
+    pub const AliasObservation = struct {
+        indexes: []DBIndexStats,
+        source_doc_count: u64,
+        async_indexing: AsyncIndexingStats,
+        enrichment: EnrichmentStats,
+        graph_metric_runtime: GraphMetricRuntimeStats,
+        resolution: ReplayStageStats,
+        promotion: ReplayStageStats,
+        resolver_replay: ResolverReplayDiagnostics,
+
+        pub fn fromStats(stats: *const DBStats) AliasObservation {
+            var observation: AliasObservation = undefined;
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(observation, name) = @field(stats.*, name);
+            return observation;
+        }
+
+        pub fn asStats(self: *const AliasObservation) DBStats {
+            var stats: DBStats = .{};
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(stats, name) = @field(self.*, name);
+            return stats;
+        }
+    };
+
     columnar_maintenance: ColumnarMaintenanceStats = .{},
     /// Process-local identity of the resident DB owner that sampled this
     /// status. Cache merge logic uses it only with an exact table root and
@@ -4989,6 +5334,18 @@ pub const RepairCapacityCheck = struct {
 };
 
 pub const ArtifactRepairRunOptions = struct {
+    /// Local control-plane fence. Providers supporting staged startup must
+    /// enter it before opening or mutating an owner. Never sent over the wire.
+    startup_publication: ?struct {
+        ptr: *anyopaque,
+        try_begin: *const fn (*anyopaque) bool,
+        /// Release any acquired publication admission before retiring an unpublished owner.
+        abandon: ?*const fn (*anyopaque) void = null,
+        cold_open: ?struct {
+            try_begin: *const fn (*anyopaque) bool,
+            end: *const fn (*anyopaque) void,
+        } = null,
+    } = null,
     /// Coordinator-only filter for already-dispatched index repair work.
     observe_index_groups: ?[]const u64 = null,
     expected_repair_groups: ?u64 = null,
@@ -6454,6 +6811,25 @@ test "graph relationship protocol gates document effects before extraction" {
     try std.testing.expect(!requiresGraphRelationshipProtocol(.{}));
 }
 
+test "batch request decoding preserves duplicate and unknown field policies" {
+    const alloc = std.testing.allocator;
+    const duplicates = "{\"timestamp_ns\":1,\"timestamp_ns\":2}";
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{}));
+    var first = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqual(@as(u64, 1), first.value.timestamp_ns);
+    var last = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(u64, 2), last.value.timestamp_ns);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(BatchRequest, alloc, "{\"timestamp_ns\":1,\"timestamp_ns\":[]}", .{ .duplicate_field_behavior = .use_first }));
+    const unknown = "{\"future_control\":[{\"x\":1}],\"timestamp_ns\":3}";
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(BatchRequest, alloc, unknown, .{}));
+    var compatible = try std.json.parseFromSlice(BatchRequest, alloc, unknown, .{ .ignore_unknown_fields = true });
+    defer compatible.deinit();
+    try std.testing.expectEqual(@as(u64, 3), compatible.value.timestamp_ns);
+    try std.testing.expectEqual(SyncLevel.write, compatible.value.sync_level);
+}
+
 test "time series intent document scheme survives canonical prepare and atomic conversions" {
     for ([_]DocumentVersionScheme{ .admit_current, .legacy, .revision_v1 }) |scheme| {
         const request: TransactionIntentRequest = .{ .document_version_scheme = scheme };
@@ -6509,3 +6885,31 @@ pub const dense_index_inspection_limits = .{
     .scan_visits = 512,
     .scan_bytes = 2097152,
 };
+
+test "rerank orders parse, list present stages and place the graph metric blend" {
+    const order = RerankOrder.parse("evaluate,graph_metric").?;
+    try std.testing.expectEqual(RerankStage.evaluate, order.stages[0]);
+    try std.testing.expectEqual(RerankStage.graph_metric, order.stages[1]);
+    try std.testing.expectEqual(RerankStage.model, order.stages[2]);
+    try std.testing.expect(RerankOrder.parse("model,model") == null);
+    try std.testing.expect(RerankOrder.parse("cosine") == null);
+    try std.testing.expect((RerankOrder.parse("graph_metric,model,evaluate").?).isDefault());
+
+    const both: SearchRequest = .{ .graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" }, .evaluation_limit = 5, .rerank_order = order };
+    var buf: [3]RerankStage = undefined;
+    const present = order.present(both, &buf);
+    try std.testing.expectEqual(@as(usize, 2), present.len);
+    try std.testing.expect(!order.graphMetricInRetrieval(both));
+    // Alone, or first, the blend stays in retrieval.
+    var alone = both;
+    alone.evaluation_limit = 0;
+    try std.testing.expect(order.graphMetricInRetrieval(alone));
+    try std.testing.expect((RerankOrder{}).graphMetricInRetrieval(both));
+    // After global fusion the coordinator runs a leading blend itself.
+    const deferred: RerankOrder = .{ .graph_metric_at_coordinator = true };
+    try std.testing.expect(deferred.isDefault());
+    try std.testing.expect(!deferred.graphMetricInRetrieval(alone));
+    const text = try order.writeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
+}

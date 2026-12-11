@@ -1130,6 +1130,17 @@ pub fn addX86Kernels(b: *std.Build, module: *std.Build.Module, root: std.Build.L
         }),
     });
     module.addObject(object);
+    query.cpu_features_add = std.Target.x86.featureSet(&.{ .avx, .avx2, .fma, .f16c, .avx512f, .avx512bw, .avx512dq, .avx512vl });
+    const wide = b.addObject(.{
+        .name = "antfly-linalg-avx512",
+        .root_module = b.createModule(.{
+            .root_source_file = root.path(b, "src/x86_avx512.zig"),
+            .target = b.resolveTargetQuery(query),
+            .optimize = optimize,
+            .pic = true,
+        }),
+    });
+    module.addObject(wide);
 }
 
 /// Source library suites use the original PDF package without changing the

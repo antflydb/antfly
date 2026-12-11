@@ -61,8 +61,8 @@ static bool verify(CUmodule module, std::ifstream &model, uint64_t offset, bool 
     check(cuMemcpyHtoD(bank.ptr, host_weights.data(), host_weights.size()));
     CUdeviceptr second = bank.ptr + matrix_bytes;
     CUfunction pack = entry(module, "antfly_group_routes_u32_tile4096_pad16");
-    CUfunction control = entry(module, paired ? "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32"
-                                             : "termite_gemma4_a4b_q4_0_down_rows_q8_1_f32");
+    CUfunction control = entry(module, paired ? "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32"
+                                             : "antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32");
     CUfunction candidate = entry(module, paired ? "antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32"
                                                : "antfly_routed_down_q4_0_q8_1_mma16x8_f32");
     std::mt19937 rng(17);

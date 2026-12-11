@@ -595,11 +595,11 @@ def run_lane(server, model_root, output, cases, lane, cycles):
     sanitized = []
     for key in list(environment):
         if (
-            key.startswith("TERMITE_METAL_")
+            key.startswith("ANTFLY_METAL_")
             or key.startswith("ANTFLY_TEST_")
             or key
             in (
-                "TERMITE_DISABLE_OUTPUT_HOST_MIRROR_RESYNC",
+                "ANTFLY_DISABLE_OUTPUT_HOST_MIRROR_RESYNC",
                 "ANTFLY_INFERENCE_KERNEL_JIT_MODE",
                 "ANTFLY_INFERENCE_SUPERVISED_WORKER",
                 "ANTFLY_INFERENCE_SUPERVISOR_LIFELINE",
