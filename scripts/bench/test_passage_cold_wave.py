@@ -64,6 +64,7 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                 ("outcome=ok", "outcome=error"),
                 ("wave_ns=102", "wave_ns=99"),
                 ("1 passed", "0 passed"),
+                ("1 passed", "11 passed"),
             ):
                 with self.subTest(change=new):
                     path.write_text(receipt.replace(old, new))
