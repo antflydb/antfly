@@ -830,23 +830,26 @@ the server does not run models for the console, a run says so in its error.
 
 ### SQL (`/sql`, Workbench)
 
-- **Header:** "SQL". With no transaction open: "Begin transaction". With one open, a
-  menu: "Commit session", "Roll back session". Each sends its own statement, with no
-  parameters, in the database and namespace of the form.
-- **Request:** Database, Namespace, Statement, Positional parameters (a JSON array; a
-  large whole number is written as quoted text so it keeps every digit). The run is held
-  until the parameters are such an array.
+- **Header:** "SQL". With no transaction open: "Begin transaction". With one open:
+  "Commit session" and "Roll back session", as plain buttons, so ending the transaction
+  never needs a menu. Each sends its own statement, with no parameters, in the database
+  and namespace of the form.
+- **Request:** Database, Namespace, Statement (a tall editor), Positional parameters (a
+  JSON array; a large whole number is written as quoted text so it keeps every digit).
+  The run is held until the parameters are such an array.
 - **Run:** "Run statement". A statement is sent once and never again by itself. A result
   holds 128 rows at most.
 - **Address:** the statement that was run (`statement`), a database and a namespace that
   are not the defaults (`database`, `namespace`), and the view (`view`). A statement is
   never run from the address. Parameters and the statements of the header's actions are
   not kept in it.
-- **Result:** one line says the command, the rows returned and affected, and whether a
-  transaction is open. Then the transaction receipt and the schema change receipt, when
-  the result carries them. Views: Table (a column is named with its type, SQL NULL reads
-  "NULL"), Graph (the nodes, relationships and paths the cells hold, offered only when
-  there are some), JSON.
+- **Result:** the result bar's facts: Rows, Time, Command, Affected, and Transaction as a
+  status (Open, Failed, None). "Copy rows" copies the rows as tab-separated text. Then
+  what a change became, the transaction receipt and the schema change receipt, when the
+  result carries them. Views: Table (a column is named with its type, and the names stay
+  on a result with no rows; SQL NULL reads "NULL"), Graph (the nodes, relationships and
+  paths the cells hold, offered only when there are some), Raw (the request the form
+  sends, and the response as it arrived).
 - An open session is an alert above the request that says to commit or roll back before
   leaving. While it is open, Database and Namespace cannot be changed.
 - A refused statement shows an alert with one sentence, and the server's diagnostic
@@ -857,7 +860,7 @@ the server does not run models for the console, a run says so in its error.
   statements" in the header lets them run again, once the person has checked.
 - Another connection, or another signed-in person, starts with no session and no result.
 - **Choices:** runs: on the button / steps: one run / layout: stacked / first view: Table
-  / views: Table, Graph, JSON, Raw / comparing: none / samples: none.
+  / views: Table, Graph, Raw / comparing: none / samples: none.
 
 ### Graphs (`/graphs`, List; Create, Detail, Settings)
 

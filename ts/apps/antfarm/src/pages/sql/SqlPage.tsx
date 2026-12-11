@@ -1,10 +1,20 @@
-import { Alert, AlertDescription, Input, Textarea } from "@antfly/design-system";
+import {
+  Alert,
+  AlertDescription,
+  Input,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Textarea,
+} from "@antfly/design-system";
 import {
   CodeValue,
   CopyValue,
   FormField,
-  type MenuAction,
-  RecordsTable,
+  type PageAction,
   WorkbenchPage,
   WorkbenchRequest,
   WorkbenchResult,
@@ -33,9 +43,14 @@ import {
   sqlFormNeeds,
   sqlGraphValues,
   sqlNoColumns,
+  sqlOutcome,
   sqlParameters,
   sqlPath,
+  sqlRawRequest,
+  sqlRowsText,
   sqlSummary,
+  sqlTime,
+  sqlTransactionStatus,
   UNKNOWN_OUTCOME_NOTICE,
 } from "@/lib/sql";
 
@@ -83,12 +98,15 @@ function CodeField({
   label,
   help,
   rows,
+  tall = false,
   value,
   onChange,
 }: {
   label: string;
   help: string;
   rows: number;
+  /** True for the statement, which is written at length. */
+  tall?: boolean;
   value: string;
   onChange: (value: string) => void;
 }) {
@@ -99,7 +117,7 @@ function CodeField({
       <Textarea
         id={id}
         rows={rows}
-        className="font-mono"
+        className={tall ? "min-h-40 font-mono" : "font-mono"}
         autoCapitalize="none"
         spellCheck={false}
         aria-describedby={helpId}
@@ -113,37 +131,63 @@ function CodeField({
   );
 }
 
-/** The rows of a result. A column is named with its type, and a cell keeps its line breaks. */
+/**
+ * The rows of a result. A column is named with its type, and the names stay
+ * on a result with no rows. A cell keeps its line breaks.
+ */
 function ResultTable({ result }: { result: SqlResult }) {
-  if (result.rows.length === 0) {
-    return <p className="text-sm text-muted-foreground">{SQL_NO_ROWS}</p>;
-  }
   if (result.columns.length === 0) {
-    return <p className="text-sm text-muted-foreground">{sqlNoColumns(result.rows.length)}</p>;
+    return (
+      <p className="text-sm text-muted-foreground">
+        {result.rows.length === 0 ? SQL_NO_ROWS : sqlNoColumns(result.rows.length)}
+      </p>
+    );
   }
   return (
-    <RecordsTable
-      label="Rows"
-      rows={result.rows.map((_, at) => at)}
-      rowKey={(at) => `${at}`}
-      columns={result.columns.map((column, columnAt) => ({
-        header: `${column.name} (${column.type})`,
-        cell: (rowAt: number) => (
-          <span className="font-mono text-xs whitespace-pre-wrap">
-            {sqlCell(result, rowAt, columnAt)}
-          </span>
-        ),
-      }))}
-    />
+    <div className="flex min-w-0 flex-col gap-3">
+      <Table aria-label="Rows">
+        <TableHeader>
+          <TableRow>
+            {result.columns.map((column, columnAt) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: two columns may share a name, and a column keeps its place in a result
+              <TableHead key={columnAt} scope="col">
+                {column.name}{" "}
+                <span className="font-normal text-muted-foreground">({column.type})</span>
+              </TableHead>
+            ))}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {result.rows.map((row, rowAt) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: rows have no key of their own, and a row keeps its place in a result
+            <TableRow key={rowAt} className="hover:bg-transparent">
+              {row.map((_, columnAt) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: a cell is known by its place in the row
+                <TableCell key={columnAt} className="align-top">
+                  <span className="font-mono text-xs whitespace-pre-wrap">
+                    {sqlCell(result, rowAt, columnAt)}
+                  </span>
+                </TableCell>
+              ))}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      {result.rows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{SQL_NO_ROWS}</p>
+      ) : null}
+    </div>
   );
 }
 
 /** What a result carries beside its rows: the receipt of its transaction and of a schema change. */
 function Receipts({ result }: { result: SqlResult }) {
   const receiptId = useId();
-  if (!result.transaction_id && !result.ddl_receipt) return null;
+  const outcome = sqlOutcome(result);
+  if (!result.transaction_id && !result.ddl_receipt && !outcome) return null;
   return (
     <div className="flex flex-col gap-3">
+      {outcome ? <p className="text-sm text-foreground">{outcome}</p> : null}
       {result.transaction_id ? (
         <p className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted-foreground">Transaction receipt</span>
@@ -166,12 +210,14 @@ function Receipts({ result }: { result: SqlResult }) {
   );
 }
 
+type SessionStatement = keyof typeof SESSION_STATEMENTS;
+
 /** SQL: one statement at a time, with the rows it returns. */
 export function SqlPage() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const sql = useSql();
-  const { result, failure, session, held, isRunning } = sql;
+  const { result, took, failure, session, held, isRunning } = sql;
 
   // The statement in the address is the one that was run last. It is never run from the address.
   const addressKey = ["statement", "database", "namespace"]
@@ -195,9 +241,18 @@ export function SqlPage() {
   const view = readSqlView(params, drawable);
   const needs = sqlFormNeeds(form);
 
+  // The address the page last wrote, until the router has drawn it. A view
+  // chosen at once after a run keeps the statement that was just run.
+  const wrote = useRef<string | null>(null);
+  const drawnQuery = params.toString();
+  useEffect(() => {
+    if (wrote.current === drawnQuery) wrote.current = null;
+  }, [drawnQuery]);
+
   const run = () => {
     if (needs || held) return;
     const next = sqlPath(form, view);
+    wrote.current = next.includes("?") ? next.slice(next.indexOf("?") + 1) : "";
     written.current = [
       form.statement.trim() ? form.statement : "",
       form.database.trim() === DEFAULT_DATABASE ? "" : form.database.trim(),
@@ -211,39 +266,39 @@ export function SqlPage() {
       namespace: form.namespace.trim(),
     });
   };
+
+  // The header's statement that is running, so its own button shows it.
+  const [sending, setSending] = useState<SessionStatement | null>(null);
+  useEffect(() => {
+    if (!isRunning) setSending(null);
+  }, [isRunning]);
   /** A statement of the header's actions. It takes no parameters and is not kept in the address. */
-  const send = (statement: string) =>
+  const send = (which: SessionStatement) => {
+    setSending(which);
     sql.run({
-      statement,
+      statement: SESSION_STATEMENTS[which],
       parameters: [],
       database: form.database.trim(),
       namespace: form.namespace.trim(),
     });
-
-  const blocked = isRunning ? "A statement is running." : held ? HELD : undefined;
-  const menu: MenuAction[] = session
-    ? [
-        {
-          label: "Commit session",
-          onSelect: () => send(SESSION_STATEMENTS.commit),
-          unavailableReason: blocked,
-        },
-        {
-          label: "Roll back session",
-          onSelect: () => send(SESSION_STATEMENTS.rollBack),
-          unavailableReason: blocked,
-        },
-      ]
-    : [
-        {
-          label: "Begin transaction",
-          onSelect: () => send(SESSION_STATEMENTS.begin),
-          unavailableReason: blocked,
-        },
-      ];
+  };
+  const sessionAction = (label: string, which: SessionStatement): PageAction => ({
+    label,
+    onSelect: () => send(which),
+    pending: isRunning && sending === which,
+    blocked: isRunning && sending !== which,
+    unavailableReason: held ? HELD : undefined,
+  });
+  // The ways to end a transaction stand in the header while it is open, in reach without a menu.
+  const actions: PageAction[] = [
+    ...(held ? [{ label: "Allow new statements", onSelect: sql.release }] : []),
+    ...(session
+      ? [sessionAction("Commit session", "commit"), sessionAction("Roll back session", "rollBack")]
+      : [sessionAction("Begin transaction", "begin")]),
+  ];
 
   const viewHref = (chosen: string) => {
-    const next = new URLSearchParams(params);
+    const next = new URLSearchParams(wrote.current ?? drawnQuery);
     if (chosen === "table") next.delete("view");
     else next.set("view", chosen);
     const query = next.toString();
@@ -254,8 +309,8 @@ export function SqlPage() {
     <WorkbenchPage
       title="SQL"
       description={SQL_DESCRIPTION}
-      actions={held ? [{ label: "Allow new statements", onSelect: sql.release }] : []}
-      menu={menu}
+      layout="stacked"
+      actions={actions}
       run={{ label: RUN, running: isRunning, needs, unavailableReason: held ? HELD : undefined }}
       onRun={run}
       onCancel={sql.cancel}
@@ -289,7 +344,8 @@ export function SqlPage() {
         <CodeField
           label="Statement"
           help="One statement. A whole number is returned as text, so it keeps every digit."
-          rows={7}
+          rows={8}
+          tall
           value={form.statement}
           onChange={(statement) => set({ statement })}
         />
@@ -304,6 +360,19 @@ export function SqlPage() {
       <WorkbenchResult
         before={SQL_BEFORE}
         summary={result ? sqlSummary(result) : undefined}
+        ran={
+          result
+            ? {
+                count: { label: "Rows", value: result.rows.length.toLocaleString("en-US") },
+                time: took === undefined ? undefined : sqlTime(took),
+                more: [
+                  { label: "Command", value: result.command_tag },
+                  { label: "Affected", value: result.rows_affected.toLocaleString("en-US") },
+                  { label: "Transaction", status: sqlTransactionStatus(result) },
+                ],
+              }
+            : undefined
+        }
         error={
           failure
             ? {
@@ -318,13 +387,18 @@ export function SqlPage() {
               }
             : null
         }
-        views={
-          result
-            ? {
-                value: view,
-                options: SQL_VIEWS.filter((option) => option.value !== "graph" || drawable),
-                hrefFor: viewHref,
-              }
+        views={{
+          value: view,
+          options: SQL_VIEWS.filter((option) => option.value !== "graph" || drawable),
+          hrefFor: viewHref,
+        }}
+        raw={{
+          request: sqlRawRequest(form, session),
+          response: result ? JSON.stringify(result, null, 2) : null,
+        }}
+        copy={
+          result && result.columns.length > 0
+            ? { label: "Copy rows", value: sqlRowsText(result) }
             : undefined
         }
       >
@@ -333,12 +407,6 @@ export function SqlPage() {
             <Receipts result={result} />
             {view === "graph" && drawable ? (
               <SQLGraphPreview values={graphValues} />
-            ) : view === "json" ? (
-              <CodeValue
-                value={JSON.stringify(result, null, 2)}
-                label="Result as JSON"
-                copyName="JSON"
-              />
             ) : (
               <ResultTable result={result} />
             )}

@@ -59,7 +59,7 @@ async function install(page: Page) {
   return { ...api, asked };
 }
 
-test("a statement is run with Cmd or Ctrl+Enter and read as a table and as JSON", async ({
+test("a statement is run with Cmd or Ctrl+Enter and read as a table and as Raw", async ({
   page,
 }) => {
   const api = await install(page);
@@ -90,15 +90,27 @@ test("a statement is run with Cmd or Ctrl+Enter and read as a table and as JSON"
   ]);
   await expect(page).toHaveURL(/\/sql\?statement=SELECT\+id/);
 
-  await content(page).getByRole("radio", { name: "JSON" }).click();
-  await expect(page).toHaveURL(/view=json$/);
-  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
+  await expect(content(page).getByRole("button", { name: "Copy rows" })).toBeVisible();
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/view=raw$/);
+  await expect(content(page).getByRole("group", { name: "Request" })).toContainText(
+    '"statement": "SELECT id, title FROM docs WHERE id > $1"'
+  );
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
+    '"command_tag": "SELECT"'
+  );
 
-  // The address keeps the statement and never runs it.
+  // The address keeps the statement and the view, and never runs the statement.
   await page.reload();
   await expect(content(page).getByLabel("Statement")).toHaveValue(
     "SELECT id, title FROM docs WHERE id > $1"
   );
+  await expect(content(page).getByRole("radio", { name: "Raw" })).toBeChecked();
+  await expect(content(page).getByRole("group", { name: "Request" })).toContainText(
+    '"statement": "SELECT id, title FROM docs WHERE id > $1"'
+  );
+  await expect(content(page).getByRole("group", { name: "Response" })).toHaveCount(0);
+  await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(
     content(page).getByText("Run the statement to see the rows it returns.")
   ).toBeVisible();
@@ -115,8 +127,9 @@ test("a transaction is begun, used and committed from the header", async ({ page
 
   await content(page).getByRole("button", { name: "Run statement" }).click();
   await expect(content(page).getByRole("table", { name: "Rows" })).toBeVisible();
-  await content(page).getByRole("button", { name: "More actions" }).click();
-  await page.getByRole("menuitem", { name: "Commit session" }).click();
+  // The ways to end the transaction stand in the header, without a menu.
+  await expect(content(page).getByRole("button", { name: "Roll back session" })).toBeVisible();
+  await content(page).getByRole("button", { name: "Commit session" }).click();
   await expect(content(page).getByText("receipt-1")).toBeVisible();
   await expect(content(page).getByText(/A transaction is open/)).toHaveCount(0);
   await expect(content(page).getByLabel("Database")).toBeEnabled();
@@ -126,6 +139,31 @@ test("a transaction is begun, used and committed from the header", async ({ page
     ["COMMIT", "session-1"],
   ]);
   expect(api.errors).toEqual([]);
+});
+
+test("a result with no rows keeps its column names and types", async ({ page }) => {
+  const api = await install(page);
+  await page.route("**/db/v1/sql", (route) => {
+    api.asked.push(route.request().postDataJSON() as Record<string, unknown>);
+    return route.fulfill({
+      json: {
+        columns: [
+          { name: "id", type: "integer" },
+          { name: "title", type: "string" },
+        ],
+        rows: [],
+        rows_affected: 0,
+        command_tag: "SELECT",
+        transaction_status: "idle",
+      },
+    });
+  });
+  await page.goto("/sql?statement=SELECT+id%2C+title+FROM+docs+WHERE+false");
+  await content(page).getByRole("button", { name: "Run statement" }).click();
+  const rows = content(page).getByRole("table", { name: "Rows" });
+  await expect(rows.getByRole("columnheader")).toHaveText(["id (integer)", "title (string)"]);
+  await expect(content(page).getByText("This statement returned no rows.")).toBeVisible();
+  expect(api.asked).toHaveLength(1);
 });
 
 test("a refused statement shows the server's diagnostic as data and can be run again", async ({

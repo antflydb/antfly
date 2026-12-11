@@ -114,6 +114,96 @@ describe("SQL", () => {
       },
     ]);
     expect(screen.getAllByText(/SELECT: 2 rows, 0 rows affected/).length).toBeGreaterThan(0);
+    // The result bar holds the facts of what ran, the transaction drawn as a status.
+    const facts = document.querySelector('[data-slot="workbench-facts"]') as HTMLElement;
+    expect(within(facts).getByText("Rows").nextElementSibling?.textContent).toBe("2");
+    expect(within(facts).getByText("Command").nextElementSibling?.textContent).toBe("SELECT");
+    expect(within(facts).getByText("Affected").nextElementSibling?.textContent).toBe("0");
+    expect(within(facts).getByText("Transaction").nextElementSibling?.textContent).toBe("None");
+    expect(within(facts).getByText("Time")).toBeTruthy();
+    // The statement needs the full width: the request stands over the result.
+    expect(
+      document.querySelector('[data-slot="workbench-regions"]')?.getAttribute("data-layout")
+    ).toBe("stacked");
+  });
+
+  it("keeps the column names and types on a result with no rows", async () => {
+    mocks.client.executeSQL.mockResolvedValue(
+      response({
+        columns: [
+          { name: "id", type: "integer" },
+          { name: "title", type: "string" },
+        ],
+      })
+    );
+    open();
+    fireEvent.click(button("Run statement"));
+    const table = await screen.findByRole("table", { name: "Rows" });
+    const rows = within(table).getAllByRole("row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.textContent).toBe("id (integer)title (string)");
+    expect(screen.getByText("This statement returned no rows.")).toBeTruthy();
+  });
+
+  it("names columns that share a name each in its place", async () => {
+    mocks.client.executeSQL.mockResolvedValue(
+      response({
+        columns: [
+          { name: "?column?", type: "integer" },
+          { name: "?column?", type: "integer" },
+        ],
+        rows: [["1", "2"]],
+      })
+    );
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    open();
+    fireEvent.click(button("Run statement"));
+    const table = await screen.findByRole("table", { name: "Rows" });
+    expect(within(table).getAllByRole("columnheader")).toHaveLength(2);
+    expect(within(table).getAllByRole("row")[1]?.textContent).toBe("12");
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
+  it("shows the request in Raw before the first run, and the response after it", async () => {
+    mocks.client.executeSQL.mockResolvedValue(
+      response({ columns: [{ name: "n", type: "integer" }], rows: [["1"]] })
+    );
+    open();
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() => expect(address()).toContain("view=raw"));
+    const request = screen.getByRole("group", { name: "Request" });
+    expect(JSON.parse(request.textContent ?? "")).toMatchObject({
+      statement: "SELECT 1",
+      parameters: [],
+      limit: 128,
+    });
+    expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+    fireEvent.click(button("Run statement"));
+    const answer = await screen.findByRole("group", { name: "Response" });
+    expect(JSON.parse(answer.textContent ?? "")).toMatchObject({ command_tag: "SELECT" });
+    // The JSON view is Raw now, and the page has no view of its own named JSON.
+    expect(screen.queryByRole("radio", { name: "JSON" })).toBeNull();
+  });
+
+  it("copies the rows as text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    mocks.client.executeSQL.mockResolvedValue(
+      response({
+        columns: [
+          { name: "id", type: "integer" },
+          { name: "note", type: "string" },
+        ],
+        rows: [["1", null]],
+        sql_nulls: [[false, true]],
+      })
+    );
+    open();
+    fireEvent.click(button("Run statement"));
+    await screen.findByRole("table", { name: "Rows" });
+    fireEvent.click(button("Copy rows"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("id\tnote\n1\tNULL"));
   });
 
   it("takes its statement from the address and does not run it", async () => {
@@ -162,7 +252,7 @@ describe("SQL", () => {
     fireEvent.click(button("Run statement"));
     await screen.findByRole("table", { name: "Rows" });
     expect(screen.queryByRole("radio", { name: "Graph" })).toBeNull();
-    expect(screen.getByRole("radio", { name: "JSON" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Raw" })).toBeTruthy();
   });
 
   it("runs BEGIN, the statement and COMMIT in one session, database and namespace", async () => {
@@ -187,9 +277,11 @@ describe("SQL", () => {
     fireEvent.click(button("Run statement"));
     await waitFor(() => expect(mocks.client.executeSQL).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(button("Run statement").disabled).toBe(false));
-    // With a session open, the header offers the two ways to end it, in a menu.
-    fireEvent.pointerDown(button("More actions"), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Commit session" }));
+    // With a session open, the header offers the two ways to end it as buttons, outside a menu.
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Begin transaction" })).toBeNull();
+    expect(button("Roll back session")).toBeTruthy();
+    fireEvent.click(button("Commit session"));
     expect(await screen.findByText("receipt-a")).toBeTruthy();
     expect(screen.queryByText(/session-a/)).toBeNull();
     expect((screen.getByLabelText("Database") as HTMLInputElement).disabled).toBe(false);
@@ -256,8 +348,7 @@ describe("SQL", () => {
     expect(data.textContent).toContain("40001: serialization conflict");
     expect(data.textContent).toContain("receipt-c");
     expect(screen.getByText(/session-c/)).toBeTruthy();
-    fireEvent.pointerDown(button("More actions"), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Roll back session" }));
+    fireEvent.click(button("Roll back session"));
     await waitFor(() => expect(screen.queryByText(/session-c/)).toBeNull());
     expect(sent()[2]).toMatchObject({
       statement: "ROLLBACK",

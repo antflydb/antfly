@@ -7,6 +7,7 @@
  * statements until the person has checked.
  */
 
+import type { StatusValue } from "@antfly/design-system/console";
 import { type GraphValue, SQLExecutionError, type SQLResponse } from "@antfly/sdk";
 import { sharedRequestError, statusOfError } from "@/lib/api-request";
 import { SQL_PATH } from "@/lib/routes";
@@ -100,23 +101,44 @@ export interface SqlStatement {
   session?: string;
 }
 
+/** The body of the request that runs a statement, as it is sent. */
+export function sqlRequestBody(input: SqlStatement) {
+  return {
+    statement: input.statement,
+    parameters: input.parameters,
+    database: input.database,
+    namespace: input.namespace,
+    session_id: input.session,
+    limit: SQL_ROW_LIMIT,
+  };
+}
+
+/**
+ * The request a form would send, as the Raw view shows it, or null while the
+ * form cannot be sent.
+ */
+export function sqlRawRequest(form: SqlForm, session: string | undefined): string | null {
+  if (sqlFormNeeds(form)) return null;
+  return JSON.stringify(
+    sqlRequestBody({
+      statement: form.statement,
+      parameters: sqlParameters(form.parameters),
+      database: form.database.trim(),
+      namespace: form.namespace.trim(),
+      session,
+    }),
+    null,
+    2
+  );
+}
+
 /** Runs one statement, once. */
 export function runStatement(
   api: TablesApi,
   input: SqlStatement,
   signal?: AbortSignal
 ): Promise<SqlResult> {
-  return api.client.executeSQL(
-    {
-      statement: input.statement,
-      parameters: input.parameters,
-      database: input.database,
-      namespace: input.namespace,
-      session_id: input.session,
-      limit: SQL_ROW_LIMIT,
-    },
-    { signal }
-  );
+  return api.client.executeSQL(sqlRequestBody(input), { signal });
 }
 
 // The address.
@@ -124,14 +146,14 @@ export function runStatement(
 export const SQL_VIEWS = [
   { value: "table", label: "Table" },
   { value: "graph", label: "Graph" },
-  { value: "json", label: "JSON" },
 ] as const;
-export type SqlView = (typeof SQL_VIEWS)[number]["value"];
+/** A view of the page's own, or "raw", the request and the response the template draws. */
+export type SqlView = (typeof SQL_VIEWS)[number]["value"] | "raw";
 
 /** The view the address names. A result with nothing to draw has no Graph view. */
 export function readSqlView(params: URLSearchParams, drawable: boolean): SqlView {
   const named = params.get("view");
-  if (named === "json") return "json";
+  if (named === "raw") return "raw";
   return named === "graph" && drawable ? "graph" : "table";
 }
 
@@ -176,6 +198,45 @@ export function sqlCell(result: SqlResult, row: number, column: number): string 
   if (isNull) return "NULL";
   if (typeof value === "string") return value;
   return JSON.stringify(value) ?? "";
+}
+
+/** The state of the transaction a result leaves, as a status. */
+export function sqlTransactionStatus(result: SqlResult): StatusValue {
+  switch (result.transaction_status) {
+    case "in_transaction":
+      return { kind: "info", label: "Open" };
+    case "failed":
+      return { kind: "error", label: "Failed" };
+    default:
+      return { kind: "neutral", label: "None" };
+  }
+}
+
+/** How long a statement took, as it is read. */
+export function sqlTime(milliseconds: number): string {
+  if (milliseconds < 1) return "under 1 ms";
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
+  return `${(milliseconds / 1000).toFixed(1)} s`;
+}
+
+/**
+ * The rows of a result as text to paste into a spreadsheet: a line of column
+ * names, then one line for each row, with tabs between the cells.
+ */
+export function sqlRowsText(result: SqlResult): string {
+  const flat = (text: string) => text.replace(/[\t\r\n]+/g, " ");
+  return [
+    result.columns.map((column) => flat(column.name)).join("\t"),
+    ...result.rows.map((_, rowAt) =>
+      result.columns.map((_, columnAt) => flat(sqlCell(result, rowAt, columnAt))).join("\t")
+    ),
+  ].join("\n");
+}
+
+/** What a change says it became, as a sentence, or null for a statement that changed nothing. */
+export function sqlOutcome(result: SqlResult): string | null {
+  const outcome = result.mutation_outcome ? OUTCOME_WORDS[result.mutation_outcome] : undefined;
+  return outcome ? `${outcome}.` : null;
 }
 
 const TRANSACTION_WORDS: Record<string, string> = {

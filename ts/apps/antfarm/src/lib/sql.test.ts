@@ -11,7 +11,11 @@ import {
   sqlGraphValues,
   sqlParameters,
   sqlPath,
+  sqlRawRequest,
+  sqlRowsText,
   sqlSummary,
+  sqlTime,
+  sqlTransactionStatus,
 } from "./sql";
 
 describe("SQL values", () => {
@@ -50,9 +54,9 @@ describe("the SQL request", () => {
     expect(sqlPath(defaultSqlForm())).toBe("/sql?statement=SELECT+1");
     const path = sqlPath(
       { statement: "SELECT * FROM t", database: "analytics", namespace: "public" },
-      "json"
+      "raw"
     );
-    expect(path).toBe("/sql?statement=SELECT+*+FROM+t&database=analytics&view=json");
+    expect(path).toBe("/sql?statement=SELECT+*+FROM+t&database=analytics&view=raw");
     expect(readSqlAddress(new URLSearchParams(path.split("?")[1]))).toEqual({
       statement: "SELECT * FROM t",
       database: "analytics",
@@ -63,7 +67,9 @@ describe("the SQL request", () => {
   it("offers the Graph view only for a result with something to draw", () => {
     expect(readSqlView(new URLSearchParams("view=graph"), true)).toBe("graph");
     expect(readSqlView(new URLSearchParams("view=graph"), false)).toBe("table");
-    expect(readSqlView(new URLSearchParams("view=json"), false)).toBe("json");
+    expect(readSqlView(new URLSearchParams("view=raw"), false)).toBe("raw");
+    // The JSON view is gone: Raw shows the response as it arrived.
+    expect(readSqlView(new URLSearchParams("view=json"), false)).toBe("table");
     expect(readSqlView(new URLSearchParams(""), true)).toBe("table");
   });
 });
@@ -86,6 +92,52 @@ describe("how a SQL result reads", () => {
     ).toBe(
       "UPDATE: 0 rows, 2 rows affected. A transaction is open. The change is committed, and work on it is still pending."
     );
+  });
+});
+
+describe("what the result bar and the Raw view show", () => {
+  it("writes the request the form would send, or nothing while it cannot be sent", () => {
+    expect(JSON.parse(sqlRawRequest(defaultSqlForm(), "session-a") ?? "null")).toEqual({
+      statement: "SELECT 1",
+      parameters: [],
+      database: "default",
+      namespace: "public",
+      session_id: "session-a",
+      limit: 128,
+    });
+    expect(sqlRawRequest({ ...defaultSqlForm(), parameters: "{}" }, undefined)).toBeNull();
+  });
+
+  it("copies the rows as tab-separated text, with SQL NULL as NULL", () => {
+    expect(
+      sqlRowsText({
+        columns: [
+          { name: "id", type: "integer" },
+          { name: "note", type: "string" },
+        ],
+        rows: [
+          ["1", "two\nlines"],
+          ["2", null],
+        ],
+        sql_nulls: [
+          [false, false],
+          [false, true],
+        ],
+        rows_affected: 0,
+        command_tag: "SELECT",
+      } as SQLResponse)
+    ).toBe("id\tnote\n1\ttwo lines\n2\tNULL");
+  });
+
+  it("draws the transaction as a status, and the time as it is read", () => {
+    const base = { columns: [], rows: [], rows_affected: 0, command_tag: "BEGIN" };
+    expect(
+      sqlTransactionStatus({ ...base, transaction_status: "in_transaction" } as SQLResponse)
+    ).toEqual({ kind: "info", label: "Open" });
+    expect(sqlTransactionStatus(base as SQLResponse)).toEqual({ kind: "neutral", label: "None" });
+    expect(sqlTime(0.4)).toBe("under 1 ms");
+    expect(sqlTime(31.2)).toBe("31 ms");
+    expect(sqlTime(1520)).toBe("1.5 s");
   });
 });
 

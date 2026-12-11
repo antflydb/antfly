@@ -17,6 +17,8 @@ import {
 export function useSql(): {
   /** The result of the last statement, until the next one is run. */
   result: SqlResult | undefined;
+  /** How long the last statement took to answer, in milliseconds. */
+  took: number | undefined;
   /** How the last statement failed, until the next one is run. */
   failure: SqlFailure | null;
   /** The open session, while a transaction is open. */
@@ -33,6 +35,7 @@ export function useSql(): {
 } {
   const api = useTablesApi();
   const [result, setResult] = useState<SqlResult>();
+  const [took, setTook] = useState<number>();
   const [failure, setFailure] = useState<SqlFailure | null>(null);
   const [session, setSession] = useState<string>();
   const [held, setHeld] = useState(false);
@@ -48,6 +51,7 @@ export function useSql(): {
       controller.current = request;
       setResult(undefined);
       setFailure(null);
+      const started = performance.now();
       try {
         const answer = await runStatement(
           api,
@@ -55,6 +59,7 @@ export function useSql(): {
           request.signal
         );
         if (controller.current !== request) return;
+        setTook(performance.now() - started);
         setResult(answer);
         setSession(answer.session_id);
       } catch (cause) {
@@ -97,6 +102,7 @@ export function useSql(): {
 
   return {
     result,
+    took,
     failure,
     session,
     held,
