@@ -516,6 +516,39 @@ describe("WorkbenchPage", () => {
       expect(onRun).toHaveBeenCalledTimes(3);
     });
 
+    it("run the request from a select, which does not open", () => {
+      const onRun = vi.fn();
+      const opened = vi.fn();
+      render(
+        <WorkbenchPage title="Search" run={{ label: "Run search" }} onRun={onRun} onCancel={vi.fn()}>
+          <WorkbenchRequest>
+            {/* A select trigger opens on Enter unless the key was taken. */}
+            <button
+              type="button"
+              role="combobox"
+              aria-controls="indexes"
+              aria-expanded="false"
+              aria-label="Index"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.defaultPrevented) opened();
+              }}
+            />
+          </WorkbenchRequest>
+          <WorkbenchResult before={before} />
+        </WorkbenchPage>
+      );
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Index" }), {
+        key: "Enter",
+        metaKey: true,
+      });
+      expect(onRun).toHaveBeenCalledTimes(1);
+      expect(opened).not.toHaveBeenCalled();
+      // Enter alone is still the select's.
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Index" }), { key: "Enter" });
+      expect(opened).toHaveBeenCalledTimes(1);
+      expect(onRun).toHaveBeenCalledTimes(1);
+    });
+
     it("leave the key to a dialog that is open, and do nothing on a page with nothing to run", () => {
       const onRun = vi.fn();
       const { unmount } = render(

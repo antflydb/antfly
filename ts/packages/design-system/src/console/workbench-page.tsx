@@ -1166,7 +1166,7 @@ export function WorkbenchPage({
   };
 
   // Cmd+Enter or Ctrl+Enter runs the request from anywhere on the page. A
-  // dialog or a menu that is open keeps the key.
+  // dialog, a menu or a list of options that is open keeps the key.
   const shortcut = useRef({ canRun, onRun, replaced });
   useEffect(() => {
     shortcut.current = { canRun, onRun, replaced };
@@ -1178,16 +1178,19 @@ export function WorkbenchPage({
       const target = event.target;
       if (
         target instanceof Element &&
-        target.closest('[role="dialog"],[role="alertdialog"],[role="menu"]')
+        target.closest('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"]')
       ) {
         return;
       }
-      // The key runs the request once, and never submits the form as well.
+      // The key runs the request once, and never submits the form or opens
+      // the select that has the focus as well.
       event.preventDefault();
       if (shortcut.current.canRun) shortcut.current.onRun();
     };
-    document.addEventListener("keydown", handle);
-    return () => document.removeEventListener("keydown", handle);
+    // Heard before the control with the focus, which would otherwise take
+    // the key for itself: a select opens on Enter.
+    document.addEventListener("keydown", handle, { capture: true });
+    return () => document.removeEventListener("keydown", handle, { capture: true });
   }, []);
 
   // A workbench that runs without the button runs when its request changes
