@@ -490,8 +490,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 denied_destination = destination_name + "-without-verifier"
                 denied_dest_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{denied_dest_key}.json")
+                last_denial = None
 
                 def admit_without_verifier():
+                    nonlocal last_denial
                     owner = metadata_url()
                     if owner is None:
                         return None
@@ -507,6 +509,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         headers={"Idempotency-Key": "restore-without-verifier"},
                         timeout=18,
                     )
+                    last_denial = response.text[:200]
                     assert response.status_code == 503, (
                         response.text,
                         cluster.debug_logs(),
@@ -515,12 +518,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         "native restores require a configured backup manifest verifier"
                         in response.text
                     ):
-                        return response
+                        return response.json()
                     return None
 
-                assert wait_until(admit_without_verifier, timeout_s=45) is not None, (
-                    cluster.debug_logs()
-                )
+                refusal = wait_until(admit_without_verifier, timeout_s=45)
+                assert refusal is not None, (last_denial, cluster.debug_logs())
+                assert "job_id" not in refusal
                 assert wait_until(lambda: read(destination), timeout_s=30) == {
                     "value": 7
                 }
