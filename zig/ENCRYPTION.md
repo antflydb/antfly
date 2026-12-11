@@ -3082,8 +3082,13 @@ the old wrapping keys are withdrawn. An encrypted table archive contains
 the active file and its recovery metadata. Use the source directory's
 inventory for local predecessors. Older cutovers and candidates left by an
 interrupted publication still require filesystem reconciliation.
-Reconcile the catalog inventory against independently retained copies and the
-filesystem before using it to retire a wrapping key.
+Call `table.file_inventory(operator_secret=secret)` on the writable directory
+root to compare its catalog with local file entries. It
+separately shows active files, recorded predecessors, pending successors,
+and untracked generation filenames. It reports missing entries and
+unexpected types, including symlinks. The report covers local paths and
+directory entry types. Authenticate file contents and check independently
+retained copies before retiring a wrapping key.
 The macOS arm64 embedded library with SHA-256 prefix `b520d5807ac2`
 passed the successive rewrap, cold reopen and data-key replacement archive
 tests. File rewrap recorded the field wrapper while its key was unavailable.

@@ -126,6 +126,91 @@ pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, record.id });
 }
 
+const GenerationVersion = [16]u8;
+const unsuffixed_generation: GenerationVersion = @splat(0);
+const GenerationPresence = enum { missing, file, unexpected_type };
+const GenerationRole = enum { active, retired, pending, untracked };
+const GenerationEntry = struct {
+    version: ?[]const u8,
+    role: GenerationRole,
+    presence: GenerationPresence,
+};
+
+fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
+    const suffix = ".aflite";
+    if (!std.mem.startsWith(u8, name, stem) or !std.mem.endsWith(u8, name, suffix)) return null;
+    if (name.len == stem.len + suffix.len) return unsuffixed_generation;
+    if (name.len != stem.len + 1 + 32 + suffix.len or name[stem.len] != '-') return null;
+    const hex = name[stem.len + 1 ..][0..32];
+    for (hex) |c| {
+        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
+    }
+    var version: GenerationVersion = undefined;
+    _ = std.fmt.hexToBytes(&version, hex) catch return null;
+    if (std.mem.eql(u8, &version, &unsuffixed_generation)) return null;
+    return version;
+}
+
+const ObservedGenerations = std.AutoHashMapUnmanaged(GenerationVersion, GenerationPresence);
+
+fn generationEntry(a: A, seen: *ObservedGenerations, version: GenerationVersion, role: GenerationRole) !GenerationEntry {
+    return .{
+        .version = if (std.mem.eql(u8, &version, &unsuffixed_generation)) null else try std.fmt.allocPrint(a, "{x}", .{&version}),
+        .role = role,
+        .presence = if (seen.fetchRemove(version)) |observed| observed.value else .missing,
+    };
+}
+
+/// Reconcile the writer's catalog with directory entry types. No historical
+/// wrapping key, file open or filesystem mutation is needed for this report.
+pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Protection) ![]u8 {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try authority.verifyCatalogEnrollment(protection);
+    var arena = std.heap.ArenaAllocator.init(handle.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = authority.io.io();
+    const base = handle.embedded_path orelse return error.InvalidArgument;
+    const path = try std.fs.path.join(a, &.{ base, "embedded", "tables" });
+    var stem_buffer: [20]u8 = undefined;
+    const stem = try std.fmt.bufPrint(&stem_buffer, "{d}", .{id});
+    var seen: ObservedGenerations = .empty;
+    if (std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false })) |dir| {
+        defer dir.close(io);
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            const version = generationVersion(stem, entry.name) orelse continue;
+            try seen.put(a, version, if (entry.kind == .file) .file else .unexpected_type);
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var files: std.ArrayList(GenerationEntry) = .empty;
+    const active = if (protection.file_rotation) |rotation| rotation.version else unsuffixed_generation;
+    try files.append(a, try generationEntry(a, &seen, active, .active));
+    if (protection.retired_generations) |history| {
+        for (history.files) |retired|
+            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, .retired));
+    }
+    if (protection.field_rekey) |job| {
+        if (job.rows_copied == null) try files.append(a, try generationEntry(a, &seen, job.successor.file_id, .pending));
+    }
+    const tracked = files.items.len;
+    var extra = seen.iterator();
+    while (extra.next()) |entry| try files.append(a, .{
+        .version = if (std.mem.eql(u8, entry.key_ptr, &unsuffixed_generation)) null else try std.fmt.allocPrint(a, "{x}", .{entry.key_ptr}),
+        .role = .untracked,
+        .presence = entry.value_ptr.*,
+    });
+    std.mem.sort(GenerationEntry, files.items[tracked..], {}, struct {
+        fn less(_: void, lhs: GenerationEntry, rhs: GenerationEntry) bool {
+            return std.mem.lessThan(u8, lhs.version orelse "", rhs.version orelse "");
+        }
+    }.less);
+    return std.json.Stringify.valueAlloc(std.heap.c_allocator, .{ .table_id = id, .file_generations = files.items }, .{});
+}
+
 pub fn reserve(handle: *h.Handle, protection: catalog.Protection) !catalog.Reservation {
     const authority = handle.protected_authority orelse return error.Forbidden;
     const cfg = try authority.config(protection);

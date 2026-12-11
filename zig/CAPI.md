@@ -674,6 +674,17 @@ Keep this evidence with the digest and version of the archive used in the
 recovery drill. A separately retained copy or predecessor file has its own
 key dependencies.
 
+`antfly_db_protected_inventory_files` authenticates the recorded predecessor
+history and compares the writer's catalog with local directory entries for
+one protected table. Use the writable directory root and supply its
+operator secret. The JSON response contains
+`table_id` and `file_generations`. Each entry has a `version` (null for
+the original filename, or the 32-character lowercase hexadecimal suffix),
+a `role` (`active`, `retired`, `pending` or `untracked`), and a
+`presence` (`file`, `missing` or `unexpected_type`). Release the buffer
+with `antfly_buffer_free`. Python exposes the same report as
+`table.file_inventory(operator_secret=secret)`.
+
 `antfly_db_protected_rekey_field` advances a managed field data-key replacement
 for one named table on a writable directory root. Supply the operator secret
 and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal

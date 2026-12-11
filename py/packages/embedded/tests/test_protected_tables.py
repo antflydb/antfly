@@ -734,6 +734,38 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         table = db.protected_table("reports")
         assert table.policy()["retired_generations"]["files"] == [first, second]
         assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+        active = bytes(table.policy()["file_rotation"]["version"]).hex()
+        previous = bytes(second["version"]).hex()
+        unexpected = "a3" * 16
+        candidate = "b4" * 16
+        (files / f"{prefix}-{unexpected}.aflite").mkdir()
+        (files / f"{prefix}-{candidate}.aflite").touch()
+        decoy = files / f"{int(prefix) + 1}-{unexpected}.aflite"
+        decoy.touch()
+        first_path = files / f"{prefix}.aflite"
+        moved_path = first_path.with_suffix(".saved")
+        first_path.replace(moved_path)
+        expected_inventory = {
+            "table_id": int(prefix),
+            "file_generations": [
+                {"version": active, "role": "active", "presence": "file"},
+                {"version": None, "role": "retired", "presence": "missing"},
+                {"version": previous, "role": "retired", "presence": "file"},
+                {"version": unexpected, "role": "untracked", "presence": "unexpected_type"},
+                {"version": candidate, "role": "untracked", "presence": "file"},
+            ],
+        }
+        with pytest.raises(af.errors.AntflyError):
+            table.file_inventory(operator_secret=secrets.token_bytes(32))
+        names = set(files.iterdir())
+        assert table.file_inventory(operator_secret=secret) == expected_inventory
+        assert set(files.iterdir()) == names
+        if os.name != "nt":
+            first_path.symlink_to(moved_path.name)
+            expected_inventory["file_generations"][1]["presence"] = "unexpected_type"
+            assert table.file_inventory(operator_secret=secret) == expected_inventory
+            first_path.unlink()
+        moved_path.replace(first_path)
 
 
 @pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
@@ -880,6 +912,11 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert table.rekey_field(**request) == dict(
             rows_copied=1, complete=False, cancelled=False, file_id=original["file_id"]
         )
+        inventory = table.file_inventory(operator_secret=secret)["file_generations"]
+        assert [(item["role"], item["presence"]) for item in inventory] == [
+            ("active", "file"),
+            ("pending", "file"),
+        ]
 
     # A valid older image has the same file ID and keys, but is missing this operation's freeze.
     frozen_image = tmp_path / "frozen.aflite"

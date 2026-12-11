@@ -239,6 +239,13 @@ class ProtectedTable:
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
         return decode_json_response(result, False)
 
+    def file_inventory(self, *, operator_secret: bytes) -> dict:
+        """Reconcile this table's catalog generations with local directory entries."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self._root, "protected_inventory_files", self._name, operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
     def rekey_field(
         self,
         operation_id: str,
