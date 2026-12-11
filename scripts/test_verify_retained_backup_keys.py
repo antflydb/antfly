@@ -61,6 +61,7 @@ def native_inventory(tmp_path, monkeypatch):
         )
         reports[path] = dict(
             format="afe",
+            cipher="aes256-gcm" if role == "catalog" else "xchacha20-poly1305",
             sha256=digest,
             size_bytes=len(wire),
             wrapping_key_id=key,
@@ -127,10 +128,8 @@ def native_inventory(tmp_path, monkeypatch):
 
 
 def native_audit_args(inventory, retiring):
-    return [
+    args = [
         str(inventory),
-        "--retiring-key",
-        retiring,
         "--archive-keyring",
         str(inventory.parent / "shards"),
         "--native-catalog-keyring",
@@ -138,6 +137,7 @@ def native_audit_args(inventory, retiring):
         "--manifest-openssl-library",
         "/lib/libcrypto.so.3",
     ]
+    return args if retiring is None else [*args, "--retiring-key", retiring]
 
 
 @pytest.mark.parametrize(
@@ -222,6 +222,75 @@ def test_native_reuses_only_unchanged_archive_and_keyring_verification(
         "verify",
         "verify-manifest",
     ]
+
+
+@pytest.mark.parametrize("missing_cipher", [False, True])
+def test_native_audit_checks_payload_ciphers_across_all_signed_objects(
+    native_inventory, capsys, missing_cipher
+):
+    inventory, reports, _, _ = native_inventory
+    if missing_cipher:
+        reports[next(iter(reports))].pop("cipher")
+    args = [
+        *native_audit_args(inventory, None),
+        "--retiring-archive-cipher",
+        "xchacha20-poly1305",
+    ]
+    assert retention.main(args) == (2 if missing_cipher else 1)
+    result = json.loads(capsys.readouterr().out)
+    assert result["retiring_archive_ciphers"] == ["xchacha20-poly1305"]
+    copy = result["copies"][0]
+    if missing_cipher:
+        assert copy["reason"] == "archive_cipher_unverified"
+    else:
+        assert copy["status"] == "uses_retiring_archive_cipher"
+        assert copy["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+        assert [wrapper["archive_cipher"] for wrapper in copy["wrappers"]] == [
+            "aes256-gcm",
+            "xchacha20-poly1305",
+        ]
+
+
+def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_formats(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "image"
+    source.write_bytes(b"retained ciphertext")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "inventory.json"
+    copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
+
+    def native_scan(command, **kwargs):
+        report = dict(
+            format="afe",
+            sha256=digest,
+            stream_id="ab" * 16,
+            wrapping_key_id="active-key",
+            cipher="aes256-gcm",
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    args = [
+        str(manifest),
+        "--archive-keyring",
+        "/archive-keyring",
+        "--retiring-archive-cipher",
+    ]
+    assert retention.main([*args, "xchacha20-poly1305"]) == 0
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "verified"
+    assert retention.main([*args, "aes256-gcm", "--retiring-key", "active-key"]) == 1
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == "requires_key"
+    assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    copy["format"] = "aflite"
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    assert retention.main([*args, "aes256-gcm"]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
 
 
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])

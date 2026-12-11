@@ -169,6 +169,17 @@ A report for multiple distinct IDs contains `retiring_keys`. Each ID is
 compared exactly. Use a distinct ID for each offline wrapping key and
 include any aliases still referenced by older copies.
 
+Use `--retiring-archive-cipher aes256-gcm` or
+`--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
+payload cipher of each AFE object, including the catalog and shards in a
+signed native repository backup. This option can run on its own or with
+`--retiring-key`. When selected, exit 1 also covers a verified copy that
+uses a listed cipher. The report includes the matching ciphers even when
+a wrapping key also matches. A physical Lite image or directory key
+envelope provides no AFE payload-cipher evidence and returns exit 2 in
+this check. Use an inventory of AFE and signed native repository copies
+for an archive cipher retirement.
+
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Values inside
 an archive or database can have their own field keys. Before retirement,

@@ -28,6 +28,7 @@ from pathlib import Path
 
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
+ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
 
 
 def inventory(raw):
@@ -103,6 +104,22 @@ def append_limits(command, args):
 
 def current_generations(sources):
     return all(file_generation(path.stat()) == observed for path, observed in sources)
+
+
+def retirement_result(args, keys, ciphers):
+    retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
+    if any(key in args.retiring_keys for key in keys):
+        status = "requires_key"
+    elif any(cipher in retiring_ciphers for cipher in ciphers):
+        status = "uses_retiring_archive_cipher"
+    else:
+        status = "verified_other_key" if args.retiring_keys else "verified"
+    result = {"status": status}
+    if retiring_ciphers:
+        result["matched_archive_ciphers"] = sorted(
+            set(ciphers).intersection(retiring_ciphers)
+        )
+    return result
 
 
 def native_objects(manifest):
@@ -248,15 +265,22 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 or not re.fullmatch("[0-9a-f]{32}", stream)
             ):
                 return {"status": "unverified", "reason": "invalid_identity"}
+            cipher = archive.get("cipher")
+            if (
+                getattr(args, "retiring_archive_ciphers", ())
+                and cipher not in ARCHIVE_CIPHERS
+            ):
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
             new_reports[cache_key] = archive
-            wrappers.append(
-                {
-                    "path": obj["logical_path"],
-                    "role": obj["role"],
-                    "wrapping_key_id": key,
-                    "stream_id": stream,
-                }
-            )
+            entry = {
+                "path": obj["logical_path"],
+                "role": obj["role"],
+                "wrapping_key_id": key,
+                "stream_id": stream,
+            }
+            if cipher in ARCHIVE_CIPHERS:
+                entry["archive_cipher"] = cipher
+            wrappers.append(entry)
         if not current_generations(sources):
             return {"status": "unverified", "reason": "source_changed"}
         if time.monotonic() >= deadline:
@@ -266,9 +290,11 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
     verified_sources[copy["ref"]] = sources
     blob_reports.update(new_reports)
     return {
-        "status": "requires_key"
-        if any(item["wrapping_key_id"] in args.retiring_keys for item in wrappers)
-        else "verified_other_key",
+        **retirement_result(
+            args,
+            [item["wrapping_key_id"] for item in wrappers],
+            [item.get("archive_cipher") for item in wrappers],
+        ),
         "scope": "archive_wrapping_keys",
         "manifest_sha256": expected,
         "manifest_policy_generation": policy_generation,
@@ -286,6 +312,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
         return verify_native_repository(
             copy, args, source_path, verified_sources, blob_reports
         )
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    if wants_cipher and fmt != "afe":
+        return {"status": "unverified", "reason": "archive_cipher_unverified"}
     command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -359,12 +388,18 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
+    cipher = source.get("cipher") if fmt == "afe" else None
+    if wants_cipher and cipher not in ARCHIVE_CIPHERS:
+        return {"status": "unverified", "reason": "archive_cipher_unverified"}
     verified_sources[copy["ref"]] = [(source_path, file_generation(initial))]
-    return {
-        "status": "requires_key" if key in args.retiring_keys else "verified_other_key",
+    result = {
+        **retirement_result(args, [key], [cipher]),
         "wrapping_key_id": key,
         "object_id": object_id,
     }
+    if cipher in ARCHIVE_CIPHERS:
+        result["archive_cipher"] = cipher
+    return result
 
 
 def main(argv=None):
@@ -376,8 +411,16 @@ def main(argv=None):
         "--retiring-key",
         dest="retiring_keys",
         action="append",
-        required=True,
+        default=[],
         help="exact wrapping key ID or KMS key ARN (repeat for each retiring ID)",
+    )
+    parser.add_argument(
+        "--retiring-archive-cipher",
+        dest="retiring_archive_ciphers",
+        action="append",
+        choices=ARCHIVE_CIPHERS,
+        default=[],
+        help="authenticated AFE payload cipher to retire (repeat for each cipher)",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(
@@ -413,6 +456,8 @@ def main(argv=None):
         parser.error("byte limits must be positive")
     if any(not key.strip() for key in args.retiring_keys) or args.timeout <= 0:
         parser.error("supply nonempty key IDs and a positive timeout")
+    if not args.retiring_keys and not args.retiring_archive_ciphers:
+        parser.error("supply a retiring key or archive cipher")
     retiring_keys = list(dict.fromkeys(args.retiring_keys))
     args.retiring_keys = frozenset(retiring_keys)
     try:
@@ -451,6 +496,8 @@ def main(argv=None):
             "manifest_policy_generation",
             "verified_object_count",
             "wrappers",
+            "archive_cipher",
+            "matched_archive_ciphers",
         ):
             result.pop(field, None)
 
@@ -458,12 +505,18 @@ def main(argv=None):
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
     if len(retiring_keys) == 1:
         report["retiring_key"] = retiring_keys[0]
-    else:
+    elif retiring_keys:
         report["retiring_keys"] = retiring_keys
+    if args.retiring_archive_ciphers:
+        report["retiring_archive_ciphers"] = list(
+            dict.fromkeys(args.retiring_archive_ciphers)
+        )
     print(json.dumps(report, sort_keys=True))
     if "unverified" in statuses:
         return 2
-    return int("requires_key" in statuses)
+    return int(
+        bool(statuses.intersection(("requires_key", "uses_retiring_archive_cipher")))
+    )
 
 
 if __name__ == "__main__":
