@@ -62,6 +62,40 @@ def _hysteresis_runs(active: np.ndarray) -> list[tuple[int, int]]:
     return [(int(edges[i]), int(edges[i + 1])) for i in range(0, len(edges), 2)]
 
 
+def _hysteresis_active(probs: np.ndarray, onset: float, offset: float) -> np.ndarray:
+    """Vectorized Schmitt-trigger hysteresis, exact for every input.
+
+    Between offset-crossings, state is forced off (the sequential state
+    machine always turns off once probability drops below offset,
+    regardless of its prior state), so within each maximal run of
+    `probs >= offset`, state is off until that run's *first* index where
+    `probs >= onset` (if any), then on through the end of the run. This is
+    the vectorized equivalent of the per-frame state machine:
+
+        state = False
+        for p in probs:
+            state = (p >= offset) if state else (p >= onset)
+
+    not the cheaper-but-wrong "whole run is active if its max >= onset"
+    shortcut, which would also activate the part of a run before its first
+    onset crossing.
+    """
+    n = probs.shape[0]
+    active = np.zeros(n, dtype=bool)
+    if n == 0:
+        return active
+    above_offset = probs >= offset
+    padded = np.concatenate(([False], above_offset, [False])).astype(np.int8)
+    diffs = np.diff(padded)
+    run_starts = np.flatnonzero(diffs == 1)
+    run_ends = np.flatnonzero(diffs == -1)  # exclusive
+    for start, end in zip(run_starts, run_ends):
+        onset_hits = np.flatnonzero(probs[start:end] >= onset)
+        if onset_hits.size:
+            active[start + onset_hits[0] : end] = True
+    return active
+
+
 def binarize_speaker(
     probs: np.ndarray, frame_seconds: float, config: PostprocessConfig
 ) -> list[tuple[float, float]]:
@@ -74,14 +108,7 @@ def binarize_speaker(
     n = probs.shape[0]
     if n == 0:
         return []
-    active = np.zeros(n, dtype=bool)
-    state = False
-    for i in range(n):
-        if state:
-            state = probs[i] >= config.offset
-        else:
-            state = probs[i] >= config.onset
-        active[i] = state
+    active = _hysteresis_active(probs, config.onset, config.offset)
 
     spans = [
         (start * frame_seconds, end * frame_seconds)

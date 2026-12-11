@@ -14,26 +14,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Grid-search post-processing settings on a dev split, report on eval only.
+"""Grid-search post-processing settings on dev splits, report eval only.
 
 Per `docs/design/audio/speaker-diarization.md` ("Post-processing defaults"),
 onset/offset thresholds, onset/offset padding, and minimum speech/silence
-durations are tuned per latency profile on a development split, and only the
+durations are tuned per latency profile on development splits, and only the
 evaluation-split numbers are reported.
 
 This operates on saved `[frames, 8]` per-frame speaker-slot probabilities
-(`--format probs` in the CLI contract, written as `.npy` files at 10 ms
-frames by `run.py`'s antfly/transformers systems) rather than re-running the
-model, so a grid search over dozens of configurations costs binarization
-time only.
+(`--format probs` in run.py / the antfly CLI contract) rather than re-running
+the model, so a grid search over thousands of configurations costs
+binarization time only. Dev probabilities are loaded once and reused across
+every grid point (`load_corpus`).
 
-Probs directories are expected to contain one `<uri>.npy` per manifest file
-entry.
+Supports multiple dev corpora (e.g. AMI SDM dev + VoxConverse dev): one grid
+pass computes, for every configuration, each dev corpus's own DER *and* a
+pooled DER (micro-averaged: summed missed+false-alarm+confusion over summed
+total across every dev file of every corpus). The config minimizing pooled
+DER at `--selection-collar` is the one evaluated on the eval corpora; each
+individual corpus's own best config is reported alongside it for comparison,
+but is not what gets evaluated.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import itertools
 import json
 from pathlib import Path
@@ -43,14 +49,15 @@ import numpy as np
 
 from postprocess import PostprocessConfig, binarize
 from run import build_report, load_manifest
+from score import Segment, parse_rttm, parse_uem, score_corpus
 
 DEFAULT_GRID = {
-    "onset": [0.4, 0.5, 0.6],
-    "offset": [0.3, 0.4, 0.5],
-    "onset_pad": [0.0, 0.1],
-    "offset_pad": [0.0, 0.1],
-    "min_speech": [0.0, 0.1],
-    "min_silence": [0.0, 0.1],
+    "onset": [0.25, 0.3, 0.4, 0.5, 0.6],
+    "offset": [0.25, 0.3, 0.4, 0.5, 0.6],
+    "onset_pad": [0.0, 0.1, 0.2],
+    "offset_pad": [0.0, 0.1, 0.2],
+    "min_speech": [0.0, 0.2, 0.5],
+    "min_silence": [0.0, 0.2, 0.5],
 }
 
 
@@ -63,73 +70,120 @@ def grid_configs(grid: dict[str, list[float]]):
         yield PostprocessConfig(**config)
 
 
-def load_probs(probs_dir, uri: str) -> np.ndarray:
-    return np.load(Path(probs_dir) / f"{uri}.npy")
+@dataclass
+class CachedFile:
+    uri: str
+    probs: np.ndarray
+    ref: list[Segment]
+    uem: list[tuple[float, float]] | None
+    num_speakers: int | None
 
 
-def hyp_segments_for_split(
-    files: list[dict], probs_dir, frame_seconds: float, config: PostprocessConfig
-) -> dict[str, list]:
-    hyp_by_uri = {}
+def load_corpus(files: list[dict], probs_dir) -> list[CachedFile]:
+    """Load every file's saved probs + parsed reference once, up front."""
+    probs_dir = Path(probs_dir)
+    cached = []
     for entry in files:
-        probs = load_probs(probs_dir, entry["uri"])
-        hyp_by_uri[entry["uri"]] = binarize(probs, frame_seconds, config)
-    return hyp_by_uri
+        uri = entry["uri"]
+        probs = np.load(probs_dir / f"{uri}.npy")
+        ref = parse_rttm(entry["rttm_path"]).get(uri, [])
+        uem = entry.get("uem")
+        cached.append(CachedFile(uri, probs, ref, uem, entry.get("num_speakers")))
+    return cached
 
 
-def corpus_der(files: list[dict], hyp_by_uri: dict[str, list], collar: float) -> float:
-    from score import parse_rttm, score_corpus
-
-    ref_by_uri = {}
-    for entry in files:
-        ref_by_uri[entry["uri"]] = parse_rttm(entry["rttm_path"]).get(entry["uri"], [])
-    result = score_corpus(ref_by_uri, hyp_by_uri, collar=collar)
-    return result.der
+def _hyp_by_uri(
+    cached: list[CachedFile], frame_seconds: float, config: PostprocessConfig
+):
+    return {c.uri: binarize(c.probs, frame_seconds, config) for c in cached}
 
 
-def tune(
-    dev_files: list[dict],
-    dev_probs_dir,
-    frame_seconds: float,
+def _score(cached: list[CachedFile], hyp_by_uri: dict, collar: float):
+    ref_by_uri = {c.uri: c.ref for c in cached}
+    uem_by_uri = {c.uri: c.uem for c in cached if c.uem} or None
+    return score_corpus(ref_by_uri, hyp_by_uri, uem_by_uri, collar=collar)
+
+
+def multi_corpus_tune(
+    dev_sets: dict[str, list[CachedFile]],
     grid: dict[str, list[float]],
+    frame_seconds: float,
     selection_collar: float = 0.25,
-) -> tuple[PostprocessConfig, float, list[dict]]:
-    """Return (best_config, best_dev_der, all_results) from a grid search."""
-    results = []
-    best_config, best_der = None, float("inf")
+) -> dict:
+    """One grid pass; per-corpus and pooled DER at every configuration.
+
+    Returns {"per_corpus": {name: {"best_config", "best_der", "results": [...]}},
+             "pooled": {"best_config", "best_der", "results": [...]}}.
+    `results` entries are {"config": ..., "der": ...} for every grid point,
+    in grid order, for every one of the per-corpus and pooled selections.
+    """
+    names = list(dev_sets)
+    per_corpus_results: dict[str, list[dict]] = {name: [] for name in names}
+    pooled_results: list[dict] = []
+    best = {name: (None, float("inf")) for name in names}
+    best_pooled = (None, float("inf"))
+
     for config in grid_configs(grid):
-        hyp_by_uri = hyp_segments_for_split(
-            dev_files, dev_probs_dir, frame_seconds, config
-        )
-        der = corpus_der(dev_files, hyp_by_uri, selection_collar)
-        results.append({"config": config.to_dict(), "dev_der": der})
-        if der < best_der:
-            best_config, best_der = config, der
-    if best_config is None:
-        raise ValueError("empty grid: no configuration satisfied offset <= onset")
-    return best_config, best_der, results
+        pooled_ref: dict[str, list[Segment]] = {}
+        pooled_hyp: dict[str, list[Segment]] = {}
+        pooled_uem: dict[str, list[tuple[float, float]]] = {}
+
+        for name in names:
+            cached = dev_sets[name]
+            hyp_by_uri = _hyp_by_uri(cached, frame_seconds, config)
+            der = _score(cached, hyp_by_uri, selection_collar).der
+            per_corpus_results[name].append({"config": config.to_dict(), "der": der})
+            if der < best[name][1]:
+                best[name] = (config, der)
+
+            for c in cached:
+                key = f"{name}::{c.uri}"
+                pooled_ref[key] = c.ref
+                pooled_hyp[key] = hyp_by_uri[c.uri]
+                if c.uem:
+                    pooled_uem[key] = c.uem
+
+        pooled_der = score_corpus(
+            pooled_ref, pooled_hyp, pooled_uem or None, collar=selection_collar
+        ).der
+        pooled_results.append({"config": config.to_dict(), "der": pooled_der})
+        if pooled_der < best_pooled[1]:
+            best_pooled = (config, pooled_der)
+
+    return {
+        "per_corpus": {
+            name: {
+                "best_config": best[name][0].to_dict() if best[name][0] else None,
+                "best_der": best[name][1],
+                "grid_size": len(per_corpus_results[name]),
+            }
+            for name in names
+        },
+        "pooled": {
+            "best_config": best_pooled[0].to_dict() if best_pooled[0] else None,
+            "best_der": best_pooled[1],
+            "grid_size": len(pooled_results),
+        },
+    }
 
 
-def evaluate_on_eval_split(
-    eval_corpus_name: str,
-    eval_files: list[dict],
-    eval_probs_dir,
+def evaluate_config_on_corpus(
+    corpus_name: str,
+    files: list[dict],
+    probs_dir,
     frame_seconds: float,
     config: PostprocessConfig,
     collars: tuple[float, ...],
     profile: str,
 ) -> dict:
-    hyp_by_uri = hyp_segments_for_split(
-        eval_files, eval_probs_dir, frame_seconds, config
-    )
-    per_file = {
-        entry["uri"]: {"num_ref_speakers": entry.get("num_speakers")}
-        for entry in eval_files
-    }
+    """Score one eval corpus under a fixed, already-chosen config."""
+    cached = load_corpus(files, probs_dir)
+    hyp_by_uri = _hyp_by_uri(cached, frame_seconds, config)
+    per_file = {c.uri: {"num_ref_speakers": c.num_speakers} for c in cached}
     report = build_report(
-        eval_corpus_name,
+        corpus_name,
         f"tuned_postprocess[{profile}]",
-        eval_files,
+        files,
         hyp_by_uri,
         per_file,
         collars,
@@ -143,10 +197,22 @@ def evaluate_on_eval_split(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
-    parser.add_argument("--dev-corpus", required=True, help="e.g. voxconverse_dev")
-    parser.add_argument("--dev-probs-dir", required=True)
-    parser.add_argument("--eval-corpus", required=True, help="e.g. voxconverse_test")
-    parser.add_argument("--eval-probs-dir", required=True)
+    parser.add_argument(
+        "--dev-corpora",
+        required=True,
+        help="Comma-separated manifest corpus keys, e.g. ami_sdm_dev,voxconverse_dev",
+    )
+    parser.add_argument(
+        "--eval-corpora",
+        required=True,
+        help="Comma-separated manifest corpus keys, e.g. ami_sdm_test,voxconverse_test",
+    )
+    parser.add_argument(
+        "--probs-root",
+        required=True,
+        help="Directory containing <probs-root>/<corpus>/<uri>.npy for every "
+        "dev and eval corpus named above",
+    )
     parser.add_argument(
         "--profile",
         required=True,
@@ -164,35 +230,71 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
-    dev_files = manifest["corpora"][args.dev_corpus]["files"]
-    eval_files = manifest["corpora"][args.eval_corpus]["files"]
+    dev_names = [n.strip() for n in args.dev_corpora.split(",") if n.strip()]
+    eval_names = [n.strip() for n in args.eval_corpora.split(",") if n.strip()]
+    probs_root = Path(args.probs_root)
 
     grid = dict(DEFAULT_GRID)
     if args.grid_json:
         grid.update(json.loads(Path(args.grid_json).read_text()))
 
-    best_config, best_dev_der, all_results = tune(
-        dev_files, args.dev_probs_dir, args.frame_seconds, grid, args.selection_collar
+    dev_sets = {
+        name: load_corpus(manifest["corpora"][name]["files"], probs_root / name)
+        for name in dev_names
+    }
+    tuning = multi_corpus_tune(
+        dev_sets, grid, args.frame_seconds, args.selection_collar
     )
+
+    pooled_config_dict = tuning["pooled"]["best_config"]
+    if pooled_config_dict is None:
+        raise ValueError("empty grid: no configuration satisfied offset <= onset")
+    chosen_config = PostprocessConfig(**pooled_config_dict)
 
     collars = tuple(float(c) for c in args.collars.split(","))
-    eval_report = evaluate_on_eval_split(
-        args.eval_corpus,
-        eval_files,
-        args.eval_probs_dir,
-        args.frame_seconds,
-        best_config,
-        collars,
-        args.profile,
-    )
-    eval_report["dev_corpus"] = args.dev_corpus
-    eval_report["dev_der_at_selection"] = best_dev_der
-    eval_report["grid_size"] = len(all_results)
+    eval_reports = {
+        name: evaluate_config_on_corpus(
+            name,
+            manifest["corpora"][name]["files"],
+            probs_root / name,
+            args.frame_seconds,
+            chosen_config,
+            collars,
+            args.profile,
+        )
+        for name in eval_names
+    }
 
-    Path(args.out).write_text(json.dumps(eval_report, indent=2) + "\n")
-    print(
-        json.dumps({k: v for k, v in eval_report.items() if k != "per_file"}, indent=2)
-    )
+    output = {
+        "profile": args.profile,
+        "dev_corpora": dev_names,
+        "eval_corpora": eval_names,
+        "selection_collar": args.selection_collar,
+        "tuning": tuning,
+        "chosen_config": pooled_config_dict,
+        "eval": eval_reports,
+    }
+    Path(args.out).write_text(json.dumps(output, indent=2) + "\n")
+
+    summary = {
+        "profile": args.profile,
+        "chosen_config": pooled_config_dict,
+        "tuning_summary": {
+            name: {"best_config": v["best_config"], "best_der": v["best_der"]}
+            for name, v in tuning["per_corpus"].items()
+        }
+        | {
+            "pooled": {
+                "best_config": tuning["pooled"]["best_config"],
+                "best_der": tuning["pooled"]["best_der"],
+            }
+        },
+        "eval_der": {
+            name: {collar: r["collars"][collar]["der"] for collar in r["collars"]}
+            for name, r in eval_reports.items()
+        },
+    }
+    print(json.dumps(summary, indent=2))
     return 0
 
 
