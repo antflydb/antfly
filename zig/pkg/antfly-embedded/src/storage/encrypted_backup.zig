@@ -39,6 +39,33 @@ const max_key_envelope = record.header_bytes + 3 * 1024 + record.max_wrapped_key
 pub const max_manifest_bytes = @import("../api/backups.zig").max_backup_manifest_bytes;
 const Prefix = [prefix_length]u8;
 
+fn selectWriteCipher(requested: ?Cipher, policy: ?[]const u8) !Cipher {
+    const value = policy orelse return requested orelse default_cipher;
+    const required: Cipher = if (std.mem.eql(u8, value, "aes256-gcm"))
+        .aes256_gcm
+    else if (std.mem.eql(u8, value, "xchacha20-poly1305"))
+        .xchacha20_poly1305
+    else
+        return error.InvalidBackupWriteCipherPolicy;
+    if (requested) |cipher| if (cipher != required) return error.BackupWriteCipherPolicyMismatch;
+    return required;
+}
+
+fn writeCipher(requested: ?Cipher) !Cipher {
+    return selectWriteCipher(requested, @import("antfly_platform").env.getenvSlice("ANTFLY_BACKUP_WRITE_CIPHER"));
+}
+
+test "encrypted backup stream write policy selects the enrolled cipher and rejects stale writers" {
+    try std.testing.expectEqual(Cipher.xchacha20_poly1305, try selectWriteCipher(null, null));
+    try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(.aes256_gcm, null));
+    try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(null, "aes256-gcm"));
+    try std.testing.expectEqual(Cipher.xchacha20_poly1305, try selectWriteCipher(.xchacha20_poly1305, "xchacha20-poly1305"));
+    try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, selectWriteCipher(.xchacha20_poly1305, "aes256-gcm"));
+    try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, selectWriteCipher(.aes256_gcm, "xchacha20-poly1305"));
+    try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(null, ""));
+    try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(.aes256_gcm, "AES"));
+}
+
 fn keyIdentity(id: []const u8) record.Identity {
     return .{ .scope = "antfly/backup-stream-key/v1", .key = id, .revision = 1 };
 }
@@ -157,17 +184,18 @@ pub const Sealer = struct {
         return initScoped(alloc, io, provider, null, manifest, out);
     }
 
-    pub fn initWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: Cipher, manifest: []const u8, out: *std.Io.Writer) !Sealer {
+    pub fn initWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, out: *std.Io.Writer) !Sealer {
         return initWithOptions(alloc, io, provider, null, cipher, manifest, out);
     }
 
     /// An application can bind the per-stream key to an independently trusted
     /// storage identity. Reading then requires the identical scoped identity.
     pub fn initScoped(alloc: Allocator, io: std.Io, provider: record.KeyProvider, expected: ?record.Identity, manifest: []const u8, out: *std.Io.Writer) !Sealer {
-        return initWithOptions(alloc, io, provider, expected, default_cipher, manifest, out);
+        return initWithOptions(alloc, io, provider, expected, null, manifest, out);
     }
 
-    fn initWithOptions(alloc: Allocator, io: std.Io, provider: record.KeyProvider, expected: ?record.Identity, cipher: Cipher, manifest: []const u8, out: *std.Io.Writer) !Sealer {
+    fn initWithOptions(alloc: Allocator, io: std.Io, provider: record.KeyProvider, expected: ?record.Identity, requested: ?Cipher, manifest: []const u8, out: *std.Io.Writer) !Sealer {
+        const cipher = try writeCipher(requested);
         if (manifest.len > max_manifest_bytes) return error.BackupManifestTooLarge;
         var prefix: Prefix = undefined;
         @memcpy(prefix[0..magic.len], magic);
@@ -246,10 +274,10 @@ pub const Sealer = struct {
 };
 
 pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
-    return sealWithCipher(alloc, io, provider, default_cipher, manifest, input, out);
+    return sealWithCipher(alloc, io, provider, null, manifest, input, out);
 }
 
-pub fn sealWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+pub fn sealWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
     var sealer = try Sealer.initWithCipher(alloc, io, provider, cipher, manifest, out);
     defer sealer.deinit(alloc);
     _ = try input.streamRemaining(&sealer.interface);
@@ -270,6 +298,7 @@ pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reade
 pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
     var header = try Header.read(alloc, old, input, null);
     defer header.key.deinit(alloc);
+    _ = try writeCipher(header.cipher);
     const id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower);
     const wrapped = try record.seal(alloc, io, new, keyIdentity(&id), header.key.bytes);
     defer alloc.free(wrapped);

@@ -4476,6 +4476,8 @@ fn encryptedArchiveError(err: anyerror, context: []const u8) capi.ErrorCode {
         error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => capi.recordError(.invalid_argument, "encrypted archive or wrapping key is invalid"),
         error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
         error.UnsupportedBackupEncryption => capi.recordError(.unsupported, "unsupported archive encryption version"),
+        error.InvalidBackupWriteCipherPolicy => capi.recordError(.invalid_argument, "invalid archive write cipher policy"),
+        error.BackupWriteCipherPolicyMismatch => capi.recordError(.invalid_argument, "archive cipher does not satisfy the write policy"),
         else => capi.mapErrorContext(err, context),
     };
 }

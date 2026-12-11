@@ -86,10 +86,10 @@ fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8)
 }
 
 pub fn encrypt(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8) !void {
-    return encryptWithCipher(alloc, io, input, output, keyring_path, .xchacha20_poly1305);
+    return encryptWithCipher(alloc, io, input, output, keyring_path, null);
 }
 
-pub fn encryptWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, cipher: Cipher) !void {
+pub fn encryptWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, cipher: ?Cipher) !void {
     const cwd = Dir.cwd();
     const companion_path = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{input});
     defer alloc.free(companion_path);
@@ -108,10 +108,10 @@ pub fn encryptWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output
 pub const Integrity = struct { size: u64, sha256: []const u8 };
 
 pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
-    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, .xchacha20_poly1305);
+    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null);
 }
 
-pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: Cipher) !void {
+pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher) !void {
     try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = .{ .manifest = manifest, .expected = expected, .cipher = cipher } });
 }
 
@@ -128,7 +128,7 @@ pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: 
 }
 
 const Operation = union(enum) {
-    encrypt: struct { manifest: []const u8, expected: ?Integrity, cipher: Cipher },
+    encrypt: struct { manifest: []const u8, expected: ?Integrity, cipher: ?Cipher },
     rewrap: []const u8,
     rekey: struct { new_keyring: []const u8, cipher: ?Cipher },
 };

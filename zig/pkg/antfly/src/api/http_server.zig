@@ -20388,6 +20388,7 @@ pub const ApiHttpServer = struct {
             error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
             error.NativeBackupManifestSigningRequired => error.NativeBackupManifestSigningRequired,
             error.NativeBackupManifestPolicyChanged => error.NativeBackupManifestPolicyChanged,
+            error.BackupWriteCipherPolicyMismatch, error.InvalidBackupWriteCipherPolicy => error.NativeBackupUnavailable,
             error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.BackupAttestationSignerUnavailable, error.InvalidBackupSignerCredential, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
             else => if (metadata_authority.isRetryableError(err)) error.NotLeader else blk: {
                 std.log.warn("encrypted table backup failed class={s}", .{@errorName(err)});

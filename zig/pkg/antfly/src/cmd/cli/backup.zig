@@ -130,7 +130,7 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
     const destination = output orelse return error.MissingArgument;
     const recovery = keyring orelse return error.BackupKeyRequired;
     switch (command) {
-        .encrypt => try encrypted.encryptWithCipher(allocator, io, source, destination, recovery, cipher orelse .xchacha20_poly1305),
+        .encrypt => try encrypted.encryptWithCipher(allocator, io, source, destination, recovery, cipher),
         .rewrap => try encrypted.rewrap(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
         .rekey => try encrypted.rekeyWithCipher(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired, cipher),
     }
@@ -419,7 +419,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
     };
 
     if (opts.export_existing) {
-        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?, opts.keyring, opts.cipher orelse .xchacha20_poly1305);
+        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?, opts.keyring, opts.cipher);
         try cli.output.acknowledge("backup");
         return;
     }
@@ -464,7 +464,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
         }
         try client.backupTable(tbl, .{ .backup_id = bid, .location = opts.location, .connection = connection, .format = selected_format });
         if (opts.bundle_out) |output_path|
-            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path, opts.keyring, opts.cipher orelse .xchacha20_poly1305);
+            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path, opts.keyring, opts.cipher);
         try cli.output.acknowledge("backup");
         if (!cli.isAgent()) cli.output.notice("Backup command successful.\n", .{});
         return;
@@ -531,7 +531,7 @@ fn writeBundleFromLocalBackup(
     backup_id: []const u8,
     output_path: []const u8,
     keyring_path: ?[]const u8,
-    archive_cipher: encrypted.Cipher,
+    archive_cipher: ?encrypted.Cipher,
 ) !void {
     try ensureExportPathAvailable(io, output_path);
     const backup_root = try backups_api.parseFileLocation(location_uri);

@@ -1456,6 +1456,17 @@ authenticates the format version, frame positions, manifest and
 terminator. It derives a fresh AES key for each group of 4,096 frames
 from the wrapped stream key using HKDF-SHA-384.
 
+Set `ANTFLY_BACKUP_WRITE_CIPHER` on each writer to require the enrolled AFE
+payload cipher. With `aes256-gcm` enrolled, new archives that omit the cipher
+use AES-256-GCM. An explicit XChaCha20 selection and a rewrap or rekey that
+would write XChaCha20 ciphertext fail before publication. Verification and
+restore still accept the authenticated historical format. Use explicit
+`rekey --cipher aes256-gcm` to migrate a historical archive. Install the policy
+on all coordinators, shard owners, backup tools and embedded writer processes.
+Older writers need their repository write permissions withdrawn before cutover.
+The policy covers AFE payloads. Lite pages, directory primaries and external
+key wrapping have their own cipher controls.
+
 To migrate retained ciphertext without writing a plaintext archive, use
 `antfly backup rekey` with the target cipher. An ordinary rekey preserves
 the input cipher. Rewrap preserves both the cipher and the encrypted

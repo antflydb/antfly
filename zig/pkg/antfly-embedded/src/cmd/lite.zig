@@ -493,10 +493,10 @@ fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.I
         var buffer: [8192]u8 = undefined;
         var writer = staged.file.writer(io, &buffer);
         var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
-        const cipher: backup_encryption.Cipher = switch (options.cipher orelse .xchacha20_poly1305) {
+        const cipher: ?backup_encryption.Cipher = if (options.cipher) |requested| switch (requested) {
             .xchacha20_poly1305 => .xchacha20_poly1305,
             .aes256_gcm => .aes256_gcm,
-        };
+        } else null;
         var sealer = try backup_encryption.Sealer.initWithCipher(allocator, io, keyring.provider(), cipher, "", &writer.interface);
         defer sealer.deinit(allocator);
         try exportSingleTableArchive(allocator, &lite, &sealer.interface);
