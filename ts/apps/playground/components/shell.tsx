@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { type DemoCategoryKey, demoCategories } from "@/lib/demos";
+import { WORKBENCH_DEMOS } from "@/lib/workbench-demos";
 import { DensityToggle } from "./density-toggle";
 import { ThemeToggle } from "./theme-toggle";
 
@@ -18,6 +19,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
           >
             Foundations
           </Link>
+        </div>
+        <div className="mb-6">
+          <h3 className="px-2 font-mono uppercase tracking-[0.1em] text-[11px] font-medium text-muted-foreground/70">
+            Console
+          </h3>
+          <ul className="mt-2 space-y-0.5">
+            {WORKBENCH_DEMOS.map((demo) => (
+              <li key={demo.layout}>
+                <Link
+                  href={`/console/workbench/${demo.layout}`}
+                  className="block rounded-none px-2 py-1.5 text-sm text-foreground/80 transition-colors hover:bg-accent hover:text-accent-foreground"
+                >
+                  {demo.name}
+                </Link>
+              </li>
+            ))}
+          </ul>
         </div>
         {(Object.keys(demoCategories) as DemoCategoryKey[]).map((key) => (
           <div key={key} className="mb-6">
