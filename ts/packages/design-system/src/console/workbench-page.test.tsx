@@ -1587,6 +1587,18 @@ describe("WorkbenchResult bar", () => {
     hrefFor: (view: string) => `/chunk?view=${view}`,
   };
 
+  it("breaks a long fact anywhere, so a narrow page does not cut it off", () => {
+    render(
+      <TestConsole>
+        {page({}, { content: hits(["a"]), ran: { model: `org/reranker@${"f".repeat(40)}` } })}
+      </TestConsole>
+    );
+    const value = document.querySelector('[data-slot="workbench-facts"] dd') as HTMLElement;
+    expect(value).toHaveTextContent(`org/reranker@${"f".repeat(40)}`);
+    expect(value.className).toContain("[overflow-wrap:anywhere]");
+    expect(value.className).toContain("min-w-0");
+  });
+
   it("has one order: the facts of what ran, the view control, the copy, then the page's actions", () => {
     render(
       <TestConsole>

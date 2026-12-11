@@ -359,9 +359,10 @@ interface Shown {
 
 function Fact({ fact }: { fact: WorkbenchFact }): React.JSX.Element {
   return (
-    <div className="flex items-baseline gap-1.5">
-      <dt className="text-muted-foreground">{fact.label}</dt>
-      <dd className="font-medium text-foreground tabular-nums">
+    // A value with no space in it, such as a model's name with its revision, breaks anywhere.
+    <div className="flex min-w-0 items-baseline gap-1.5">
+      <dt className="shrink-0 text-muted-foreground">{fact.label}</dt>
+      <dd className="min-w-0 font-medium text-foreground tabular-nums [overflow-wrap:anywhere]">
         {fact.status ? <StatusLabel {...fact.status} /> : fact.value}
       </dd>
     </div>
