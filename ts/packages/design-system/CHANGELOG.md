@@ -38,6 +38,9 @@
 - `ListFilter`, the name field of `ConfirmDialog` and the search field of `StepChecklist`
   are drawn by `FormField`, so their labels look like every other field's label. The JSON
   editor of a field is named with `aria-label` in place of a hidden label.
+- `Chart` with `kind="bar"` fills each series' bars with a pattern over its color (solid,
+  stripes, dots, lines, grid), and its legend draws each swatch the same way, so no two
+  series are told apart by color alone.
 - `SkipToContent` and `ConsoleContent` are new: a "Skip to content" link, shown when it
   has the focus, and the region it leads to.
 - `ConfirmDialog` hands the focus back to the control that opened it. When that control

@@ -487,6 +487,32 @@ describe("Chart series, told apart without color", () => {
   });
 });
 
+describe("Bar chart series, told apart without color", () => {
+  beforeEach(() => {
+    stubBrowser();
+  });
+
+  it("fills the bars of every series with its own pattern as well as its own color", () => {
+    const names = Array.from({ length: 12 }, (_, index) => `model-${index}`);
+    render(chart({ kind: "bar", series: names.map((name) => ({ name, values: [1, 2, 3] })) }));
+
+    const samples = [...document.querySelectorAll("li svg pattern")].map((pattern) => {
+      const fill = pattern.querySelector("rect")?.getAttribute("fill");
+      return `${fill}|${pattern.getAttribute("data-mark")}`;
+    });
+    expect(samples).toHaveLength(12);
+    // Twelve series, more than there are colors, and no two filled the same way.
+    expect(new Set(samples).size).toBe(12);
+    expect(new Set(samples.map((sample) => sample.split("|")[1])).size).toBeGreaterThan(1);
+    // Each swatch is filled by its own pattern, which draws marks over the color.
+    for (const item of document.querySelectorAll("li")) {
+      const pattern = item.querySelector("pattern") as SVGPatternElement;
+      expect(item.querySelector("svg > rect")).toHaveAttribute("fill", `url(#${pattern.id})`);
+    }
+    expect(document.querySelectorAll("li svg pattern :is(path, circle)").length).toBeGreaterThan(0);
+  });
+});
+
 describe("Chart that could not be refreshed", () => {
   beforeEach(() => {
     stubBrowser();

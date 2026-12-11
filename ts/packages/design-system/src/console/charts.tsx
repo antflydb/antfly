@@ -90,6 +90,50 @@ function seriesDash(index: number): string | undefined {
   return LINE_DASHES[index % LINE_DASHES.length];
 }
 
+/**
+ * The fill patterns of bars, for the same reason as the line patterns: a
+ * series of bars has a color and a pattern, so neighbours that look alike in
+ * color are still told apart. The first series is solid.
+ */
+const BAR_MARKS = ["solid", "stripes", "dots", "lines", "grid"] as const;
+type BarMark = (typeof BAR_MARKS)[number];
+
+function seriesMark(index: number): BarMark {
+  return BAR_MARKS[index % BAR_MARKS.length] ?? "solid";
+}
+
+/** The marks a pattern draws over the series' color, in a tile of 6 by 6. */
+function markPath(mark: BarMark): string | null {
+  switch (mark) {
+    case "stripes":
+      return "M-1,1 l2,-2 M0,6 l6,-6 M5,7 l2,-2";
+    case "lines":
+      return "M0,3 h6";
+    case "grid":
+      return "M3,0 v6 M0,3 h6";
+    default:
+      return null;
+  }
+}
+
+/** One series' fill: its color, with its pattern drawn over it in the page's background. */
+function BarPattern({ id, index }: { id: string; index: number }): React.JSX.Element {
+  const mark = seriesMark(index);
+  const path = markPath(mark);
+  return (
+    <pattern id={id} patternUnits="userSpaceOnUse" width="6" height="6" data-mark={mark}>
+      <rect width="6" height="6" fill={seriesColor(index)} />
+      {mark === "dots" ? <circle cx="3" cy="3" r="1.25" fill="var(--background)" /> : null}
+      {path ? <path d={path} stroke="var(--background)" strokeWidth="1.5" /> : null}
+    </pattern>
+  );
+}
+
+/** A name for a pattern, from an id React made, that can stand in `url(#…)`. */
+function patternId(base: string, index: number): string {
+  return `${base.replace(/[^a-zA-Z0-9_-]/g, "")}-bar-${index}`;
+}
+
 function ChartValues({
   title,
   labels,
@@ -183,6 +227,7 @@ export function Chart({
 }: ChartProps): React.JSX.Element {
   const titleId = useId();
   const summaryId = useId();
+  const patternBase = useId();
   const drawn = series.filter((item) => item.values.some((value) => value !== null));
   const config: ChartConfig = Object.fromEntries(
     drawn.map((item, index) => [seriesKey(index), { label: item.name, color: seriesColor(index) }])
@@ -267,13 +312,18 @@ export function Chart({
           <ChartContainer config={config} className="aspect-auto h-56 w-full">
             {kind === "bar" ? (
               <BarChart data={data} accessibilityLayer={false}>
+                <defs>
+                  {drawn.map((item, index) => (
+                    <BarPattern key={item.name} id={patternId(patternBase, index)} index={index} />
+                  ))}
+                </defs>
                 {axes}
                 {tooltip}
                 {drawn.map((item, index) => (
                   <Bar
                     key={item.name}
                     dataKey={seriesKey(index)}
-                    fill={`var(--color-${seriesKey(index)})`}
+                    fill={`url(#${patternId(patternBase, index)})`}
                     radius={2}
                     isAnimationActive={false}
                   />
@@ -304,11 +354,18 @@ export function Chart({
             {drawn.map((item, index) => (
               <li key={item.name} className="inline-flex items-center gap-1.5">
                 {kind === "bar" ? (
-                  <span
-                    aria-hidden="true"
-                    className="size-2 rounded-full bg-(--swatch)"
-                    style={{ "--swatch": seriesColor(index) } as React.CSSProperties}
-                  />
+                  // The same color and pattern as the series' bars.
+                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+                    <defs>
+                      <BarPattern id={patternId(`${patternBase}-key`, index)} index={index} />
+                    </defs>
+                    <rect
+                      width="12"
+                      height="12"
+                      rx="2"
+                      fill={`url(#${patternId(`${patternBase}-key`, index)})`}
+                    />
+                  </svg>
                 ) : (
                   // The same color and pattern as the series' line.
                   <svg aria-hidden="true" width="24" height="8" viewBox="0 0 24 8">
