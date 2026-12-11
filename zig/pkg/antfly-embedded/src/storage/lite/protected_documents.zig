@@ -1491,21 +1491,38 @@ pub const Table = opaque {
     /// Read both enrolled key envelopes and prove current control of their
     /// providers before publishing this physical identity in the catalog.
     pub fn confirmEnrollment(self: *Table, operator_secret: []const u8) ![16]u8 {
-        return self.confirmEnrollmentWithWrapping(operator_secret, null);
+        return self.confirmEnrollmentWithWrapping(operator_secret, .none);
     }
 
-    fn confirmEnrollmentWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) ![16]u8 {
+    const EnrollmentWrapping = union(enum) {
+        none,
+        require_ids: ReplicaCheckpointWrappingIds,
+        require_digest: [32]u8,
+    };
+
+    fn confirmEnrollmentWithWrapping(self: *Table, operator_secret: []const u8, wrapping: EnrollmentWrapping) ![16]u8 {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         var generation = try s.authenticatedGeneration();
         defer generation.deinit(s.alloc);
         const encoded = try s.authenticatedFieldRecord();
         defer s.alloc.free(encoded);
-        if (wrapping) |ids| {
-            if (!std.mem.eql(u8, ids.file, try State.fileWrappingId(generation.envelope)) or
-                !std.mem.eql(u8, ids.field, (try record.decode(encoded)).key_id)) return error.Forbidden;
+        switch (wrapping) {
+            .none => {},
+            .require_ids => |ids| {
+                if (!std.mem.eql(u8, ids.file, try State.fileWrappingId(generation.envelope)) or
+                    !std.mem.eql(u8, ids.field, (try record.decode(encoded)).key_id)) return error.Forbidden;
+            },
+            .require_digest => |expected| {
+                const digest = try key_policy.managedReplicaWrappingDigest(try State.fileWrappingId(generation.envelope), (try record.decode(encoded)).key_id);
+                if (!std.crypto.timing_safe.eql([32]u8, expected, digest)) return error.Forbidden;
+            },
         }
         return generation.cipher.file_id;
+    }
+
+    pub fn requireReplicaWrappingDigest(self: *Table, operator_secret: []const u8, digest: [32]u8) !void {
+        _ = try self.confirmEnrollmentWithWrapping(operator_secret, .{ .require_digest = digest });
     }
 
     /// Reauthenticate the two active wrappers even if their unwrapped data
@@ -1595,7 +1612,7 @@ pub const Table = opaque {
     }
 
     fn verifiedArchiveFileIdWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) ![16]u8 {
-        const id = try self.confirmEnrollmentWithWrapping(operator_secret, wrapping);
+        const id = try self.confirmEnrollmentWithWrapping(operator_secret, if (wrapping) |ids| .{ .require_ids = ids } else .none);
         const checked = try self.state().connection.backend.check();
         if (!checked.valid) return error.CorruptInput;
         return id;
@@ -1986,6 +2003,10 @@ pub const ColumnTable = opaque {
 
     pub fn confirmEnrollment(self: *ColumnTable, operator_secret: []const u8) ![16]u8 {
         return self.table().confirmEnrollment(operator_secret);
+    }
+
+    pub fn requireReplicaWrappingDigest(self: *ColumnTable, operator_secret: []const u8, digest: [32]u8) !void {
+        try self.table().requireReplicaWrappingDigest(operator_secret, digest);
     }
 
     pub fn verifyArchiveAccess(self: *ColumnTable, operator_secret: []const u8) !void {

@@ -513,15 +513,7 @@ pub const Rotation = struct {
     }
 
     pub fn wrappingDigest(file_key_id: []const u8, field_key_id: []const u8) ![32]u8 {
-        const Identity = local.common_secret_record.Identity;
-        try (Identity{ .scope = "managed-file", .key = file_key_id, .revision = 1 }).validate();
-        try (Identity{ .scope = "managed-field", .key = field_key_id, .revision = 1 }).validate();
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/managed-table/rotation-wrappers/v1\x00");
-        hash.update(file_key_id);
-        hash.update(&.{0});
-        hash.update(field_key_id);
-        return hash.finalResult();
+        return local.common_config.primary_key_policy.managedReplicaWrappingDigest(file_key_id, field_key_id);
     }
 
     pub fn requireWrappingKeys(self: Rotation, file_key_id: []const u8, field_key_id: []const u8) !void {

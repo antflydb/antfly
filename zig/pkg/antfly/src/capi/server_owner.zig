@@ -4473,6 +4473,14 @@ fn managedFileVerifyCheckpointImpl(owner: ?*anyopaque, request: *const kernel_ow
     return .ok;
 }
 
+pub fn managedFileRequireWrappingDigest(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileWrappingDigestRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.operator_secret.ptr == null or request.operator_secret.len < 32 or request.operator_secret.len > 4096) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.requireWrappingDigest(request.operator_secret.slice(), request.digest) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn managedFileRead(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult) callconv(.c) kernel_owner_abi.Status {
     return managedFileReadImpl(owner, request, out_row, null);
 }

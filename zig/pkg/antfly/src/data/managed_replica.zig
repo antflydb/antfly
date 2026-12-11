@@ -44,9 +44,19 @@ pub const Authority = placement_mod.Authority;
 pub const CohortSelection = struct {
     cut: checkpoint_wire.CohortCut,
     manifest_sha256: [32]u8,
+    rotation: ?Rotation = null,
+
+    pub const Rotation = struct {
+        sequence: u64,
+        wrapping_sha256: [32]u8,
+    };
+
+    fn matchesCheckpoint(self: CohortSelection, other: CohortSelection) bool {
+        return std.meta.eql(self.cut, other.cut) and std.crypto.timing_safe.eql([32]u8, self.manifest_sha256, other.manifest_sha256);
+    }
 };
 
-fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) !void {
+fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) ![32]u8 {
     const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     const ticket = parsed.value;
@@ -57,6 +67,7 @@ fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: manage
     try rotation.requireWrappingKeys(wrapping.file, wrapping.field);
     if (selection.cut.term != rotation.cut_term or selection.cut.index != rotation.cut_index or
         !std.crypto.timing_safe.eql([32]u8, selection.manifest_sha256, rotation.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+    return rotation.wrapping_sha256;
 }
 
 pub const Node = struct {
@@ -82,6 +93,11 @@ pub const Node = struct {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, cut.group, self.node_id);
         defer layout.deinit(a);
         return std.fmt.allocPrint(a, "{s}/cohort-rotation/rotation-{d}-{d}-{d}-{d}-{x}", .{ layout.root_dir, sequence, cut.index, cut.term, cut.donor, &selection.manifest_sha256 });
+    }
+
+    fn selectedCohortPath(self: Node, a: std.mem.Allocator, selection: CohortSelection) ![]u8 {
+        if (selection.rotation) |rotation| return self.cohortRotationPath(a, selection, rotation.sequence);
+        return self.cohortGenerationPath(a, selection);
     }
 
     fn cohortSelectionIdentity(self: Node, plan: managed_file.Plan, output: []u8) !local.common_secret_record.Identity {
@@ -129,6 +145,24 @@ pub const Node = struct {
         if (cut.group != plan.group.group_id or cut.index == 0 or cut.term == 0 or cut.donor == 0 or
             !std.meta.eql(plan.cohort_digest, @as(?[32]u8, cut.cohort)) or std.mem.allEqual(u8, &selection.manifest_sha256, 0))
             return error.InvalidManagedApplyIdentity;
+        if (selection.rotation) |rotation| {
+            if (rotation.sequence == 0 or std.mem.allEqual(u8, &rotation.wrapping_sha256, 0)) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
+    fn requireSelectionAdvance(previous: CohortSelection, selection: CohortSelection) !void {
+        if (selection.cut.index < previous.cut.index or selection.cut.term < previous.cut.term) return error.InvalidManagedApplyIdentity;
+        if (previous.rotation) |old| {
+            const next = selection.rotation orelse return error.InvalidManagedApplyIdentity;
+            if (next.sequence < old.sequence or
+                (next.sequence == old.sequence and !std.crypto.timing_safe.eql([32]u8, next.wrapping_sha256, old.wrapping_sha256)))
+                return error.InvalidManagedApplyIdentity;
+        }
+        if (selection.cut.index == previous.cut.index) {
+            const next = selection.rotation orelse return error.InvalidManagedApplyIdentity;
+            const prior_sequence = if (previous.rotation) |old| old.sequence else 0;
+            if (next.sequence <= prior_sequence or !selection.matchesCheckpoint(previous)) return error.InvalidManagedApplyIdentity;
+        }
     }
 
     pub fn writeCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, selection: CohortSelection) !void {
@@ -143,13 +177,13 @@ pub const Node = struct {
         defer lock.close(io);
         if (try self.readCohortSelection(a, io, plan)) |previous| {
             if (std.meta.eql(previous, selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
-            if (selection.cut.index <= previous.cut.index or selection.cut.term < previous.cut.term) return error.InvalidManagedApplyIdentity;
+            try requireSelectionAdvance(previous, selection);
         }
         const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
         defer a.free(key_path);
         var key_bytes: [224]u8 = undefined;
         var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-        const clear = try std.json.Stringify.valueAlloc(a, selection, .{});
+        const clear = try std.json.Stringify.valueAlloc(a, selection, .{ .emit_null_optional_fields = false });
         defer a.free(clear);
         const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try self.cohortSelectionIdentity(plan, &key_bytes), clear);
         defer a.free(encoded);
@@ -733,6 +767,12 @@ pub const ManagedFileOwner = struct {
         };
     }
 
+    pub fn requireWrappingDigest(self: *ManagedFileOwner, operator_secret: []const u8, digest: [32]u8) !void {
+        switch (self.selected.owner) {
+            inline else => |owner| try owner.requireReplicaWrappingDigest(operator_secret, digest),
+        }
+    }
+
     pub fn copyArchive(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt) !void {
         switch (self.selected.owner) {
             inline else => |owner| try owner.copyReplicaArchiveSnapshot(operator_secret, destination, expected),
@@ -772,7 +812,7 @@ pub const ManagedFileOwner = struct {
             return error.InvalidManagedApplyIdentity;
         var manifest_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &manifest_digest, .{});
-        try requireRotationTicket(a, ticket_bytes, self.plan, self.reporter, input.sequence, .{
+        _ = try requireRotationTicket(a, ticket_bytes, self.plan, self.reporter, input.sequence, .{
             .cut = input.cut,
             .manifest_sha256 = manifest_digest,
         }, .{ .file = input.file_key_id, .field = input.field_key_id });
@@ -1093,6 +1133,14 @@ pub const ManagedFileOwnerRef = struct {
             abi.antfly_managed_file_verify_checkpoint(self.native, &request, &result);
         try kernel_errors.statusToError(status);
         return decodeCheckpointReceipt(result);
+    }
+
+    fn requireWrappingDigest(self: ManagedFileOwnerRef, operator_secret: []const u8, digest: [32]u8) !void {
+        if (!linked) return self.native.requireWrappingDigest(operator_secret, digest);
+        try kernel_errors.statusToError(kernel_abi.antfly_managed_file_require_wrapping_digest(self.native, &.{
+            .operator_secret = .fromSlice(operator_secret),
+            .digest = digest,
+        }));
     }
 
     pub fn copyArchive(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt) !void {
@@ -2621,6 +2669,7 @@ pub const Replica = struct {
     /// The recipient's enrolled keys and the independently authorized cut
     /// must validate the primary, projection and WAL as one generation.
     pub fn verifyCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring) !void {
+        if (selection.rotation != null) return error.InvalidManagedApplyIdentity;
         var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, null);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
@@ -2629,19 +2678,26 @@ pub const Replica = struct {
 
     /// Recheck the pending reservation and the authenticated wrapping IDs in
     /// the published primary before the Raft installer can select the cut.
-    pub fn verifyCohortRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring, rotation: CohortRotation) !void {
+    pub fn verifyCohortRotation(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring, rotation: CohortRotation) !CohortSelection {
         const plan = rotation.ticket.entry.plan;
+        if (selection.rotation != null or recipient_state.commit_index > selection.cut.index) return error.InvalidManagedApplyIdentity;
         try Node.validateSelection(plan, selection);
         const wrapping: ReplicaCheckpointWrappingIds = .{ .file = rotation.file_key_id, .field = rotation.field_key_id };
         const encoded = try node.fetchManagedFileRotation(a, io, rotation.ticket, rotation.catalog, rotation.context, rotation.sequence);
         defer a.free(encoded);
-        try requireRotationTicket(a, encoded, plan, rotation.ticket.reporter, rotation.sequence, selection, wrapping);
+        const digest = try requireRotationTicket(a, encoded, plan, rotation.ticket.reporter, rotation.sequence, selection, wrapping);
         const root = try node.cohortRotationPath(a, selection, rotation.sequence);
         defer a.free(root);
         var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, wrapping);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, recipient_state);
+        try rotation.context.ensureActive();
+        return .{
+            .cut = selection.cut,
+            .manifest_sha256 = selection.manifest_sha256,
+            .rotation = .{ .sequence = rotation.sequence, .wrapping_sha256 = digest },
+        };
     }
 
     const CheckedCohortGeneration = struct {
@@ -2652,7 +2708,7 @@ pub const Replica = struct {
 
         fn requireSelection(self: *const CheckedCohortGeneration, selection: CohortSelection, recipient: raft.HardState) !void {
             const candidate = self.replica.wal.store.hard_state;
-            if (!std.meta.eql(self.selection, selection) or candidate.current_term != recipient.current_term or
+            if (!self.selection.matchesCheckpoint(selection) or recipient.commit_index > selection.cut.index or candidate.current_term != recipient.current_term or
                 candidate.voted_for != recipient.voted_for or candidate.commit_index != selection.cut.index)
                 return error.InvalidManagedApplyIdentity;
         }
@@ -2693,7 +2749,8 @@ pub const Replica = struct {
         errdefer admission.deinit();
         var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);
         defer transfer.deinit(a);
-        const root = try node.cohortGenerationPath(a, selection);
+        try Node.validateSelection(ticket.file.entry.plan, selection);
+        const root = try node.selectedCohortPath(a, selection);
         defer a.free(root);
         const lifecycle = local.storage_db_generation_lifecycle;
         var lease = (try lifecycle.acquirePublishedGenerationReadWithIo(a, root, io)) orelse return error.InvalidReplicaState;
@@ -2702,6 +2759,7 @@ pub const Replica = struct {
         defer a.free(primary_path);
         const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path);
         errdefer primary.deinit();
+        if (selection.rotation) |rotation| try primary.requireWrappingDigest(secret, rotation.wrapping_sha256);
         var opened = try openCohortFor(a, io, node, admission.placement, admission.cohort, admission.scope, root, selection.cut, .{
             .scope = transfer.scope,
             .keyring_path = transfer.keyring_path,
@@ -2710,7 +2768,7 @@ pub const Replica = struct {
             opened.replica.deinit();
             opened.lease.deinit();
         }
-        if (!std.meta.eql(opened.selection, selection)) return error.InvalidManagedApplyIdentity;
+        if (!opened.selection.matchesCheckpoint(selection)) return error.InvalidManagedApplyIdentity;
         if (recipient_state) |state| try opened.requireSelection(selection, state);
         opened.replica.cohort = admission.cohort;
         opened.replica.row_scope = admission.scope;
@@ -2730,6 +2788,7 @@ pub const Replica = struct {
     /// Switch the durable selection only while the installer has quiesced
     /// the old Raft owner's progress and is ready to replace it.
     pub fn selectCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, selection: CohortSelection, transfer: policy.SnapshotKeyring) !void {
+        if (selection.rotation != null) return error.InvalidManagedApplyIdentity;
         const expected = selection.cut;
         try ticket.validate(a);
         if (expected.index < self.wal.store.hard_state.commit_index) return error.InvalidManagedApplyIdentity;
@@ -2745,12 +2804,12 @@ pub const Replica = struct {
     pub fn openSelectedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, transfer: policy.SnapshotKeyring) !?RecoveredCohortGeneration {
         try ticket.validate(a);
         const selection = (try node.readCohortSelection(a, io, ticket.entry.plan)) orelse return null;
-        const root = try node.cohortGenerationPath(a, selection);
+        const root = try node.selectedCohortPath(a, selection);
         defer a.free(root);
-        return try self.openCohortGenerationAt(a, io, node, ticket, secret, fields, grant_secret, root, selection.cut, transfer, selection.manifest_sha256);
+        return try self.openCohortGenerationAt(a, io, node, ticket, secret, fields, grant_secret, root, selection.cut, transfer, selection);
     }
 
-    fn openCohortGenerationAt(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, selected_digest: ?[32]u8) !RecoveredCohortGeneration {
+    fn openCohortGenerationAt(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, selection: ?CohortSelection) !RecoveredCohortGeneration {
         const plan = ticket.entry.plan;
         if (plan.group.group_id != expected.group or plan.replica_id != self.placement.record.replica_id or
             !std.meta.eql(plan.cohort_digest, @as(?[32]u8, expected.cohort))) return error.InvalidManagedApplyIdentity;
@@ -2759,14 +2818,17 @@ pub const Replica = struct {
             opened.replica.deinit();
             opened.lease.deinit();
         }
-        if (selected_digest) |digest| {
-            if (!std.crypto.timing_safe.eql([32]u8, digest, opened.selection.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        if (selection) |selected| {
+            if (!opened.selection.matchesCheckpoint(selected)) return error.InvalidManagedApplyIdentity;
         }
         const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
         defer a.free(primary_path);
         const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, grant_secret, primary_path);
         errdefer primary.deinit();
         if (!std.meta.eql(opened.receipt, try primary.appliedReceipt())) return error.InvalidManagedApplyIdentity;
+        if (selection) |selected| {
+            if (selected.rotation) |rotation| try primary.requireWrappingDigest(secret, rotation.wrapping_sha256);
+        }
 
         const cohort = self.cohort.?;
         var scope = self.row_scope.?;

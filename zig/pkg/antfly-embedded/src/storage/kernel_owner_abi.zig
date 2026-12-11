@@ -613,6 +613,12 @@ pub const ManagedFileVerifyRotationRequest = extern struct {
     field_key_id: BorrowedBytes,
 };
 
+pub const ManagedFileWrappingDigestRequest = extern struct {
+    version: u32 = abi_version,
+    operator_secret: BorrowedBytes,
+    digest: [32]u8,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2676,6 +2682,11 @@ pub extern fn antfly_managed_file_verify_rotation(
     owner: ?*anyopaque,
     request: *const ManagedFileVerifyRotationRequest,
     out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_require_wrapping_digest(
+    owner: ?*anyopaque,
+    request: *const ManagedFileWrappingDigestRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read(

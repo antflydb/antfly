@@ -97983,6 +97983,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     wrong_verify.field_key_id = .fromSlice("field");
     try std.testing.expectEqual(.forbidden, abi.antfly_managed_file_verify_rotation(rotation_handle, &wrong_verify, &verified_receipt));
     {
+        var rotated_handle: ?*anyopaque = null;
+        defer abi.antfly_managed_file_close(rotated_handle);
+        try std.testing.expectEqual(.ok, abi.antfly_managed_file_open_checkpoint(&rotation_open, .fromSlice(kernel_stage.destination), .fromSlice(grant_secret), &rotated_handle));
+        const require_digest: abi.ManagedFileWrappingDigestRequest = .{ .operator_secret = .fromSlice(secret), .digest = rotation.rotation.wrapping_sha256 };
+        try std.testing.expectEqual(.ok, abi.antfly_managed_file_require_wrapping_digest(rotated_handle, &require_digest));
+        try std.testing.expectEqual(.forbidden, abi.antfly_managed_file_require_wrapping_digest(rotation_handle, &require_digest));
+    }
+    {
         const candidate_owner = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
             .checkpoint_path = kernel_stage.destination,
             .create_if_missing = false,
@@ -98027,10 +98035,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const rotation_root = try first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication);
     defer a.free(rotation_root);
     try std.testing.expectEqualStrings(rotation_path, rotation_root);
-    try first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, stale_input.hard_state, stage_input.transfer_keys, rotation_publication));
+    const verified_rotation_selection = try first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication);
+    try std.testing.expectEqual(rotation.rotation.sequence, verified_rotation_selection.rotation.?.sequence);
+    try std.testing.expectEqual(rotation.rotation.wrapping_sha256, verified_rotation_selection.rotation.?.wrapping_sha256);
     try std.testing.expectError(error.PathAlreadyExists, first_host.replica.publishCohortRotation(a, io, rotation_reader, secret, candidate_input, rotation_publication));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ordinary_path, .{}));
     try std.testing.expectEqualDeep(selected_before_rotation, try rotation_reader.readCohortSelection(a, io, rotation.plan));
+    try first_host.replica.publishCohortGeneration(a, io, rotation_reader, secret, ordinary_path, candidate_input.projection_path, candidate_input.primary_path, candidate_input.cut, candidate_input.hard_state, candidate_input.sealed_manifest, candidate_input.transfer);
+    try rotation_reader.writeCohortSelection(a, io, rotation.plan, rotation_selection);
+    try std.testing.expectEqual(rotation_selection, (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?);
+    try rotation_reader.writeCohortSelection(a, io, rotation.plan, verified_rotation_selection);
+    try rotation_reader.writeCohortSelection(a, io, rotation.plan, verified_rotation_selection);
+    const cold_rotation_selection = (try rotation_reader.readCohortSelection(a, io, rotation.plan)).?;
+    try std.testing.expectEqual(verified_rotation_selection, cold_rotation_selection);
+    var reverted_selection = rotation_selection;
+    reverted_selection.cut.index += 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.writeCohortSelection(a, io, rotation.plan, reverted_selection));
+    var changed_wrapping_selection = verified_rotation_selection;
+    changed_wrapping_selection.cut.index += 1;
+    changed_wrapping_selection.rotation.?.wrapping_sha256[0] ^= 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.writeCohortSelection(a, io, rotation.plan, changed_wrapping_selection));
     {
         const rotated_primary = try std.fs.path.join(scratch, &.{ rotation_root, "primary.aflite" });
         const candidate = try provisioner.ManagedFileOwner.open(a, io, rotation_reader, rotation_ticket.file, secret, fields.path, .{
@@ -98060,8 +98085,16 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try cwd.renamePreserve(old_primary, .cwd(), rotated_primary, io);
         try first_host.replica.verifyCohortGeneration(a, io, rotation_reader, secret, rotation_root, rotation_selection, rotation_hard_state, stage_input.transfer_keys);
         try std.testing.expectError(error.Forbidden, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, rotation_publication));
+        try std.testing.expectError(error.Forbidden, provisioner.Replica.openSelectedBootstrap(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, cold_rotation_selection));
         try cwd.renamePreserve(rotated_primary, .cwd(), old_primary, io);
         try cwd.renamePreserve(saved_primary, .cwd(), rotated_primary, io);
+    }
+    {
+        var reopened_rotation = try provisioner.Replica.openSelectedBootstrap(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, cold_rotation_selection);
+        defer reopened_rotation.deinit();
+        try std.testing.expectEqual(checkpoint_index, reopened_rotation.wal.durableCompletedAppliedIndex());
+        const reopened_file = reopened_rotation.row_owner.?;
+        try std.testing.expectEqual(receipt, (try reopened_file.appliedReceipt()).?);
     }
 
     const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);

@@ -3224,9 +3224,15 @@ The candidate path includes the reservation sequence and sealed manifest
 digest. The routine checkpoint selector uses a separate path. The rotation
 verifier refreshes the signed reservation and checks the actual file and
 field wrapping IDs from the authenticated primary before accepting its
-receipt. Cutover still needs to fence the retiring owner, bind selection
-to current metadata authorization, and persist the wrapping policy across
-restart and subsequent checkpoint recovery.
+receipt. It returns a selection that includes the reservation sequence and
+digest of both wrapping IDs. The durable selection record accepts a
+rotation at the same checkpoint only for the same cut and manifest.
+Cold startup uses the recorded sequence to locate the generation and
+checks its authenticated wrappers before admitting the primary. A later
+selection must retain a valid rotation sequence and wrapping digest.
+Live cutover still needs to fence the retiring owner, bind selection to
+current metadata authorization, and carry the selected wrapping policy
+forward when receiving a later checkpoint.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
 IDs and committed receipt. It rejected a cut behind the captured commit
@@ -3246,6 +3252,14 @@ exported storage kernel verifier rejected each wrong key ID independently
 and returned the exact receipt and conditional outcome for the authorized
 primary. A cancelled reservation prevented a later verification of the
 prepared candidate.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `3b6cb19a5093`
+sealed the verified rotation selection over a routine selection at the
+same cut and reopened it through the bootstrap recovery path. Recovery
+returned the selected cut and receipt and rejected a substituted primary
+under the old wrapping keys. The record rejected dropping the rotation
+policy or changing its digest under the same sequence. The exported
+storage kernel applied the same digest check to an already opened primary.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

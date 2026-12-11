@@ -153,6 +153,19 @@ pub const SnapshotBinding = struct {
     }
 };
 
+/// Bind both authenticated wrapping identities in a managed replica rotation.
+pub fn managedReplicaWrappingDigest(file_key_id: []const u8, field_key_id: []const u8) ![32]u8 {
+    const contract = @import("secret_contract.zig");
+    try contract.validateName(file_key_id);
+    try contract.validateName(field_key_id);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/managed-table/rotation-wrappers/v1\x00");
+    hash.update(file_key_id);
+    hash.update(&.{0});
+    hash.update(field_key_id);
+    return hash.finalResult();
+}
+
 /// The catalog and file owner authenticate identical canonical definition
 /// bytes. An absent relational schema selects a distinct document domain.
 pub fn managedTablePolicyDigest(description: []const u8, issuer: []const u8, schema: ?[]const u8) [32]u8 {
