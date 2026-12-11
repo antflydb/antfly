@@ -41,6 +41,17 @@ body or terminator, and a truncated terminator all left the destination
 unpublished. The test recovered the full document after deleting the
 transport archive and key and cold-restarting the destination.
 
+The pinned Linux ARM64 CLI `16e571bdf7dd` rejected a damaged Lite
+archive. Its next restore to the same path failed when Linux reused
+the discarded staging inode and the old coordination file supplied
+stale redo state. The CLI now stages each portable restore in a
+fresh private directory beside the destination and removes the
+directory and its coordination files after use. The stripped macOS
+arm64 CLI `d1c97683554c` passed all four focused archive recovery cases,
+including retrying the same Lite destination after archive corruption.
+The patched Linux build still needs to repeat that case.
+[Archive recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
+
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
 format produced the following results. File sizes include companion files.
