@@ -33,6 +33,7 @@ import {
   TOOLS,
   USERS_PATH,
 } from "@/lib/routes";
+import { ADD_SECRET_PATH } from "@/lib/secrets";
 import { isExternalAuthMode } from "@/runtime-config";
 import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
 import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
@@ -53,8 +54,11 @@ import ModelsPage from "./pages/ModelsPage";
 import RagPlaygroundPage from "./pages/RagPlaygroundPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
-import { SecretsPage } from "./pages/SecretsPage";
 import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
+import { AddSecretPage } from "./pages/secrets/AddSecretPage";
+import { SecretPage } from "./pages/secrets/SecretPage";
+import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
+import { SecretsPage } from "./pages/secrets/SecretsPage";
 import TableDetailsPage from "./pages/TableDetailsPage";
 import TablesListPage from "./pages/TablesListPage";
 import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
@@ -181,14 +185,15 @@ function AppContent() {
                         />
                       )}
                       {showLocalAdminRoutes && (
-                        <Route
-                          path={SECRETS_PATH}
-                          element={
-                            <PrivateRoute requiredPermission={ADMIN}>
-                              <SecretsPage />
-                            </PrivateRoute>
-                          }
-                        />
+                        <>
+                          <Route path={SECRETS_PATH} element={<SecretsPage />} />
+                          <Route path={ADD_SECRET_PATH} element={<AddSecretPage />} />
+                          <Route path={`${SECRETS_PATH}/:secretKey`} element={<SecretPage />} />
+                          <Route
+                            path={`${SECRETS_PATH}/:secretKey/settings`}
+                            element={<SecretSettingsPage />}
+                          />
+                        </>
                       )}
                     </>
                   )}

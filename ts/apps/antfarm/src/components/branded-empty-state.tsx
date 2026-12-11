@@ -93,15 +93,6 @@ export function NoUsersState() {
   );
 }
 
-export function NoSecretsState() {
-  return (
-    <AntyEmptyState
-      title="No secrets stored"
-      description="Add secrets to securely store API keys, tokens, and other sensitive configuration."
-    />
-  );
-}
-
 export function PlaygroundEmptyState() {
   return (
     <AntyEmptyState

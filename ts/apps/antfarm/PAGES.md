@@ -631,15 +631,28 @@ Present when Antfarm handles sign-in.
 
 Present when Antfarm handles sign-in.
 
-- **List columns:** Key, Source (File, Environment, Both), Environment variable, Updated.
-  Create: "Add secret". When the server has no writable secret store the button is
-  disabled with that reason.
+A person who is not an administrator sees one notice in place of each of these pages.
+The API never returns a value, so no page shows one.
+
+- **List columns:** Key, Configured in (File, Environment, Both), Source (the store whose
+  value is in use: This server, Environment, or the name of an outside source),
+  Environment variable, Updated. Key, Configured in, Source and Updated sort. Create: "Add
+  secret". When the server has no writable secret store the button is disabled with that
+  reason.
+- **Filter:** by key, shown when the list is long enough to need it.
+- **Empty:** "No secrets yet. A secret holds an API key or credential that models and
+  connections use."
 - **Add secret:** 1. Provider: OpenAI, Anthropic, Gemini, Cohere, OpenRouter, or a custom
-  key. 2. Value. A warning when the page is not served over HTTPS or from this machine.
-- **Secret (Detail):** header: key, copyable. Facts: Source, Environment variable,
-  Updated. Action: "Settings", for a secret this server stores.
-- **Secret settings:** Value (replace). Danger: "Delete secret". The dialog states that a
-  value from the environment or an outside source may become active again.
+  key, which adds a Key field. 2. Value, hidden until "Show value" is checked. A warning
+  when the page is served over HTTP from another machine. A key this server already
+  stores is not replaced here: the page says to use the secret's settings. Cancel returns
+  to Secrets. Success lands on the secret's page.
+- **Secret (Detail):** header: key; identity line: the key, copyable. Facts: Configured
+  in, Source, Environment variable, Updated. Action: "Settings", for a secret this server
+  stores.
+- **Secret settings:** for a secret this server stores. Value (replace). Danger: "Delete
+  secret". The dialog states that a value from the environment or an outside source may
+  become active again.
 
 ## 6. Entry and account pages
 
@@ -672,7 +685,10 @@ All of it is kept in this browser.
   templates from that package.
 - **Data.** Antfarm adopts TanStack Query for data in this rebuild. Each page reads
   through query hooks over `@antfly/sdk` and passes `loading` and `error` to its
-  template; mutations invalidate the queries they change.
+  template; mutations invalidate the queries they change. Each noun has a data module,
+  `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
+  file, `src/hooks/use-{noun}.ts`. Where the SDK has no method for an endpoint (secrets),
+  the data module sends the request itself with `apiRequest`.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
   the identifying parts of a workbench request are kept in the address. The "selected
   table" context is replaced by the `{table}` route parameter.
@@ -727,4 +743,5 @@ Until each exists, the page works as described in the right-hand column.
 | List the reprocess jobs of a table (a job can be started, read by ID, advanced and cancelled, and cannot be listed) | A reprocess job is reachable only through the address that holds its ID |
 | Read one connection by ID (`GET /db/v1/connections` is the only read) | Connection loads the list and picks one |
 | Read one model by name (`GET /ai/v1/models` is the only read) | Model loads the list and picks one |
+| Read one secret by key (`GET /db/v1/secrets` is the only read) | Secret loads the list and picks one |
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
