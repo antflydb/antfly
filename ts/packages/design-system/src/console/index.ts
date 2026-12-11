@@ -203,5 +203,6 @@ export {
   type WorkbenchRun,
   type WorkbenchSample,
   type WorkbenchStep,
+  type WorkbenchTurn,
   type WorkbenchViews,
 } from "./workbench-page";

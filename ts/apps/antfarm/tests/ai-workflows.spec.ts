@@ -766,7 +766,7 @@ test.describe("AI workflow routes", () => {
       await page.getByLabel("Question", { exact: true }).fill("What happened?");
       await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
-      await page.locator("summary", { hasText: "Options" }).click();
+      await page.getByRole("button", { name: "Options", exact: true }).click();
       if (setting === "result limit") {
         await page.getByLabel("Result limit", { exact: true }).fill("20");
       } else {

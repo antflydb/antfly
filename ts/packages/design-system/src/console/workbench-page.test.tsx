@@ -97,11 +97,29 @@ describe("WorkbenchPage", () => {
 
   it("keeps rarely changed options in a closed group inside the request, with their values", () => {
     render(page());
-    const options = screen.getByText("Options").closest("details") as HTMLDetailsElement;
-    expect(options.open).toBe(false);
+    const trigger = screen.getByRole("button", { name: "Options" });
+    const options = trigger.closest('[data-slot="workbench-options"]') as HTMLElement;
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
     expect(options.closest("form")).not.toBeNull();
     // A closed group still holds its fields, so their values are part of the request.
-    expect(within(options).getByLabelText("Limit", { selector: "input" })).toHaveValue("10");
+    const limit = within(options).getByLabelText("Limit", { selector: "input" });
+    expect(limit).toHaveValue("10");
+    expect(limit.closest('[data-slot="collapsible-content"]')).toHaveAttribute(
+      "data-state",
+      "closed"
+    );
+  });
+
+  it("opens the options with a button that says whether they are open, and does not run", () => {
+    const onRun = vi.fn();
+    render(page({ onRun }));
+    const trigger = screen.getByRole("button", { name: "Options" });
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.getByLabelText("Limit", { selector: "input" }).closest("[data-state]")
+    ).toHaveAttribute("data-state", "open");
+    expect(onRun).not.toHaveBeenCalled();
   });
 
   it("says what running shows before the first run", () => {
@@ -1395,16 +1413,70 @@ describe("WorkbenchPage layouts", () => {
       expect(onRun).not.toHaveBeenCalled();
     });
 
-    it("follows new turns", () => {
-      const scroll = vi.fn();
-      Element.prototype.scrollIntoView = scroll;
+    it("follows new turns in the message scroller, and adds no live region of its own", () => {
       const { rerender } = render(chat());
-      expect(scroll).not.toHaveBeenCalled();
+      expect(document.querySelector('[data-slot="message-scroller"]')).toBeNull();
       rerender(chat({}, ["What is an alate?"]));
-      expect(scroll).toHaveBeenCalled();
-      const calls = scroll.mock.calls.length;
+      const viewport = screen.getByRole("region", { name: "Turns" });
+      expect(viewport).toHaveAttribute("data-slot", "message-scroller-viewport");
+      expect(viewport).toHaveTextContent("What is an alate?");
+      expect(viewport.querySelector('[role="log"]')).toBeNull();
       rerender(chat({}, ["What is an alate?", "A winged ant."]));
-      expect(scroll.mock.calls.length).toBeGreaterThan(calls);
+      // The scroller stays mounted as turns are added, so it keeps its place.
+      expect(screen.getByRole("region", { name: "Turns" })).toBe(viewport);
+      expect(viewport).toHaveTextContent("A winged ant.");
+    });
+
+    describe("with turns the template draws", () => {
+      const turns = [
+        { id: "t1", asked: "What is an alate?", answer: <p>A winged ant.</p> },
+        { id: "t2", asked: "When do they fly?" },
+      ];
+      const talk = (given = turns, props: Partial<WorkbenchPageProps> = {}, onClear = vi.fn()) =>
+        chat(props, [], { conversation: { onClear, turns: given } });
+
+      it("draws each turn as what was asked and its answer, in a list inside the scroller", () => {
+        render(talk());
+        const list = within(screen.getByRole("region", { name: "Turns" })).getByRole("list");
+        const items = within(list).getAllByRole("listitem");
+        expect(items).toHaveLength(2);
+        const [first, second] = items as [HTMLElement, HTMLElement];
+        const asked = first.querySelector('[data-slot="workbench-turn-asked"]') as HTMLElement;
+        expect(asked).toHaveTextContent("Asked: What is an alate?");
+        expect(asked.closest('[data-slot="message"]')).toHaveAttribute("data-align", "end");
+        expect(first.querySelector('[data-slot="workbench-turn-answer"]')).toHaveTextContent(
+          "Answer: A winged ant."
+        );
+        // A turn with no answer yet shows what was asked alone.
+        expect(second.querySelector('[data-slot="workbench-turn-answer"]')).toBeNull();
+        expect(second).toHaveAttribute("data-message-id", "t2");
+      });
+
+      it("shows what running shows while there are no turns, and offers the clear once there are", () => {
+        const onClear = vi.fn();
+        const { rerender } = render(talk([], {}, onClear));
+        expect(screen.getByText("Asking shows the answer.")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Clear conversation" })).toBeNull();
+        rerender(talk(turns, {}, onClear));
+        expect(screen.queryByText("Asking shows the answer.")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Clear conversation" }));
+        expect(onClear).toHaveBeenCalledTimes(1);
+      });
+
+      it("draws the turns as a plain list in a layout that does not follow them", () => {
+        render(talk(turns, { layout: "beside" }));
+        expect(document.querySelector('[data-slot="message-scroller"]')).toBeNull();
+        const list = document.querySelector('[data-slot="workbench-turns"]') as HTMLElement;
+        expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+      });
+
+      it("counts the turns as the result a second step waits for", () => {
+        const next = { label: "Rerank results", onRun: vi.fn() };
+        const { rerender } = render(talk([], { run: { label: "Ask question", next } }));
+        expect(screen.getByRole("button", { name: "Rerank results" })).toBeDisabled();
+        rerender(talk(turns, { run: { label: "Ask question", next } }));
+        expect(screen.getByRole("button", { name: "Rerank results" })).toBeEnabled();
+      });
     });
 
     it("refuses a result that is not an exchange", () => {

@@ -92,7 +92,7 @@ test("a question is asked, answered with its sources, followed up and cleared", 
   const run = content(page).getByRole("button", { name: "Ask question" });
   await expect(run).toBeDisabled();
 
-  await content(page).locator("summary", { hasText: "Options" }).click();
+  await content(page).getByRole("button", { name: "Options", exact: true }).click();
   await content(page).getByLabel("Suggest follow-up questions").click();
   await content(page).getByLabel("Rate confidence in the answer").click();
   await question(page).fill("Which rivers are cold?");
@@ -140,7 +140,7 @@ test("the index a question is searched in is kept in the address", async ({ page
     queries: [{ retrievers: { titles: { semantic: { index: "titles" } } } }],
   });
 
-  await content(page).locator("summary", { hasText: "Options" }).click();
+  await content(page).getByRole("button", { name: "Options", exact: true }).click();
   await content(page).getByLabel("Index", { exact: true }).click();
   await page.getByRole("option", { name: /No vector index/ }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/ask\?retrieval=planned$/);
@@ -195,7 +195,7 @@ test("the answer pipeline lists its steps, draws them, and keeps the view in the
   await expect(
     content(page).getByText("Run the pipeline to see the steps that answer the question.")
   ).toBeVisible();
-  await content(page).locator("summary", { hasText: "Options" }).click();
+  await content(page).getByRole("button", { name: "Options", exact: true }).click();
   await content(page).getByLabel("Classify the question").click();
   await content(page).getByLabel("Suggest follow-up questions").click();
   await question(page).fill("Which rivers are cold?");
@@ -238,7 +238,7 @@ test("Ask and Answer pipeline fit a phone", async ({ page }) => {
     ["/tables/docs/ask/pipeline?view=diagram", "Run pipeline"],
   ] as const) {
     await page.goto(path);
-    await content(page).locator("summary", { hasText: "Options" }).click();
+    await content(page).getByRole("button", { name: "Options", exact: true }).click();
     await content(page).getByLabel("Classify the question").click();
     await content(page).getByLabel("Rate confidence in the answer").click();
     await question(page).fill("Which rivers are cold?");

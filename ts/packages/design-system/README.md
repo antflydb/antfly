@@ -563,10 +563,10 @@ previous result kept and marked while the next run loads and under a failure, an
 |--------|------|---------|
 | How it runs | `run.on`, on `WorkbenchPage` | `"button"` (default), with `run.label`. `"change"` runs when `run.request` changes, and `"typing"` after a pause of 400 ms. Both leave the label out, and a status line stands where the button would. |
 | Steps | `run.next`, `run.also` | One run (default). `run.next` is a second named step, held until the result has something in it. `run.also` is at most two plain buttons that run the same request another way. A page gives one of the two. |
-| Layout | `layout` | `"beside"` (default): the request beside the result where the content area is at least 960 pixels wide, and stacked below that, request first. `"stacked"`: the request over the result, at full width. `"conversation"`: the turns first and the request under them, where Enter in the text area sends and the page follows new turns. The three share one page column and one left edge. A conversation keeps its turns and its request to a reading width from that edge. |
+| Layout | `layout` | `"beside"` (default): the request beside the result where the content area is at least 960 pixels wide, and stacked below that, request first. `"stacked"`: the request over the result, at full width. `"conversation"`: the turns first and the request under them, where Enter in the text area sends and the turns follow the newest one. The three share one page column and one left edge. A conversation keeps its turns and its request to a reading width from that edge. |
 | First view, views | `views`, `raw`, `parts`, on `WorkbenchResult` | `views` holds two to four views of the same result, and the chosen one is in the address. `raw` adds "Raw" as the last view. `parts` is the second control, for a result in several parts. |
 | Comparing | `keep` | Left out for none. A before and after inside one result is drawn by the page. `keep` adds "Keep for comparison" and "Stop comparing". |
-| Controls | `options`, on `WorkbenchRequest`; `refine`, on `WorkbenchResult` | `options` is the closed "Options" group, for what is set once. `refine` holds controls that filter the shown result without a run. |
+| Controls | `options`, on `WorkbenchRequest`; `refine`, on `WorkbenchResult` | `options` is the closed "Options" group, for what is set once. It opens with a button, and keeps its fields and their values while it is closed. `refine` holds controls that filter the shown result without a run. |
 | Actions on a result | `copy`, `actions`, `extending` | "Copy {noun}" first, then at most three of the page's own. `extending` is the sentence shown while an action adds to the result in place. |
 
 The frame's own parts:
@@ -593,6 +593,13 @@ The frame's own parts:
   of the request and the result.
 - **`WorkbenchRequest`'s `against`** shows the thing the workbench runs against after the
   fields, with the link that opens its own page to edit it.
+- **`conversation.turns`** hands the list of turns to the template. Each turn is an
+  `id`, what was `asked` and, once some of it has arrived, the `answer`, which holds
+  whatever the page shows for it. The template draws the turns with the `Message`
+  primitives, and in the conversation layout inside the `MessageScroller` primitive,
+  which follows the newest turn until the person scrolls back. A page that gives `turns`
+  gives no `children`. A page that draws its own turns gives them as `children`, and the
+  conversation layout still scrolls and follows them.
 - **`WorkbenchPageSkeleton`** takes the same `layout`.
 
 A page keeps what a person typed and did not send wherever it likes (`localStorage`). The
@@ -613,8 +620,14 @@ The request beside the result, with a drawing first and samples:
   onCancel={cancel}
 >
   <WorkbenchRequest options={<SeparatorField />}>
-    <TextField />
-    <SizeSlider />
+    <FormField label="Text">
+      {(control) => <Textarea {...control} value={text} onChange={changeText} />}
+    </FormField>
+    <FormField label="Chunk size" description={`${size} characters`}>
+      {(control) => (
+        <Slider {...control} aria-label="Chunk size" value={[size]} onValueChange={changeSize} />
+      )}
+    </FormField>
   </WorkbenchRequest>
   <WorkbenchResult
     title="Chunks"
@@ -625,7 +638,13 @@ The request beside the result, with a drawing first and samples:
     raw={{ request: JSON.stringify(request, null, 2), response: result?.json }}
     copy={result ? { label: "Copy chunks", value: result.text } : undefined}
   >
-    {result ? view === "table" ? <ChunkTable result={result} /> : <MarkedText result={result} /> : undefined}
+    {result ? (
+      view === "table" ? (
+        <ChunkTable result={result} />
+      ) : (
+        <HighlightedText text={result.text} noun="chunk" spans={result.chunks} />
+      )
+    ) : undefined}
   </WorkbenchResult>
 </WorkbenchPage>
 ```
@@ -675,10 +694,15 @@ A conversation:
     title="Conversation"
     before="Asking a question shows the answer and its sources."
     partial
-    conversation={{ onClear: clear }}
-  >
-    {turns.length > 0 ? <Turns turns={turns} /> : undefined}
-  </WorkbenchResult>
+    conversation={{
+      onClear: clear,
+      turns: turns.map((turn) => ({
+        id: turn.id,
+        asked: turn.question,
+        answer: turn.answer ? <Answer turn={turn} /> : undefined,
+      })),
+    }}
+  />
 </WorkbenchPage>
 ```
 

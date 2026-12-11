@@ -1,5 +1,6 @@
 "use client";
 
+import { ChevronRight } from "lucide-react";
 import {
   createContext,
   type FormEvent,
@@ -18,12 +19,21 @@ import {
   DashboardPageTitle,
 } from "@/components/compound/dashboard-page";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Message, MessageContent, MessageGroup } from "@/components/ui/message";
+import {
+  MessageScroller,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from "@/components/ui/message-scroller";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
@@ -110,6 +120,7 @@ export function WorkbenchRequest({
 }: WorkbenchRequestProps): React.JSX.Element {
   const layout = useContext(WorkbenchContext)?.layout ?? "stacked";
   const againstId = useId();
+  const [optionsOpen, setOptionsOpen] = useState(false);
   return (
     <div
       className={cn(
@@ -142,12 +153,29 @@ export function WorkbenchRequest({
         </section>
       ) : null}
       {options ? (
-        <details className="group/options flex flex-col">
-          <summary className="w-fit cursor-pointer text-sm font-medium text-foreground">
-            Options
-          </summary>
-          <div className="flex flex-col gap-4 pt-4">{options}</div>
-        </details>
+        <Collapsible
+          open={optionsOpen}
+          onOpenChange={setOptionsOpen}
+          className="flex w-full min-w-0 flex-col items-start gap-4"
+          data-slot="workbench-options"
+        >
+          <CollapsibleTrigger asChild>
+            <Button type="button" variant="outline" size="sm">
+              <ChevronRight
+                aria-hidden="true"
+                className={cn("transition-transform", optionsOpen && "rotate-90")}
+              />
+              Options
+            </Button>
+          </CollapsibleTrigger>
+          {/* A closed group keeps its fields, so their values stay part of the request. */}
+          <CollapsibleContent
+            forceMount
+            className="flex w-full min-w-0 flex-col gap-4 data-[state=closed]:hidden"
+          >
+            {options}
+          </CollapsibleContent>
+        </Collapsible>
       ) : null}
     </div>
   );
@@ -189,6 +217,19 @@ export interface WorkbenchRan {
   time?: string;
   /** At most three facts of the page's own, shown after those. */
   more?: WorkbenchFact[];
+}
+
+/** One turn of an exchange: what the person asked, and the answer to it. */
+export interface WorkbenchTurn {
+  /** Tells the turn from the others. */
+  id: string;
+  /** What the person asked, as they wrote it. */
+  asked: ReactNode;
+  /**
+   * The answer, with whatever the page shows under it (its sources, its
+   * steps). Left out until some of it has arrived.
+   */
+  answer?: ReactNode;
 }
 
 /** One earlier run held beside the next. */
@@ -286,11 +327,13 @@ export interface WorkbenchResultProps {
   extending?: string | null;
   /**
    * Set when the result is an exchange, such as a conversation with a model.
-   * Each turn is then added to `children` and the earlier turns stay while the
-   * request runs. "Clear conversation" empties it.
+   * The earlier turns stay while the request runs, and "Clear conversation"
+   * empties it. With `turns` the template draws the list of turns and the page
+   * gives what each one holds, and `children` are left out. Without `turns`
+   * the page draws the turns itself, as `children`.
    */
-  conversation?: { onClear: () => void };
-  /** The result. Left out until there is one. */
+  conversation?: { onClear: () => void; turns?: WorkbenchTurn[] };
+  /** The result. Left out until there is one, and when `conversation.turns` is given. */
   children?: ReactNode;
 }
 
@@ -317,6 +360,96 @@ function Fact({ fact }: { fact: WorkbenchFact }): React.JSX.Element {
         {fact.status ? <StatusLabel {...fact.status} /> : fact.value}
       </dd>
     </div>
+  );
+}
+
+/** One turn: what was asked at the end of the line, and the answer under it. */
+function Turn({ turn }: { turn: WorkbenchTurn }): React.JSX.Element {
+  const answered = turn.answer !== null && turn.answer !== undefined && turn.answer !== false;
+  return (
+    <MessageGroup className="gap-3" data-slot="workbench-turn">
+      <Message align="end">
+        <MessageContent>
+          <div
+            className="max-w-[85%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap text-foreground"
+            data-slot="workbench-turn-asked"
+          >
+            <span className="sr-only">Asked: </span>
+            {turn.asked}
+          </div>
+        </MessageContent>
+      </Message>
+      {answered ? (
+        <Message>
+          <MessageContent>
+            <div className="min-w-0" data-slot="workbench-turn-answer">
+              <span className="sr-only">Answer: </span>
+              {turn.answer}
+            </div>
+          </MessageContent>
+        </Message>
+      ) : null}
+    </MessageGroup>
+  );
+}
+
+/**
+ * The turns of a conversation layout. They scroll in a region of their own
+ * that follows the newest turn, unless the person has scrolled away from the
+ * end to read an earlier one. The request stays in view under it.
+ */
+function TurnScroller({
+  list,
+  children,
+}: {
+  /** True when the children are the turns themselves, one item each. */
+  list: boolean;
+  children: ReactNode;
+}): React.JSX.Element {
+  return (
+    <MessageScrollerProvider autoScroll>
+      <MessageScroller className="h-auto">
+        <MessageScrollerViewport
+          aria-label="Turns"
+          className="h-auto max-h-[max(16rem,calc(100svh-30rem))]"
+        >
+          {/* The result announces what changes, so the turns are not a second live region. */}
+          <MessageScrollerContent role={list ? "list" : "none"} className="gap-6">
+            {children}
+          </MessageScrollerContent>
+        </MessageScrollerViewport>
+      </MessageScroller>
+    </MessageScrollerProvider>
+  );
+}
+
+/** The list of turns the template draws from `conversation.turns`. */
+function Turns({
+  turns,
+  follows,
+}: {
+  turns: WorkbenchTurn[];
+  follows: boolean;
+}): React.JSX.Element {
+  if (follows) {
+    return (
+      <TurnScroller list>
+        {turns.map((turn) => (
+          <MessageScrollerItem key={turn.id} messageId={turn.id} role="listitem">
+            <Turn turn={turn} />
+          </MessageScrollerItem>
+        ))}
+      </TurnScroller>
+    );
+  }
+  return (
+    <ol className="flex min-w-0 flex-col gap-6" data-slot="workbench-turns">
+      {turns.map((turn) => (
+        <li key={turn.id} className="min-w-0">
+          <Turn turn={turn} />
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -388,7 +521,7 @@ export function WorkbenchResult({
   keep,
   extending,
   conversation,
-  children,
+  children: drawn,
 }: WorkbenchResultProps): React.JSX.Element {
   const workbench = useContext(WorkbenchContext);
   if (!workbench) {
@@ -439,6 +572,19 @@ export function WorkbenchResult({
     );
   }
   const { running, onRetry, layout, samples, resets } = workbench;
+  // A conversation layout follows new turns, through the message scroller.
+  const follows = layout === "conversation";
+  const turns = conversation?.turns;
+  let children: ReactNode = drawn;
+  if (turns) {
+    children = turns.length > 0 ? <Turns turns={turns} follows={follows} /> : undefined;
+  } else if (follows && drawn !== null && drawn !== undefined && drawn !== false) {
+    children = (
+      <TurnScroller list={false}>
+        <MessageScrollerItem>{drawn}</MessageScrollerItem>
+      </TurnScroller>
+    );
+  }
   const { navigate } = useConsole();
   const headingId = useId();
   const staleId = useId();
@@ -509,26 +655,6 @@ export function WorkbenchResult({
 
   const facts = factsOf(shown?.ran);
   const line = shown?.summary;
-
-  // In a conversation the page follows new turns, unless the person has
-  // scrolled away from the end to read an earlier one.
-  const end = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
-  const follows = layout === "conversation";
-  useEffect(() => {
-    const element = end.current;
-    if (!follows || !element || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry) atEnd.current = entry.isIntersecting;
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [follows]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the page follows when the turns change
-  useEffect(() => {
-    if (!follows || !hasResult || !atEnd.current) return;
-    end.current?.scrollIntoView?.({ block: "nearest" });
-  }, [follows, hasResult, children, running]);
 
   const controls =
     showsViews ||
@@ -790,7 +916,6 @@ export function WorkbenchResult({
         announced. It takes no room unless it shows the sentence.
       */}
       <div
-        ref={end}
         role="status"
         aria-live="polite"
         className={nothing ? undefined : "sr-only"}
@@ -1000,8 +1125,10 @@ export function WorkbenchPage({
   if (layout === "conversation" && !result.conversation) {
     throw new Error("The result of a conversation layout is an exchange. See DESIGN.md.");
   }
-  const hasResult =
-    result.children !== null && result.children !== undefined && result.children !== false;
+  const resultTurns = (result.conversation as WorkbenchResultProps["conversation"])?.turns;
+  const hasResult = resultTurns
+    ? resultTurns.length > 0
+    : result.children !== null && result.children !== undefined && result.children !== false;
 
   const stepRunning = run.next?.running === true || also.some((step) => step.running === true);
   const running = run.running === true || stepRunning;
