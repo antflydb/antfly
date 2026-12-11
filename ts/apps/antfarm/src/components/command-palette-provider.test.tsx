@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { commandIndex } from "@/data/commands";
 import { CommandPaletteProvider } from "./command-palette-provider";
 
 const setTheme = vi.hoisted(() => vi.fn());
@@ -72,6 +73,11 @@ describe("the command palette", () => {
       "Create table",
       "Toggle theme",
     ]);
+  });
+
+  it("matches by meaning only to its own entries, under the names it shows them by", () => {
+    const shown = entries(openPalette("/secrets"));
+    expect(commandIndex.commands.map((command) => command.label).sort()).toEqual(shown.sort());
   });
 
   it("adds the table's sidebar items and its three actions inside a table", () => {

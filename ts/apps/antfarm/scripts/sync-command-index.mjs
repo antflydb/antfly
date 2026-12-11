@@ -9,6 +9,20 @@ const appRoot = path.resolve(dirname, "..");
 const definitionsPath = path.join(appRoot, "src/data/command-definitions.json");
 const indexPath = path.join(appRoot, "src/data/command-index.json");
 const checkOnly = process.argv.includes("--check");
+// --embed <url> computes the embeddings that are missing by asking an Antfly server's
+// embed endpoint, such as http://localhost:8080/ai/v1/embed, with the index's model.
+const embedUrl = optionValue("--embed");
+// --model <name> changes the index's model, which computes every embedding again.
+const modelOption = optionValue("--model");
+const DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2";
+
+function optionValue(name) {
+  const at = process.argv.indexOf(name);
+  if (at === -1) return undefined;
+  const value = process.argv[at + 1];
+  if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
+  return value;
+}
 const commandTypes = new Set(["navigation", "action"]);
 const commandGroups = new Set(["navigation", "tools", "quickActions"]);
 const commandActions = new Set(["toggle-theme"]);
@@ -125,30 +139,54 @@ function buildEmbeddingLookup(index) {
   return byText;
 }
 
-function buildIndex(definitions, existingIndex) {
-  const embeddingByText = buildEmbeddingLookup(existingIndex);
-  const model = existingIndex.model ?? "all-MiniLM-L6-v2";
-  const dimension = existingIndex.dimension ?? 384;
+async function embed(model, texts) {
+  const response = await fetch(embedUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, input: texts }),
+  });
+  if (!response.ok) {
+    throw new Error(`${embedUrl} answered ${response.status}: ${await response.text()}`);
+  }
+  const body = await response.json();
+  return body.data.map((entry) => entry.embedding);
+}
+
+async function buildIndex(definitions, existingIndex) {
+  const model = modelOption ?? existingIndex.model ?? DEFAULT_MODEL;
+  // An embedding is reused only while its model, label and description are unchanged.
+  const embeddingByText =
+    model === existingIndex.model ? buildEmbeddingLookup(existingIndex) : new Map();
+  const semantic = definitions.filter((command) => command.semantic);
+  const missing = semantic.filter((command) => !embeddingByText.has(embeddingKey(command)));
+  if (missing.length > 0 && embedUrl && !checkOnly) {
+    const vectors = await embed(model, missing.map(embeddingKey));
+    missing.forEach((command, i) => {
+      embeddingByText.set(embeddingKey(command), vectors[i]);
+    });
+  }
+  const dimension =
+    model === existingIndex.model
+      ? (existingIndex.dimension ?? 384)
+      : (embeddingByText.values().next().value?.length ?? 384);
   const missingEmbeddings = [];
 
-  const commands = definitions
-    .filter((command) => command.semantic)
-    .map((command) => {
-      const embedding = embeddingByText.get(embeddingKey(command));
-      if (!embedding) {
-        missingEmbeddings.push(command.id);
-        return null;
-      }
-      if (embedding.length !== dimension) {
-        throw new Error(
-          `${command.id} embedding dimension ${embedding.length} does not match index dimension ${dimension}`
-        );
-      }
-      return {
-        ...commandMetadata(command),
-        embedding,
-      };
-    });
+  const commands = semantic.map((command) => {
+    const embedding = embeddingByText.get(embeddingKey(command));
+    if (!embedding) {
+      missingEmbeddings.push(command.id);
+      return null;
+    }
+    if (embedding.length !== dimension) {
+      throw new Error(
+        `${command.id} embedding dimension ${embedding.length} does not match index dimension ${dimension}`
+      );
+    }
+    return {
+      ...commandMetadata(command),
+      embedding,
+    };
+  });
 
   if (missingEmbeddings.length > 0) {
     throw new Error(
@@ -156,8 +194,8 @@ function buildIndex(definitions, existingIndex) {
         "Missing embeddings for semantic commands:",
         ...missingEmbeddings.map((id) => `- ${id}`),
         "",
-        "Run the embedding refresh flow for these commands, then rerun this script.",
-        "This script intentionally reuses only embeddings whose label and description are unchanged.",
+        "Rerun with --embed <url> to compute them, where <url> is the embed endpoint of an",
+        `Antfly server that runs ${model}, such as http://localhost:8080/ai/v1/embed.`,
       ].join("\n")
     );
   }
@@ -212,12 +250,12 @@ function formatWithBiome(filePath) {
   }
 }
 
-function main() {
+async function main() {
   const definitions = readJson(definitionsPath);
   const existingIndex = readJson(indexPath);
   validateDefinitions(definitions);
 
-  const nextIndex = buildIndex(definitions, existingIndex);
+  const nextIndex = await buildIndex(definitions, existingIndex);
 
   if (sameIndex(existingIndex, nextIndex)) {
     if (!checkOnly) {
@@ -238,4 +276,4 @@ function main() {
   console.log(`Wrote ${path.relative(appRoot, indexPath)}`);
 }
 
-main();
+await main();
