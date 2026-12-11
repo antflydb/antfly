@@ -121670,12 +121670,20 @@ test "passage replacement times final acknowledgement through autonomous dense c
     const marker_vector = Fixture.vectorFor(0, true);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
+    // Exercise routing fan-out separately from the size of the payload files.
+    // Keep the active index and the ordinary replacement control unchanged.
+    const compact_tree = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_COMPACT_TREE");
+    if (compact_tree) std.debug.print("passage_replacement_tree branching_factor=8 leaf_size=16\n", .{});
     for ([_]*DB{ &active, &replacement }) |db| {
         try db.setSchemaJson(a,
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
-        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}" });
+        const vector_config = if (compact_tree and db == &replacement)
+            \\{"field":"embedding","dims":768,"metric":"cosine","external":true,"branching_factor":8,"leaf_size":16}
+        else
+            "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}";
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = vector_config });
         const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active, &marker_vector);
         try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
     }
