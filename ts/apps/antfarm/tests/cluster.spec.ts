@@ -89,9 +89,10 @@ test.describe("Cluster", () => {
     await expect(page).toHaveURL(/table=charlie&node=2/);
     await expect(table.getByRole("row")).toHaveCount(2);
     await expect(table.getByRole("row").nth(1)).toContainText("Follower");
+    expect(api.errors).toEqual([]);
+    // The table's own page is outside this spec: the mocked API has no such table.
     await table.getByRole("link", { name: "charlie" }).click();
     await expect(page).toHaveURL(/\/tables\/charlie$/);
-    expect(api.errors).toEqual([]);
   });
 
   test("Nodes lists every node as a record", async ({ page }) => {
