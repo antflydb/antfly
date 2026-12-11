@@ -406,6 +406,9 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),
         ("unexpected_tables", 2, "unverified"),
+        ("retiring_file_cipher", 1, "uses_retiring_archive_cipher"),
+        ("other_file_cipher", 0, "verified"),
+        ("missing_file_cipher", 2, "unverified"),
     ],
 )
 def test_managed_archive_audits_restored_keys_and_cleans_scratch(
@@ -460,6 +463,10 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                     )
                 ]
             )
+            if mode == "retiring_file_cipher":
+                report[0]["file_cipher"] = "xchacha20-poly1305"
+            elif mode == "other_file_cipher":
+                report[0]["file_cipher"] = "aes256-gcm"
         else:
             report = dict(
                 format="afe",
@@ -471,6 +478,16 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", scan)
+    cipher_audit = mode in (
+        "retiring_file_cipher",
+        "other_file_cipher",
+        "missing_file_cipher",
+    )
+    retirement = (
+        ["--retiring-archive-cipher", "xchacha20-poly1305"]
+        if cipher_audit
+        else ["--retiring-key", "retiring"]
+    )
     assert (
         retention.main(
             [
@@ -483,8 +500,7 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 str(tmp_path / "operator"),
                 "--staging-dir",
                 str(scratch),
-                "--retiring-key",
-                "retiring",
+                *retirement,
             ]
         )
         == exit_code
@@ -492,7 +508,7 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
     assert list(scratch.iterdir()) == []
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result["status"] == status
-    if exit_code == 1:
+    if mode == "complete":
         assert result["wrapping_key_id"] == "archive"
         assert result["tables"] == [
             dict(
@@ -503,6 +519,15 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 field_wrapping_key_id="retiring",
             )
         ]
+    elif mode == "missing_file_cipher":
+        assert result["reason"] == "archive_cipher_unverified"
+    elif cipher_audit:
+        expected_cipher = "xchacha20-poly1305" if exit_code == 1 else "aes256-gcm"
+        assert result["archive_cipher"] == "aes256-gcm"
+        assert result["tables"][0]["file_cipher"] == expected_cipher
+        assert result["matched_archive_ciphers"] == (
+            [expected_cipher] if exit_code == 1 else []
+        )
     else:
         assert "tables" not in result and "wrapping_key_id" not in result
 

@@ -517,15 +517,16 @@ def managed_dependencies(copy, args, source, deadline, profile):
             raise ValueError("invalid managed file or policy identity")
         if any(not isinstance(key, str) or not key for key in (file_key, field_key)):
             raise ValueError("invalid managed wrapping key identity")
-        results.append(
-            dict(
-                table=name,
-                file_id=file_id,
-                policy_id=policy_id,
-                file_wrapping_key_id=file_key,
-                field_wrapping_key_id=field_key,
-            )
+        entry = dict(
+            table=name,
+            file_id=file_id,
+            policy_id=policy_id,
+            file_wrapping_key_id=file_key,
+            field_wrapping_key_id=field_key,
         )
+        if table.get("file_cipher") in ARCHIVE_CIPHERS:
+            entry["file_cipher"] = table["file_cipher"]
+        results.append(entry)
     return results, observed
 
 
@@ -652,6 +653,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if wants_cipher and cipher not in ARCHIVE_CIPHERS:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     keys = [key]
+    ciphers = [cipher]
     managed_report = {}
     if managed:
         try:
@@ -670,13 +672,16 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     dependency["field_wrapping_key_id"],
                 )
             )
+            ciphers.append(dependency.get("file_cipher"))
+        if wants_cipher and any(cipher is None for cipher in ciphers):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
         managed_report = {
             "scope": "archive_and_managed_table_wrapping_keys",
             "tables": dependencies,
         }
     verified_sources[copy["ref"]] = observed
     result = {
-        **retirement_result(args, keys, [cipher]),
+        **retirement_result(args, keys, ciphers),
         **managed_report,
         "wrapping_key_id": key,
         "object_id": object_id,

@@ -1528,6 +1528,12 @@ rewraps preserve the source cipher, so their output must already satisfy
 the policy. This setting applies to encrypted Lite files. Cleanup and
 retirement of the retained original remain separate operations.
 
+The macOS arm64 package with SHA-256 prefix `059c164e36b6` passed the
+Lite writer cutover. It read an authenticated historical file and rejected
+incompatible writer opens, snapshots and rewraps. An explicit rekey
+preserved the row and let the successor accept writes under AES-256-GCM.
+[Packaged recovery case](e2e/antfly/test_encrypted_volume_recovery.py)
+
 ```sh
 antfly lite --file-keyring data-keys.json init data.aflite --cipher aes256-gcm
 antfly lite --file-keyring old-keys.json rekey old.aflite \
@@ -3040,6 +3046,14 @@ encrypted files on disk. Retained backups and those files can still require
 their older wrapping keys. This operation covers a named embedded table’s current
 rows. Cluster-wide migration, predecessor reclamation and historical ciphertext
 retirement require separate work. [Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
+
+For a retained `managed_afe` copy, the retirement audit cold-opens the
+restored child files and checks their authenticated Lite ciphers along
+with the outer archive cipher. A macOS drill used the SDK library with
+SHA-256 prefix `9b3b513b1db4`. After deleting the source, the audit
+reported XChaCha20-Poly1305 in one historical child of an AES-256-GCM
+archive. It also authenticated the other child as AES-256-GCM.
+[Retained copy audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 ### PostgreSQL compatibility
 

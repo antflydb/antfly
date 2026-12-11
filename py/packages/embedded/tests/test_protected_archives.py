@@ -139,6 +139,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
         document = {"visits": 3, "patient": {"notes": {"private_value": marker, "department": "A"}}}
         public_document = {"visits": 3, "patient": {"notes": {"department": "A"}}}
     policies = {}
+    file_ciphers = {"reports": "xchacha20-poly1305", "vitals": "aes256-gcm"}
 
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -155,6 +156,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
                     "read_role": grants[0],
                     "write_role": grants[1],
                     "decrypt_role": grants[2],
+                    "file_cipher": file_ciphers[name],
                 },
             }
             if relational:
@@ -290,6 +292,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
                 grants = roles if relational else ["read", "write", "decrypt"]
                 table = target.protected_table(name)
                 assert table.policy() == policies[name]
+                assert table.key_dependencies(operator_secret=secret)["file_cipher"] == file_ciphers[name]
                 policy = policies[name]["policy"]
                 read = _proof(secret, policy, grants[:1], "read", relational=relational)
                 decrypt = _proof(secret, policy, [grants[0], grants[2]], "read", relational=relational)

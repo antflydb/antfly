@@ -214,10 +214,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
             protection = .{
                 .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower),
                 .wrapping_key_id = id,
-                .cipher = switch (mounted.?.suite) {
-                    .aes256_gcm => "aes256-gcm",
-                    .xchacha20_poly1305 => "xchacha20-poly1305",
-                },
+                .cipher = mounted.?.suite.name(),
             };
         }
         if (protected and stores.options.staging_dir == null) stores.options.staging_dir = std.fs.path.dirname(input_path) orelse ".";

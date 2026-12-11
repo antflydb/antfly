@@ -1435,6 +1435,7 @@ pub const Table = opaque {
         return std.json.Stringify.valueAlloc(a, .{
             .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
             .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
+            .file_cipher = generation.cipher.suite.name(),
             .file_wrapping_key_id = try State.fileWrappingId(generation.envelope),
             .field_wrapping_key_id = (try record.decode(field)).key_id,
         }, .{});

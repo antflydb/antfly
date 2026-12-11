@@ -668,7 +668,8 @@ To check which keys a recovered managed table still needs, call
 `antfly_db_protected_key_dependencies` or the Python method
 `table.key_dependencies(operator_secret=secret)`. The owner reopens the
 active file and field key envelopes with the mounted providers and returns
-`file_wrapping_key_id`, `field_wrapping_key_id`, `file_id` and `policy_id`.
+`file_wrapping_key_id`, `field_wrapping_key_id`, `file_id`, `policy_id` and
+the file's authenticated `file_cipher`.
 Keep this evidence with the digest and version of the archive used in the
 recovery drill. A separately retained copy or predecessor file has its own
 key dependencies.

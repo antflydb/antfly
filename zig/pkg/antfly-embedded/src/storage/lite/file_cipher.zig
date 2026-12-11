@@ -26,6 +26,13 @@ pub const Suite = enum {
     xchacha20_poly1305,
     aes256_gcm,
 
+    pub fn name(self: Suite) []const u8 {
+        return switch (self) {
+            .xchacha20_poly1305 => "xchacha20-poly1305",
+            .aes256_gcm => "aes256-gcm",
+        };
+    }
+
     pub fn keyScope(self: Suite) []const u8 {
         return switch (self) {
             .xchacha20_poly1305 => "antfly/lite-file-key/v1",

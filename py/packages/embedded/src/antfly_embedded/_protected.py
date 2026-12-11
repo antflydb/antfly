@@ -233,7 +233,7 @@ class ProtectedTable:
         return decode_json_response(value, raw), private_bytes
 
     def key_dependencies(self, *, operator_secret: bytes) -> dict:
-        """Authenticate the file and field wrapping keys for this mounted generation."""
+        """Report the authenticated file cipher and both wrapping keys for this generation."""
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)

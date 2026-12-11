@@ -232,11 +232,14 @@ include any aliases still referenced by older copies.
 Use `--retiring-archive-cipher aes256-gcm` or
 `--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
 payload cipher of a physical Lite copy or AFE object, including the catalog
-and shards in a signed native repository backup. This option can run on its own
-or with `--retiring-key`. When selected, exit 1 also covers a verified copy that
+and shards in a signed native repository backup. For a `managed_afe` copy,
+the audit checks the outer AFE and the authenticated physical Lite file of
+each recovered managed table. This option can run on its own or with
+`--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
-a wrapping key also matches. Older Lite inspectors that omit the cipher
-and directory key envelopes return exit 2 in a cipher audit. A directory
+a wrapping key also matches. Older Lite inspectors and managed SDKs that
+omit the cipher return exit 2 in a cipher audit. Directory key envelopes
+also return exit 2. A directory
 can contain WAL records written under different suites after a restart.
 The current writer policy therefore cannot certify the historical contents
 of a retained directory.
