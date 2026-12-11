@@ -231,6 +231,18 @@ def db_wave(path, plan, width, *, warm=False):
     peak = int(only("passage_wave_memory")["process_peak_rss_kib"])
     if peak <= 0:
         raise ValueError(f"{path}: missing peak RSS")
+    slowest = max(rows, key=lambda row: int(row["db_ns"]))
+    profiles = records("passage_frozen_phases")
+    if profiles and [int(row["ordinal"]) for row in profiles] != profiled_ids:
+        raise ValueError(f"{path}: phase profiles differ from profiled queries")
+    slowest_profile = next(
+        (
+            json.loads(row["profile"])
+            for row in profiles
+            if row["ordinal"] == slowest["ordinal"]
+        ),
+        None,
+    )
     times = [(end - offset) / 1e9 for end, offset in zip(elapsed, offsets)]
     return (
         frozenset(row["ordinal"] for row in expected),
@@ -240,7 +252,10 @@ def db_wave(path, plan, width, *, warm=False):
             failures=[],
             slowest_s=max(times),
             wave_s=wave_ns / 1e9,
-            slowest_service_s=max(int(row["db_ns"]) for row in rows) / 1e9,
+            slowest_service_s=int(slowest["db_ns"]) / 1e9,
+            slowest_service_ordinal=int(slowest["ordinal"]),
+            slowest_service_profile=slowest_profile,
+            arrival_offsets_s=[offset / 1e9 for offset in offsets],
             completion_spread_s=(max(elapsed) - min(elapsed)) / 1e9,
             profiled_ordinals=profiled_ids,
             physical_reads=reads,
