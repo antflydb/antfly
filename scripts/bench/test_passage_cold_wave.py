@@ -193,6 +193,40 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaises(ValueError):
                 wave(path, {"1": digest}, width=1)
 
+    def test_scheduled_http_latency_includes_dispatch_delay(self):
+        from passage_cold_wave import wave
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wave.jsonl"
+            rows = [
+                dict(
+                    ordinal=i,
+                    warm=False,
+                    status=200,
+                    rank_and_scope_match=True,
+                    seconds=0.1,
+                    scheduled_offset_s=i / 10,
+                    completed_from_wave_start_s=i / 10 + (3 if i == 1 else 0.1),
+                )
+                for i in range(8)
+            ]
+
+            def write():
+                path.write_text("".join(json.dumps(r) + "\n" for r in reversed(rows)))
+
+            write()
+            _, times, metrics = wave(path)
+            self.assertAlmostEqual(max(times), 3)
+            self.assertEqual(metrics["slowest_service_s"], 0.1)
+            rows[1]["scheduled_offset_s"] = 3.05
+            write()
+            with self.assertRaisesRegex(ValueError, "before scheduled arrival"):
+                wave(path)
+            del rows[1]["scheduled_offset_s"]
+            write()
+            with self.assertRaisesRegex(ValueError, "invalid HTTP arrival schedule"):
+                wave(path)
+
     def test_checks_corresponding_correct_complete_waves(self):
         with TemporaryDirectory() as tmp:
 
