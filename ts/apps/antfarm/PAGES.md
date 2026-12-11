@@ -856,17 +856,31 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 
 ### Connections (`/connections`, List; `/connections/{connection}`, Detail)
 
-- **List columns:** Name, Status, Kind (Inference provider, Web search, External IO, CDC
-  source, ChatGPT account), Provider, Endpoint. Filter: Kind. Other action: "Refresh
-  connections".
+- **List columns:** Name, Status (Connected, Configured, Error, Unsupported, and
+  Disconnected for a ChatGPT account), Kind (Inference provider, Web search, External IO,
+  CDC source, ChatGPT account), Provider, Endpoint. Name, Status, Kind and Provider sort.
+  Filter: Kind, kept in the address. Other action: "Refresh connections", which has the
+  server ask every provider again.
 - **No create button.** The description says connections come from the server's
   configuration and secrets, and that a ChatGPT account is connected with
   `antfly connections login chatgpt`.
-- **Connection (Detail):** header: the provider's logo, name; status; identity line:
-  provider and endpoint or region. Facts by kind: Inference provider: URL, Region.
-  External IO: Endpoint, Hosts, Buckets, Prefix, Capabilities. CDC source: Table,
-  External table, Phase, Lag, Slot, Publication. ChatGPT account: Email, Plan usage.
-  Related, Models: Name, Type, Status. Each opens the model.
+- The ChatGPT accounts of the signed-in person are rows of the same list. When they
+  cannot be read, the connections are shown under one alert with a retry.
+- A server that does not list its connections shows one notice in place of the list.
+- **Connection (Detail):** header: name; status; identity line: provider and endpoint or
+  region. Facts by kind, each left out when the server does not report it. Inference
+  provider: URL, Region, Location, Project, Configured as. Web search: Service, Endpoint,
+  Location, Region, Language, Most results, Returns page content, Returns highlights,
+  Safe search, Data store, Domains searched, Domains left out. External IO: Endpoint,
+  Hosts, Buckets, Prefix. CDC source: Table, External table, Phase, Lag, Records behind,
+  Slot, Publication. Every kind: Kind, Provider, Capabilities. Related, Models: Name,
+  Status, Type. Each opens the model, and "All models" opens Models narrowed to the
+  connection. Logs: "Error log", what the server reported when it could not reach the
+  connection.
+- **ChatGPT account (Detail):** an alert that says what is sent to OpenAI. Facts: Kind,
+  Email, Label, Plan usage, Connection ID, with one line saying the account is connected
+  and signed out from the command line. Action: "Manage usage", which opens the usage
+  settings of ChatGPT.
 
 ### Cluster (`/cluster`, Detail; Nodes and Ranges, Lists of records)
 

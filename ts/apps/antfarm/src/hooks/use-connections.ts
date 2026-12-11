@@ -1,29 +1,41 @@
-import type { ConnectedModel, ConnectedModelType, Connection } from "@antfly/sdk";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/**
+ * Every request about connections: the list, the list with each provider's
+ * models, and the models of the inference server alone. A refusal is thrown
+ * with the HTTP status the page's sentence is chosen by.
+ */
+
+import type { ConnectedModelType, Connection } from "@antfly/sdk";
+import { useQuery } from "@tanstack/react-query";
+import { useCallback, useMemo, useRef } from "react";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
+import { useApiConnection, useLocalInferenceConnection } from "@/hooks/use-api-connection";
+import { isDenied } from "@/lib/api-request";
 import {
-  INFERENCE_MODEL_GROUP_TYPES,
-  INFERENCE_MODEL_GROUPS,
-  inferenceModelGroups,
-} from "@/lib/inference-model-tasks";
+  CONNECTIONS_STALE_MS,
+  connectionErrorMessage,
+  connectionsQueryKey,
+  directModelsQueryKey,
+  listConnections,
+  listDirectModels,
+} from "@/lib/connections";
+import { inferenceModelGroups } from "@/lib/inference-model-tasks";
 
-const FETCH_TIMEOUT = 15000; // 15 seconds — model expansion fans out to providers
-// Bounds how stale a rendered model list can be. Remote provider listings are
-// additionally cached server-side for the same window (connections.zig); the
-// embedded inference listing is served live on every request.
-const CACHE_TTL_MS = 30_000;
-// Ticks more often than the TTL so a window that expires mid-tick is picked up
-// promptly; a tick whose cache entry is still fresh does no work.
-const REVALIDATE_TICK_MS = 10_000;
-const MAX_CACHE_ENTRIES = 16;
+export { liveModelSuggestions } from "@/lib/connections";
 
 export interface ConnectionsState {
   connections: Connection[];
-  /** False when the server predates the /connections endpoint. */
+  /** False for a server that has no list of connections. */
   supported: boolean;
+  /** True until the first answer, and while a failed load is asked again. */
   loading: boolean;
+  /** The sentence for a load that failed with nothing to show, or null. */
   error: string | null;
+  /** True when the server refused this person. */
+  denied: boolean;
+  /** True while the list is being asked, the first time or again. */
+  isFetching: boolean;
+  /** Asks again, and has the server ask every provider again. */
   retry: () => void;
 }
 
@@ -35,380 +47,107 @@ export interface ConnectedModelsState {
   retry: () => void;
 }
 
-// Cache connection data per API endpoint + expansion so dashboards and
-// dropdowns share one fetch per session.
-type ConnectionsPayload = { connections: Connection[]; supported: boolean };
-type ConnectionsResult = ConnectionsPayload & { capturedAtMs: number; forced: boolean };
-type CacheListener = (entry: ConnectionsResult) => void;
-
-const connectionsCache = new Map<string, ConnectionsResult>();
-const connectionsInFlight = new Map<string, Promise<ConnectionsPayload>>();
-const cacheListeners = new Map<string, Set<CacheListener>>();
-
-function isFresh(entry: ConnectionsResult): boolean {
-  return Date.now() - entry.capturedAtMs < CACHE_TTL_MS;
+/** What a query reads as: a load that failed is an error only when there is nothing to show. */
+function readState(query: {
+  data: unknown;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  error: unknown;
+}) {
+  const failed = query.isError && query.data === undefined;
+  const denied = failed && isDenied(query.error);
+  return {
+    loading: query.isLoading || (failed && query.isFetching),
+    error: failed && !denied && !query.isFetching ? connectionErrorMessage(query.error) : null,
+    denied,
+    isFetching: query.isFetching,
+  };
 }
 
 /**
- * Publish a payload to the cache and every mounted consumer of the key.
- *
- * A forced refresh bypasses the server's result cache and re-queries every
- * provider, so it is authoritative but slow; an ordinary read is answered from
- * that same cache and is stale by construction. The two settle in either
- * order, so a plain read must not overwrite a still-fresh forced result —
- * otherwise an explicit Retry visibly does nothing.
+ * The list of connections. With models it is asked again every 30 seconds
+ * while a page shows it, since a model can be downloaded from the command
+ * line at any time. A list that could not be asked again stays as it was.
  */
-function cacheConnections(
-  key: string,
-  payload: ConnectionsPayload,
-  forced: boolean
-): ConnectionsResult {
-  const existing = connectionsCache.get(key);
-  if (!forced && existing?.forced && isFresh(existing)) return existing;
-
-  const entry: ConnectionsResult = { ...payload, capturedAtMs: Date.now(), forced };
-  connectionsCache.delete(key);
-  connectionsCache.set(key, entry);
-  if (connectionsCache.size > MAX_CACHE_ENTRIES) {
-    connectionsCache.delete(connectionsCache.keys().next().value as string);
-  }
-  for (const listener of cacheListeners.get(key) ?? []) listener(entry);
-  return entry;
-}
-
-function useConnectionsInternal(includeModels: boolean, enabled = true): ConnectionsState {
-  const { apiUrl, client } = useApiConfig();
-  const cacheKey = `${apiUrl}|models=${includeModels}`;
-  // Seed from the cached payload however old it is. Showing the last known
-  // inventory while revalidating beats blanking the page back to a skeleton.
-  const cached = connectionsCache.get(cacheKey) ?? null;
-  const [connections, setConnections] = useState<Connection[]>(cached?.connections ?? []);
-  const [supported, setSupported] = useState(cached?.supported ?? true);
-  const [loading, setLoading] = useState(cached == null);
-  const [error, setError] = useState<string | null>(null);
-  const isMountedRef = useRef(true);
-  const activeCacheKeyRef = useRef(cacheKey);
-  activeCacheKeyRef.current = cacheKey;
-  // Requests this consumer is itself waiting on, so a sibling's result cannot
-  // clear a skeleton that belongs to an outstanding foreground load.
-  const foregroundPendingRef = useRef(0);
-
-  const fetchConnections = useCallback(
-    async (signal?: AbortSignal, options?: { refresh?: boolean; background?: boolean }) => {
-      // A background revalidation must never take the page back to its loading
-      // or error state: consumers treat both as full-page short-circuits.
-      const background = options?.background ?? false;
-      const refresh = Boolean(options?.refresh);
-      if (!background) {
-        foregroundPendingRef.current += 1;
-        setLoading(true);
-        setError(null);
-      }
-
-      try {
-        const requestKey = `${cacheKey}|refresh=${refresh}`;
-        let request = connectionsInFlight.get(requestKey);
-        if (!request) {
-          request = (async () => {
-            const controller = new AbortController();
-            const timeoutId = window.setTimeout(() => {
-              controller.abort(new DOMException("Request timed out", "TimeoutError"));
-            }, FETCH_TIMEOUT);
-            try {
-              const response = await client.connections.list({
-                include: includeModels ? ["models"] : undefined,
-                refresh: options?.refresh,
-                signal: controller.signal,
-              });
-              return {
-                connections: response?.connections ?? [],
-                supported: response !== undefined,
-              };
-            } finally {
-              window.clearTimeout(timeoutId);
-            }
-          })();
-          connectionsInFlight.set(requestKey, request);
-          request.then(
-            () => connectionsInFlight.delete(requestKey),
-            () => connectionsInFlight.delete(requestKey)
-          );
-        }
-        const result = await request;
-
-        if (signal?.aborted || !isMountedRef.current || activeCacheKeyRef.current !== cacheKey) {
-          return;
-        }
-        const entry = cacheConnections(cacheKey, result, refresh);
-
-        setConnections(entry.connections);
-        setSupported(entry.supported);
-        setError(null);
-        setLoading(false);
-      } catch (err) {
-        if (signal?.aborted) return;
-        if (!isMountedRef.current || activeCacheKeyRef.current !== cacheKey) return;
-
-        // A failed revalidation keeps the last good inventory on screen; only a
-        // foreground load has nothing to fall back to.
-        if (background) return;
-
-        const message = err instanceof Error ? err.message : "Failed to fetch connections";
-        setError(message);
-        setLoading(false);
-      } finally {
-        if (!background) foregroundPendingRef.current -= 1;
-      }
+function useConnectionsList(includeModels: boolean, enabled = true): ConnectionsState {
+  const connection = useApiConnection();
+  // A retry has the server ask every provider again. The next request alone carries it.
+  const refresh = useRef(false);
+  const query = useQuery({
+    queryKey: connectionsQueryKey(connection.apiUrl, includeModels),
+    queryFn: ({ signal }) => {
+      const forced = refresh.current;
+      refresh.current = false;
+      return listConnections(connection, { models: includeModels, refresh: forced }, signal);
     },
-    [cacheKey, client, includeModels]
-  );
-
+    enabled,
+    staleTime: CONNECTIONS_STALE_MS,
+    refetchInterval: includeModels ? CONNECTIONS_STALE_MS : false,
+  });
+  const { refetch } = query;
   const retry = useCallback(() => {
-    fetchConnections(undefined, { refresh: true });
-  }, [fetchConnections]);
-
-  // Converge every consumer of the same key on one result, so a refresh driven
-  // by one mounted component does not leave its siblings disagreeing about
-  // which models exist.
-  useEffect(() => {
-    if (!enabled) return;
-    const listener: CacheListener = (entry) => {
-      setConnections(entry.connections);
-      setSupported(entry.supported);
-      // Recovered data must also retire this consumer's error, or a sibling
-      // stays on an error screen while rendering a healthy inventory.
-      setError(null);
-      if (foregroundPendingRef.current === 0) setLoading(false);
-    };
-    let listeners = cacheListeners.get(cacheKey);
-    if (!listeners) {
-      listeners = new Set();
-      cacheListeners.set(cacheKey, listeners);
-    }
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-      if (listeners.size === 0) cacheListeners.delete(cacheKey);
-    };
-  }, [cacheKey, enabled]);
-
-  useEffect(() => {
-    isMountedRef.current = true;
-
-    if (!enabled) {
-      setConnections([]);
-      setSupported(false);
-      setLoading(false);
-      setError(null);
-      return () => {
-        isMountedRef.current = false;
-      };
-    }
-
-    const fromCache = connectionsCache.get(cacheKey);
-    if (fromCache) {
-      setConnections(fromCache.connections);
-      setSupported(fromCache.supported);
-      setLoading(false);
-      setError(null);
-    } else {
-      // Inventory belongs to its API endpoint. Do not render the previous
-      // endpoint's providers while the first request for this key is pending.
-      setConnections([]);
-      setSupported(true);
-      setLoading(true);
-      setError(null);
-    }
-
-    const controller = new AbortController();
-    if (!fromCache || !isFresh(fromCache)) {
-      void fetchConnections(controller.signal, { background: fromCache != null });
-    }
-
-    return () => {
-      isMountedRef.current = false;
-      controller.abort();
-    };
-  }, [cacheKey, enabled, fetchConnections]);
-
-  // Model files may be installed out of band by `antfly inference pull`, so the
-  // expanded inventory is revalidated while the model UI stays open. The fetch
-  // is not forced: forcing bypasses the server-side cache that keeps dashboards
-  // off remote provider listing APIs, and the embedded inference listing is
-  // served live either way.
-  useEffect(() => {
-    if (!includeModels || !enabled) return;
-
-    // A poll belongs to this endpoint's effect lifetime. Without this signal,
-    // a response started for a previous endpoint can resolve after a switch
-    // and update the newly mounted consumer with the old inventory.
-    const controller = new AbortController();
-
-    const revalidate = () => {
-      if (document.visibilityState === "hidden") return;
-      const entry = connectionsCache.get(cacheKey);
-      // Another consumer of this key already refreshed inside the window.
-      if (entry && isFresh(entry)) return;
-      // A forced refresh is already fetching authoritative data for this key.
-      if (connectionsInFlight.has(`${cacheKey}|refresh=true`)) return;
-      void fetchConnections(controller.signal, { background: true });
-    };
-
-    const timer = window.setInterval(revalidate, REVALIDATE_TICK_MS);
-    // A backgrounded tab stops revalidating; catch it up as soon as it returns
-    // rather than leaving a stale list on screen for a further tick.
-    document.addEventListener("visibilitychange", revalidate);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", revalidate);
-    };
-  }, [cacheKey, enabled, fetchConnections, includeModels]);
-
-  return { connections, supported, loading, error, retry };
+    refresh.current = true;
+    void refetch();
+  }, [refetch]);
+  const state = readState(query);
+  return {
+    connections: enabled ? (query.data?.connections ?? []) : [],
+    supported: enabled ? (query.data?.supported ?? true) : false,
+    ...state,
+    loading: enabled && state.loading,
+    retry,
+  };
 }
 
-/** All configured connections (inference, web search, external IO, CDC sources). */
+/** Every connection of this instance. */
 export function useConnections(): ConnectionsState {
-  return useConnectionsInternal(false);
+  return useConnectionsList(false);
 }
 
-/** All configured connections with inference provider model listings expanded. */
+/** Every connection of this instance, with the models each inference provider lists. */
 export function useConnectionsWithModels(): ConnectionsState {
-  return useConnectionsInternal(true);
+  return useConnectionsList(true);
 }
 
-interface DirectModelInfo {
-  audio_read?: { forced_language?: boolean };
-  capabilities?: string[];
-  inputs?: string[];
+/** The models the inference server of this instance lists by itself, as one connection. */
+function useDirectModels(enabled: boolean): ConnectedModelsState {
+  const inference = useLocalInferenceConnection();
+  const query = useQuery({
+    queryKey: directModelsQueryKey(inference.apiUrl),
+    queryFn: ({ signal }) => listDirectModels(inference, signal),
+    enabled,
+    staleTime: CONNECTIONS_STALE_MS,
+    refetchInterval: CONNECTIONS_STALE_MS,
+  });
+  const { refetch } = query;
+  const state = readState(query);
+  return {
+    providers: enabled ? (query.data ?? []) : [],
+    supported: true,
+    loading: enabled && state.loading,
+    error: state.error,
+    retry: useCallback(() => void refetch(), [refetch]),
+  };
 }
 
-type DirectModelsResponse = Partial<
-  Record<(typeof INFERENCE_MODEL_GROUPS)[number], Record<string, DirectModelInfo>>
->;
-
-function directModelEntries(models: Record<string, DirectModelInfo> | undefined): ConnectedModel[] {
-  return Object.entries(models ?? {}).map(([name, info]) => ({
-    name,
-    capabilities: info.capabilities,
-    inputs: info.inputs,
-    audio_read: info.audio_read,
-  }));
-}
-
-function useDirectInferenceModels(enabled: boolean): ConnectedModelsState {
-  const { inferenceApiUrl } = useApiConfig();
-  const [providers, setProviders] = useState<Connection[]>([]);
-  const [loading, setLoading] = useState(enabled);
-  const [error, setError] = useState<string | null>(null);
-  const requestRef = useRef(0);
-  const generationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const foregroundPendingRef = useRef(false);
-
-  const fetchModels = useCallback(
-    async (background = false) => {
-      if (!enabled) return;
-      if (background && foregroundPendingRef.current) return;
-      const generation = generationRef.current;
-      const request = ++requestRef.current;
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      if (!background) {
-        foregroundPendingRef.current = true;
-        setLoading(true);
-      }
-      try {
-        const response = await fetch(`${inferenceApiUrl}/ai/v1/models`, {
-          credentials: "same-origin",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(FETCH_TIMEOUT)]),
-        });
-        if (!response.ok) throw new Error(`Model discovery failed (${response.status})`);
-        const body = (await response.json()) as DirectModelsResponse;
-        if (generation !== generationRef.current || request !== requestRef.current) return;
-        const groups = Object.fromEntries(
-          INFERENCE_MODEL_GROUPS.map((group) => [group, directModelEntries(body[group])])
-        );
-        const modelKinds = [
-          ...new Set(
-            INFERENCE_MODEL_GROUPS.filter((group) => groups[group].length > 0).map(
-              (group) => INFERENCE_MODEL_GROUP_TYPES[group]
-            )
-          ),
-        ];
-        setProviders([
-          {
-            id: "local-inference",
-            name: "local-inference",
-            display_name: "Local inference",
-            kind: "inference",
-            status: "connected",
-            capabilities: modelKinds.map((kind) => `models.${kind}`),
-            inference: {
-              provider: "antfly",
-              configured_model_types: modelKinds,
-              models: groups,
-            },
-          } as Connection,
-        ]);
-        setError(null);
-      } catch (cause) {
-        if (
-          controller.signal.aborted ||
-          generation !== generationRef.current ||
-          request !== requestRef.current
-        ) {
-          return;
-        }
-        if (background) return;
-        setProviders([]);
-        setError(cause instanceof Error ? cause.message : "Failed to discover inference models");
-      } finally {
-        if (!background && generation === generationRef.current && request === requestRef.current) {
-          foregroundPendingRef.current = false;
-          setLoading(false);
-        }
-      }
-    },
-    [enabled, inferenceApiUrl]
-  );
-
-  useEffect(() => {
-    if (!enabled) return;
-    generationRef.current += 1;
-    void fetchModels();
-    const poll = () => {
-      if (document.visibilityState === "visible") void fetchModels(true);
-    };
-    const timer = window.setInterval(poll, CACHE_TTL_MS);
-    document.addEventListener("visibilitychange", poll);
-    return () => {
-      generationRef.current += 1;
-      requestRef.current += 1;
-      foregroundPendingRef.current = false;
-      abortRef.current?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", poll);
-    };
-  }, [enabled, fetchModels]);
-
-  return { providers, supported: true, loading, error, retry: () => void fetchModels() };
-}
-
-/** Inference provider connections with live model listings. */
+/**
+ * The inference connections with the models they list. A server that has no
+ * list of connections, and a build that holds the model pages alone, read
+ * the models of the inference server in its place.
+ */
 export function useConnectedModels(): ConnectedModelsState {
   const inferenceOnly = isProductEnabled("inference") && !isProductEnabled("antfly");
-  const state = useConnectionsInternal(true, !inferenceOnly);
-  // Full Antfarm builds prefer the database connection catalog so they can
-  // route remote providers. Servers from before `/connections` still expose
-  // the local `/ai/v1/models` catalog, so retain that as a compatibility path.
+  const state = useConnectionsList(true, !inferenceOnly);
   const useDirect = inferenceOnly || !state.supported;
-  const direct = useDirectInferenceModels(useDirect);
+  const direct = useDirectModels(useDirect);
+  const providers = useMemo(
+    () => state.connections.filter((connection) => connection.kind === "inference"),
+    [state.connections]
+  );
   if (useDirect) return direct;
   return {
-    providers: state.connections.filter((connection) => connection.kind === "inference"),
+    providers,
     supported: state.supported,
     loading: state.loading,
     error: state.error,
@@ -416,7 +155,7 @@ export function useConnectedModels(): ConnectedModelsState {
   };
 }
 
-/** Models exposed by the inference connection selected for playground requests. */
+/** A model of the inference connection the model tools run on. */
 export interface SelectedInferenceModel {
   audio_read?: { forced_language?: boolean };
   name: string;
@@ -427,6 +166,7 @@ export interface SelectedInferenceModel {
   inputs?: string[];
 }
 
+/** The models of one kind that the inference connection in use lists. */
 export function useSelectedInferenceModels(kind: ConnectedModelType): {
   models: SelectedInferenceModel[];
   loading: boolean;
@@ -452,43 +192,11 @@ export function useSelectedInferenceModels(kind: ConnectedModelType): {
   };
 }
 
-/** Model IDs exposed by the inference connection selected for playground requests. */
+/** The names of the models of one kind that the inference connection in use lists. */
 export function useSelectedInferenceModelNames(kind: ConnectedModelType): {
   models: string[];
   loading: boolean;
 } {
   const { models, loading } = useSelectedInferenceModels(kind);
   return { models: useMemo(() => models.map((model) => model.name), [models]), loading };
-}
-
-/**
- * Per-provider-type live model name suggestions for a model kind.
- *
- * Providers whose listing APIs do not classify generator models by task
- * (OpenAI, Ollama) report them under "other", so generator suggestions merge
- * that bucket. Embedders/rerankers only use their explicit task bucket to avoid
- * suggesting chat models in embedding index forms. Only connected providers
- * contribute.
- */
-export function liveModelSuggestions(
-  providers: Connection[],
-  kind: Exclude<ConnectedModelType, "other">
-): Record<string, string[]> {
-  const suggestions: Record<string, string[]> = {};
-  for (const connection of providers) {
-    const provider = connection.inference;
-    if (!provider || connection.status !== "connected") continue;
-    const models = provider.models;
-    if (!models) continue;
-    const names = [
-      ...inferenceModelGroups(kind).flatMap((group) => models[group] ?? []),
-      ...(kind === "generator" ? (models.other ?? []) : []),
-    ]
-      .map((model) => model.name)
-      .filter((name) => name.length > 0);
-    if (names.length === 0) continue;
-    const existing = suggestions[provider.provider] ?? [];
-    suggestions[provider.provider] = [...new Set([...existing, ...names])];
-  }
-  return suggestions;
 }

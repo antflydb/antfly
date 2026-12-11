@@ -45,7 +45,8 @@ import { AnswerPipelinePage } from "./pages/ask/AnswerPipelinePage";
 import { AskPage } from "./pages/ask/AskPage";
 import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
 import ClusterPage from "./pages/ClusterPage";
-import ConnectionsPage from "./pages/ConnectionsPage";
+import { ConnectionPage } from "./pages/connections/ConnectionPage";
+import { ConnectionsPage } from "./pages/connections/ConnectionsPage";
 import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
 import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
@@ -274,6 +275,10 @@ function AppContent() {
                       />
                       <Route path={GRAPH_QUERY_PATH} element={<GraphQueryPage />} />
                       <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
+                      <Route
+                        path={`${CONNECTIONS_PATH}/:connectionId`}
+                        element={<ConnectionPage />}
+                      />
                       <Route path={CLUSTER_PATH} element={<ClusterPage />} />
                       {showLocalAdminRoutes && (
                         <>
