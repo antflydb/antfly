@@ -3,8 +3,13 @@
 /**
  * What the console templates need from an app's router: a link component, a
  * way to change the address from code, and the current path. An app fills
- * these in once, at its root, with `ConsoleProvider`. Without a provider the
- * templates use plain anchors and the browser's history.
+ * these in once, at its root, with `ConsoleProvider`.
+ *
+ * Without a provider a link is a plain anchor, which loads the page it leads
+ * to, and a change of address from code goes through the browser's history
+ * and is followed by a `popstate` event. The templates read only the path
+ * from that. A page that reads its own search parameters must read the
+ * address again on `popstate`.
  */
 
 import {
@@ -62,6 +67,11 @@ function subscribeToHistory(listener: () => void): () => void {
   return () => window.removeEventListener("popstate", listener);
 }
 
+/** With a provider the path is the app's, and nothing is listened to. */
+function subscribeToNothing(): () => void {
+  return () => {};
+}
+
 const browserPathname = (): string => window.location.pathname;
 const serverPathname = (): string => "";
 
@@ -86,7 +96,7 @@ export function ConsoleProvider({
 export function useConsole(): ConsoleRouter {
   const provided = useContext(ConsoleContext);
   const fallbackPathname = useSyncExternalStore(
-    subscribeToHistory,
+    provided ? subscribeToNothing : subscribeToHistory,
     browserPathname,
     serverPathname
   );

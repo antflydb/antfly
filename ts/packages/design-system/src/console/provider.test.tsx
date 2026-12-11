@@ -128,6 +128,23 @@ describe("ConsoleProvider", () => {
     expect(screen.getByTestId("/elsewhere")).toHaveTextContent("null");
   });
 
+  it("does not listen to the browser's history, which the app's router follows", () => {
+    const listen = vi.spyOn(window, "addEventListener");
+    render(
+      <ConsoleProvider Link={RouterLink} navigate={vi.fn()} pathname="/tables">
+        <Where />
+        <ConsoleLink href="/keys">Keys</ConsoleLink>
+      </ConsoleProvider>
+    );
+    expect(listen.mock.calls.filter(([type]) => type === "popstate")).toEqual([]);
+    // The path is the app's, whatever the browser's history says.
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(screen.getByTestId("where")).toHaveTextContent("/tables");
+    listen.mockRestore();
+  });
+
   it("sends address changes to the app's navigate", () => {
     const navigate = vi.fn();
     render(
