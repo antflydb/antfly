@@ -25,6 +25,8 @@ export const TABLE_PAGES = {
   indexes: "indexes",
   createIndex: "indexes/new",
   privacy: "privacy",
+  privacyFindings: "privacy/findings",
+  privacySettings: "privacy/settings",
   search: "search",
   searchComponent: "search/component",
   ask: "ask",
