@@ -7,6 +7,7 @@ import {
   defaultChunkingForm,
   defaultEmbeddingForm,
   defaultRerankingForm,
+  documentPreview,
   documentText,
   embeddingExplorerPath,
   embeddingJson,
@@ -14,6 +15,7 @@ import {
   embeddingRequest,
   embeddingRows,
   explorerErrorMessage,
+  explorerFailureData,
   FIXED_CHUNKER,
   movedLabel,
   readChunkingForm,
@@ -46,8 +48,8 @@ describe("the embedding explorer's request", () => {
     expect(params.toString()).toBe("q=ants&index=by_meaning&limit=5");
     expect(readEmbeddingForm(params)).toEqual({ index: "by_meaning", query: "ants", limit: "5" });
     expect(readEmbeddingForm(new URLSearchParams("index=by_meaning"))).toBeNull();
-    expect(embeddingExplorerPath("docs", form, "json")).toBe(
-      "/tables/docs/explore/embeddings?q=ants&index=by_meaning&limit=5&view=json"
+    expect(embeddingExplorerPath("docs", form, "raw")).toBe(
+      "/tables/docs/explore/embeddings?q=ants&index=by_meaning&limit=5&view=raw"
     );
   });
 
@@ -60,7 +62,8 @@ describe("the embedding explorer's request", () => {
       [1, "a", 1],
       [2, "b", 0.5],
     ]);
-    expect(rows[0]?.preview).toBe("First");
+    expect(rows[0]?.preview).toEqual({ title: "First", fields: [] });
+    expect(rows[0]?.rawScores).toEqual({ _score: 0.8, _index_scores: { by_meaning: 0.8 } });
     expect(JSON.parse(embeddingJson(rows))[0]).toEqual({
       rank: 1,
       key: "a",
@@ -185,11 +188,45 @@ describe("the text of a document", () => {
 });
 
 describe("the view of a result", () => {
-  it("is the first view unless the address names another", () => {
-    const views = [{ value: "table" }, { value: "json" }] as const;
+  it("is the first view unless the address names another, or Raw", () => {
+    const views = [{ value: "table" }, { value: "text" }] as const;
     expect(readView(new URLSearchParams(""), views)).toBe("table");
-    expect(readView(new URLSearchParams("view=json"), views)).toBe("json");
+    expect(readView(new URLSearchParams("view=text"), views)).toBe("text");
+    expect(readView(new URLSearchParams("view=raw"), views)).toBe("raw");
     expect(readView(new URLSearchParams("view=other"), views)).toBe("table");
+  });
+});
+
+describe("a document in a row", () => {
+  it("shows the text that names it and two more short text fields", () => {
+    expect(
+      documentPreview({
+        id: "a1",
+        title: "Meadow",
+        body: "Water and weather.",
+        _hidden: "no",
+        slug: "meadow-1",
+        words: 106,
+      })
+    ).toEqual({
+      title: "Meadow",
+      fields: [
+        { name: "id", value: "a1" },
+        { name: "body", value: "Water and weather." },
+      ],
+    });
+    expect(documentPreview({ words: 3 })).toEqual({ title: null, fields: [] });
+  });
+});
+
+describe("the server's message for a failed request", () => {
+  it("is the body the server answered with, except for an ended session", () => {
+    expect(
+      explorerFailureData(new ApiRequestError("HTTP 400", 400, { error: "bad model" }))
+    ).toEqual({ label: "The server's message", value: '{\n  "error": "bad model"\n}' });
+    expect(explorerFailureData(new ApiRequestError("HTTP 500", 500, "panic"))?.value).toBe("panic");
+    expect(explorerFailureData(new ApiRequestError("HTTP 401", 401, "expired"))).toBeNull();
+    expect(explorerFailureData(new ApiRequestError("HTTP 502", 502))).toBeNull();
   });
 });
 

@@ -1,11 +1,11 @@
+import { CodeBlock, CodeBlockContent, Label, Switch } from "@antfly/design-system";
 import {
-  CodeValue,
   RecordsTable,
   WorkbenchPage,
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { useMemo } from "react";
+import { useId, useMemo, useState } from "react";
 import { TextField } from "@/components/fields";
 import { useAddressForm } from "@/hooks/use-address-form";
 import { useSearch } from "@/hooks/use-search";
@@ -18,6 +18,7 @@ import {
   EMBEDDING_VIEWS,
   type EmbeddingForm,
   type EmbeddingRow,
+  type ExplorerIndex,
   embeddingExplorerPath,
   embeddingJson,
   embeddingParams,
@@ -25,19 +26,20 @@ import {
   embeddingRows,
   embeddingSummary,
   explorerErrorMessage,
+  explorerFailureData,
   formatExplorerScore,
   NO_VECTOR_INDEX,
   readEmbeddingForm,
   readView,
 } from "@/lib/explorers";
 import { createIndexPath } from "@/lib/indexes";
-import { type SearchIndex, searchHits } from "@/lib/search";
+import { formatSearchTime, searchHits } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
 import { DocumentCell, ExplorerPage, IndexField, ScoreCell } from "./explorer-parts";
 
 const RUN = "Run search";
 
-function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
+function EmbeddingExplorer({ table, indexes }: { table: string; indexes: ExplorerIndex[] }) {
   const first = indexes[0]?.name ?? "";
   const address = useAddressForm<EmbeddingForm>({
     path: embeddingExplorerPath(table),
@@ -50,6 +52,8 @@ function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchI
   const query = useSearch(table, ranRequest);
   const current = embeddingRequest(form);
   const view = readView(address.params, EMBEDDING_VIEWS);
+  const [showScores, setShowScores] = useState(false);
+  const scoresId = useId();
 
   const set = (patch: Partial<EmbeddingForm>) => address.setForm((held) => ({ ...held, ...patch }));
   const rows = useMemo(
@@ -58,21 +62,21 @@ function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchI
   );
   const failed = query.isError && !query.isFetching;
   const nothing = !failed && rows !== null && rows.length === 0;
+  const ranIndex = indexes.find((index) => index.name === ran?.index);
+  const took = query.result?.took;
 
   return (
     <WorkbenchPage
       title="Embedding explorer"
       description={EMBEDDING_DESCRIPTION}
       parents={[tableCrumb(table)]}
-      actions={[
-        {
-          label: "Reset request",
-          onSelect: () => {
-            query.cancel();
-            address.reset();
-          },
+      reset={{
+        label: "Reset request",
+        onSelect: () => {
+          query.cancel();
+          address.reset();
         },
-      ]}
+      }}
       run={{ label: RUN, running: query.isFetching, needs: current.needs }}
       onRun={() => {
         if (current.request) address.submit(query.refetch);
@@ -105,9 +109,15 @@ function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchI
       <WorkbenchResult
         title="Documents"
         before={EMBEDDING_BEFORE}
-        summary={
+        summary={rows && ran ? embeddingSummary(rows, ran.index, took ?? undefined) : undefined}
+        ran={
           rows && ran
-            ? embeddingSummary(rows, ran.index, query.result?.took ?? undefined)
+            ? {
+                count: { label: "Documents", value: `${rows.length}` },
+                ...(ranIndex?.model ? { model: ranIndex.model } : {}),
+                ...(typeof took === "number" ? { time: formatSearchTime(took) } : {}),
+                more: [{ label: "Index", value: ran.index }],
+              }
             : undefined
         }
         empty={nothing ? EMBEDDING_EMPTY : null}
@@ -116,6 +126,7 @@ function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchI
             ? {
                 title: "Unable to run this search",
                 message: explorerErrorMessage("search", query.error),
+                data: explorerFailureData(query.error) ?? undefined,
               }
             : null
         }
@@ -124,42 +135,61 @@ function EmbeddingExplorer({ table, indexes }: { table: string; indexes: SearchI
           options: [...EMBEDDING_VIEWS],
           hrefFor: (chosen) => address.viewHref(chosen, "table"),
         }}
+        raw={{
+          request: current.request ? JSON.stringify(current.request, null, 2) : null,
+          response: query.result ? JSON.stringify(query.result, null, 2) : null,
+        }}
+        refine={
+          <div className="flex items-center gap-2">
+            <Switch id={scoresId} checked={showScores} onCheckedChange={setShowScores} />
+            <Label htmlFor={scoresId}>Show raw scores</Label>
+          </div>
+        }
+        copy={
+          rows && !nothing ? { label: "Copy documents", value: embeddingJson(rows) } : undefined
+        }
       >
         {rows && !nothing ? (
-          view === "json" ? (
-            <div className="flex flex-col gap-2">
-              <p className="text-xs text-muted-foreground">
-                Each document with its score, and what each index scored it where the server says.
-              </p>
-              <CodeValue value={embeddingJson(rows)} label="Result as JSON" copyName="JSON" />
-            </div>
-          ) : (
-            <div className="flex flex-col gap-2">
-              <RecordsTable<EmbeddingRow>
-                label="Documents nearest the query"
-                rows={rows}
-                rowKey={(row) => row.key}
-                columns={[
-                  { header: "Rank", cell: (row) => row.rank },
-                  {
-                    header: "Document",
-                    cell: (row) => <DocumentCell documentKey={row.key} preview={row.preview} />,
-                  },
-                  {
-                    header: "Score",
-                    align: "end",
-                    cell: (row) => (
-                      <ScoreCell score={formatExplorerScore(row.score)} share={row.share} />
-                    ),
-                  },
-                ]}
-              />
-              <p className="text-xs text-muted-foreground">
-                A score is the similarity of the document's vector to the query's. The bar shows it
-                as a share of the highest score.
-              </p>
-            </div>
-          )
+          <div className="flex flex-col gap-2">
+            <RecordsTable<EmbeddingRow>
+              label="Documents nearest the query"
+              rows={rows}
+              rowKey={(row) => row.key}
+              columns={[
+                { header: "Rank", cell: (row) => row.rank },
+                {
+                  header: "Document",
+                  cell: (row) => (
+                    <DocumentCell documentKey={row.key} preview={row.preview}>
+                      {showScores ? (
+                        <CodeBlock className="mt-1.5 max-w-md">
+                          <CodeBlockContent
+                            role="group"
+                            aria-label={`Raw scores of ${row.key}`}
+                            wrap
+                            className="px-2 py-1 text-xs break-all"
+                          >
+                            {JSON.stringify(row.rawScores)}
+                          </CodeBlockContent>
+                        </CodeBlock>
+                      ) : null}
+                    </DocumentCell>
+                  ),
+                },
+                {
+                  header: "Score",
+                  align: "end",
+                  cell: (row) => (
+                    <ScoreCell score={formatExplorerScore(row.score)} share={row.share} />
+                  ),
+                },
+              ]}
+            />
+            <p className="text-xs text-muted-foreground">
+              A score is the similarity of the document's vector to the query's. The bar shows it as
+              a share of the highest score.
+            </p>
+          </div>
         ) : undefined}
       </WorkbenchResult>
     </WorkbenchPage>

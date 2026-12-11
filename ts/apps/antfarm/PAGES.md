@@ -733,14 +733,19 @@ found", with the way back to Eval sets.
 - **Run:** "Run search".
 - **Address:** the request that was run: `q`, `index` and `limit`; and the view (`view`).
   An address that holds a request runs it.
-- **Result:** the documents nearest the query. Views: Table (Rank, Document, Score, with
-  a bar that shows each score as a share of the highest), JSON (each document with its
-  score, and what each index scored it where the server says).
+- **Result bar:** Documents, Model (the index's embedding model), Time, Index; "Copy
+  documents" copies each document with its score as JSON.
+- **Result:** the documents nearest the query. Views: Table (Rank, Document, Score), Raw.
+  A document shows its key, the text that names it and two more of its text fields. A
+  score is a bar that shows it as a share of the highest, with the number beside it.
+- **Controls:** "Show raw scores", under the result bar, shows each document's scores as
+  the server gave them (the score, the vector distance, and what each index scored it
+  where the server says), without a run.
 - **Header:** "Reset request" empties the form and the address.
 - A table with no vector index shows one sentence and "Create index" in place of the
   request.
 - **Choices:** runs: on the button / steps: one run / layout: beside / first view: Table
-  (with score bars) / views: Table, JSON, Raw / comparing: none / samples: none.
+  (with score bars) / views: Table, Raw / comparing: none / samples: none.
 
 ### Reranking explorer (`T/explore/reranking`, Workbench)
 

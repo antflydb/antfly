@@ -82,8 +82,8 @@ test("the embedding explorer ranks the documents nearest a query", async ({ page
   await expect(content(page).getByRole("button", { name: "Run search" })).toBeDisabled();
   expect(api.searches).toEqual([]);
 
-  await content(page).getByLabel("Query").fill("insects");
-  await content(page).getByLabel("Query").press("ControlOrMeta+Enter");
+  await content(page).getByRole("textbox", { name: "Query" }).fill("insects");
+  await content(page).getByRole("textbox", { name: "Query" }).press("ControlOrMeta+Enter");
   const table = content(page).getByRole("table", { name: "Documents nearest the query" });
   await expect(table.getByRole("row")).toHaveCount(4);
   await expect(page).toHaveURL(/explore\/embeddings\?q=insects&index=by_meaning&limit=10$/);
@@ -91,14 +91,31 @@ test("the embedding explorer ranks the documents nearest a query", async ({ page
     { semantic_search: "insects", indexes: ["by_meaning"], limit: 10 },
   ]);
 
-  await content(page).getByRole("radio", { name: "JSON" }).click();
-  await expect(page).toHaveURL(/view=json$/);
-  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
+  await expect(table.getByRole("progressbar").first()).toHaveAttribute(
+    "aria-label",
+    "Score, 100% of the highest"
+  );
+  await content(page).getByRole("switch", { name: "Show raw scores" }).click();
+  await expect(content(page).getByRole("group", { name: "Raw scores of doc-0" })).toContainText(
+    '"_score":0.9'
+  );
+
+  // A run started from a focused select runs, and the select stays closed.
+  await content(page).getByRole("combobox", { name: "Index" }).focus();
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await expect.poll(() => api.searches.length).toBe(2);
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/view=raw$/);
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("doc-2");
 
   // The address holds the request and the view, and opening it runs the search again.
   await page.reload();
-  await expect(content(page).getByRole("button", { name: "Copy JSON" })).toBeVisible();
-  await expect(content(page).getByLabel("Query")).toHaveValue("insects");
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("doc-2");
+  await expect(content(page).getByRole("textbox", { name: "Query" })).toHaveValue("insects");
+  await content(page).getByRole("radio", { name: "Table" }).click();
+  await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
   expect(api.errors).toEqual([]);
 });
 

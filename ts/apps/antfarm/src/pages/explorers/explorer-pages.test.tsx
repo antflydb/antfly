@@ -131,14 +131,68 @@ describe("Embedding explorer", () => {
     });
   });
 
-  it("draws the same result as JSON, and keeps the view in the address", async () => {
+  it("shows each score as a bar with its number, and the facts of what ran", async () => {
+    server();
+    renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    const table = await screen.findByRole("table", { name: "Documents nearest the query" });
+    const bars = within(table).getAllByRole("progressbar");
+    expect(bars).toHaveLength(2);
+    expect(bars[0]?.getAttribute("aria-label")).toBe("Score, 100% of the highest");
+    // The document's title, and its other text fields under it.
+    expect(within(table).getAllByText("body:").length).toBeGreaterThan(0);
+    const facts = document.querySelector('[data-slot="workbench-facts"]');
+    expect(facts?.textContent).toContain("Documents2");
+    expect(facts?.textContent).toContain("Modelmini");
+    expect(facts?.textContent).toContain("Indexby_meaning");
+  });
+
+  it("shows each document's raw scores when asked, without a run", async () => {
+    const { fake } = server();
+    renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await screen.findByRole("table", { name: "Documents nearest the query" });
+    const sent = fake.sent("POST", "/db/v1/tables/docs/query").length;
+    expect(screen.queryByRole("group", { name: "Raw scores of doc-0" })).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "Show raw scores" }));
+    expect(screen.getByRole("group", { name: "Raw scores of doc-0" }).textContent).toContain(
+      '"_score"'
+    );
+    expect(fake.sent("POST", "/db/v1/tables/docs/query")).toHaveLength(sent);
+  });
+
+  it("shows the request and the response as Raw, and keeps the view in the address", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
     await screen.findByRole("table", { name: "Documents nearest the query" });
-    fireEvent.click(screen.getByRole("radio", { name: "JSON" }));
-    await waitFor(() => expect(address()).toContain("view=json"));
-    expect(await screen.findByRole("button", { name: "Copy JSON" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy documents" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() => expect(address()).toContain("view=raw"));
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain(
+      '"semantic_search": "insects"'
+    );
+    expect(screen.getByRole("group", { name: "Response" }).textContent).toContain('"hits"');
     expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("shows the request as Raw before the first run", async () => {
+    server();
+    renderConsole(ROUTES, "/tables/docs/explore/embeddings");
+    fireEvent.change(await screen.findByLabelText("Query"), { target: { value: "bees" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Request" }).textContent).toContain('"bees"')
+    );
+  });
+
+  it("shows the server's message under the alert when the search is refused", async () => {
+    const { fake } = server();
+    fake.override(({ path }) =>
+      path === "/db/v1/tables/docs/query"
+        ? { status: 400, body: { error: "index by_meaning is still building" } }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    expect(await screen.findByText("Unable to run this search")).toBeTruthy();
+    expect(screen.getByText(/still building/)).toBeTruthy();
   });
 
   it("empties the form and the address on Reset request", async () => {

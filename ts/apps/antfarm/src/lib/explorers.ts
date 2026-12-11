@@ -8,7 +8,7 @@
  * the data API's own server alone. A refusal carries its HTTP status.
  */
 
-import type { ChunkResponse, RerankResponse } from "@antfly/sdk";
+import type { ChunkResponse, IndexStatus, RerankResponse } from "@antfly/sdk";
 import {
   type ApiConnection,
   ApiRequestError,
@@ -19,18 +19,38 @@ import {
 import { tablePagePath } from "@/lib/routes";
 import {
   formatSearchTime,
-  hitPreview,
   runSearch,
   type SearchHit,
+  type SearchIndex,
   type SearchRequest,
   searchErrorMessage,
   searchHits,
+  vectorIndexes,
 } from "@/lib/search";
 import { type TablesApi, tableQueryKey } from "@/lib/tables";
 
 /** What an explorer sends its requests with: the data API and the inference address in use. */
 export interface ExplorerApi extends TablesApi {
   inference: ApiConnection;
+}
+
+/** A vector index of the table, with the model that embeds its documents. */
+export interface ExplorerIndex extends SearchIndex {
+  model: string | null;
+}
+
+/** The vector indexes of a table, each with its model where it names one. */
+export function explorerIndexes(indexes: IndexStatus[]): ExplorerIndex[] {
+  const models = new Map(
+    indexes.map((index) => {
+      const config = (index.config ?? {}) as { name?: string; embedder?: { model?: string } };
+      return [config.name ?? "", config.embedder?.model ?? null] as const;
+    })
+  );
+  return vectorIndexes(indexes).map((index) => ({
+    ...index,
+    model: models.get(index.name) ?? null,
+  }));
 }
 
 /** The choice of the index select that names no vector index. */
@@ -105,6 +125,52 @@ export function documentText(
   return parts.length > 0 ? parts.join(separator) : JSON.stringify(held, null, 2);
 }
 
+/** A document as a row of a result shows it: the text that says what it is, and two more fields. */
+export interface DocumentPreview {
+  title: string | null;
+  fields: Array<{ name: string; value: string }>;
+}
+
+/** The fields whose text names a document, in the order one is looked for. */
+const TITLE_FIELDS = ["title", "name", "text", "content", "body", "description", "summary"];
+
+/** The first text that names a document, and up to two other short text fields it holds. */
+export function documentPreview(source: Record<string, unknown> | undefined): DocumentPreview {
+  const held = source ?? {};
+  const titleField = TITLE_FIELDS.find((name) => typeof held[name] === "string" && held[name]);
+  const fields = Object.entries(held)
+    .filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        entry[0] !== titleField &&
+        !entry[0].startsWith("_") &&
+        entry[1].length > 0 &&
+        entry[1].length < 500
+    )
+    .slice(0, 2)
+    .map(([name, value]) => ({ name, value }));
+  return { title: titleField ? String(held[titleField]) : null, fields };
+}
+
+/** The view the template adds after a page's own. */
+export const RAW_VIEW = "raw";
+
+/**
+ * What the server said when it refused or failed a request, as data for the
+ * page to show under its own sentence. Null when it said nothing, or when the
+ * session ended.
+ */
+export function explorerFailureData(error: unknown): { label: string; value: string } | null {
+  const status = statusOfError(error);
+  if (status === null || status < 400 || status === 401) return null;
+  const body = (error as { body?: unknown }).body;
+  if (body === undefined || body === null || body === "") return null;
+  return {
+    label: "The server's message",
+    value: typeof body === "string" ? body : JSON.stringify(body, null, 2),
+  };
+}
+
 /** A score as a result shows it. */
 export function formatExplorerScore(score: number): string {
   return score.toFixed(4);
@@ -116,12 +182,16 @@ export function scoreShare(score: number, highest: number): number {
   return Math.max(0, Math.min(1, score / highest));
 }
 
-/** The view a result is drawn in, read from the address. The first view is the default. */
+/**
+ * The view a result is drawn in, read from the address: one of the page's own,
+ * or "Raw". The first view is the default.
+ */
 export function readView<View extends string>(
   params: URLSearchParams,
   views: ReadonlyArray<{ value: View }>
-): View {
+): View | typeof RAW_VIEW {
   const named = params.get("view");
+  if (named === RAW_VIEW) return RAW_VIEW;
   return views.find((view) => view.value === named)?.value ?? (views[0] as { value: View }).value;
 }
 
@@ -141,11 +211,8 @@ export interface EmbeddingForm {
 
 export const EMBEDDING_LIMITS = { min: 1, max: 100 };
 
-export const EMBEDDING_VIEWS = [
-  { value: "table", label: "Table" },
-  { value: "json", label: "JSON" },
-] as const;
-export type EmbeddingView = (typeof EMBEDDING_VIEWS)[number]["value"];
+export const EMBEDDING_VIEWS = [{ value: "table", label: "Table" }] as const;
+export type EmbeddingView = (typeof EMBEDDING_VIEWS)[number]["value"] | typeof RAW_VIEW;
 
 export function defaultEmbeddingForm(index: string): EmbeddingForm {
   return { index, query: "", limit: "10" };
@@ -194,9 +261,24 @@ export interface EmbeddingRow {
   score: number;
   /** The score as a share of the highest score, from 0 to 1. */
   share: number;
-  preview: string | null;
+  preview: DocumentPreview;
   /** What each index scored the document, when the server says. */
   indexScores: unknown;
+  /**
+   * The scores as the server gave them: the score, the vector distance and
+   * what each index scored the document, where it says.
+   */
+  rawScores: Record<string, unknown>;
+}
+
+/** The scores of a hit as the server gave them. */
+function rawScoresOf(hit: SearchHit): Record<string, unknown> {
+  const held = hit as { _score?: unknown; _distance?: unknown; _index_scores?: unknown };
+  return {
+    _score: held._score ?? null,
+    ...(held._distance === undefined ? {} : { _distance: held._distance }),
+    ...(held._index_scores === undefined ? {} : { _index_scores: held._index_scores }),
+  };
 }
 
 export function embeddingRows(hits: SearchHit[]): EmbeddingRow[] {
@@ -208,13 +290,14 @@ export function embeddingRows(hits: SearchHit[]): EmbeddingRow[] {
       key: hit._id ?? "",
       score,
       share: scoreShare(score, highest),
-      preview: hitPreview(hit),
+      preview: documentPreview(hit._source),
       indexScores: (hit as { _index_scores?: unknown })._index_scores ?? null,
+      rawScores: rawScoresOf(hit),
     };
   });
 }
 
-/** The rows as JSON, with what each index scored the document. */
+/** The rows as JSON, with what each index scored the document: what "Copy documents" copies. */
 export function embeddingJson(rows: EmbeddingRow[]): string {
   return JSON.stringify(
     rows.map((row) => ({
@@ -317,7 +400,7 @@ export interface RerankingRow {
   score: number;
   share: number;
   searchScore: number;
-  preview: string | null;
+  preview: DocumentPreview;
 }
 
 export interface RerankingResult {
@@ -342,7 +425,7 @@ export function rerankingRows(hits: SearchHit[], scores: number[]): RerankingRow
       score,
       share: scoreShare(score, highest),
       searchScore: hit._score ?? 0,
-      preview: hitPreview(hit),
+      preview: documentPreview(hit._source),
     }));
 }
 

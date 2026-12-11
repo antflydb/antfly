@@ -8,8 +8,15 @@ import {
 import { type ReactNode, useMemo } from "react";
 import { ChoiceField } from "@/components/fields";
 import { useIndexes } from "@/hooks/use-indexes";
-import { explorerErrorMessage, FULL_TEXT, FULL_TEXT_LABEL } from "@/lib/explorers";
-import { type SearchIndex, vectorIndexes } from "@/lib/search";
+import {
+  type DocumentPreview,
+  type ExplorerIndex,
+  explorerErrorMessage,
+  explorerIndexes,
+  FULL_TEXT,
+  FULL_TEXT_LABEL,
+} from "@/lib/explorers";
+import type { SearchIndex } from "@/lib/search";
 import type { Table } from "@/lib/tables";
 import { tableCrumb, useTablePage } from "../tables/use-table-page";
 
@@ -46,30 +53,58 @@ export function IndexField({
   );
 }
 
-/** A score, with a bar that shows it as a share of the highest score of the result. */
-export function ScoreCell({ score, share }: { score: string; share: number }) {
+/** A score: a bar that shows it as a share of the highest score of the result, and the number beside it. */
+export function ScoreCell({
+  score,
+  share,
+  label = "Score",
+}: {
+  score: string;
+  share: number;
+  /** What the score is, for the bar's name: "Rerank score". */
+  label?: string;
+}) {
+  const percent = Math.round(share * 100);
   return (
-    <div className="flex min-w-24 flex-col items-end gap-1">
-      <span className="font-mono text-xs tabular-nums">{score}</span>
-      <Progress value={Math.round(share * 100)} aria-hidden="true" className="h-1 w-24" />
+    <div className="flex items-center justify-end gap-2" data-slot="explorer-score">
+      <Progress
+        value={percent}
+        aria-label={`${label}, ${percent}% of the highest`}
+        className="h-2 w-20 sm:w-28"
+      />
+      <span className="w-14 text-right font-mono text-xs tabular-nums">{score}</span>
     </div>
   );
 }
 
-/** A document in a row of a result: its key, with the first text it holds beneath. */
+/**
+ * A document in a row of a result: its key, the text that says what it is,
+ * and two more of its fields beneath.
+ */
 export function DocumentCell({
   documentKey,
   preview,
+  children,
 }: {
   documentKey: string;
-  preview: string | null;
+  preview: DocumentPreview;
+  /** What the row adds under the document, such as its raw scores. */
+  children?: ReactNode;
 }) {
   return (
     <div className="flex max-w-xl min-w-48 flex-col gap-0.5 whitespace-normal">
-      <span className="break-all font-mono text-xs leading-5">{documentKey}</span>
-      {preview ? (
-        <span className="line-clamp-2 text-xs text-muted-foreground">{preview}</span>
+      <span className="break-all font-mono text-xs leading-5 text-muted-foreground">
+        {documentKey}
+      </span>
+      {preview.title ? (
+        <span className="line-clamp-2 text-sm text-foreground">{preview.title}</span>
       ) : null}
+      {preview.fields.map((field) => (
+        <span key={field.name} className="line-clamp-1 text-xs text-muted-foreground">
+          <span className="font-medium">{field.name}:</span> {field.value}
+        </span>
+      ))}
+      {children}
     </div>
   );
 }
@@ -93,9 +128,9 @@ export function ExplorerPage({
   /** What to show in place of the request for a table whose indexes do not allow it, or null. */
   missing?: (
     table: Table,
-    indexes: SearchIndex[]
+    indexes: ExplorerIndex[]
   ) => { sentence: string; action: { label: string; href: string } } | null;
-  children: (table: Table, indexes: SearchIndex[]) => ReactNode;
+  children: (table: Table, indexes: ExplorerIndex[]) => ReactNode;
 }) {
   const page = useTablePage("workbench");
   const stand = (
@@ -137,12 +172,12 @@ function ExplorerOf({
   ) => ReactNode;
   missing?: (
     table: Table,
-    indexes: SearchIndex[]
+    indexes: ExplorerIndex[]
   ) => { sentence: string; action: { label: string; href: string } } | null;
-  children: (table: Table, indexes: SearchIndex[]) => ReactNode;
+  children: (table: Table, indexes: ExplorerIndex[]) => ReactNode;
 }) {
   const loaded = useIndexes(table.name);
-  const indexes = useMemo(() => vectorIndexes(loaded.indexes), [loaded.indexes]);
+  const indexes = useMemo(() => explorerIndexes(loaded.indexes), [loaded.indexes]);
   if (loaded.isLoading) return <WorkbenchPageSkeleton />;
   if (loaded.isError || loaded.denied) {
     return stand(
