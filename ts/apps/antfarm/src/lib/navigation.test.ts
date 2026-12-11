@@ -163,10 +163,10 @@ describe("the crumbs the sidebar knows", () => {
   });
 
   it("names Tables and the table before a table's page", () => {
-    expect(navCrumbs("/tables/docs/search")).toEqual([
+    expect(navCrumbs("/tables/docs/ask")).toEqual([
       { label: "Tables", href: "/" },
       { label: "docs", href: "/tables/docs" },
-      { label: "Search", href: "/tables/docs/search" },
+      { label: "Ask", href: "/tables/docs/ask" },
     ]);
   });
 

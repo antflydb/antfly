@@ -70,6 +70,8 @@ import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
 import { SignInPage } from "./pages/SignInPage";
 import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
+import { SearchComponentPage } from "./pages/search/SearchComponentPage";
+import { SearchPage } from "./pages/search/SearchPage";
 import { AddSecretPage } from "./pages/secrets/AddSecretPage";
 import { SecretPage } from "./pages/secrets/SecretPage";
 import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
@@ -102,9 +104,7 @@ function SQLWorkbenchRoute() {
  * the address that follows the table. They share one screen, so moving between
  * them keeps what was typed.
  */
-const TABLE_SECTIONS: Record<string, string> = {
-  [TABLE_PAGES.search]: "semantic",
-  [TABLE_PAGES.searchComponent]: "faceted",
+const TABLE_SECTIONS: Record<string, "time-series" | "graph"> = {
   [TABLE_PAGES.timeSeries]: "time-series",
   [TABLE_PAGES.graphIndex]: "graph",
 };
@@ -239,6 +239,14 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.privacySettings}`}
                         element={<PrivacySettingsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.search}`}
+                        element={<SearchPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.searchComponent}`}
+                        element={<SearchComponentPage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

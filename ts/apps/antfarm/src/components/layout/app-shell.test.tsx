@@ -198,8 +198,8 @@ describe("the breadcrumb", () => {
   });
 
   it("names the table and the page inside a table", () => {
-    shell("/tables/docs/search");
-    expect(crumbs()).toEqual(["Tables", "docs", "Search"]);
+    shell("/tables/docs/ask");
+    expect(crumbs()).toEqual(["Tables", "docs", "Ask"]);
   });
 
   it("names the table by the page on a table's own pages, and the page after it", () => {

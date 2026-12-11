@@ -1,0 +1,463 @@
+import { AntflyClient } from "@antfly/sdk";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderConsole } from "@/test-support/console";
+import { fakeTablesServer } from "@/test-support/fake-tables";
+import { SearchComponentPage } from "./SearchComponentPage";
+import { SearchPage } from "./SearchPage";
+
+vi.mock("@/hooks/use-auth", () => ({
+  useAuth: () => ({ hasPermission: () => true, credentials: null }),
+}));
+const client = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock("@/hooks/use-api-config", () => ({
+  useApiConfig: () => ({ apiUrl: "/db/v1" }),
+  useApi: () => client.current,
+}));
+vi.mock("@/hooks/use-generator-preference", () => ({
+  useGeneratorPreference: () => ({ dashboardGenerator: null, setDashboardGenerator: () => {} }),
+}));
+// The choice of a model has its own tests. Here it stands as its name.
+vi.mock("@/components/playground/GeneratorSelector", () => ({
+  GENERATOR_DEFAULT_CONFIG: { provider: "openai", model: "gpt-4.1" },
+  QUERY_BUILDER_PROVIDERS: [],
+  getInheritedGeneratorLabels: () => ({ label: "Server default", description: "" }),
+  GeneratorSelector: () => <p>Generator</p>,
+}));
+// The working component searches on its own. Here each part stands as its name and what it was given.
+vi.mock("@antfly/components", () => {
+  const part = (name: string) => (props: Record<string, unknown>) => (
+    <div data-part={name} data-props={JSON.stringify({ ...props, children: undefined })}>
+      {props.children as React.ReactNode}
+    </div>
+  );
+  return {
+    Antfly: part("Antfly"),
+    QueryBox: part("QueryBox"),
+    Autosuggest: part("Autosuggest"),
+    Facet: part("Facet"),
+    Results: part("Results"),
+  };
+});
+
+beforeAll(() => {
+  Element.prototype.scrollIntoView ??= () => {};
+  Element.prototype.hasPointerCapture ??= () => false;
+  Element.prototype.releasePointerCapture ??= () => {};
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+});
+
+beforeEach(() => {
+  client.current = new AntflyClient({ baseUrl: "http://antfly.test/db/v1" });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const ROUTES = {
+  "/tables/:tableName/search": <SearchPage />,
+  "/tables/:tableName/search/component": <SearchComponentPage />,
+};
+
+const DOCS = {
+  schema: {
+    version: 1,
+    document_schemas: {
+      article: {
+        schema: {
+          type: "object",
+          properties: { title: { type: "string" }, words: { type: "integer" } },
+        },
+      },
+    },
+  },
+  indexes: {
+    full_text_index_v1: { type: "full_text" },
+    by_meaning: { type: "embeddings", embedder: { provider: "ollama", model: "all-minilm" } },
+  },
+  documents: [
+    { _id: "river-1", title: "Cold river", words: 12 },
+    { _id: "hill-2", title: "Green hill", words: 30 },
+  ],
+};
+
+function address(): string {
+  return screen.getByTestId("address").textContent ?? "";
+}
+
+/** The requests the page sent to run a search. */
+function searches(server: ReturnType<typeof fakeTablesServer>) {
+  return (
+    server.requests
+      .filter((request) => request.method === "POST" && request.path.endsWith("/tables/docs/query"))
+      .map((request) => request.body as Record<string, unknown>)
+      // Tables counts a table's documents with a query that returns none.
+      .filter((body) => body.count !== true)
+  );
+}
+
+async function ready() {
+  return screen.findByRole("button", { name: "Run search" });
+}
+
+describe("Search", () => {
+  it("says what running shows, then runs a full-text search and keeps it in the address", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    const run = await ready();
+    expect(screen.getByText("Run the search to see the documents it matches.")).toBeTruthy();
+    expect(searches(server)).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "river" } });
+    expect(screen.getByText("This runs a full-text search.")).toBeTruthy();
+    fireEvent.click(run);
+    const results = await screen.findByRole("list", { name: "Results" });
+    expect(within(results).getAllByRole("listitem")).toHaveLength(2);
+    expect(address()).toBe("/tables/docs/search?q=river");
+    expect(searches(server)).toEqual([{ full_text_search: { query: "river" }, limit: 10 }]);
+    expect(screen.getAllByText(/2 of 2 matching documents/).length).toBeGreaterThan(0);
+
+    // Running the same request again asks the server again.
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(2));
+  });
+
+  it("restores the request from the address and runs it", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    const filter = JSON.stringify({ must: { conjuncts: [{ term: "river", field: "title" }] } });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search?q=cold&limit=1&fields=title&filter=${encodeURIComponent(filter)}&order=words:desc&trace=1&view=table`
+    );
+    await screen.findByRole("table", { name: "Results" });
+    expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("cold");
+    expect((screen.getByLabelText("Limit") as HTMLInputElement).value).toBe("1");
+    expect((screen.getByLabelText("Fields to return") as HTMLInputElement).value).toBe("title");
+    expect((screen.getByLabelText("Term") as HTMLInputElement).value).toBe("river");
+    expect(searches(server)).toEqual([
+      {
+        full_text_search: { query: "cold" },
+        fields: ["title"],
+        filter_query: { must: { conjuncts: [{ term: "river", field: "title" }] } },
+        order_by: [{ field: "words", desc: true }],
+        limit: 1,
+        profile: true,
+      },
+    ]);
+  });
+
+  it("runs a semantic search over the vector index the address names, with no offset", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning&index=gone&offset=3");
+    await screen.findByRole("list", { name: "Results" });
+    expect(searches(server)).toEqual([
+      { semantic_search: "water", indexes: ["by_meaning"], limit: 10 },
+    ]);
+    expect(screen.getByText("This runs a semantic search.")).toBeTruthy();
+    expect((screen.getByLabelText("Offset") as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByText("A semantic search has no offset.")).toBeTruthy();
+  });
+
+  it("says a table has no vector index", async () => {
+    fakeTablesServer({ docs: { ...DOCS, indexes: { full_text_index_v1: { type: "full_text" } } } });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    expect(screen.getByText(/This table has no vector index/)).toBeTruthy();
+  });
+
+  it("sends a filter, an order and an aggregation built in the form", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    const must = screen.getByRole("group", { name: "Must match" });
+    fireEvent.click(within(must).getByRole("button", { name: "Add condition" }));
+    // A condition with no value holds the run button, with the reason.
+    expect(screen.getByText("Enter a value for every filter condition.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Run search" }) as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    fireEvent.change(within(must).getByLabelText("Text"), { target: { value: "river" } });
+    fireEvent.change(within(must).getByLabelText("Field"), { target: { value: "title" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add sort field" }));
+    const order = screen.getByRole("list", { name: "Order" });
+    fireEvent.change(within(order).getByLabelText("Field"), { target: { value: "words" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add aggregation" }));
+    const aggregations = screen.getByRole("list", { name: "Aggregations" });
+    fireEvent.change(within(aggregations).getByLabelText("Name"), {
+      target: { value: "by_words" },
+    });
+    fireEvent.change(within(aggregations).getByLabelText("Field"), { target: { value: "words" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(1));
+    expect(searches(server)[0]).toEqual({
+      filter_query: { must: { conjuncts: [{ match: "river", field: "title" }] } },
+      order_by: [{ field: "words", desc: false }],
+      aggregations: { by_words: { type: "terms", field: "words", size: 10 } },
+      limit: 10,
+    });
+    expect(address()).toContain("aggregations=");
+    // The form keeps what was typed after the run.
+    expect((within(must).getByLabelText("Text") as HTMLInputElement).value).toBe("river");
+
+    fireEvent.click(within(must).getByRole("button", { name: /Remove condition/ }));
+    expect(within(must).queryByLabelText("Text")).toBeNull();
+  });
+
+  it("runs the request with Ctrl+Enter inside the form", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    const query = screen.getByLabelText("Query");
+    fireEvent.change(query, { target: { value: "hill" } });
+    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(searches(server)).toHaveLength(1));
+    expect(address()).toBe("/tables/docs/search?q=hill");
+  });
+
+  it("shows the request as JSON, runs it, and takes it back into the form", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "river" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Edit as JSON" }));
+    const editor = screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement;
+    expect(JSON.parse(editor.value)).toEqual({ full_text_search: { query: "river" }, limit: 10 });
+    expect(screen.queryByLabelText("Query")).toBeNull();
+
+    fireEvent.change(editor, { target: { value: '{"limit": 1, "search_effort": 0.5}' } });
+    fireEvent.click(screen.getByRole("switch", { name: "Edit as JSON" }));
+    expect(screen.getByRole("alert").textContent).toContain(
+      "The form has no fields for part of this request"
+    );
+    expect(screen.getByLabelText("Search request as JSON")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toEqual([{ limit: 1, search_effort: 0.5 }]));
+    expect(address()).toContain("request=");
+
+    fireEvent.change(screen.getByLabelText("Search request as JSON"), {
+      target: { value: '{"full_text_search": {"query": "hill"}, "limit": 2}' },
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Edit as JSON" }));
+    expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("hill");
+    expect((screen.getByLabelText("Limit") as HTMLInputElement).value).toBe("2");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Edit as JSON" }));
+    fireEvent.change(screen.getByLabelText("Search request as JSON"), { target: { value: "[" } });
+    expect(screen.getByText("Enter the request as one JSON object.")).toBeTruthy();
+  });
+
+  it("opens a request the address holds as JSON in the editor", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search?request=${encodeURIComponent('{"limit":1}')}&view=json`
+    );
+    await screen.findByRole("group", { name: "Result" });
+    expect(searches(server)).toEqual([{ limit: 1 }]);
+    expect(
+      JSON.parse((screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement).value)
+    ).toEqual({ limit: 1 });
+  });
+
+  it("says a search matched nothing", async () => {
+    fakeTablesServer({ docs: { ...DOCS, documents: [] } });
+    renderConsole(ROUTES, "/tables/docs/search?q=nothing");
+    expect(await screen.findByText("No documents match this search.")).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "Table" })).toBeNull();
+  });
+
+  it("says the server refused a search, keeps the form, and runs it again on retry", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    let refuse = true;
+    server.override(({ method, path }) =>
+      refuse && method === "POST" && path.endsWith("/tables/docs/query")
+        ? { status: 422, body: { error: "unsupported_query_request", message: "secret detail" } }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/search?q=river&order=title:desc");
+    expect(await screen.findByText("Unable to run this search")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "The server did not accept this search. Check the query, the filters, the order and the aggregations."
+      )
+    ).toBeTruthy();
+    expect(screen.queryByText(/secret detail/)).toBeNull();
+    expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("river");
+    refuse = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("list", { name: "Results" })).toBeTruthy();
+  });
+
+  it("keeps the request when the view changes, and names the view in the address", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await screen.findByRole("list", { name: "Results" });
+    fireEvent.click(screen.getByRole("radio", { name: "JSON" }));
+    await screen.findByRole("group", { name: "Result" });
+    expect(address()).toBe("/tables/docs/search?q=river&view=json");
+    fireEvent.click(screen.getByRole("radio", { name: "Trace" }));
+    expect(await screen.findByText(/This search was run without a trace/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "List" }));
+    await screen.findByRole("list", { name: "Results" });
+    expect(address()).toBe("/tables/docs/search?q=river");
+  });
+
+  it("has a model write the filters, and uses them when asked", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/agents/query-builder")
+        ? {
+            status: 200,
+            body: {
+              query: { term: "river", field: "title" },
+              explanation: "Matches the title.",
+              confidence: 0.85,
+              warnings: ["No field named words was used."],
+            },
+          }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    const write = screen.getByRole("button", { name: "Write filters" }) as HTMLButtonElement;
+    expect(write.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Describe a search"), {
+      target: { value: "articles about rivers" },
+    });
+    fireEvent.click(write);
+    expect(await screen.findByText("Matches the title.")).toBeTruthy();
+    expect(screen.getByText(/High confidence \(85%\)/)).toBeTruthy();
+    expect(screen.getByText("No field named words was used.")).toBeTruthy();
+    expect(
+      server.requests.find((request) => request.path.endsWith("/agents/query-builder"))?.body
+    ).toEqual({
+      intent: "articles about rivers",
+      table: "docs",
+      schema_fields: ["title", "words"],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Use filters" }));
+    expect((screen.getByLabelText("Term") as HTMLInputElement).value).toBe("river");
+    expect(screen.queryByText("Matches the title.")).toBeNull();
+  });
+
+  it("says a model could not write the filters", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ path }) =>
+      path.endsWith("/agents/query-builder")
+        ? { status: 503, body: { error: "no model" } }
+        : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    fireEvent.change(screen.getByLabelText("Describe a search"), { target: { value: "rivers" } });
+    fireEvent.click(screen.getByRole("button", { name: "Write filters" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The server is busy. Try again in a moment."
+    );
+  });
+
+  it("offers a retry when the table's indexes cannot be loaded", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    server.override(({ method, path }) =>
+      method === "GET" && path.endsWith("/tables/docs/indexes") ? { status: 500 } : undefined
+    );
+    renderConsole(ROUTES, "/tables/docs/search");
+    expect(await screen.findByText("Unable to load this table's indexes")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Run search" })).toBeNull();
+  });
+
+  it("says a table is not there", async () => {
+    fakeTablesServer({});
+    renderConsole(ROUTES, "/tables/gone/search");
+    expect(await screen.findByRole("heading", { name: "Table not found" })).toBeTruthy();
+  });
+});
+
+describe("Search component", () => {
+  async function build() {
+    return screen.findByRole("button", { name: "Build component" });
+  }
+
+  it("builds a text search component, keeps it in the address, and shows its code", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search/component");
+    const button = (await build()) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText("Enter a field to search.")).toBeTruthy();
+    expect(
+      screen.getByText("Build the component to try it and to see its React code.")
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add title to Search fields" }));
+    expect((screen.getByLabelText("Search fields") as HTMLInputElement).value).toBe("title");
+    fireEvent.click(screen.getByRole("button", { name: "Add facet" }));
+    fireEvent.change(screen.getByLabelText("Facet title"), { target: { value: "Words" } });
+    fireEvent.change(screen.getByLabelText("Facet field"), { target: { value: "words" } });
+    fireEvent.click(button);
+
+    const preview = await waitFor(() => {
+      const found = document.querySelector('[data-part="Antfly"]');
+      if (!found) throw new Error("no preview");
+      return found as HTMLElement;
+    });
+    expect(JSON.parse(preview.dataset.props ?? "{}")).toMatchObject({
+      url: `${window.location.origin}/db/v1`,
+      table: "docs",
+    });
+    const results = document.querySelector('[data-part="Results"]') as HTMLElement;
+    expect(JSON.parse(results.dataset.props ?? "{}")).toMatchObject({
+      fields: ["title"],
+      itemsPerPage: 10,
+    });
+    expect(document.querySelectorAll('[data-part="Facet"]')).toHaveLength(1);
+    expect(address()).toContain("/tables/docs/search/component?component=");
+
+    fireEvent.click(screen.getByRole("radio", { name: "Code" }));
+    const code = await screen.findByRole("group", { name: "React code" });
+    expect(code.textContent).toContain('fields={["title"]}');
+    expect(code.textContent).toContain('placeholder="Filter Words..."');
+    expect(address()).toContain("view=code");
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
+  });
+
+  it("restores the component from the address", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const component = JSON.stringify({
+      semantic: true,
+      vectorIndexes: ["by_meaning"],
+      limit: "7",
+      showFacets: false,
+    });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search/component?component=${encodeURIComponent(component)}&view=code`
+    );
+    const code = await screen.findByRole("group", { name: "React code" });
+    expect(code.textContent).toContain('semanticIndexes={["by_meaning"]}');
+    expect((screen.getByLabelText("Result limit") as HTMLInputElement).value).toBe("7");
+    expect(screen.getByText("A semantic search has no pages.")).toBeTruthy();
+  });
+
+  it("says a table has no vector index for a semantic component", async () => {
+    fakeTablesServer({ docs: { ...DOCS, indexes: { full_text_index_v1: { type: "full_text" } } } });
+    const component = JSON.stringify({ semantic: true });
+    renderConsole(
+      ROUTES,
+      `/tables/docs/search/component?component=${encodeURIComponent(component)}`
+    );
+    await build();
+    expect(screen.getByText(/This table has no vector index/)).toBeTruthy();
+    expect(screen.getByText("Choose a vector index to search.")).toBeTruthy();
+  });
+});

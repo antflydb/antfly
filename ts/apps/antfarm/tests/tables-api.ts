@@ -57,6 +57,9 @@ export async function installTablesApi(page: Page, initial: Record<string, Table
         },
       });
     }
+    if (url.pathname === "/db/v1/connections/chatgpt/accounts") {
+      return route.fulfill({ json: { accounts: [] } });
+    }
     if (url.pathname === "/db/v1/connections") {
       return route.fulfill({ json: { connections: [] } });
     }

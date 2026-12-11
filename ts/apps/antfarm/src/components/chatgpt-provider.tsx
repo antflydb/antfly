@@ -79,7 +79,8 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
     async (signal: AbortSignal) => {
       const result = await client.chatgpt.accounts(signal);
       if (signal.aborted) return;
-      setAccounts(result.accounts);
+      // An answer without the list holds no accounts.
+      setAccounts(result.accounts ?? []);
       setSupported(true);
       setUnavailableMessage(null);
     },

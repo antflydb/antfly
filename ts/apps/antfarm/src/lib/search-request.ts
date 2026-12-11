@@ -1,3 +1,10 @@
+/**
+ * The request Search sends, built from what its form holds. A table whose
+ * indexes are built from artifacts keeps large source fields, so a request to
+ * it names the fields it returns, and a query to an artifact index searches
+ * the fields that index holds and returns the parts that matched.
+ */
+
 import type { IndexStatus, TableQueryRequest, TableStatus } from "@antfly/sdk";
 
 export interface TableQueryBuilderState {
@@ -5,7 +12,9 @@ export interface TableQueryBuilderState {
   queryIndexes: string[];
   fullTextIndex?: string;
   selectedFields: string[];
+  /** The limit, the offset, the order and the aggregations, as JSON. */
   semanticQuery: string;
+  /** The filter, as JSON. */
   filterQuery: string;
   includeProfile: boolean;
   artifactSearchFields?: string[];
@@ -17,33 +26,21 @@ export interface TableQueryBuilderState {
 export const DEFAULT_TABLE_QUERY_LIMIT = 10;
 export const DEFAULT_ARTIFACT_QUERY_LIMIT = 3;
 
-export type TableQueryMetadataState = "loading" | "ready" | "error";
-
-export function tableQueryMetadataBlocker(
-  indexesState: TableQueryMetadataState,
-  tableState: TableQueryMetadataState
-): string | null {
-  if (indexesState === "ready" && tableState === "ready") return null;
-  if (indexesState === "error" || tableState === "error") {
-    return "Query metadata could not be loaded safely. Retry before using the query builder, or use JSON mode with an explicit fields projection.";
-  }
-  return "Loading query metadata before enabling safe queries.";
-}
-
+/**
+ * Why a request written as JSON cannot be run as it is, or null when it can. A
+ * request to a table that keeps large source fields names the fields it returns.
+ */
 export function tableQueryJsonSafetyBlocker(
-  metadataBlocker: string | null,
-  artifactProjectionRequired: boolean,
+  projectionRequired: boolean,
   request: TableQueryRequest | null
 ): string | null {
-  if ((!metadataBlocker && !artifactProjectionRequired) || !request) return null;
+  if (!projectionRequired || !request) return null;
   const fields = (request as { fields?: unknown }).fields;
   if (Array.isArray(fields) && fields.every((field) => typeof field === "string")) return null;
-  if (!metadataBlocker) {
-    return 'Artifact-backed JSON queries require an explicit "fields" array; use "fields": [] for identity-only results.';
-  }
-  return 'Query metadata is not ready. Add an explicit "fields" array before running this JSON query; use "fields": [] for identity-only results.';
+  return 'This table keeps large source fields. Add a "fields" array to the request, or "fields": [] to return document keys alone.';
 }
 
+/** Why the form cannot show a request written as JSON, or null when it can. */
 export function tableQueryBuilderConversionBlocker(
   source: TableQueryRequest,
   rebuilt: TableQueryRequest
@@ -51,7 +48,7 @@ export function tableQueryBuilderConversionBlocker(
   if (JSON.stringify(canonicalJsonValue(source)) === JSON.stringify(canonicalJsonValue(rebuilt))) {
     return null;
   }
-  return "The Builder cannot represent this JSON query without changing it. Keep using JSON, or remove unsupported controls before switching to Builder.";
+  return "The form has no fields for part of this request. Keep editing it as JSON, or remove what the form cannot show.";
 }
 
 function canonicalJsonValue(value: unknown): unknown {
@@ -305,7 +302,7 @@ export function artifactRetrievalDefaults(
   };
   if (selectedVectorIndexes.length > 0 && ordinaryIndexCount > 0) {
     defaults.selectionError =
-      "Artifact-backed and document-backed vector indexes cannot be searched together. Select indexes that return the same result type.";
+      "A vector index built from artifacts and one built from documents cannot be searched together. Choose indexes of one kind.";
   }
   return defaults;
 }
@@ -466,19 +463,6 @@ function simpleArtifactDisjunctionMatch(
   return match;
 }
 
-export function tableQueryErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim()) return error.message.trim();
-  if (typeof error === "string" && error.trim()) return error.trim();
-  if (error && typeof error === "object") {
-    const problem = error as Record<string, unknown>;
-    for (const field of ["detail", "title", "error", "message"] as const) {
-      const value = problem[field];
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-  }
-  return fallback;
-}
-
 function artifactFullTextQuery(
   fields: string[],
   query: string
@@ -552,6 +536,9 @@ export function buildTableQueryRequest({
   const options = parseJsonObject(semanticQuery);
   if (options?.aggregations !== undefined) {
     request.aggregations = options.aggregations as TableQueryRequest["aggregations"];
+  }
+  if (Array.isArray(options?.order_by) && options.order_by.length > 0) {
+    request.order_by = options.order_by as TableQueryRequest["order_by"];
   }
   request.limit =
     typeof options?.limit === "number"

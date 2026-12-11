@@ -20,6 +20,10 @@ async function installApiMocks(page: Page) {
       await route.fulfill({ json: [{ name: "docs" }, { name: "archive" }] });
     } else if (/\/db\/v1\/tables\/[^/]+\/indexes$/.test(url.pathname)) {
       await route.fulfill({ json: [] });
+    } else if (/^\/db\/v1\/tables\/[^/]+$/.test(url.pathname)) {
+      await route.fulfill({
+        json: { name: decodeURIComponent(url.pathname.split("/").pop() ?? "") },
+      });
     } else if (url.pathname === "/db/v1/connections") {
       await route.fulfill({ json: { connections: [] } });
     } else {

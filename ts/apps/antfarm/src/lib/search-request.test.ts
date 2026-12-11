@@ -7,12 +7,10 @@ import {
   parseTableQueryRequest,
   requestArtifactRetrievalDefaults,
   tableQueryBuilderConversionBlocker,
-  tableQueryErrorMessage,
   tableQueryInput,
   tableQueryJsonSafetyBlocker,
-  tableQueryMetadataBlocker,
   tableRequiresSafeProjection,
-} from "./table-query";
+} from "./search-request";
 
 describe("buildTableQueryRequest", () => {
   it("builds a match-all request when the builder query is empty", () => {
@@ -264,47 +262,19 @@ describe("buildTableQueryRequest", () => {
   });
 });
 
-describe("table query builder UX", () => {
-  it("blocks the builder until both metadata sources are ready", () => {
-    expect(tableQueryMetadataBlocker("loading", "ready")).toBe(
-      "Loading query metadata before enabling safe queries."
-    );
-    expect(tableQueryMetadataBlocker("ready", "loading")).toBe(
-      "Loading query metadata before enabling safe queries."
-    );
-    expect(tableQueryMetadataBlocker("error", "ready")).toBe(
-      "Query metadata could not be loaded safely. Retry before using the query builder, or use JSON mode with an explicit fields projection."
-    );
-    expect(tableQueryMetadataBlocker("ready", "ready")).toBeNull();
-  });
-
-  it("requires an explicit JSON projection while metadata is unavailable", () => {
-    const metadataBlocker = tableQueryMetadataBlocker("error", "ready");
-    expect(tableQueryJsonSafetyBlocker(metadataBlocker, false, { limit: 3 })).toBe(
-      'Query metadata is not ready. Add an explicit "fields" array before running this JSON query; use "fields": [] for identity-only results.'
-    );
+describe("the request and the form", () => {
+  it("asks a JSON request to a table that keeps large source fields to name its fields", () => {
+    expect(tableQueryJsonSafetyBlocker(true, { limit: 3 })).toContain('Add a "fields" array');
+    expect(tableQueryJsonSafetyBlocker(true, { fields: [], limit: 3 })).toBeNull();
+    expect(tableQueryJsonSafetyBlocker(true, { fields: ["text"], limit: 3 })).toBeNull();
     expect(
-      tableQueryJsonSafetyBlocker(metadataBlocker, false, { fields: [], limit: 3 })
-    ).toBeNull();
-    expect(
-      tableQueryJsonSafetyBlocker(metadataBlocker, false, { fields: ["text"], limit: 3 })
-    ).toBeNull();
-    expect(
-      tableQueryJsonSafetyBlocker(metadataBlocker, false, {
+      tableQueryJsonSafetyBlocker(true, {
         fields: ["text", 42] as unknown as string[],
         limit: 3,
       })
     ).not.toBeNull();
-    expect(tableQueryJsonSafetyBlocker(null, false, { limit: 3 })).toBeNull();
-    expect(tableQueryJsonSafetyBlocker(metadataBlocker, false, null)).toBeNull();
-  });
-
-  it("keeps known artifact-backed JSON queries projected after metadata becomes ready", () => {
-    expect(tableQueryJsonSafetyBlocker(null, true, { limit: 3 })).toBe(
-      'Artifact-backed JSON queries require an explicit "fields" array; use "fields": [] for identity-only results.'
-    );
-    expect(tableQueryJsonSafetyBlocker(null, true, { fields: ["text"], limit: 3 })).toBeNull();
-    expect(tableQueryJsonSafetyBlocker(null, false, { limit: 3 })).toBeNull();
+    expect(tableQueryJsonSafetyBlocker(false, { limit: 3 })).toBeNull();
+    expect(tableQueryJsonSafetyBlocker(true, null)).toBeNull();
   });
 
   it("applies artifact defaults only to requests that retrieve search artifacts", () => {
@@ -870,7 +840,7 @@ describe("table query builder UX", () => {
       projectionFields: ["text"],
       returnMatches: true,
       selectionError:
-        "Artifact-backed and document-backed vector indexes cannot be searched together. Select indexes that return the same result type.",
+        "A vector index built from artifacts and one built from documents cannot be searched together. Choose indexes of one kind.",
     });
   });
 
@@ -944,7 +914,20 @@ describe("table query builder UX", () => {
     ).toBe("");
   });
 
-  it("allows JSON-to-Builder conversion only when the request is lossless", () => {
+  it("sends the order the form holds", () => {
+    expect(
+      buildTableQueryRequest({
+        query: "",
+        queryIndexes: [],
+        selectedFields: [],
+        semanticQuery: JSON.stringify({ order_by: [{ field: "words", desc: true }] }),
+        filterQuery: "{}",
+        includeProfile: false,
+      })
+    ).toEqual({ limit: 10, order_by: [{ field: "words", desc: true }] });
+  });
+
+  it("lets the form take up a JSON request only when nothing is lost", () => {
     const source = {
       hierarchy: {},
       fields: ["text"],
@@ -972,24 +955,12 @@ describe("table query builder UX", () => {
         },
         reordered
       )
-    ).toContain("without changing it");
+    ).toContain("The form has no fields for part of this request");
     expect(
       tableQueryBuilderConversionBlocker(
         { ...source, order_by: [{ field: "created_at", direction: "desc" }] } as typeof source,
         reordered
       )
-    ).toContain("without changing it");
-  });
-
-  it("shows Problem Details and Error messages instead of undefined", () => {
-    expect(
-      tableQueryErrorMessage(
-        { title: "Bad Gateway", detail: "upstream request failed" },
-        "fallback"
-      )
-    ).toBe("upstream request failed");
-    expect(tableQueryErrorMessage(new Error("Table query failed: invalid query"), "fallback")).toBe(
-      "Table query failed: invalid query"
-    );
+    ).toContain("The form has no fields for part of this request");
   });
 });

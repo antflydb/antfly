@@ -1,0 +1,116 @@
+import { Button, Label, Spinner, Textarea } from "@antfly/design-system";
+import { CodeValue } from "@antfly/design-system/console";
+import type { GeneratorConfig } from "@antfly/sdk";
+import { useId, useState } from "react";
+import { useDescribeSearch } from "@/hooks/use-search";
+import { type SearchProposal, searchErrorMessage } from "@/lib/search";
+
+/**
+ * "Describe a search": a model writes the filters of the request from a
+ * description in words. What it wrote is shown before it is used, and using
+ * it replaces the filters of the form.
+ */
+export function DescribeSearch({
+  table,
+  fields,
+  generator,
+  onUse,
+}: {
+  table: string;
+  /** The fields of the table's schema, which the model may filter on. */
+  fields: string[];
+  /** The model that writes, or null for the server's own. */
+  generator: GeneratorConfig | null;
+  onUse: (filter: Record<string, unknown>) => void;
+}) {
+  const [description, setDescription] = useState("");
+  const [proposal, setProposal] = useState<SearchProposal | null>(null);
+  const describe = useDescribeSearch(table);
+  const descriptionId = useId();
+  const helpId = useId();
+  const proposalId = useId();
+  const typed = description.trim();
+
+  const write = () => {
+    if (!typed || describe.isPending) return;
+    setProposal(null);
+    describe.mutate({ description: typed, fields, generator }, { onSuccess: setProposal });
+  };
+
+  return (
+    <div className="flex flex-col gap-3" data-slot="describe-search">
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor={descriptionId}>Describe a search</Label>
+        <Textarea
+          id={descriptionId}
+          rows={2}
+          aria-describedby={helpId}
+          value={description}
+          onChange={(event) => setDescription(event.target.value)}
+        />
+        <p id={helpId} className="text-xs text-muted-foreground">
+          A model writes the filters from what you describe. You read them before they are used.
+        </p>
+      </div>
+      <Button
+        type="button"
+        variant="outline"
+        className="w-fit"
+        onClick={write}
+        disabled={!typed || describe.isPending}
+        aria-busy={describe.isPending || undefined}
+      >
+        {describe.isPending ? <Spinner aria-hidden="true" /> : null}
+        Write filters
+      </Button>
+      {describe.isError && !describe.isPending ? (
+        <p role="alert" className="max-w-2xl text-sm text-destructive">
+          {searchErrorMessage("describe", describe.error)}
+        </p>
+      ) : null}
+      {proposal ? (
+        <section aria-labelledby={proposalId} className="flex flex-col gap-3">
+          <h3 id={proposalId} className="text-sm font-medium text-foreground">
+            Filters the model wrote
+          </h3>
+          <p className="text-sm text-muted-foreground">
+            {[
+              `For "${proposal.description}".`,
+              proposal.confidence ? `${proposal.confidence}.` : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+          </p>
+          {proposal.explanation ? <p className="text-sm">{proposal.explanation}</p> : null}
+          {proposal.warnings.length > 0 ? (
+            <ul className="flex list-disc flex-col gap-1 pl-5 text-sm text-muted-foreground">
+              {proposal.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          ) : null}
+          <CodeValue
+            value={JSON.stringify(proposal.filter, null, 2)}
+            label="Filters the model wrote"
+            copyName="filters"
+          />
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                onUse(proposal.filter);
+                setProposal(null);
+              }}
+            >
+              Use filters
+            </Button>
+            <Button type="button" variant="ghost" onClick={() => setProposal(null)}>
+              Discard filters
+            </Button>
+          </div>
+        </section>
+      ) : null}
+    </div>
+  );
+}

@@ -115,7 +115,7 @@ test("an empty instance says what a table is for, and a missing table says so", 
   await expect(
     content(page).getByRole("heading", { level: 1, name: "Table not found" })
   ).toBeVisible();
-  // A page of the table that a present screen still draws says the same.
+  // Every page of the table says the same.
   await page.goto("/tables/gone/search");
   await expect(
     content(page).getByRole("heading", { level: 1, name: "Table not found" })
