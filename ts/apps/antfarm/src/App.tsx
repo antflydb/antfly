@@ -42,10 +42,15 @@ import { isExternalAuthMode } from "@/runtime-config";
 import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
 import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
 import AntflyRerankingPlaygroundPage from "./pages/AntflyRerankingPlaygroundPage";
+import { ArtifactPage } from "./pages/artifacts/ArtifactPage";
+import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
+import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
 import ChatPlaygroundPage from "./pages/ChatPlaygroundPage";
 import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
 import ClusterPage from "./pages/ClusterPage";
 import ConnectionsPage from "./pages/ConnectionsPage";
+import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
+import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
 import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
 import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
 import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
@@ -95,10 +100,6 @@ function SQLWorkbenchRoute() {
  * them keeps what was typed.
  */
 const TABLE_SECTIONS: Record<string, string> = {
-  [TABLE_PAGES.uploadDocuments]: "bulk",
-  [TABLE_PAGES.addDocument]: "document-builder",
-  [TABLE_PAGES.artifacts]: "artifacts",
-  [TABLE_PAGES.reprocess]: "reprocess",
   [TABLE_PAGES.privacy]: "privacy",
   [TABLE_PAGES.search]: "semantic",
   [TABLE_PAGES.searchComponent]: "faceted",
@@ -204,6 +205,26 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.indexes}/:indexName`}
                         element={<IndexPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.uploadDocuments}`}
+                        element={<UploadDocumentsPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.addDocument}`}
+                        element={<AddDocumentPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.artifacts}`}
+                        element={<ArtifactsPage />}
+                      />
+                      <Route
+                        path="/tables/:tableName/documents/:documentKey/artifacts/:artifactName"
+                        element={<ArtifactPage />}
+                      />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.reprocess}`}
+                        element={<ReprocessTablePage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

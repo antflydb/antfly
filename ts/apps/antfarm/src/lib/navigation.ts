@@ -285,12 +285,21 @@ export function switchTablePath(pathname: string, table: string): string {
  * the table, then the page and the object. For the other pages of a table the
  * navigation names the table and the sidebar item.
  */
-const SELF_NAMED_TABLE_PAGES: TablePage[] = ["overview", "settings", "indexes"];
+const SELF_NAMED_TABLE_PAGES: TablePage[] = [
+  "overview",
+  "settings",
+  "indexes",
+  "uploadDocuments",
+  "addDocument",
+  "artifacts",
+  "reprocess",
+];
 
 /** True for a page of a table that is built from a template and names itself in the breadcrumb. */
 export function tablePageNamesItself(pathname: string): boolean {
   const route = parseTableRoute(pathname);
   if (!route) return false;
+  if (ARTIFACT_ADDRESS.test(route.rest)) return true;
   return SELF_NAMED_TABLE_PAGES.some((page) => {
     const rest = TABLE_PAGES[page];
     return rest === "" ? route.rest === "" : under(`/${route.rest}`, `/${rest}`);

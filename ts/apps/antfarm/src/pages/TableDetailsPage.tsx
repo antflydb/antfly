@@ -44,17 +44,13 @@ import { type TablePage, tablePagePath } from "@/lib/routes";
 import type { TableSchema } from "../api";
 import AggregationResults from "../components/AggregationResults";
 import AIQueryAssistant from "../components/AIQueryAssistant";
-import DocumentBuilder from "../components/DocumentBuilder";
 import { GraphIndexExplorer } from "../components/GraphIndexExplorer";
-import BulkInsert from "../components/Insert";
 import JsonViewer from "../components/JsonViewer";
 import FieldSelector from "../components/querybuilder/FieldSelector";
 import QueryBuilder from "../components/querybuilder/QueryBuilder";
 import { QueryResultsList } from "../components/results";
 import SearchBoxBuilder from "../components/SearchBoxBuilder";
-import { DocumentArtifactsPanel } from "../components/table/DocumentArtifactsPanel";
 import { TablePrivacyPanel } from "../components/table/TablePrivacyPanel";
-import { TableReprocessPanel } from "../components/table/TableReprocessPanel";
 import { TimeSeriesPanel } from "../components/table/TimeSeriesPanel";
 import { useApi } from "../hooks/use-api-config";
 import {
@@ -549,11 +545,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     graph: "Graph",
     faceted: "Component Builder",
     "time-series": "Time series",
-    bulk: "Upload",
-    "document-builder": "Manual Entry",
-    artifacts: "Artifacts",
     privacy: "Privacy",
-    reprocess: "Reprocess",
   };
 
   return (
@@ -1006,26 +998,8 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
           />
         )}
 
-        {/* Upload Section */}
-        {currentSection === "bulk" && <BulkInsert tableName={tableName || ""} />}
-
-        {/* Manual Entry Section */}
-        {currentSection === "document-builder" && (
-          <DocumentBuilder tableName={tableName || ""} schema={tableSchema} />
-        )}
-
         {currentSection === "privacy" && (
           <TablePrivacyPanel key={tableName} tableName={tableName || ""} />
-        )}
-
-        {/* Artifacts Section */}
-        {currentSection === "artifacts" && (
-          <DocumentArtifactsPanel key={tableName} tableName={tableName || ""} />
-        )}
-
-        {/* Reprocess Section */}
-        {currentSection === "reprocess" && (
-          <TableReprocessPanel key={tableName} tableName={tableName || ""} />
         )}
 
         {/* Schema Section */}

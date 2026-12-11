@@ -6,6 +6,7 @@ import {
   ListPageSkeleton,
   type PageCrumb,
   SettingsPageSkeleton,
+  WorkbenchPageSkeleton,
 } from "@antfly/design-system/console";
 import type { ReactNode } from "react";
 import { useParams } from "react-router-dom";
@@ -58,7 +59,9 @@ export type TablePageState =
  * what to show while it loads, when it fails to load, when this person may
  * not read it and when there is no such table.
  */
-export function useTablePage(kind: "detail" | "list" | "create" | "settings"): TablePageState {
+export function useTablePage(
+  kind: "detail" | "list" | "create" | "settings" | "workbench"
+): TablePageState {
   const name = useTableName();
   const { hasPermission } = useAuth();
   const loaded = useTable(name);
@@ -74,6 +77,8 @@ export function useTablePage(kind: "detail" | "list" | "create" | "settings"): T
           <CreatePageSkeleton />
         ) : kind === "list" ? (
           <ListPageSkeleton />
+        ) : kind === "workbench" ? (
+          <WorkbenchPageSkeleton />
         ) : (
           <DetailPageSkeleton />
         ),

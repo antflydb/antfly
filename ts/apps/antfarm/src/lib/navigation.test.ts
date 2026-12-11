@@ -177,6 +177,11 @@ describe("the crumbs the sidebar knows", () => {
     expect(navCrumbs("/tables/docs/indexes")).toEqual(tables);
     expect(navCrumbs("/tables/docs/indexes/new")).toEqual(tables);
     expect(navCrumbs("/tables/docs/indexes/by_title")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/documents/upload")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/documents/new")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/artifacts")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/reprocess/new")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/documents/doc%3Aa/artifacts/units")).toEqual(tables);
   });
 
   it("is empty for an address no item owns", () => {
