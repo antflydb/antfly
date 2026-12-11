@@ -129,7 +129,7 @@ const Writer = struct {
     }
 };
 
-fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event) !void {
+fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event, small_cut_budget: bool) !void {
     const catalog_thread = try std.Thread.spawn(.{}, Writer.run, .{catalog});
     defer catalog_thread.join();
     // Release an already-started writer even if creating the second one fails.
@@ -137,16 +137,35 @@ fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event) 
     const gmail_thread = try std.Thread.spawn(.{}, Writer.run, .{gmail});
     defer gmail_thread.join();
     start.set(io);
+    var budget_rejections: usize = 0;
+    var query_timeouts: usize = 0;
+    var storage_refusals: usize = 0;
     for (0..12) |_| {
         _ = try s.frontier("catalog_replay");
         const q = try s.request("catalog_replay/query",
             \\{"query":{"equals":"source_catalog","field":"doc_type"},"execution":{"value_verification":{"allow_scan":true,"max_documents":10000,"max_bytes":33554432,"max_regex_work":1000000}},"order_by":[{"field":"_id","desc":false}],"fields":["doc_type"],"limit":64}
         , true);
         if (q.status == 503 and std.mem.indexOf(u8, q.body, "index_rebuilding") != null) continue;
+        if (small_cut_budget and q.status == 422 and std.mem.indexOf(u8, q.body, "query_candidate_budget_exceeded") != null) {
+            budget_rejections += 1;
+            continue;
+        }
+        if (small_cut_budget and q.status == 504 and std.mem.indexOf(u8, q.body, "query_timeout") != null) {
+            query_timeouts += 1;
+            continue;
+        }
+        if (small_cut_budget and q.status == 503 and std.mem.indexOf(u8, q.body, "storage_read_temporarily_unavailable") != null) {
+            storage_refusals += 1;
+            continue;
+        }
         if (q.status != 200) {
             std.debug.print("catalog discovery during acquisition: HTTP {d}: {s}\n", .{ q.status, q.body[0..@min(300, q.body.len)] });
             return error.UnexpectedCatalogResponse;
         }
+    }
+    if (small_cut_budget) {
+        std.debug.print("catalog discovery: {d} cut-budget refusals, {d} query timeouts, {d} temporary storage refusals\n", .{ budget_rejections, query_timeouts, storage_refusals });
+        if (budget_rejections == 0) return error.CutBudgetNotExercised;
     }
 }
 
@@ -196,7 +215,13 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
     defer server.client.deinit();
     // Reject an occupied port before sending fixture data to a server.
     if (server.request("", null, false)) |_| return error.PortAlreadyInUse else |_| {}
-    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "standalone", "--host", "127.0.0.1", "--port", "18425", "--health", "false", "--data-dir", "runtime", "--storage-engine", "lite", "--storage-path", "replay.aflite" }, .cwd = .{ .dir = tmp.dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const small_cut_budget = std.mem.eql(u8, std.testing.environ.getPosix("ANTFLY_LITE_TEST_SMALL_CUT_BUDGET") orelse "", "1");
+    // Exercise the same retained-cut boundary as a full hosted repository
+    // with two slots and ordinary catalog reads. Short expiry keeps the
+    // subsequent stalled-search check independent of a retained quota error.
+    const config = if (small_cut_budget) "{\"lake_indexes\":{\"query_cursors\":{\"max_native_cuts\":2,\"retention_ms\":2000}}}" else "{}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
+    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "standalone", "--config", "config.json", "--host", "127.0.0.1", "--port", "18425", "--health", "false", "--data-dir", "runtime", "--storage-engine", "lite", "--storage-path", "replay.aflite" }, .cwd = .{ .dir = tmp.dir }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     defer child.kill(io);
     for (0..200) |_| {
         if (server.request("", null, false)) |r| {
@@ -206,14 +231,17 @@ test "Lite full-text replay catches up after concurrent catalog and content writ
     } else return error.ServerStartupTimedOut;
     try server.write("catalog_replay", "{}");
     try server.write("gmail_replay", "{}");
+    try server.write("catalog_replay/batch", "{\"sync_level\":\"full_index\",\"inserts\":{\"doc-0\":{\"doc_type\":\"source_catalog\",\"body\":\"initial\"}}}");
     const catalog_start = try server.frontier("catalog_replay");
     const gmail_start = try server.frontier("gmail_replay");
     var start: std.Io.Event = .unset;
     var catalog = Writer{ .table = "catalog_replay", .gmail = false, .start = &start };
     var gmail = Writer{ .table = "gmail_replay", .gmail = true, .start = &start };
-    try exercise(&server, &catalog, &gmail, &start);
+    const discovery_result = exercise(&server, &catalog, &gmail, &start, small_cut_budget);
     if (catalog.failure) |err| return err;
     if (gmail.failure) |err| return err;
     try expectCaughtUp(&server, "catalog_replay", catalog_start.replay_target_sequence);
     try expectCaughtUp(&server, "gmail_replay", gmail_start.replay_target_sequence);
+    // Classify replay after acknowledged writes even if discovery returned an unexpected response.
+    try discovery_result;
 }
