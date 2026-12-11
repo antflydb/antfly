@@ -2679,6 +2679,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL"
 
     read_role, write_role, decrypt_role, *diagnosis_roles = role_ids
+    pinned_wrapping_keys = (
+        storage_mode == "protected_document" and file_cipher == "aes256-gcm"
+    )
     decrypt_grants = (
         {"decrypt_roles": [decrypt_role, *diagnosis_roles]}
         if independent_roles
@@ -2694,6 +2697,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             "read_role": read_role,
             "write_role": write_role,
             **({"file_cipher": file_cipher} if file_cipher is not None else {}),
+            **(
+                {"initial_wrapping_keys": {"file": "managed-disk", "field": "test"}}
+                if pinned_wrapping_keys
+                else {}
+            ),
             **decrypt_grants,
         }
     )
@@ -2751,7 +2759,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     # metadata's background supervisor can advance this reservation.
     if strict_pq:
         _write_keyring(cluster.snapshot_keyrings / f"{primary_policy}.json")
-    _write_keyring(cluster.primary_keyrings / f"{primary_policy}.json")
+    _write_keyring(
+        cluster.primary_keyrings / f"{primary_policy}.json",
+        "managed-disk" if pinned_wrapping_keys else "test",
+    )
     published = status_in("published")
     assert published, cluster.debug_logs()
     assert published["table_id"] == reserved["table_id"]

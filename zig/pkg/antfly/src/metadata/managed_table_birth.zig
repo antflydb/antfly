@@ -66,6 +66,7 @@ pub const Request = struct {
         const decl = try input.declaration(a);
         if (decl.grants.index_read_roles.len != 0) return error.InvalidProtectedColumnPolicy;
         const protocol = @import("topology_protocol.zig");
+        if (decl.grants.initial_wrapping_keys != null) return protocol.managed_initial_wrapping_keys_version;
         if (decl.grants.file_cipher != null) return protocol.managed_table_file_cipher_version;
         if (decl.grants.decrypt_roles.len != 0) return protocol.managed_field_roles_version;
         if (decl.grants.fields.len != 0) {
@@ -472,6 +473,7 @@ pub const Pending = struct {
 
     pub fn protocolVersion(self: Pending) u16 {
         const protocol = @import("topology_protocol.zig");
+        if (self.definition.policy.initial_wrapping_keys != null) return protocol.managed_initial_wrapping_keys_version;
         if (self.definition.policy.file_cipher != null) return protocol.managed_table_file_cipher_version;
         if (self.definition.policy.decrypt_roles.len != 0) return protocol.managed_field_roles_version;
         return if (self.definition.policy.fields.len != 0)
@@ -532,7 +534,7 @@ pub const Pending = struct {
         if (decl.grants.index_read_roles.len != 0) return error.InvalidProtectedColumnPolicy;
         const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .command_fence = request.command_fence, .definition = .{
             .issuer = request.issuer,
-            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name }, .file_cipher = decl.grants.file_cipher },
+            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name }, .file_cipher = decl.grants.file_cipher, .initial_wrapping_keys = decl.grants.initial_wrapping_keys },
             .relational_schema = decl.relational_schema,
         } };
         try pending.validate(a);
@@ -824,6 +826,19 @@ test "managed table birth binds hidden owner to catalog identity and policy epoc
     try std.testing.expectEqual(protocol.managed_table_file_cipher_version, restored_aes.value.protocolVersion());
     try std.testing.expectEqual(definitions.FileCipherOption.@"aes256-gcm", restored_aes.value.definition.policy.file_cipher.?);
     try std.testing.expect(!std.mem.eql(u8, &try pending.definition.digest(a), &try restored_aes.value.definition.digest(a)));
+    var pinned = request;
+    pinned.schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"patient.notes","read_role":"reader","write_role":"author","decrypt_role":"clinical","initial_wrapping_keys":{"file":"cohort-disk","field":"cohort-fields"}}}
+    ;
+    try std.testing.expectEqual(protocol.managed_initial_wrapping_keys_version, try pinned.reservationProtocolVersion(a));
+    const pending_pinned = try Pending.prepare(a, pinned, 1, @splat('5'), "app", "public", 41, 8);
+    var restored_pinned = try checked(a, try std.json.Stringify.valueAlloc(a, pending_pinned, .{}));
+    defer restored_pinned.deinit();
+    try std.testing.expectEqual(protocol.managed_initial_wrapping_keys_version, restored_pinned.value.protocolVersion());
+    const initial = restored_pinned.value.definition.policy.initial_wrapping_keys.?;
+    try std.testing.expectEqualStrings("cohort-disk", initial.file);
+    try std.testing.expectEqualStrings("cohort-fields", initial.field);
+    try std.testing.expect(!std.mem.eql(u8, &try pending.definition.digest(a), &try restored_pinned.value.definition.digest(a)));
     const owner = try pending.owner(a);
     try std.testing.expectEqual(names.Phase.reserved, owner.phase);
     try std.testing.expectEqual(request.policy_id, owner.publication_id);

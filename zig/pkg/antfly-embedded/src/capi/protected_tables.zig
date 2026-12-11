@@ -161,6 +161,7 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const decl = try input.declaration(a);
+    if (decl.grants.initial_wrapping_keys != null) return error.InvalidProtectedFieldPolicy;
     const file_cipher = decl.grants.file_cipher orelse authority.options.file_cipher;
     var policy_id: [16]u8 = undefined;
     try authority.io.io().randomSecure(&policy_id);

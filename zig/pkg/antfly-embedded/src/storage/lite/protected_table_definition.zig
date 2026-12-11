@@ -38,6 +38,16 @@ pub const FileCipherOption = enum {
     }
 };
 
+pub const InitialWrappingKeys = struct {
+    file: []const u8,
+    field: []const u8,
+
+    fn validate(self: InitialWrappingKeys) !void {
+        try contract.validateName(self.file);
+        try contract.validateName(self.field);
+    }
+};
+
 /// Immutable enrollment; changing its meaning requires an explicit migration.
 pub const Policy = struct {
     id: [16]u8,
@@ -61,6 +71,8 @@ pub const Policy = struct {
     /// Binds a clustered enrollment and its replica checkpoints to the
     /// chosen Lite suite. Older enrollments omit this field from the digest.
     file_cipher: ?FileCipherOption = null,
+    /// Keys required on each replica before acknowledging a fresh enrollment.
+    initial_wrapping_keys: ?InitialWrappingKeys = null,
 
     pub fn jsonStringify(self: Policy, writer: anytype) !void {
         try writer.beginObject();
@@ -75,6 +87,8 @@ pub const Policy = struct {
                 self.index_read_roles.len != 0
             else if (comptime std.mem.eql(u8, name, "file_cipher"))
                 self.file_cipher != null
+            else if (comptime std.mem.eql(u8, name, "initial_wrapping_keys"))
+                self.initial_wrapping_keys != null
             else if (comptime std.mem.eql(u8, name, "decrypt_role"))
                 self.decrypt_roles.len == 0 or self.decrypt_role.len != 0
             else if (comptime std.mem.eql(u8, name, "field"))
@@ -99,6 +113,7 @@ pub const Policy = struct {
         try validateFields(p.field, p.fields, relational);
         try validateDecryptRoles(p.read_role, p.decrypt_role, p.decrypt_roles, p.fields.len);
         try validateIndexReadRoles(p.index_read_roles, relational);
+        if (p.initial_wrapping_keys) |pins| try pins.validate();
     }
 
     pub fn paths(p: *const Policy) []const []const u8 {
@@ -195,6 +210,7 @@ pub const Grants = struct {
     decrypt_roles: []const []const u8 = &.{},
     index_read_roles: []const IndexReadRole = &.{},
     file_cipher: ?FileCipherOption = null,
+    initial_wrapping_keys: ?InitialWrappingKeys = null,
 };
 
 pub const Declaration = struct {
@@ -230,6 +246,7 @@ pub const Input = struct {
         try validateFields(grants.field, grants.fields, self.relational);
         try validateDecryptRoles(grants.read_role, grants.decrypt_role, grants.decrypt_roles, grants.fields.len);
         try validateIndexReadRoles(grants.index_read_roles, self.relational);
+        if (grants.initial_wrapping_keys) |pins| try pins.validate();
         self.value.object.getPtr("storage_mode").?.* = .{ .string = if (self.relational) "relational" else "document" };
         return .{ .grants = grants, .relational_schema = if (self.relational) try std.json.Stringify.valueAlloc(a, self.value, .{}) else null };
     }

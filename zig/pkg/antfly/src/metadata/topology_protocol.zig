@@ -480,7 +480,9 @@ pub const signed_native_backup_restore_version: u16 = 303;
 pub const initial_child_mldsa87_version: u16 = 304;
 /// Once a signed native restore is admitted, fresh native restores require signatures.
 pub const native_restore_manifest_required_version: u16 = 305;
-pub const current_version: u16 = native_restore_manifest_required_version;
+/// A managed table enrollment can pin both initial wrapping key IDs.
+pub const managed_initial_wrapping_keys_version: u16 = 306;
+pub const current_version: u16 = managed_initial_wrapping_keys_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

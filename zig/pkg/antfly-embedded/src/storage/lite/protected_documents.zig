@@ -498,6 +498,11 @@ const State = struct {
         const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         errdefer s.alloc.free(encoded);
+        // A cluster may reopen an unacknowledged reservation after its file
+        // was published locally. Enforce the original pin before attesting.
+        if (s.config.replica != null) if (s.config.provision_field_wrapping_key_id) |expected| {
+            if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+        };
         var key = try record.open(s.alloc, provider, s.keyIdentity(), encoded);
         defer key.deinit(s.alloc);
         if (key.bytes.len != @sizeOf(record.DataKey)) return error.CorruptInput;
@@ -2903,6 +2908,14 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             var reserved_cfg = cfg;
             const reservation = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
             reserved_cfg.enrollment = .{ .reserved = reservation };
+            reserved_cfg.file_wrapping_key_id = "wrong-file";
+            try std.testing.expectError(error.InvalidArgument, Table.provision(a, io, reserved_path, reserved_cfg));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, reserved_path, .{}));
+            reserved_cfg.file_wrapping_key_id = "disk";
+            reserved_cfg.provision_field_wrapping_key_id = "wrong-field";
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.provision(a, io, reserved_path, reserved_cfg));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, reserved_path, .{}));
+            reserved_cfg.provision_field_wrapping_key_id = "field";
             const initialized = try Table.provision(a, io, reserved_path, reserved_cfg);
             const installed = try initialized.signedEnrollment(signing);
             initialized.close();

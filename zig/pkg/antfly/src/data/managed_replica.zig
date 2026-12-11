@@ -270,6 +270,7 @@ pub const Node = struct {
         errdefer a.free(opened.path);
 
         const protected = local.storage_lite_protected_documents;
+        const initial_keys = if (ticket.entry.installed == null) definition.policy.initial_wrapping_keys else null;
         var open: protected.Config = .{
             .policy = definition.policy,
             .issuer = definition.issuer,
@@ -281,6 +282,8 @@ pub const Node = struct {
             .field_keys = config.field_keys,
             .replica = replica,
             .file_cipher = if (definition.policy.file_cipher) |cipher| cipher.suite() else null,
+            .file_wrapping_key_id = if (initial_keys) |keys| keys.file else null,
+            .provision_field_wrapping_key_id = if (initial_keys) |keys| keys.field else null,
             .enrollment = .{ .reserved = .{
                 .file_id = file_id,
                 .tag = policy.ManagedFileProof.tagFor(.reservation, config.operator_secret, binding, file_id),
