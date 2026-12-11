@@ -240,6 +240,15 @@ Run `zig build antfly-filtered-passage-test` from `zig/`. The fixture creates tw
 
 On Linux the fixture asks the kernel to evict its own clean files before reopen. For a storage-constrained run, build `install-filtered-passage-bench` with the same Linux target as the posting benchmark and run `filtered-passage-bench` in its limited-I/O container. `PASSAGE_PAGE` reports elapsed DB time for the slowest caller, preparation of its dense request, the inner dense search, and the projected-read portion of that search. The small fixture measures the database entry point used by the local query provider and exercises bounded hydration independently of HTTP transport, the OfficeQA corpus and the full Antfly executable.
 
+For a first query and its immediate warm repeat, run the installed test binary once per caller count. Each invocation seeds and reopens a fresh 256-row database. Every caller verifies all 100 ordered IDs and projected pages against the fixture oracle. `db_ns` is the slowest individual DB request. `wave_ns` runs from releasing the ready threads to the last DB return, excluding subsequent oracle checks.
+
+```sh
+for callers in 1 8; do
+  ANTFLY_BENCH_PASSAGE_CALLERS=$callers ./zig-out/bin/filtered-passage-bench --suite-filter "filtered passage page projects top 100" --require-no-skips
+done
+```
+
+
 ### Recovery publication and filtered projection on the matched VM
 
 ReleaseFast revision `ccbac02b20` and the build-reservation revision `9894d80da0` produced identical binaries (SHA-256 `88a61626cc0bb2165e634d458b56284c047e22853d5ed22aced69f2e3f9b9501`). One replay ran on the retained VM. Both 128-document preflight batches returned the expected 404s and the previously acknowledged control document returned 200.
@@ -735,3 +744,11 @@ With the original index still open, the scaled control on `cb19777916` (counter 
 Retaining the parent's quantized routing data for the batch reduced handle acquisitions from one per decision to one per visited internal node (17). The same 2,048 decisions and all digests matched on both branches. In two control/fixed/fixed/control series, routing after reopening took 37.1/36.8/30.8/237.7 ms and routing immediately after building took 39.1/14.9/9.1/64.3 ms. These clocks cover leaf selection only. Concurrent compilation affected timings, particularly the final reopened control. The zero redundant centroid loads and one parent handle per visited internal node are deterministic regression checks.
 
 On the matched 4-vCPU Linux VM (8 GiB configured), an isolated container per invocation ran the same ReleaseFast control/fixed/fixed/control series. After index reopen the leaf-selection times were 29.71/3.48/3.39/28.55 ms. Immediately after building they were 30.35/4.92/5.09/31.12 ms. All eight matched the placement and ranking digest above. Each control then failed the zero-redundant-load assertion with 272 handles, as intended. Both configurations used the same disk and CPU allocation. This isolates routing cost; it does not measure document visibility, full-corpus replacement, or physical cold reads.
+
+#### Matched bounded trial on `32ac372b8c`
+
+All frozen cold and warm rankings matched the scoped oracle. The two candidate solo cold requests took 0.093/0.070 s against 0.695/0.585 s on control. The eight-reader candidate waves completed in 0.439/0.272 s against 14.271/1.033 s on control (candidate pooled request p95 0.438 s). Both widths passed the absolute and relative gates in this series. Candidate eight-reader waves issued 5,110/5,693 device reads for 56.6/59.8 MiB; peak container memory was 2,117/2,127 MiB. The 1,000 subsequent warm candidate queries had zero errors, p95 15.7 ms and p99 16.8 ms.
+
+All 1,024 supplied-vector writes acknowledged in batches of 32 (batch p95 414 ms, maximum 437 ms). All 71 scheduled active-index reads during replacement succeeded with the expected tenant and projection, zero skips, p95 149 ms and maximum 153 ms. Fifteen overlapped writes. The new vector first appeared in the targeted query at 24.23 s, the replacement reached 8950/8950 at 25.12 s, and broad search returned rank one at 27.99 s. The three probe streams recorded zero errors. The 2 s targeted and 10 s convergence goals remain unmet.
+
+The 1,024-row apply took 19.31 s. Leaf selection took 4.43 s for 2,048 quantized decisions across 77 internal nodes, with 77 parent handles and zero child centroid handles. Six leaf splits took 8.11 s including 2.25 s resolving matrix metadata and 5.33 s loading external vectors. All 994 external vectors came from the native generation. Location resolution took 4 ms; the remaining native loader time includes physical ordering, payload access and transformation. The previous bounded transaction had eight splits and a different marker and starting index state. These are observed phase times, not an isolated estimate of production speedup.
