@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import random
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from passage_rerank_fixture import opening_queries
+from passage_rerank_fixture import generate, opening_queries, VECTOR
 
 
 class OpeningWaveTest(unittest.TestCase):
@@ -36,3 +39,31 @@ class OpeningWaveTest(unittest.TestCase):
                 self.assertEqual(
                     wave[i]["vector"] == wave[j]["vector"], (i < 2) == (j < 2)
                 )
+
+    def test_opening_shared_payloads_preserve_individual_members_and_bytes(self):
+        with TemporaryDirectory() as tmp:
+            h = Path(tmp) / "fixture"
+            generate(
+                h, 2067, packed_copy=True, wave="opening", opening_payload_sharing=True
+            )
+            native = json.loads((h / "broad.json").read_text())["queries"]
+            shared = json.loads((h / "shared-broad.json").read_text())["queries"]
+            addresses = {}
+            with (
+                (h / "vectors.f32").open("rb") as f,
+                (h / "packed.f32").open("rb") as packed,
+            ):
+                for n, s in zip(native, shared, strict=True):
+                    self.assertEqual(n["vector"], s["vector"])
+                    for x, y in zip(n["rows"], s["rows"], strict=True):
+                        self.assertEqual(x["id"], y["id"])
+                        self.assertEqual(x["packed_offset"], y["packed_offset"])
+                        f.seek(x["offset"])
+                        original = f.read(VECTOR.size)
+                        f.seek(y["offset"])
+                        self.assertEqual(original, f.read(VECTOR.size))
+                        packed.seek(y["packed_offset"])
+                        self.assertEqual(original, packed.read(VECTOR.size))
+                        addresses[x["id"]] = (x["offset"], y["offset"])
+            self.assertEqual(len({x for x, y in addresses.values()}), 5020)
+            self.assertEqual(len({y for x, y in addresses.values()}), 2987)

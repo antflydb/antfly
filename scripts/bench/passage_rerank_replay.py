@@ -92,7 +92,7 @@ def reproduces(rows):
     )
 
 
-def run(binary, fixture, output, device):
+def run(binary, fixture, output, device, *, shared_locations=False):
     limits = Path("/sys/fs/cgroup/io.max").read_text().splitlines()
     if not any(
         line.split()[0] == device and "riops=300" in line.split()[1:]
@@ -103,7 +103,7 @@ def run(binary, fixture, output, device):
     output.mkdir(parents=True, exist_ok=False)
     rows = []
     for shape in ("broad", "sparse"):
-        manifest = fixture / (shape + ".json")
+        manifest = fixture / (("shared-" if shared_locations else "") + shape + ".json")
         plan = json.loads(manifest.read_text())
         ordinal = plan["queries"][0]["ordinal"]
         for i, width in enumerate((1, 8, 8, 1)):
@@ -160,8 +160,19 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("--device", required=True, help="Linux data device major:minor")
     p.add_argument("--require-slow-control", action="store_true")
+    p.add_argument(
+        "--shared-locations",
+        action="store_true",
+        help="use shared opening payload addresses while keeping the original oracle",
+    )
     args = p.parse_args()
-    rows = run(args.binary.resolve(), args.fixture, args.output, args.device)
+    rows = run(
+        args.binary.resolve(),
+        args.fixture,
+        args.output,
+        args.device,
+        shared_locations=args.shared_locations,
+    )
     result = {"rankings_verified": True, "slow_control_reproduced": reproduces(rows)}
     (args.output / "summary.json").write_text(
         json.dumps(dict(result, waves=rows), indent=2) + "\n"

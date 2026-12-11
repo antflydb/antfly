@@ -20,7 +20,8 @@ import json
 import os
 import random
 import struct
-from contextlib import nullcontext
+from collections import defaultdict
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 COUNTS = (521, 376, 899, 871, 737, 854, 612, 896)
@@ -84,7 +85,65 @@ def mixed_queries(rng, rows):
     return queries
 
 
-def generate(path, seed, *, packed_copy=False, wave="mixed"):
+def opening_payload_partners(queries):
+    membership = defaultdict(list)
+    for q in queries:
+        for row in q["rows"]:
+            membership[row["id"]].append(q["ordinal"])
+    groups = defaultdict(list)
+    for ident, ordinals in sorted(membership.items()):
+        groups[tuple(ordinals)].append(ident)
+    partners = {}
+    for left, right, count in (
+        ((0,), (1,), 373),
+        ((0, 2), (1, 5), 148),
+        ((2,), (5,), 723),
+        ((3,), (6,), 789),
+    ):
+        for source, duplicate in zip(
+            groups[left][:count], groups[right][:count], strict=True
+        ):
+            partners[duplicate] = source
+    if len(partners) != 2033:
+        raise ValueError("unexpected opening payload membership")
+    return partners
+
+
+def share_opening_payloads(queries, rows, native, packed):
+    partners = opening_payload_partners(queries)
+    with ExitStack() as stack:
+        files = [(stack.enter_context(native.open("r+b")), "offset")]
+        if packed != native:
+            files.append((stack.enter_context(packed.open("r+b")), "packed_offset"))
+        for f, field in files:
+            for duplicate, source in partners.items():
+                f.seek(rows[source][field])
+                data = f.read(VECTOR.size)
+                if len(data) != VECTOR.size:
+                    raise ValueError("short source vector")
+                f.seek(rows[duplicate][field])
+                f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    # Both plans keep each member's original ID and authoritative oracle
+    # offset. Only the physical address consumed by the native scorer changes.
+    return [
+        dict(
+            q,
+            rows=[
+                dict(row, offset=rows[partners.get(row["id"], row["id"])]["offset"])
+                for row in q["rows"]
+            ],
+        )
+        for q in queries
+    ]
+
+
+def generate(
+    path, seed, *, packed_copy=False, wave="mixed", opening_payload_sharing=False
+):
+    if opening_payload_sharing and wave != "opening":
+        raise ValueError("payload sharing requires the opening wave")
     rng = random.Random(seed)
     path.mkdir(parents=True, exist_ok=False)
     unique = sum(n for _, n in OPENING_MEMBERSHIP) if wave == "opening" else UNIQUE
@@ -135,13 +194,19 @@ def generate(path, seed, *, packed_copy=False, wave="mixed"):
         opening_queries(rng, rows) if wave == "opening" else mixed_queries(rng, rows)
     )
     paths = [str(packed.resolve()), str(native.resolve())]
-    for name, sample in (
-        ("broad", queries),
-        ("sparse", [dict(q, rows=q["rows"][:1]) for q in queries]),
-    ):
-        (path / (name + ".json")).write_text(
-            json.dumps({"paths": paths, "queries": sample})
+    layouts = [("", queries)]
+    if opening_payload_sharing:
+        layouts.append(
+            ("shared-", share_opening_payloads(queries, rows, native, packed))
         )
+    for prefix, wave_queries in layouts:
+        for name, sample in (
+            ("broad", wave_queries),
+            ("sparse", [dict(q, rows=q["rows"][:1]) for q in wave_queries]),
+        ):
+            (path / (prefix + name + ".json")).write_text(
+                json.dumps({"paths": paths, "queries": sample})
+            )
 
 
 if __name__ == "__main__":
@@ -154,5 +219,16 @@ if __name__ == "__main__":
         help="also write densely packed identical vectors for certified rerank analysis",
     )
     parser.add_argument("--wave", choices=("mixed", "opening"), default="mixed")
+    parser.add_argument(
+        "--opening-payload-sharing",
+        action="store_true",
+        help="reproduce byte-identical members and also emit shared-location controls",
+    )
     args = parser.parse_args()
-    generate(args.output, args.seed, packed_copy=args.packed_copy, wave=args.wave)
+    generate(
+        args.output,
+        args.seed,
+        packed_copy=args.packed_copy,
+        wave=args.wave,
+        opening_payload_sharing=args.opening_payload_sharing,
+    )
