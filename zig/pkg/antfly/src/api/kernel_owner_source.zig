@@ -165,7 +165,10 @@ fn exerciseStagedColdOwnerBatch() !void {
                 f.revision += 1;
             } else {
                 _ = (try f.source.writeSource().batchGroupLocal(std.testing.allocator, 2, "docs", .{
-                    .writes = &.{.{ .key = "last", .value = "{\"title\":\"ack\",\"_embeddings\":{\"dense\":[0,1]}}" }},
+                    .writes = &.{
+                        .{ .key = "other", .value = "{\"tenant\":\"audit\",\"title\":\"private\",\"_embeddings\":{\"dense\":[0,1]}}" },
+                        .{ .key = "last", .value = "{\"tenant\":\"archive\",\"title\":\"ack\",\"_embeddings\":{\"dense\":[0.1,0.9]}}" },
+                    },
                     .sync_level = .write,
                 })) orelse return error.MissingTable;
             }
@@ -242,14 +245,31 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
     if (!reached_target) return error.ReplacementDidNotCoverAcknowledgedSequence;
-    var ranked = (try ProvisionedKernelOwnerSource.searchResultGroupLocal(owner, a, 2, "docs", .{
-        .index_name = "dense",
-        .dense = .{ .vector = &.{ 0, 1 }, .k = 1 },
-        .limit = 1,
-    }, .stale)) orelse return error.MissingTable;
-    defer ranked.deinit();
-    try std.testing.expectEqual(@as(usize, 1), ranked.hits.len);
-    try std.testing.expectEqualStrings("last", ranked.hits[0].id);
+    // The foreign vector is closer. Each scoped search must return exactly
+    // its own projected document, both during same-process catch-up and on reopen.
+    for ([_][]const u8{ "audit", "archive" }, [_][]const u8{ "other", "last" }, [_][]const u8{ "private", "ack" }) |tenant, expected_id, title| {
+        const predicate = try std.fmt.allocPrint(a, "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+        defer a.free(predicate);
+        var ranked = (try ProvisionedKernelOwnerSource.searchResultGroupLocal(owner, a, 2, "docs", .{
+            .index_name = "dense",
+            .dense = .{ .vector = &.{ 0, 1 }, .k = 2 },
+            .limit = 2,
+            .filter_query_json = predicate,
+            .fields = &.{"title"},
+            .include_all_fields = false,
+        }, .stale)) orelse return error.MissingTable;
+        defer ranked.deinit();
+        try std.testing.expectEqual(@as(usize, 1), ranked.hits.len);
+        try std.testing.expectEqualStrings(expected_id, ranked.hits[0].id);
+        const payload = ranked.hits[0].stored_data orelse return error.MissingProjectedTitle;
+        const projected = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
+        defer projected.deinit();
+        try std.testing.expect(projected.value == .object);
+        try std.testing.expectEqual(@as(usize, 1), projected.value.object.count());
+        const field = projected.value.object.get("title") orelse return error.MissingProjectedTitle;
+        try std.testing.expect(field == .string);
+        try std.testing.expectEqualStrings(title, field.string);
+    }
 }
 
 test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
