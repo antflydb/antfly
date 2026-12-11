@@ -146836,6 +146836,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
             defer result.result.deinit();
             const profile = result.dense_profile orelse return error.MissingDenseProfile;
             try std.testing.expect(profile.db_request_ns >= profile.total_ns);
+            // All 128 even IDs belong to archive. Sixteen fail the numeric
+            // range. Post-filtering an unscoped ANN window can also return
+            // the expected nearest hits on this tiny corpus, so assert the
+            // eligible candidate count supplied to dense search directly.
+            try std.testing.expectEqual(@as(u64, 112), profile.native_filter_candidate_count);
             r.prepare = profile.request_prepare_ns;
             r.inner = profile.total_ns;
             r.projection = profile.load_projected_document_ns;
