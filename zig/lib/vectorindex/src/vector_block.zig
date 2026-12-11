@@ -1291,6 +1291,11 @@ pub const Reader = struct {
         } };
     }
 
+    pub fn indexHashAt(self: Reader, row: usize) u64 {
+        std.debug.assert(row < self.count);
+        return readU64(self.data[self.index_offset + row * index_entry_size ..][0..8]);
+    }
+
     /// Metadata-only access for immutable source mark bitmaps. Admission has
     /// validated index ordering and keys; payload checksums remain required
     /// when verifying/copying a marked value.
