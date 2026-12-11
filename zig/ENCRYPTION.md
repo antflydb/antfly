@@ -1078,6 +1078,12 @@ enrollment binds the fixed roster to its table and proof authority. The
 new-identity transition and its replay qualification remain open.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py) · [Compaction and catch-up tests](e2e/antfly/test_managed_enrollment.py)
 
+The stripped macOS arm64 native recovery driver at SHA-256 prefix
+`46f0cf7f6b3c` passed its separate snapshot upload and bootstrap test in
+1.86 seconds. The fixture required hybrid ML-KEM-1024 and an ML-DSA-87
+server certificate. Both proxies recorded successful requests for the
+snapshot upload and fetch routes.
+
 For enrolled cohorts, a local trim must first publish a complete encrypted
 checkpoint for the same applied term and index. The encrypted WAL checkpoint
 then records the new boundary before removing the older log. Cold reopen
