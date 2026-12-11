@@ -48,9 +48,14 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   `src/lib/artifacts.ts`, `src/pages/artifacts/`. Privacy is the noun to copy from for
   a thing that exists once under a table, for a list the server pages by cursor, and
   for a settings section with a preview: `src/lib/privacy.ts`, `src/pages/privacy/`.
+  Search is the noun to copy from for a workbench with a large request: a form with
+  nested repeating groups and "Edit as JSON", a request kept whole in the address, and
+  result views: `src/lib/search.ts` with `search-filters.ts`, `search-request.ts` and
+  `search-component.ts`, `src/hooks/use-search.ts`, `src/pages/search/`.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
-  refusal without its HTTP status (users). A refusal carries its HTTP status.
+  refusal without its HTTP status (users, running a query). A refusal carries its HTTP
+  status.
   `useApiConnection` supplies the API address and the signed-in person's credentials, and
   a query key starts with the API address.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
@@ -70,10 +75,10 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   its form and takes the line as `saveDeniedReason`.
 - `src/components/table-provider.tsx` holds the table and the index chosen for the
   screens that are not rebuilt yet: Ask, Answer pipeline, Eval sets and the three
-  explorers read them from it, and it keeps `?index=` in the address of Search, Search
-  component, Time series and Graph index, which `src/pages/TableDetailsPage.tsx` still
-  draws. A page built from a template reads the table from
-  its address with `useTablePage` and never from the provider.
+  explorers read them from it, and it keeps `?index=` in the address of Time series and
+  Graph index, which `src/pages/TableDetailsPage.tsx` still draws. A page built from a
+  template reads the table from its address with `useTablePage` and never from the
+  provider.
 - Preferences are kept in this browser by the providers that apply them: `use-theme`,
   `use-density`, `use-generator-preference` and `use-api-config`.
 - Text from the server is never shown to a person. Each noun's `*ErrorMessage` function

@@ -463,19 +463,52 @@ them.
 
 ### Search (`T/search`, Workbench)
 
-- **Request:** Indexes (vector, full-text), Query, Fields to return, Filters (nested
-  must, should and must-not groups, as repeating groups), Limit, Offset, Order,
-  Aggregations. "Describe a search" writes the request with a model. The request carries
-  "Edit as JSON".
-- **Run:** "Run search".
-- **Result:** Aggregations, then the results. Views: List, Table, JSON, Trace. The result
-  section holds visible fields, sort and "Export results".
+- **Request:** "Describe a search", Vector indexes, Full-text index, Query, Fields to
+  return, Filters, Limit, Offset, Order, Aggregations. Options: "Include a trace of how
+  the search was run", and the model that writes filters. The request carries "Edit as
+  JSON".
+- **Indexes:** a query with a vector index is a semantic search, and a query with none is
+  a full-text search, which reads the index of the table's schema or a named full-text
+  index. A table with no vector index says so, and its query is a full-text search. A
+  semantic search has no offset.
+- **Filters:** the conditions a document must match, should match and must not match,
+  each a repeating group. A condition tests one field (Match, Match phrase, Term, Prefix,
+  Wildcard, Regular expression, Fuzzy term, Number range), is a query string, matches
+  every document or none, or holds conditions of its own (Group, All of, Any of). A
+  condition the form has no fields for is kept as JSON.
+- **Order** and **Aggregations** are repeating groups. An aggregation has a name, a kind
+  (Terms, Number ranges, Date ranges, Histogram, Date histogram, or a measure) and a
+  field, and a range aggregation holds its ranges as a repeating group.
+- **"Describe a search"** has a model write the filters from a description, with "Write
+  filters". What the model wrote is shown with its explanation, its confidence and its
+  warnings, and "Use filters" puts it in the form.
+- **"Edit as JSON"** shows the request as the API takes it. Switching back is refused
+  when the form would not send the same request.
+- **Run:** "Run search". With no query and no filters it returns the table's documents.
+- **Address:** the request that was run: `q`, `index`, `text-index`, `fields`, `filter`,
+  `limit`, `offset`, `order`, `aggregations` and `trace`, or `request` for one written as
+  JSON; and the view (`view`). An address that holds a request runs it.
+- **Result:** Aggregations, then the documents. Views: List, Table, JSON, Trace. A bucket
+  aggregation is a chart with its values as a table, and measures are a table. The List
+  and Table views hold "Visible fields", "Sort results by", "Export results as CSV" and
+  "Export results as JSON", and the List view "Open all results". The Trace view says so
+  when the search was run without a trace.
+- A table that keeps large source fields for its artifacts returns named fields alone:
+  the form says which, and a request written as JSON must name its fields.
+- A refused search shows one sentence chosen by its status. The server's own message is
+  not shown.
 
 ### Search component (`T/search/component`, Workbench)
 
-- **Request:** search mode, fields, indexes, limit, autosuggest, result display, facets.
-- **Run:** "Build component".
-- **Result:** Views: Preview (the working component), Code (the React code, with copy).
+- **Request:** Search mode (text or semantic); Search fields, or Vector indexes and
+  Result limit; Autosuggest (source, fields, most suggestions, fewest characters); Result
+  display (pages, result fields, title field, thumbnails); Facets, a repeating group of
+  title and field.
+- **Run:** "Build component". It is held until the form names a field to search or a
+  vector index.
+- **Address:** the component that was built (`component`) and the view (`view`).
+- **Result:** Views: Preview (the working component, which searches the table as a
+  person types), Code (the React code, with copy).
 
 ### Ask (`T/ask`, Workbench, conversation)
 
@@ -783,8 +816,9 @@ All of it is kept in this browser. It is reached from the account menu.
   file, `src/hooks/use-{noun}.ts`. A page chooses its sentence by the HTTP status of a
   refusal. Requests about tables, indexes, documents, artifacts, reprocess jobs and
   privacy go through the SDK, whose refusals carry that status. Where the SDK has no
-  method for an endpoint (secrets), or its method does not keep the status (users), the
-  data module sends the request itself with `apiRequest`.
+  method for an endpoint (secrets), or its method does not keep the status (users,
+  running a query, writing a query with a model), the data module sends the request
+  itself with `apiRequest`.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   the pages built so far name the table and themselves, and the navigation names "Tables"
   before them. For a screen that is not rebuilt yet, the navigation names the table and
@@ -837,7 +871,7 @@ then its address lands on Tables like any unknown address.
 | 17 | Connections | Connections, Connection. |
 | 18 | Model tools and gateway | The seven tools and Inference gateway. |
 | 19 | Cluster | Cluster, Nodes, Ranges. |
-| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 10, 12 and 13, the section switch in `TableDetailsPage`, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
+| 20 | Cleanup | The "selected table" provider, which by then holds only the table and index chosen for the screens of slices 10, 12 and 13, `TableDetailsPage`, which by then draws nothing, the dialogs and panels that the pages replaced, and the deprecated module-level client are deleted. |
 
 ## 9. What the API needs
 
@@ -857,3 +891,4 @@ Until each exists, the page works as described in the right-hand column.
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
 | Tell a key the table does not hold from a document with no artifacts (`GET .../documents/{key}/artifacts` answers both with an empty list) | Artifacts names both in one sentence |
 | A count of a table's privacy findings (`POST .../privacy/findings` pages by cursor) | Privacy findings offers the next and the previous page, and no page numbers |
+| The HTTP status of a refusal in the SDK's methods that run a query and that write one with a model | Search sends those two requests with `apiRequest` |
