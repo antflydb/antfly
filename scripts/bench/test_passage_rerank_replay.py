@@ -15,7 +15,7 @@
 
 import unittest
 
-from passage_rerank_replay import parse_wave
+from passage_rerank_replay import OPENING_ARRIVALS_NS, parse_wave
 
 
 class ReplayCounterTest(unittest.TestCase):
@@ -32,3 +32,22 @@ class ReplayCounterTest(unittest.TestCase):
         ]:
             with self.subTest(after=after), self.assertRaises(ValueError):
                 parse_wave(wave + before + ["AFTER"] + after + [query], "8:0", 0)
+
+    def test_scheduled_latency_includes_dispatch_delay(self):
+        wave = ["WAVE warm=false ns=100", "BEFORE", "AFTER", "8:0 rios=0 rbytes=0"]
+        for i, planned in enumerate(OPENING_ARRIVALS_NS):
+            wave.extend(
+                [
+                    f"QUERY ordinal={i} ns=2",
+                    f"ARRIVAL ordinal={i} planned_ns={planned} actual_ns={planned + i} response_ns={2 + i}",
+                ]
+            )
+        result = parse_wave(wave, "8:0", 7, scheduled=True)
+        self.assertEqual(result["slowest_s"], 9e-9)
+        self.assertEqual(result["slowest_service_s"], 2e-9)
+        for bad in [
+            wave[:-1],
+            wave[:-1] + [wave[-1].replace("response_ns=9", "response_ns=2")],
+        ]:
+            with self.assertRaises(ValueError):
+                parse_wave(bad, "8:0", 7, scheduled=True)
