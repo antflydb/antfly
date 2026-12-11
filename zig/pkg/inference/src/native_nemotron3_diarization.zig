@@ -501,3 +501,45 @@ test "nemotron3 diarization matches the transformers reference" {
         try std.testing.expect(disagreements * 1000 <= reference.len);
     }
 }
+
+test "nemotron3 diarization accelerated backends match native" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var reference = try Model.load(a, null, model_dir, .native);
+    defer reference.deinit();
+    // Two voices from the codec fixtures, back to back.
+    var pcm: std.ArrayListUnmanaged(f32) = .empty;
+    defer pcm.deinit(a);
+    inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+        var decoded = try audio.decode(a, @embedFile("testdata/video/codecs/" ++ name), .{});
+        defer decoded.deinit();
+        const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
+        defer a.free(samples);
+        try pcm.appendSlice(a, samples);
+    }
+    var expected = try reference.diarizePcm(a, pcm.items, .offline, null);
+    defer expected.deinit(a);
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, backend)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            var actual = try model.diarizePcm(a, pcm.items, .offline, null);
+            defer actual.deinit(a);
+            try std.testing.expectEqual(expected.probabilities.len, actual.probabilities.len);
+            var worst: f32 = 0;
+            var disagreements: usize = 0;
+            for (expected.probabilities, actual.probabilities) |e, x| {
+                worst = @max(worst, @abs(e - x));
+                if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+            }
+            std.debug.print("{s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ @tagName(backend), worst, disagreements, expected.probabilities.len });
+            try std.testing.expect(disagreements * 1000 <= expected.probabilities.len);
+            checked += 1;
+        } else |err| {
+            // Backends this build leaves out are skipped.
+            if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
+}

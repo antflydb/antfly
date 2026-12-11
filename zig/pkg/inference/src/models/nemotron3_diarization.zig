@@ -163,10 +163,12 @@ pub const Config = struct {
     }
 };
 
-/// Tuned on the AMI SDM and VoxConverse development splits.
+/// Tuned on the AMI SDM and VoxConverse development splits
+/// (`scripts/diarization/tune.py`); streaming profiles keep plain
+/// thresholds until they are tuned on their own probabilities.
 pub const default_post_processing: [4]PostProcessing = .{
     // offline
-    .{},
+    .{ .onset = 0.5, .offset = 0.5, .pad_onset_ms = 50, .pad_offset_ms = 100, .min_speech_ms = 400, .min_silence_ms = 750 },
     // low_latency
     .{},
     // very_low_latency

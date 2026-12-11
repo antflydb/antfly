@@ -41503,6 +41503,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {
+    pub fn conv1dDilated(_: *const ops.ComputeBackend, _: CT, _: CT, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) !?CT {
+        return null;
+    }
+
+    pub fn conv2dDilated(_: *const ops.ComputeBackend, _: CT, _: CT, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) !?CT {
+        return null;
+    }
+
     pub fn lightOnRecurrentGroupRows(_: *const ops.ComputeBackend) usize {
         return 16;
     }

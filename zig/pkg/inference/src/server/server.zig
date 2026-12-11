@@ -13330,7 +13330,7 @@ pub const Node = struct {
         var manifest = try self.loadBoundManifest(a, selected.path, false, selected.bind(control));
         defer manifest.deinit();
         if (manifest.native_arch_hint != .nemotron3_diarization) return error.UnsupportedSpeakerModel;
-        const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifest(selected.path, manifest), .lower);
+        const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, control), .lower);
         return .{ .selected = selected, .revision = revision };
     }
 
@@ -16797,6 +16797,8 @@ pub const Node = struct {
             for (outputs_config.targets) |output| needs_speakers = needs_speakers or (output.execute and output.hasDiarization());
             if ((needs_speakers and request.execute_outputs) or request.policy.audio_speaker_turns) request.speaker_analysis = .{ .context = &consumers, .prepare = MediaOutputExecution.prepareSpeakers, .prepare_video = MediaOutputExecution.prepareVideoSpeakers, .ensure = MediaOutputExecution.ensureSpeakers, .ensure_video = MediaOutputExecution.ensureVideoSpeakers, .samples = MediaOutputExecution.speakerSamples, .checkpoint = MediaOutputExecution.checkpointSpeakers, .close = MediaOutputExecution.closeSpeakers, .boundary = if (request.policy.audio_speaker_turns) MediaOutputExecution.speakerBoundary else null, .recipe_id = if (request.policy.audio_speaker_turns) &consumers.resolved[try consumers.boundaryIndex()].recipe_id else null };
             request.audio_boundary = request.transcribe_boundary or consumers.resolved[try consumers.boundaryIndex()].uses_audio;
+            // A video model placing windows at speaker turns reads the soundtrack.
+            if (request.policy.audio_speaker_turns and !request.audio_boundary) request.needs_audio = true;
             if (request.transcribe_boundary or !boundary.execute) request.execute = false;
             return self.chunkAndEmbedAdmitted(a, io, supplied, request, .{ .model = boundary.model, .model_identity = boundary.model_identity, .task_type = if (boundary.kind == .diarize) "DIARIZE" else if (boundary.kind == .transcribe) "TRANSCRIBE" else boundary.task_type, .dimensions = boundary.dimensions }, sink);
         };
@@ -56932,7 +56934,8 @@ const SilentDiarizer = struct {
 
     fn analysis(self: *SilentDiarizer) MediaOutputExecution.TestAnalysis {
         return .{
-            .config = .{ .hidden_size = 4, .num_attention_heads = 1, .speaker_cache_length = 16 },
+            // Plain thresholds: regions keep up with analyzed audio.
+            .config = .{ .hidden_size = 4, .num_attention_heads = 1, .speaker_cache_length = 16, .post_processing = @splat(.{}) },
             .backend = .{ .context = self, .embed = embed, .step = .{ .context = self, .run = step }, .silence = &self.silence },
         };
     }
@@ -58727,7 +58730,7 @@ test "audio document execution pins detect speaker artifact replacement" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const subdir = try std.fs.path.join(a, &.{ "classifiers", lib_chunker.diarization.default_model });
+    const subdir = try std.fs.path.join(a, &.{ "classifiers", "nvidia", "Nemotron-3-Diarization" });
     defer a.free(subdir);
     try tmp.dir.createDirPath(io, subdir);
     const config = try std.fs.path.join(a, &.{ subdir, "config.json" });
@@ -58740,7 +58743,7 @@ test "audio document execution pins detect speaker artifact replacement" {
     defer a.free(models);
     var node = try Node.init(a, .{ .models_dir = models });
     defer node.deinit();
-    const options = .{ .diarization = .{ .model = "nvidia/Nemotron-3-Diarization" } };
+    const options: Node.AudioOptions = .{ .diarization = .{ .model = "nvidia/Nemotron-3-Diarization" } };
     const original = try node.documentResolveAudioExecution(a, "recognizer", options, .{});
     try std.testing.expect(original.speaker_revision != null);
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "replacement diarizer weights" });

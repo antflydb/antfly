@@ -438,7 +438,7 @@ test "shared row and convolution geometry preserve empty bounds and overflow" {
     try std.testing.expectEqual(try convolutionOutput(7, 3, 2, 1), try convolutionOutputDilated(7, 3, 2, 1, 1));
     // kernel 3, dilation 2 -> effective kernel 5.
     try std.testing.expectEqual(@as(usize, 1), try convolutionOutputDilated(5, 3, 1, 0, 2));
-    try std.testing.expectEqual(@as(usize, 3), try convolutionOutputDilated(9, 3, 1, 0, 2));
+    try std.testing.expectEqual(@as(usize, 5), try convolutionOutputDilated(9, 3, 1, 0, 2));
     try std.testing.expectError(error.InvalidShape, convolutionOutputDilated(4, 3, 1, 0, 2));
     try std.testing.expectError(error.InvalidShape, convolutionOutputDilated(7, 3, 2, 1, 0));
     try std.testing.expectError(error.Overflow, convolutionOutputDilated(1, 3, 1, 0, std.math.maxInt(usize)));
