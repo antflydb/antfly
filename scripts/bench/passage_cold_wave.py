@@ -425,6 +425,11 @@ def compare(
         cold_latency_passed=limits,
         all_waves_correct=comparable,
         candidate_below_control_range=improved,
+        candidate_warm_latency_passed=(
+            all(w["slowest_s"] <= 1 for w in new["warm_repeats"])
+            if check_warm
+            else None
+        ),
         warm_repeats_correct=(
             all(w["correct"] == width for g in groups for w in g["warm_repeats"])
             if check_warm
@@ -562,7 +567,8 @@ if __name__ == "__main__":
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
         raise SystemExit(1)
     if (
-        result["warm_repeats_correct"] is False
+        result["candidate_warm_latency_passed"] is False
+        or result["warm_repeats_correct"] is False
         or result["control_tail_reproduced"] is False
     ):
         raise SystemExit(1)

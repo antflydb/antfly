@@ -486,6 +486,15 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             with self.assertRaisesRegex(ValueError, "requires --oracle"):
                 compare(paths[:2], paths[2:], width=1, check_warm=True)
             self.assertTrue(score()["warm_repeats_correct"])
+            self.assertTrue(score()["candidate_warm_latency_passed"])
+            cold, warm = map(json.loads, paths[-1].read_text().splitlines())
+            warm.update(seconds=1.01, completed_from_wave_start_s=1.01)
+            paths[-1].write_text(json.dumps(cold) + "\n" + json.dumps(warm))
+            result = score()
+            self.assertTrue(result["warm_repeats_correct"])
+            self.assertTrue(result["cold_latency_passed"])
+            self.assertFalse(result["candidate_warm_latency_passed"])
+            receipt(paths[-1], 1, digest)
 
             def reproduced():
                 return compare(paths[:2], paths[2:], oracle, 1, control_tail_s=2)[
