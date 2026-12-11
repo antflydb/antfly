@@ -93,7 +93,9 @@ pub const LiveSpeakers = struct {
             const wanted = self.analyzer.need(count, total);
             if (total == null and wanted.end > self.received) break;
             const end = @min(wanted.end, self.received);
-            try self.analyzer.advance(self.backend, self.pending.items[wanted.first - self.base .. end - self.base], wanted.first, total, count, &regions);
+            const lo: usize = @intCast(wanted.first - self.base);
+            const hi: usize = @intCast(end - self.base);
+            try self.analyzer.advance(self.backend, self.pending.items[lo..hi], wanted.first, total, count, &regions);
             if (total == null) {
                 // Drop audio no later frame reads.
                 const keep_from = self.analyzer.need(factor, null).first;

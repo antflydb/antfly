@@ -201,8 +201,9 @@ pub const LogMelPlan = struct {
                     continue;
                 }
                 const at: u64 = @intCast(position);
-                const x = pcm[at - pcm_start];
-                value.* = if (at == 0) x else x - pre * pcm[at - 1 - pcm_start];
+                const index: usize = @intCast(at - pcm_start);
+                const x = pcm[index];
+                value.* = if (at == 0) x else x - pre * pcm[index - 1];
             }
             try self.frame(self.segment, out[i * n_mels ..][0..n_mels]);
         }

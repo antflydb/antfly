@@ -1048,6 +1048,58 @@ export class InferenceWeb {
     return this._whisper.decode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq);
   }
 
+  // --- Speaker diarization API ---
+  // Nemotron 3 Diarization over WebGPU (worker mode) or WASM SIMD. Results are
+  // region timelines: { regions: [{ start_ms, end_ms, speakers }], covered_ms,
+  // speakers_saturated }; overlapping speech lists several speakers.
+
+  _requireDiarizationWorker() {
+    if (!this._worker) throw new Error('Speaker diarization runs in worker mode; initialize with { worker: true }');
+    return this._worker;
+  }
+
+  /** Load config.json, processor_config.json and model.safetensors (a Map or object of Blobs). */
+  loadDiarizationBundle(files, onProgress) {
+    this._requireDiarizationWorker();
+    const map = files instanceof Map ? files : new Map(Object.entries(files));
+    for (const name of ['config.json', 'processor_config.json', 'model.safetensors']) {
+      if (!map.has(name)) throw new Error(`Diarization bundle is missing ${name}`);
+    }
+    return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
+  }
+
+  unloadDiarizationBundle() {
+    if (this._worker) return this._workerCall('diarization-unload');
+  }
+
+  /**
+   * Diarize a whole recording.
+   * @param {{audio: Blob|ArrayBuffer|Uint8Array, profile?: string, max_speakers?: number}} request
+   */
+  async diarize({ audio, profile = 'offline', max_speakers = 8 }) {
+    this._requireDiarizationWorker();
+    const decoded = await this._decodeAudioSource(audio);
+    const pcm = _monoFromInterleaved(decoded.samples, decoded.channels);
+    return this._workerCall('diarization-run', { pcm, sampleRate: decoded.sampleRate, options: { profile, maxSpeakers: max_speakers } }, [pcm.buffer]).then(r => r.result);
+  }
+
+  /**
+   * Live diarization of 16 kHz mono audio. `push` resolves with the regions
+   * that became final (never revised); `finish` with the rest.
+   */
+  async openDiarizationStream({ profile = 'low_latency', max_speakers = 8 } = {}) {
+    this._requireDiarizationWorker();
+    const { stream } = await this._workerCall('diarization-stream-open', { options: { profile, maxSpeakers: max_speakers } });
+    return {
+      push: (pcm16k) => {
+        const copy = Float32Array.from(pcm16k);
+        return this._workerCall('diarization-stream-push', { stream, pcm: copy }, [copy.buffer]).then(r => r.result);
+      },
+      finish: () => this._workerCall('diarization-stream-finish', { stream }).then(r => r.result),
+      close: () => this._workerCall('diarization-stream-close', { stream }),
+    };
+  }
+
   // --- CLAP API ---
 
   /**
@@ -3513,6 +3565,18 @@ export class InferenceWeb {
       this.gptFreeKvCache(cache);
     }
   }
+}
+
+function _monoFromInterleaved(samples, channels) {
+  if (channels <= 1) return samples;
+  const frames = Math.floor(samples.length / channels);
+  const mono = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) sum += samples[f * channels + c];
+    mono[f] = sum / channels;
+  }
+  return mono;
 }
 
 function _interleaveAudioBuffer(audioBuffer) {

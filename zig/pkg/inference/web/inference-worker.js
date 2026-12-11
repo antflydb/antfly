@@ -18,6 +18,7 @@ import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
 import { WhisperSession } from './runtime/whisper-session.js';
+import { blobReader, diarize, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
 const INFERENCE_RUNTIME_ID = '__ANTFLY_RUNTIME_ID__';
@@ -52,6 +53,9 @@ let sab = null;   // SharedArrayBuffer
 let ctrl = null;  // Int32Array view of control region (first 16 ints)
 let extraction = null;
 let whisper = null;
+let diarizer = null;
+const diarizationStreams = new Map();
+let nextDiarizationStream = 1;
 
 const DATA_OFFSET = 64;
 const TEXT_ENCODER = new TextEncoder();
@@ -1346,6 +1350,65 @@ self.onmessage = async (e) => {
       case 'whisper-unload': {
         whisper.unload();
         self.postMessage({ type: 'whisper-unload-done', id });
+        break;
+      }
+
+      // --- Speaker diarization worker handlers ---
+
+      case 'diarization-load': {
+        const files = e.data.files;
+        if (diarizer) unloadDiarizer(abi, diarizer);
+        diarizer = null;
+        diarizer = await loadDiarizer({
+          abi,
+          config: files.get('config.json'),
+          processor: files.get('processor_config.json'),
+          weights: blobReader(files.get('model.safetensors')),
+          onProgress: progress => self.postMessage({ type: 'progress', id, ...progress }),
+        });
+        self.postMessage({ type: 'diarization-load-done', id, model: { weightBytes: diarizer.weightBytes, tensorCount: diarizer.tensorCount } });
+        break;
+      }
+      case 'diarization-run': {
+        if (!diarizer) throw new Error('No diarization model is loaded');
+        const result = diarize(abi, diarizer, e.data.pcm, e.data.sampleRate, e.data.options);
+        self.postMessage({ type: 'diarization-run-done', id, result });
+        break;
+      }
+      case 'diarization-stream-open': {
+        if (!diarizer) throw new Error('No diarization model is loaded');
+        const stream = nextDiarizationStream++;
+        diarizationStreams.set(stream, openDiarizationStream(abi, diarizer, e.data.options));
+        self.postMessage({ type: 'diarization-stream-open-done', id, stream });
+        break;
+      }
+      case 'diarization-stream-push': {
+        const stream = diarizationStreams.get(e.data.stream);
+        if (!stream) throw new Error('Unknown diarization stream');
+        self.postMessage({ type: 'diarization-stream-push-done', id, result: stream.push(e.data.pcm) });
+        break;
+      }
+      case 'diarization-stream-finish': {
+        const stream = diarizationStreams.get(e.data.stream);
+        if (!stream) throw new Error('Unknown diarization stream');
+        const result = stream.finish();
+        stream.close();
+        diarizationStreams.delete(e.data.stream);
+        self.postMessage({ type: 'diarization-stream-finish-done', id, result });
+        break;
+      }
+      case 'diarization-stream-close': {
+        diarizationStreams.get(e.data.stream)?.close();
+        diarizationStreams.delete(e.data.stream);
+        self.postMessage({ type: 'diarization-stream-close-done', id });
+        break;
+      }
+      case 'diarization-unload': {
+        for (const stream of diarizationStreams.values()) stream.close();
+        diarizationStreams.clear();
+        if (diarizer) unloadDiarizer(abi, diarizer);
+        diarizer = null;
+        self.postMessage({ type: 'diarization-unload-done', id });
         break;
       }
       case 'load-model-whisper': {

@@ -384,6 +384,7 @@ test {
     _ = @import("pipelines/live_speakers.zig");
     _ = @import("execution/nemotron3_diarization_session.zig");
     _ = @import("web/weight_pool.zig");
+    _ = @import("web/diarization_api.zig");
     _ = whisper_prompt;
     _ = native_read;
     _ = @import("metal_generated_quant_stats.zig");

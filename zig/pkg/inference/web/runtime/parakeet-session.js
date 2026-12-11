@@ -60,7 +60,7 @@ export function blobReader(blob) {
   };
 }
 
-async function safetensorsTensors(reader) {
+export async function safetensorsTensors(reader) {
   const head = await readRange(reader, 0, 8, 'safetensors signature');
   const headerLen = Number(new DataView(head.buffer, head.byteOffset, 8).getBigUint64(0, true));
   if (headerLen <= 0 || headerLen > MAX_HEADER_BYTES) throw new Error('Invalid safetensors header');
