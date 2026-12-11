@@ -161402,11 +161402,18 @@ test "filtered passage page projects top 100 with bounded source reads" {
     };
     var plan_arena = std.heap.ArenaAllocator.init(a);
     defer plan_arena.deinit();
+    const configured_width = platform.env.getenv("ANTFLY_BENCH_PASSAGE_CALLERS");
+    const width = if (configured_width) |value| try std.fmt.parseInt(usize, value, 10) else 8;
+    if (width != 1 and width != 8) return error.InvalidPassageCallerCount;
     const plan: ?[]const FrozenQuery = if (manifest) |file| input: {
         const alloc = plan_arena.allocator();
         const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, file, alloc, .limited(2 * 1024 * 1024));
         const parsed = try std.json.parseFromSliceLeaky([]FrozenQuery, alloc, raw, .{});
-        if (parsed.len != 8 or parsed[0].ordinal != 0) return error.InvalidFrozenWave;
+        // A singleton manifest isolates any member of the qualification wave.
+        // Full manifests retain their canonical first query for paired runs.
+        if (parsed.len == 8) {
+            if (parsed[0].ordinal != 0) return error.InvalidFrozenWave;
+        } else if (width != 1 or parsed.len != 1) return error.InvalidFrozenWave;
         for (parsed, 0..) |q, n| {
             if (q.expected_digest.len != 64 or q.candidates < 100) return error.InvalidFrozenWave;
             for (parsed[0..n]) |prev| if (prev.ordinal == q.ordinal) return error.InvalidFrozenWave;
@@ -161621,9 +161628,6 @@ test "filtered passage page projects top 100 with bounded source reads" {
             try std.testing.expectEqual(@as(u64, 1), profile.projected_document_batches);
         }
     };
-    const configured_width = platform.env.getenv("ANTFLY_BENCH_PASSAGE_CALLERS");
-    const width = if (configured_width) |value| try std.fmt.parseInt(usize, value, 10) else 8;
-    if (width != 1 and width != 8) return error.InvalidPassageCallerCount;
     const limit = if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_INFLIGHT")) |v| try std.fmt.parseInt(usize, v, 10) else width;
     if (limit == 0 or limit > width) return error.InvalidPassageInflight;
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
