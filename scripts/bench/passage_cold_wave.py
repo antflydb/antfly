@@ -51,6 +51,27 @@ def wave(path, oracle=None, width=8, *, warm=False):
         raise ValueError(f"{path.name} contains an invalid clock")
     if any(end < elapsed for end, elapsed in zip(ends, timings)):
         raise ValueError(f"{path.name} request outlasts its wave clock")
+    service_times = timings
+    schedule = None
+    if any("scheduled_offset_s" in row for row in rows):
+        offsets = [row.get("scheduled_offset_s") for row in rows]
+        if (
+            any(
+                type(offset) not in (int, float)
+                or not math.isfinite(offset)
+                or offset < 0
+                or offset > end
+                for offset, end in zip(offsets, ends)
+            )
+            or min(offsets) != 0
+        ):
+            raise ValueError(f"{path.name} contains an invalid HTTP arrival schedule")
+        schedule = dict(zip(ids, offsets))
+        timings = [end - offset for end, offset in zip(ends, offsets)]
+        if any(
+            elapsed + 1e-6 < service for elapsed, service in zip(timings, service_times)
+        ):
+            raise ValueError(f"{path.name} request started before scheduled arrival")
     failures = []
     for row in rows:
         http = row.get("http_status")
@@ -93,6 +114,8 @@ def wave(path, oracle=None, width=8, *, warm=False):
         dict(
             correct=len(rows) - len(failures),
             failures=failures,
+            arrival_offsets_s=schedule,
+            slowest_service_s=max(service_times),
             slowest_s=max(timings),
             wave_s=max(ends),
         ),
@@ -238,6 +261,7 @@ def compare(
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
+    schedule = None
     groups = []
     for paths in (control, candidate):
         timings = []
@@ -247,13 +271,20 @@ def compare(
             ids, elapsed, metrics = sample(path)
             if canonical is None:
                 canonical = ids
+                schedule = metrics.get("arrival_offsets_s")
             elif ids != canonical:
                 raise ValueError("cold waves used different frozen queries")
+            if metrics.get("arrival_offsets_s") != schedule:
+                raise ValueError("cold waves used different arrival schedules")
             if check_warm:
                 warm_ids, _, repeat = sample(path, warm=True)
                 if warm_ids != ids:
                     raise ValueError(
                         "cold and warm waves used different frozen queries"
+                    )
+                if repeat.get("arrival_offsets_s") != schedule:
+                    raise ValueError(
+                        "cold and warm waves used different arrival schedules"
                     )
                 warm_repeats.append(repeat)
             timings.extend(elapsed)
