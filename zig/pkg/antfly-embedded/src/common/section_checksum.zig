@@ -22,12 +22,13 @@ pub const SectionChecksum = struct {
     pub const invalid: u8 = 2;
     mutex: std.Io.Mutex = .init,
 
-    pub fn verify(self: *SectionChecksum, io: std.Io, state: *std.atomic.Value(u8), source: anytype, bytes: []const u8, expected: u32) error{CrcMismatch}!void {
+    pub fn verify(self: *SectionChecksum, state: *std.atomic.Value(u8), source: anytype, bytes: []const u8, expected: u32) error{CrcMismatch}!void {
         switch (state.load(.acquire)) {
             valid => return,
             invalid => return error.CrcMismatch,
             else => {},
         }
+        const io: std.Io = if (@import("builtin").os.tag == .freestanding) .failing else std.Io.Threaded.global_single_threaded.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         switch (state.load(.acquire)) {
@@ -60,7 +61,7 @@ test "concurrent readers share successful and failed immutable checksums" {
 
         fn read(self: *@This(), second: bool, mismatch: *bool) void {
             if (second) self.second_started.set(std.testing.io);
-            self.checksum.verify(std.testing.io, &self.state, self, "a", self.expected) catch {
+            self.checksum.verify(&self.state, self, "a", self.expected) catch {
                 mismatch.* = true;
             };
         }
@@ -91,7 +92,7 @@ test "concurrent readers share successful and failed immutable checksums" {
         first.join();
         second.join();
         // The owner published before the waiting reader completed.
-        p.checksum.verify(std.testing.io, &p.state, &p, "a", expected) catch {
+        p.checksum.verify(&p.state, &p, "a", expected) catch {
             failed[2] = true;
         };
         try std.testing.expectEqual(@as(u32, 1), p.calls.load(.acquire));
