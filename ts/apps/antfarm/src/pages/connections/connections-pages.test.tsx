@@ -148,7 +148,9 @@ describe("Connections", () => {
     expect(within(table).getByRole("link", { name: "ada@example.com" }).getAttribute("href")).toBe(
       "/connections/chatgpt%3Aone"
     );
-    expect(screen.getByText(/antfly connections login chatgpt/)).toBeTruthy();
+    expect(screen.getByText(/antfly connections login chatgpt/).textContent).toMatch(
+      / 3 connected, 1 failing\.$/
+    );
     expect(screen.queryByRole("link", { name: /Create|Add/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Create|Add/ })).toBeNull();
   });

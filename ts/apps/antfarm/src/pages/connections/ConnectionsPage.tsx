@@ -20,6 +20,7 @@ import {
   connectionKindLabel,
   connectionPath,
   connectionStatusOrder,
+  connectionsCounts,
 } from "@/lib/connections";
 import { useConnectionEntries } from "./use-connection-entries";
 
@@ -72,7 +73,9 @@ export function ConnectionsPage() {
       <PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />
       <ListPage
         title="Connections"
-        description={CONNECTIONS_DESCRIPTION}
+        description={[CONNECTIONS_DESCRIPTION, connectionsCounts(entries)]
+          .filter(Boolean)
+          .join(" ")}
         more={[{ label: "Refresh connections", onSelect: loaded.retry }]}
         empty={CONNECTIONS_EMPTY}
         notice={

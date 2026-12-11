@@ -256,6 +256,17 @@ export function connectionStatus(status: string): StatusValue {
   }
 }
 
+/**
+ * The counts the list's description ends with: how many connections are connected and
+ * how many are failing. Empty when there are none to count.
+ */
+export function connectionsCounts(entries: ConnectionEntry[]): string {
+  if (entries.length === 0) return "";
+  const connected = entries.filter((entry) => entry.status.label === "Connected").length;
+  const failing = entries.filter((entry) => entry.status.kind === "error").length;
+  return `${connected} connected, ${failing} failing.`;
+}
+
 const STATUS_ORDER = ["Error", "Disconnected", "Configured", "Connected", "Unsupported"];
 
 export function connectionStatusOrder(entry: ConnectionEntry): number {

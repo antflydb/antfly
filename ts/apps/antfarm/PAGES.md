@@ -1065,7 +1065,8 @@ as a draft.
   server ask every provider again.
 - **No create button.** The description says connections come from the server's
   configuration and secrets, and that a ChatGPT account is connected with
-  `antfly connections login chatgpt`.
+  `antfly connections login chatgpt`, and ends with how many are connected and how many
+  are failing ("3 connected, 1 failing.").
 - The ChatGPT accounts of the signed-in person are rows of the same list. When they
   cannot be read, the connections are shown under one alert with a retry.
 - A server that does not list its connections shows one notice in place of the list.
