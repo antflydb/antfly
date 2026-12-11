@@ -61,8 +61,13 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         inline for (.{ "char_start", "char_end", "start_ms", "end_ms" }) |field| {
             if (item.object.get(field)) |value| try span.put(a, field, value);
         }
-        if (item.object.get("speaker_index")) |value| if (value == .integer) {
-            try span.put(a, "speaker", .{ .string = try speakerLabel(a, value.integer) });
+        // Stored phrases carry a dense index (`speaker_index`, or `speaker`
+        // in seeded units); an already-labelled `speaker` passes through.
+        const speaker = item.object.get("speaker_index") orelse item.object.get("speaker");
+        if (speaker) |value| switch (value) {
+            .integer => |index| try span.put(a, "speaker", .{ .string = try speakerLabel(a, index) }),
+            .string => try span.put(a, "speaker", value),
+            else => {},
         };
         if (item.object.get("speakers")) |value| if (value == .integer and value.integer != 0) {
             var labels = std.json.Array.init(a);

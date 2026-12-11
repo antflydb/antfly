@@ -63,6 +63,10 @@ pub const PostProcessing = struct {
     }
 };
 
+/// Tensor naming of a checkpoint: the `transformers` safetensors export, or
+/// NVIDIA's NeMo-named GGUF export (fused QKV attention).
+pub const Layout = enum { transformers, nemo };
+
 pub const ProfileName = enum {
     offline,
     low_latency,
@@ -75,6 +79,8 @@ pub const ProfileName = enum {
 };
 
 pub const Config = struct {
+    /// Set by the loader from the checkpoint's tensor names.
+    layout: Layout = .transformers,
     // Encoder.
     hidden_size: u32 = 512,
     intermediate_size: u32 = 2048,

@@ -523,7 +523,20 @@ Client-side speech-to-text with NVIDIA Parakeet (FastConformer encoder with a CT
 
 **JS API:** `web/runtime/parakeet-session.js` parses either header, streams one tensor at a time through a byte-range reader (`blobReader(file)` in the browser), then `transcribeParakeet()` returns text and stats. Peak memory is the model plus one tensor. While a model loads, `src/web/weight_pool.zig` packs weight payloads into 64 MiB blocks, because the wasm allocator rounds each large allocation plus its header up to a power of two and the encoder's power-of-two matrices would otherwise take twice their size. The TDT 0.6B v3 model runs in about 470 MB of wasm32 memory as Q4_0 and 1.5 GB as F16; F32 (2.5 GB of weights) exceeds the 2 GiB wasm32 limit and needs the wasm64 module (3.4 GB, Node 24). The module has no host clock, so callers time `parakeet_transcribe` themselves.
 
-**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`.
+NVIDIA's own GGUF exports (for example `parakeet-tdt-0.6b-v3.q8_0.gguf`, 714 MB) keep NeMo module names; registration maps them to the `transformers` names (`models/parakeet_nemo_names.zig`) and skips the tensors the architecture recomputes, so they load in the browser and natively alike.
+
+**Worker API:** `InferenceWeb.loadParakeetBundle(files)` (config, tokenizer, optional processor config, and `model.safetensors` or a `.gguf`) and `transcribeParakeet({ audio })` run in worker mode on WebGPU or WASM SIMD.
+
+**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`; in Chromium on WebGPU and WASM SIMD, `PARAKEET_MODEL=<dir> PARAKEET_WEIGHTS=<file> WEBGPU_WASM=<webgpu build> CPU_WASM=<cpu build> PLAYWRIGHT_CHANNEL=chrome node web/test-parakeet-webgpu.mjs`. On an M4 Max the TDT 0.6B v3 Q8_0 export transcribes at about real time on WebGPU and 2.2x real time on WASM SIMD.
+
+### Speaker Diarization
+NVIDIA Nemotron 3 Diarization over the server's incremental speaker analysis (`src/web/diarization_api.zig`), from `model.safetensors` or NVIDIA's Q8_0 GGUF export (107 MB, NeMo names, fused QKV).
+
+**WASM exports:** `diarization_create` (config and processor JSON), `diarization_register_tensor`, `diarization_finalize`, `diarization_run_alloc` (a whole recording, any sample rate, a latency profile and speaker limit), `diarization_stream_open` / `_push_alloc` / `_finish_alloc` / `_close` (live 16 kHz streams whose returned regions are final) and `diarization_unload`. Results are JSON region timelines.
+
+**JS API:** `web/runtime/diarization-session.js`; in worker mode `InferenceWeb.loadDiarizationBundle`, `diarize` and `openDiarizationStream`.
+
+**Tests:** `DIARIZATION_MODEL=<dir> node web/test-diarization-wasm.mjs` (WASM SIMD; whole recording equals a live stream; the GGUF export agrees with safetensors) and `web/test-diarization-webgpu.mjs` (Chromium, WebGPU against WASM SIMD). WebGPU diarizes the low-latency profile at 0.25x real time.
 
 ### CLAP Audio Embeddings
 Audio+text multimodal search in the browser.

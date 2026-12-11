@@ -89,7 +89,7 @@ function readWav(path) {
   throw new Error(`No data chunk in ${path}`);
 }
 
-const root = fileURLToPath(new URL('../', import.meta.url));
+const root = process.env.ANTFLY_INFERENCE_WASM_ROOT ?? fileURLToPath(new URL('../', import.meta.url));
 const memoryModel = process.env.PARAKEET_MEMORY_MODEL ?? 'wasm32';
 const { wasm, abi } = await instantiateAntflyInferenceWasm(root, { memoryModel });
 assert.equal(wasm.parakeet_abi_version(), 1);

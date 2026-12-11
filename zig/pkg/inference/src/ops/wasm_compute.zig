@@ -5188,7 +5188,6 @@ pub const WasmCompute = struct {
     fn primBroadcastInDimOp(ctx: *anyopaque, input: CT, target_shape: []const i64, broadcast_axes: []const u8, input_shape: []const i64) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const in_buf = toBuf(input);
-        const in_data = in_buf.data;
         const out_rank = target_shape.len;
         const in_rank = input_shape.len;
         const out_numel = shapeNumel(target_shape);
@@ -5205,6 +5204,8 @@ pub const WasmCompute = struct {
             return fromBuf(out_buf);
         }
 
+        try in_buf.ensureHostData();
+        const host_in = in_buf.data;
         var out_strides: [8]usize = undefined;
         computeStrides(target_shape, out_strides[0..out_rank]);
 
@@ -5230,7 +5231,7 @@ pub const WasmCompute = struct {
                     }
                 }
             }
-            output[flat_out] = in_data[flat_in];
+            output[flat_out] = host_in[flat_in];
         }
         const out_buf = WasmBuf.fromSlice(self.allocator, output, true);
         if (target_shape.len > 0) {
@@ -5315,6 +5316,8 @@ pub const WasmCompute = struct {
             return self.dotGeneral2D(a, b, plan, build_options.enable_webgpu, DotGpuBridge{});
         }
 
+        try toBuf(lhs).ensureHostData();
+        try toBuf(rhs).ensureHostData();
         const lhs_data = toBuf(lhs).data;
         const rhs_data = toBuf(rhs).data;
 
@@ -5430,6 +5433,8 @@ pub const WasmCompute = struct {
 
     fn primSliceOp(ctx: *anyopaque, input: CT, starts: []const i64, limits: []const i64, strides_param: []const i64, input_shape: []const i64) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        // A GPU-produced input (for example a WebGPU linear) reads back first.
+        try toBuf(input).ensureHostData();
         const in_data = toBuf(input).data;
         const rank = input_shape.len;
 

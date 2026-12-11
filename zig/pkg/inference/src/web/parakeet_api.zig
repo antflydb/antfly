@@ -29,6 +29,7 @@ const audio = @import("../pipelines/audio.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const WeightPool = @import("weight_pool.zig").WeightPool;
+const nemo_names = @import("../models/parakeet_nemo_names.zig");
 
 pub const abi_version: u32 = 1;
 pub const max_models = 4;
@@ -94,13 +95,18 @@ pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_
     const model = try get(handle);
     if (model.finalized) return error.ModelFinalized;
     if (std.mem.endsWith(u8, name, "num_batches_tracked")) return;
+    // NVIDIA's GGUF exports keep NeMo module names (and tensors the
+    // architecture recomputes); read them under their transformers names.
+    if (nemo_names.unused(name)) return;
+    var renamed: [256]u8 = undefined;
+    const model_name = nemo_names.toModel(&renamed, name) orelse name;
     const kind = switch (tensor_types.TensorType.fromRaw(tensor_type)) {
         .known => |known| known,
         else => return error.UnsupportedTensorType,
     };
     var dims = shape;
     if (dims.len == 3 and dims[2] == 1) dims = dims[0..2];
-    try model.compute.registerShapedWeight(name, dims, bytes, kind);
+    try model.compute.registerShapedWeight(model_name, dims, bytes, kind);
     model.tensors += 1;
     model.weight_bytes += bytes.len;
 }

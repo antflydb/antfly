@@ -15,7 +15,8 @@
 
 // Speaker diarization (NVIDIA Nemotron 3 Diarization) in the browser and Node.
 //
-// Weights stream one tensor at a time from `model.safetensors`, so WASM
+// Weights stream one tensor at a time from `model.safetensors` or NVIDIA's
+// GGUF export (`Nemotron-3-Diarization.q8_0.gguf`, Q8_0 linears), so WASM
 // memory holds the model plus one staging tensor. The module runs on WebGPU
 // when the host provides the `webgpu` imports and WASM SIMD otherwise.
 //
@@ -23,7 +24,7 @@
 // ["SPEAKER_00", ...] }], covered_ms, speakers_saturated }`. Silence has no
 // region; overlapping speech lists several speakers.
 
-import { safetensorsTensors } from './parakeet-session.js';
+import { ggufTensors, safetensorsTensors } from './parakeet-session.js';
 
 export { blobReader } from './parakeet-session.js';
 
@@ -59,12 +60,14 @@ function speakerLimit(maxSpeakers = 8) {
  * @param {object} options.abi  createWasmAbi() result
  * @param {object|string|Uint8Array|Blob} options.config  config.json
  * @param {object|string|Uint8Array|Blob} [options.processor]  processor_config.json
- * @param {object} options.weights  byte-range reader over model.safetensors
+ * @param {object} options.weights  byte-range reader over model.safetensors or the .gguf export
  */
 export async function loadDiarizer({ abi, config, processor, weights, onProgress, signal }) {
   if (!Number.isSafeInteger(weights.size) || weights.size < 8) throw new Error('Invalid diarization weights size');
   signal?.throwIfAborted?.();
-  const tensors = await safetensorsTensors(weights);
+  const head = await weights.read(0, 4);
+  const isGguf = textDecoder.decode(head) === 'GGUF';
+  const tensors = isGguf ? await ggufTensors(weights) : await safetensorsTensors(weights);
   const total = tensors.reduce((sum, t) => sum + t.length, 0);
   const scratch = [];
   const put = (bytes) => {
@@ -101,7 +104,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
     if (handle && !abi.invalidated) abi.exports.diarization_unload(handle);
     throw error;
   }
-  return { handle, weightBytes: total, tensorCount: tensors.length };
+  return { handle, format: isGguf ? 'gguf' : 'safetensors', weightBytes: total, tensorCount: tensors.length };
 }
 
 function callJson(abi, name, args, inputs = []) {

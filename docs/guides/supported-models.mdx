@@ -172,7 +172,7 @@ Gemma 4 26B-A4B accepts only the exact Q4_0 layout it was built for, on Metal or
 |---|---|---|
 | NVIDIA Nemotron 3 Diarization | `nvidia/Nemotron-3-Diarization:safetensors` | Up to 8 speakers with overlapping speech, 10 ms resolution. Runs on native CPU, Metal and CUDA, and in the browser on WebGPU or WASM SIMD (`InferenceWeb.diarize` and `openDiarizationStream`). |
 
-The diarizer labels speakers for `/ai/v1/read`, `/ai/v1/dictate`, transcription sessions, the `transcriber` enrichment and media-pass `diarize` outputs, whichever speech recognizer produced the words. Pull the `:safetensors` variant: the repository's GGUF export uses tensor names Antfly does not load. Qualification numbers and how they were measured are in the [speaker diarization design](https://github.com/antflydb/antfly/blob/main/docs/design/audio/speaker-diarization.md).
+The diarizer labels speakers for `/ai/v1/read`, `/ai/v1/dictate`, transcription sessions, the `transcriber` enrichment and media-pass `diarize` outputs, whichever speech recognizer produced the words. Both the `transformers` checkpoint and NVIDIA's Q8_0 GGUF export (`Nemotron-3-Diarization.q8_0.gguf`, 107 MB) load, beside the repository's `config.json` and `processor_config.json`; the GGUF export suits the browser. Qualification numbers and how they were measured are in the [speaker diarization design](https://github.com/antflydb/antfly/blob/main/docs/design/audio/speaker-diarization.md).
 
 ## Known Incompatible Artifacts and Families
 

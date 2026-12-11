@@ -256,7 +256,7 @@ Pull the model once:
 antfly inference pull nvidia/Nemotron-3-Diarization:safetensors
 ```
 
-The repository also ships a GGUF export with different tensor names; Antfly loads the transformers checkpoint, which the `:safetensors` variant selects. Without the model, a diarization request fails with `SpeakerModelUnavailable` rather than silently returning an unlabelled transcript.
+The repository also ships NVIDIA's Q8_0 GGUF export (107 MB, NeMo tensor names), which Antfly loads as well; with both present, the safetensors checkpoint is used. Without the model, a diarization request fails with `SpeakerModelUnavailable` rather than silently returning an unlabelled transcript.
 
 The `diarization` object accepts:
 

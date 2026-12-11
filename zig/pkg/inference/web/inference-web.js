@@ -1048,6 +1048,36 @@ export class InferenceWeb {
     return this._whisper.decode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq);
   }
 
+  // --- Parakeet API ---
+  // NVIDIA Parakeet (CTC/TDT) speech recognition over WebGPU or WASM SIMD,
+  // from model.safetensors, an Antfly model.<FORMAT>.gguf, or NVIDIA's own
+  // GGUF export (for example parakeet-tdt-0.6b-v3.q8_0.gguf).
+
+  /** Load config.json, tokenizer.json, an optional processor config and weights (a Map or object of Blobs). */
+  loadParakeetBundle(files, onProgress) {
+    if (!this._worker) throw new Error('Parakeet runs in worker mode; initialize with { worker: true }');
+    const map = files instanceof Map ? files : new Map(Object.entries(files));
+    for (const name of ['config.json', 'tokenizer.json']) {
+      if (!map.has(name)) throw new Error(`Parakeet bundle is missing ${name}`);
+    }
+    if (!map.has('model.safetensors') && ![...map.keys()].some((name) => name.endsWith('.gguf'))) {
+      throw new Error('Parakeet bundle is missing model.safetensors or a .gguf file');
+    }
+    return this._workerCall('parakeet-load', { files: map }, [], { onProgress }).then(r => r.model);
+  }
+
+  unloadParakeetBundle() {
+    if (this._worker) return this._workerCall('parakeet-unload');
+  }
+
+  /** Transcribe a recording; resolves with `{ text, stats }`. */
+  async transcribeParakeet({ audio }) {
+    if (!this._worker) throw new Error('Parakeet runs in worker mode; initialize with { worker: true }');
+    const decoded = await this._decodeAudioSource(audio);
+    const pcm = _monoFromInterleaved(decoded.samples, decoded.channels);
+    return this._workerCall('parakeet-run', { pcm, sampleRate: decoded.sampleRate }, [pcm.buffer]).then(r => r.result);
+  }
+
   // --- Speaker diarization API ---
   // Nemotron 3 Diarization over WebGPU (worker mode) or WASM SIMD. Results are
   // region timelines: { regions: [{ start_ms, end_ms, speakers }], covered_ms,
@@ -1058,12 +1088,18 @@ export class InferenceWeb {
     return this._worker;
   }
 
-  /** Load config.json, processor_config.json and model.safetensors (a Map or object of Blobs). */
+  /**
+   * Load config.json, processor_config.json and either model.safetensors or
+   * NVIDIA's GGUF export (*.gguf), as a Map or object of Blobs.
+   */
   loadDiarizationBundle(files, onProgress) {
     this._requireDiarizationWorker();
     const map = files instanceof Map ? files : new Map(Object.entries(files));
-    for (const name of ['config.json', 'processor_config.json', 'model.safetensors']) {
+    for (const name of ['config.json', 'processor_config.json']) {
       if (!map.has(name)) throw new Error(`Diarization bundle is missing ${name}`);
+    }
+    if (!map.has('model.safetensors') && ![...map.keys()].some((name) => name.endsWith('.gguf'))) {
+      throw new Error('Diarization bundle is missing model.safetensors or a .gguf export');
     }
     return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
   }

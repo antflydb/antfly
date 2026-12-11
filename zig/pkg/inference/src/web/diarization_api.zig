@@ -17,7 +17,8 @@
 //!
 //! Loading is streamed like Parakeet: the host creates a model from
 //! `config.json` and `processor_config.json`, then registers one tensor at a
-//! time from `model.safetensors`. Operations run on `WasmCompute`, which uses
+//! time from `model.safetensors` or the GGUF export (Q8_0 linears stay
+//! quantized). Operations run on `WasmCompute`, which uses
 //! WebGPU kernels when the host provides them and WASM SIMD otherwise.
 //!
 //! Recordings and live streams share the server's incremental speaker
@@ -106,7 +107,9 @@ pub fn create(allocator: std.mem.Allocator, config_json: []const u8, processor_j
 }
 
 /// Register one tensor. `shape` is outermost-first (PyTorch order);
-/// `tensor_type` is a GGML type id (0 F32, 1 F16, 30 BF16).
+/// `tensor_type` is a GGML type id (0 F32, 1 F16, 8 Q8_0, 30 BF16). Names
+/// follow either the `transformers` safetensors checkpoint or NVIDIA's GGUF
+/// export; tensors the forward does not read are accepted and unused.
 pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_type: u32, bytes: []const u8) !void {
     const model = try get(handle);
     if (model.finalized) return error.ModelFinalized;
@@ -124,12 +127,14 @@ pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_
 pub fn finalize(handle: u32) !void {
     const model = try get(handle);
     if (model.finalized) return;
-    try arch.validateWeights(model.config, model, struct {
+    const Lookup = struct {
         fn contains(m: *Model, name: []const u8) bool {
             return m.compute.weights.contains(name);
         }
-    }.contains);
-    model.silence = try arch.silenceEmbedding(&model.cb, model.backing);
+    };
+    model.config.layout = arch.detectLayout(model, Lookup.contains);
+    try arch.validateWeights(model.config, model, Lookup.contains);
+    model.silence = try arch.silenceEmbedding(&model.cb, model.backing, model.config);
     model.finalized = true;
     model.pool.packing = false;
 }

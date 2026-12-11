@@ -15,6 +15,7 @@
 // limitations under the License.
 
 // Usage: DIARIZATION_MODEL=<nvidia/Nemotron-3-Diarization dir>
+//        [DIARIZATION_WEIGHTS=model.safetensors|<export>.gguf] [PLAYWRIGHT_CHANNEL=chrome]
 //        WEBGPU_WASM=<antfly-inference-wasm32.wasm built with -Dwebgpu=true>
 //        [CPU_WASM=<CPU build, for comparison>] node test-diarization-webgpu.mjs
 // Runs speaker diarization in Chromium through InferenceWeb's worker with
@@ -74,7 +75,9 @@ try {
   page.on('console', (msg) => { if (msg.type() === 'error') console.error(`[page] ${msg.text()}`); });
   page.on('response', (r) => { if (r.status() === 404) console.error(`[404] ${r.url()}`); });
   await page.goto(url);
-  await page.locator('input').setInputFiles(['config.json', 'processor_config.json', 'model.safetensors'].map((n) => join(DIARIZATION_MODEL, n)));
+  // DIARIZATION_WEIGHTS picks model.safetensors (default) or the .gguf export.
+  const weightsName = process.env.DIARIZATION_WEIGHTS ?? 'model.safetensors';
+  await page.locator('input').setInputFiles(['config.json', 'processor_config.json', weightsName].map((n) => join(DIARIZATION_MODEL, n)));
   const run = (backend) => page.evaluate(async ({ backend }) => {
     const { InferenceWeb } = await import('/inference-web.js');
     const files = new Map([...document.querySelector('input').files].map((f) => [f.name, f]));

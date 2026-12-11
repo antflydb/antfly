@@ -101,16 +101,23 @@ pub const Model = struct {
     silence: []f32,
     weight_bytes: usize,
 
+    /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
         const config = try loadConfig(allocator, model_dir);
-        const weights_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+        const weights_path = try weightsPathAlloc(allocator, model_dir);
         defer allocator.free(weights_path);
         return loadCheckpoint(allocator, io, config, weights_path, backend);
     }
 
-    /// Load a parsed configuration's `model.safetensors` checkpoint.
-    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, config: Config, weights_path: []const u8, backend: Backend) !Model {
-        const tensor_store = (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
+    /// Load a parsed configuration's checkpoint: the `transformers`
+    /// safetensors file, or NVIDIA's GGUF export (`.gguf`), whose quantized
+    /// linears stay quantized where the backend runs them so.
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, parsed_config: Config, weights_path: []const u8, backend: Backend) !Model {
+        var config = parsed_config;
+        const tensor_store = if (std.mem.endsWith(u8, weights_path, ".gguf"))
+            (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore()
+        else
+            (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
         var source: ?tensor_store_mod.TensorStore = tensor_store;
         defer if (source) |store| store.deinit();
 
@@ -125,6 +132,7 @@ pub const Model = struct {
                 return false;
             }
         };
+        config.layout = arch.detectLayout(names, Names.contains);
         try arch.validateWeights(config, names, Names.contains);
         const opened = switch (backend) {
             .native => try openNative(allocator, io, tensor_store, &source, names),
@@ -132,7 +140,7 @@ pub const Model = struct {
             .cuda => try openCuda(allocator, tensor_store, names),
         };
         errdefer opened.owner.deinit(allocator, opened.compute);
-        const silence = try arch.silenceEmbedding(&opened.compute, allocator);
+        const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
         return .{
             .allocator = allocator,
             .config = config,
@@ -271,7 +279,39 @@ pub const Model = struct {
     }
 };
 
+/// `model.safetensors` when present, else the one `*.gguf` file. Caller
+/// frees.
+fn weightsPathAlloc(allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
+    const safetensors = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
+    if (std.Io.Dir.cwd().access(std.Options.debug_io, safetensors, .{})) |_| return safetensors else |_| {}
+    allocator.free(safetensors);
+    var dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, model_dir, .{ .iterate = true });
+    defer dir.close(std.Options.debug_io);
+    var it = dir.iterate();
+    var found: ?[]u8 = null;
+    errdefer if (found) |path| allocator.free(path);
+    while (try it.next(std.Options.debug_io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".gguf")) continue;
+        if (found != null) return error.AmbiguousNemotron3DiarizationWeights;
+        found = try std.fs.path.join(allocator, &.{ model_dir, entry.name });
+    }
+    return found orelse error.MissingNemotron3DiarizationWeights;
+}
+
 fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore) ![][]const u8 {
+    if (store.ggufFile()) |file| {
+        const names = try allocator.alloc([]const u8, file.tensors.len);
+        var filled: usize = 0;
+        errdefer {
+            for (names[0..filled]) |name| allocator.free(name);
+            allocator.free(names);
+        }
+        for (file.tensors, names) |tensor, *name| {
+            name.* = try allocator.dupe(u8, tensor.name);
+            filled += 1;
+        }
+        return names;
+    }
     const reader = store.singleSafetensorsReader() orelse return error.UnsupportedNemotron3DiarizationWeights;
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer {
@@ -542,4 +582,32 @@ test "nemotron3 diarization accelerated backends match native" {
         }
     }
     if (checked == 0) return error.SkipZigTest;
+}
+
+test "nemotron3 diarization loads NVIDIA's GGUF export" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const gguf_path = try std.fs.path.join(a, &.{ model_dir, "model.q8_0.gguf" });
+    defer a.free(gguf_path);
+    std.Io.Dir.cwd().access(std.testing.io, gguf_path, .{}) catch return error.SkipZigTest;
+    var reference = try Model.load(a, null, model_dir, .native);
+    defer reference.deinit();
+    const config = try loadConfig(a, model_dir);
+    var quantized = try Model.loadCheckpoint(a, null, config, gguf_path, .native);
+    defer quantized.deinit();
+    try std.testing.expectEqual(model_config.Layout.nemo, quantized.config.layout);
+    var decoded = try audio.decode(a, @embedFile("testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav"), .{});
+    defer decoded.deinit();
+    const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
+    defer a.free(pcm);
+    var expected = try reference.diarizePcm(a, pcm, .offline, null);
+    defer expected.deinit(a);
+    var actual = try quantized.diarizePcm(a, pcm, .offline, null);
+    defer actual.deinit(a);
+    var disagreements: usize = 0;
+    for (expected.probabilities, actual.probabilities) |e, x| {
+        if ((e > 0.5) != (x > 0.5)) disagreements += 1;
+    }
+    std.debug.print("gguf q8_0: thresholded disagreements {d}/{d}\n", .{ disagreements, expected.probabilities.len });
+    try std.testing.expect(disagreements * 50 <= expected.probabilities.len);
 }

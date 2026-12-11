@@ -82,7 +82,7 @@ export async function safetensorsTensors(reader) {
   return tensors;
 }
 
-async function ggufTensors(reader) {
+export async function ggufTensors(reader) {
   // Read a generous prefix; grow it if the header is larger.
   let prefixLen = Math.min(reader.size, 4 * 1024 * 1024);
   const limit = Math.min(reader.size, MAX_HEADER_BYTES);

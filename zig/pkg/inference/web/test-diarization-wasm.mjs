@@ -140,4 +140,26 @@ const secondEnglishMid = (english.length + spanish.length + 2 * pause.length) / 
 assert.deepEqual(speakerAt(secondEnglishMid), speakerAt(englishMid));
 
 unloadDiarizer(abi, model);
+
+// NVIDIA's GGUF export (Q8_0 linears, NeMo tensor names) gives the same
+// speakers; quantization may move a boundary by a few frames.
+const gguf = fs.readdirSync(modelDir).find((name) => name.endsWith('.gguf'));
+if (gguf) {
+  const reader = fileReader(join(modelDir, gguf));
+  const quantized = await loadDiarizer({
+    abi,
+    config: fs.readFileSync(join(modelDir, 'config.json')),
+    processor: fs.readFileSync(join(modelDir, 'processor_config.json')),
+    weights: reader,
+  });
+  reader.close();
+  assert.equal(quantized.format, 'gguf');
+  const result = diarize(abi, quantized, pcm, 16000, { profile: 'low_latency' });
+  const at = (regions, ms) => regions.find((r) => r.start_ms <= ms && ms < r.end_ms)?.speakers.join() ?? '';
+  let same = 0, total = 0;
+  for (let ms = 5; ms < seconds * 1000; ms += 10, total++) if (at(result.regions, ms) === at(whole.regions, ms)) same++;
+  console.log(`${gguf}: ${(quantized.weightBytes / 1e6).toFixed(0)} MB, ${(same / total * 100).toFixed(2)}% of frames agree with safetensors`);
+  assert.ok(same / total >= 0.98);
+  unloadDiarizer(abi, quantized);
+}
 console.log('ok');

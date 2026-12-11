@@ -57,7 +57,12 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
         .cuda => .cuda,
         .wasm, .pjrt => return error.UnsupportedBackend,
     };
-    if (man.nativeWeightArtifactKind() != .safetensors) return error.UnsupportedNemotron3DiarizationWeights;
+    // The transformers safetensors checkpoint, or NVIDIA's GGUF export.
+    const weights_path = switch (man.nativeWeightArtifactKind() orelse return error.UnsupportedNemotron3DiarizationWeights) {
+        .safetensors => man.safetensors_path.?,
+        .gguf => man.gguf_path orelse return error.UnsupportedNemotron3DiarizationWeights,
+        else => return error.UnsupportedNemotron3DiarizationWeights,
+    };
     const config_bytes = try artifacts.readPath(man.config_path orelse return error.InvalidNemotron3DiarizationConfig, 1 << 20);
     defer artifacts.allocator.free(config_bytes);
     const processor_bytes = if (man.processor_config_path orelse man.preprocessor_config_path) |processor|
@@ -69,7 +74,7 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
     const self = try a.create(Owner);
     errdefer a.destroy(self);
     self.* = .{
-        .model = try native.Model.loadCheckpoint(a, io, parsed, man.safetensors_path.?, backend),
+        .model = try native.Model.loadCheckpoint(a, io, parsed, weights_path, backend),
         .backend_type = backend_type,
     };
     return .{ .ptr = self, .vtable = &vtable };

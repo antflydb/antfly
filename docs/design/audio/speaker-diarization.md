@@ -199,8 +199,13 @@ Why Nemotron 3:
 - **It loads like Parakeet.** The checkpoint ships in the Hugging Face
   `transformers` layout (`AutoModelForAudioFrameClassification`), the layout
   the Parakeet loader already reads. The repository also ships a Q8_0 GGUF
-  with NeMo tensor names (`encoder.pre_encode.proj`, ...) and its own config
-  keys, which a plain pull would prefer; the default reference is therefore
+  with NeMo tensor names (`encoder.pre_encode.proj`, a fused `w_qkv`, ...).
+  The architecture reads either layout: it detects the NeMo names and
+  splits the fused QKV projection, and the Q8_0 linears stay quantized. The
+  export is a quarter of the size (107 MB) and agrees with the safetensors
+  checkpoint on every frame of the qualification fixture. NVIDIA's Parakeet
+  GGUF exports (`parakeet-tdt-0.6b-v3.q8_0.gguf`) use NeMo names too and load
+  through a name map. The default reference stays
   `nvidia/Nemotron-3-Diarization:safetensors` (alias
   `nemotron-3-diarization`).
 
