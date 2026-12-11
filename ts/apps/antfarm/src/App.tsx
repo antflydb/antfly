@@ -74,7 +74,6 @@ import InferenceGatewayPage from "./pages/InferenceGatewayPage";
 import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
 import { IndexesPage } from "./pages/indexes/IndexesPage";
 import { IndexPage } from "./pages/indexes/IndexPage";
-import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
 import { ModelPage } from "./pages/models/ModelPage";
 import { ModelsPage } from "./pages/models/ModelsPage";
 import { PreferencesPage } from "./pages/PreferencesPage";
@@ -99,6 +98,7 @@ import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
 import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
+import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
 import { RerankToolPage } from "./pages/tools/RerankToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
@@ -332,10 +332,7 @@ function AppContent() {
                       <Route path={TOOLS.chunk} element={<ChunkingPlaygroundPage />} />
                       <Route path={TOOLS.extract} element={<ExtractToolPage />} />
                       <Route path={TOOLS.rerank} element={<RerankToolPage />} />
-                      <Route
-                        path={TOOLS.knowledgeGraph}
-                        element={<KnowledgeGraphPlaygroundPage />}
-                      />
+                      <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
                       <Route path={TOOLS.embed} element={<EmbeddingPlaygroundPage />} />
                       <Route path={TOOLS.read} element={<ReaderPlaygroundPage />} />
                       <Route path={TOOLS.transcribe} element={<TranscribePlaygroundPage />} />

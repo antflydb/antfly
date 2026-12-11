@@ -1003,7 +1003,7 @@ Seven pages, each its own sidebar item. The model and connection are kept in the
 | Chunk text | Model, target and overlap tokens, separator, threshold, max chunks, text | "Chunk text" | Chunks. Views: Table, Text |
 | Extract | Mode (entities or structured data), model, text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
 | Rerank | Model, query, documents (a repeating group) | "Rerank documents" | Rank, Original position, Score, Document |
-| Knowledge graph | Model, threshold, entity and relation labels, text | "Build graph" | Views: Table (nodes and edges), Graph |
+| Knowledge graph | Model, text (blank lines split documents), entity and relation labels, similarity threshold, three merge switches | "Build graph" | Nodes, Edges and Documents. Views: Graph, Table (nodes and edges), Raw |
 | Embed | Model, query, documents (a repeating group) | "Embed documents" | Similarity of each document to the query |
 | Read image | Reader, prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions, JSON |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |

@@ -27,7 +27,7 @@ const routes = [
   ["/tools/chunk", "Chunking Playground"],
   ["/tools/extract", "Extract"],
   ["/tools/rerank", "Rerank"],
-  ["/tools/knowledge-graph", "Knowledge Graph Playground"],
+  ["/tools/knowledge-graph", "Knowledge graph"],
   ["/tools/embed", "Embedding Playground"],
   ["/tools/read", "Reader Playground"],
   ["/tools/transcribe", "Transcribe Playground"],
@@ -260,7 +260,7 @@ test.describe("AI workflow routes", () => {
           .locator(".af-ai-workflow")
           .or(
             page.getByRole("button", {
-              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities)$/,
+              name: /^(Ask question|Run pipeline|Run search|Rerank results|Chunk documents|Rerank documents|Extract entities|Build graph)$/,
             })
           )
           .or(page.getByRole("link", { name: "Create eval set" }))

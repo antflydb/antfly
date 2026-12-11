@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import EmbeddingPlaygroundPage from "./EmbeddingPlaygroundPage";
-import KnowledgeGraphPlaygroundPage from "./KnowledgeGraphPlaygroundPage";
 
 const state = vi.hoisted(() => ({
   apiUrl: "http://server-a/db/v1",
@@ -73,46 +72,5 @@ describe("inference request context and relation schemas", () => {
       );
     });
     expect(signal.aborted).toBe(expectedAbort);
-  });
-
-  it.each([
-    ["Babelscape/rebel-large", ["relations"]],
-    ["custom/renamed-relations", ["relations", "untyped_entities"]],
-    ["custom/gliner-relations", ["relations"]],
-  ])("submits advertised generic-entity model %s with a compatible schema", async (name, capabilities) => {
-    state.models = [{ name, inputs: ["text"], capabilities }];
-    localStorage.setItem(
-      "antfarm-playground-knowledge-graph",
-      JSON.stringify({
-        entityLabels: ["person", "organization"],
-        relationLabels: ["person::works_for::organization"],
-      })
-    );
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ model: name, data: [{ entities: [], relations: [] }] }), {
-        headers: { "content-type": "application/json" },
-      })
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    render(
-      <MemoryRouter initialEntries={[`/?connection=remote&model=${encodeURIComponent(name)}`]}>
-        <KnowledgeGraphPlaygroundPage />
-      </MemoryRouter>
-    );
-    expect(screen.queryByText(/Not yet available:/)).toBeNull();
-    fireEvent.change(screen.getByPlaceholderText(/^(Enter text|Paste or type)/), {
-      target: { value: "Alice works at Acme." },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Build Graph/ }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const request = JSON.parse(fetchMock.mock.calls[0][1].body);
-    expect(request.model).toBe(name);
-    if (name === "custom/gliner-relations") {
-      expect(request.schema.entities).toEqual(["person", "organization"]);
-      expect(request.schema.relations).toEqual([{ type: "person::works_for::organization" }]);
-    } else {
-      expect(request.schema.entities).toEqual(["ENTITY"]);
-      expect(request.schema.relations).toEqual([{ type: "works_for" }]);
-    }
   });
 });
