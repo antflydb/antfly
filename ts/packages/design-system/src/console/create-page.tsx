@@ -20,7 +20,6 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -29,6 +28,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { type PageCrumb, usePublishPageBreadcrumb } from "./breadcrumb";
 import { CodeValue } from "./copy-value";
+import { FormField } from "./form-parts";
 import {
   ActionButton,
   BackLabel,
@@ -512,8 +512,7 @@ export function StepChecklist({
 
   return (
     <div className="flex max-w-2xl flex-col gap-3" data-slot="step-checklist">
-      <Field className="max-w-md gap-2">
-        <FieldLabel htmlFor={searchId}>Search {noun.many}</FieldLabel>
+      <FormField label={`Search ${noun.many}`} htmlFor={searchId} className="max-w-md gap-2">
         <Input
           id={searchId}
           type="search"
@@ -522,7 +521,7 @@ export function StepChecklist({
           autoComplete="off"
           disabled={disabled}
         />
-      </Field>
+      </FormField>
       <fieldset className="min-w-0">
         <legend className="sr-only">{label}</legend>
         {shown.length === 0 ? (
