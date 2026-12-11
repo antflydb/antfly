@@ -3323,6 +3323,8 @@ fn writeAsyncIndexingMetrics(
     replay_not_visible_skipped_by_index: []const resource_manager_mod.IndexReplayDocumentNotVisibleSkipped,
 ) !void {
     try health_metrics.appendPromMetric(writer, "antfly_async_index_workers", "gauge", "Derived-index workers running across cached writable tables", stats.derived_workers.workers);
+    try health_metrics.appendPromMetric(writer, "antfly_async_index_failed_workers", "gauge", "Derived-index workers stopped by a terminal replay error", stats.derived_workers.failed_workers);
+    try health_metrics.appendPromMetric(writer, "antfly_async_index_workers_waiting_for_replay_input", "gauge", "Derived-index workers waiting for an input dependency to advance", stats.derived_workers.workers_waiting_for_replay_input);
     try health_metrics.appendPromMetric(writer, "antfly_async_index_workers_with_replay_debt", "gauge", "Derived-index workers whose target sequence is ahead of their applied sequence", stats.derived_workers.workers_with_replay_debt);
     try health_metrics.appendPromMetric(writer, "antfly_async_index_max_replay_lag_sequences", "gauge", "Largest target-minus-applied sequence lag across derived-index workers", stats.derived_workers.max_replay_lag_sequences);
     try health_metrics.appendPromMetricHeader(writer, "antfly_async_index_recoverable_retries_total", "counter", "Derived-index worker retries after recoverable failures, labeled by reason");
@@ -42804,6 +42806,8 @@ fn consumerTests() type {
                         .derived_workers = .{
                             .workers = 2,
                             .workers_with_replay_debt = 1,
+                            .failed_workers = 1,
+                            .workers_waiting_for_replay_input = 1,
                             .max_replay_lag_sequences = 3,
                             // Deliberately stale relative to the process-owned
                             // counters populated below. Counter export must not fall
@@ -43033,6 +43037,8 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_lsm_wal_resets_total 0") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_workers 2") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_workers_with_replay_debt 1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_failed_workers 1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_workers_waiting_for_replay_input 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_max_replay_lag_sequences 3") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_recoverable_retries_total{reason=\"writer_locked\"} 7") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_async_index_recoverable_retries_total{reason=\"resource_budget_exceeded\"} 1") != null);
