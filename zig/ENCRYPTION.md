@@ -52,6 +52,13 @@ including retrying the same Lite destination after archive corruption.
 The patched Linux build still needs to repeat that case.
 [Archive recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The SDK shares private staging for portable restores into Lite files.
+The stripped macOS arm64 library `8c820598f777` passed all 17 Python
+conformance cases. The restore retry case rejected a malformed
+archive, verified that the destination and its staging coordination
+files were absent, then restored and reopened the database at the
+same path. [Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py)
+
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
 format produced the following results. File sizes include companion files.
