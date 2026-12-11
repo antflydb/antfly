@@ -181,6 +181,14 @@ pub const Config = struct {
     }
 };
 
+/// Providers and wrapping-key IDs from the authorized successor plan.
+pub const ReplicaCheckpointKeys = struct {
+    file: record.KeyProvider,
+    field: record.KeyProvider,
+    file_key_id: []const u8,
+    field_key_id: []const u8,
+};
+
 pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8) !void {
     if (config.field_keys == null) return error.ProtectedFieldKeyRequired;
     const state = try State.allocate(a, io, config, schema);
@@ -1041,12 +1049,26 @@ pub const Table = opaque {
     /// file ID expected by metadata and generate fresh file and field keys.
     /// The caller coordinates publication with the matching Raft projection.
     pub fn stageReplicaCheckpoint(self: *Table, operator_secret: []const u8, expected: ?ColumnTable.AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
+        try self.stageReplicaCheckpointWithKeys(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination, null);
+    }
+
+    /// Stage with the providers and IDs selected by an authorized rotation.
+    pub fn stageReplicaCheckpointWithKeys(self: *Table, operator_secret: []const u8, expected: ?ColumnTable.AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8, wrapping: ?ReplicaCheckpointKeys) !void {
         const owner = self.state();
         try requireOperator(owner.config.signing_secret, operator_secret);
         if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
         const file_id = owner.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
         const commitment = try key_policy.ManagedFileExpectation.init(operator_secret, owner.file_keys.binding, file_id);
-        var provision_config = owner.config;
+        var successor_config = owner.config;
+        if (wrapping) |keys| {
+            try contract.validateName(keys.file_key_id);
+            try contract.validateName(keys.field_key_id);
+            successor_config.file_keys = keys.file;
+            successor_config.field_keys = keys.field;
+            successor_config.file_wrapping_key_id = keys.file_key_id;
+            successor_config.provision_field_wrapping_key_id = keys.field_key_id;
+        }
+        var provision_config = successor_config;
         provision_config.enrolled_file_id = null;
         provision_config.enrollment = .{ .reserved = .{
             .file_id = file_id,
@@ -1062,7 +1084,8 @@ pub const Table = opaque {
             const position = if (expected) |receipt| receipt.position else null;
             _ = try target.importReplicaRows(operator_secret, position, provider, identity, input, max_plaintext_bytes);
         }
-        if (!std.meta.eql(try self.verifyReplicaCheckpoint(operator_secret, staging.path), expected)) return error.InvalidManagedApplyIdentity;
+        if (!std.meta.eql(try verifyReplicaCheckpointWithConfig(owner, operator_secret, staging.path, successor_config), expected))
+            return error.InvalidManagedApplyIdentity;
         try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, owner.io);
         fs.syncDirPortable(owner.io, parent) catch return error.OutcomeUnknown;
     }
@@ -1071,7 +1094,11 @@ pub const Table = opaque {
         const owner = self.state();
         try requireOperator(owner.config.signing_secret, operator_secret);
         if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
-        const target = try openWithSchema(owner.alloc, owner.io, path, owner.config, true, owner.schema_bytes);
+        return verifyReplicaCheckpointWithConfig(owner, operator_secret, path, owner.config);
+    }
+
+    fn verifyReplicaCheckpointWithConfig(owner: *const State, operator_secret: []const u8, path: []const u8, config: Config) !?ColumnTable.AppliedReceipt {
+        const target = try openWithSchema(owner.alloc, owner.io, path, config, true, owner.schema_bytes);
         defer target.close();
         try target.verifyArchiveAccess(operator_secret);
         return target.replicaArchiveReceipt();
@@ -1909,6 +1936,10 @@ pub const ColumnTable = opaque {
 
     pub fn stageReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
         try self.table().stageReplicaCheckpoint(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination);
+    }
+
+    pub fn stageReplicaCheckpointWithKeys(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8, wrapping: ReplicaCheckpointKeys) !void {
+        try self.table().stageReplicaCheckpointWithKeys(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination, wrapping);
     }
 
     pub fn verifyReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
@@ -4042,6 +4073,54 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 var successor_generation = try successor.table().state().authenticatedGeneration();
                 defer successor_generation.deinit(a);
                 try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, original_generation.cipher.key, successor_generation.cipher.key));
+
+                try tmp.dir.writeFile(io, .{ .sub_path = "rotated-file-keys", .data =
+                    \\{"active":"rotated-file","keys":[{"id":"rotated-file","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+                });
+                try tmp.dir.writeFile(io, .{ .sub_path = "rotated-field-keys", .data =
+                    \\{"active":"rotated-field","keys":[{"id":"rotated-field","key":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}
+                });
+                var rotated_disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "rotated-file-keys", scratch) };
+                var rotated_field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "rotated-field-keys", scratch) };
+                const wrapping: ReplicaCheckpointKeys = .{
+                    .file = rotated_disk.provider(),
+                    .field = rotated_field.provider(),
+                    .file_key_id = "rotated-file",
+                    .field_key_id = "rotated-field",
+                };
+                const rotated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rotated-successor.aflite" });
+                var wrong_keys = wrapping;
+                wrong_keys.field_key_id = "recipient";
+                var wrong_input: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, cold_stream_recipient.stageReplicaCheckpointWithKeys(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &wrong_input, 16 * 1024 * 1024, rotated_path, wrong_keys));
+                try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, rotated_path, .{}));
+
+                var rotated_input: std.Io.Reader = .fixed(wire.written());
+                try cold_stream_recipient.stageReplicaCheckpointWithKeys(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &rotated_input, 16 * 1024 * 1024, rotated_path, wrapping);
+                var rotated_cfg = stream_cfg;
+                rotated_cfg.file_keys = wrapping.file;
+                rotated_cfg.field_keys = wrapping.field;
+                rotated_cfg.file_wrapping_key_id = wrapping.file_key_id;
+                rotated_cfg.provision_field_wrapping_key_id = wrapping.field_key_id;
+                const rotated = try ColumnTable.open(a, io, rotated_path, rotated_cfg, schema, true);
+                defer rotated.close();
+                try std.testing.expectEqual(stream_enrollment.file_id, try rotated.verifiedArchiveFileId(rotated_cfg.signing_secret));
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try rotated.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try rotated.operationResult(tracked, inserted.index)).committed);
+                var rotated_row = (try rotated.getVersioned(a, stream_doctor, "retry-test", true, &version_after_stream)).?;
+                defer rotated_row.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, version_after_stream);
+                try std.testing.expectEqualSlices(u8, marker, rotated_row.private_value.?.bytes);
+                var rotated_generation = try rotated.table().state().authenticatedGeneration();
+                defer rotated_generation.deinit(a);
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, original_generation.cipher.key, rotated_generation.cipher.key));
+                const before_field = (try cold_stream_recipient.table().state().secret()).*;
+                const after_field = (try rotated.table().state().secret()).*;
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, before_field, after_field));
+                if (ColumnTable.open(a, io, rotated_path, stream_cfg, schema, true)) |opened| {
+                    opened.close();
+                    return error.TestUnexpectedResult;
+                } else |_| {}
             }
             try std.testing.expect((try archived.get(a, reader_proof, "arrives-later", false)) == null);
         }

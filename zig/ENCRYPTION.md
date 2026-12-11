@@ -3181,6 +3181,23 @@ created. The option requires metadata decoder 306 and upgraded data owners.
 The macOS arm64 package with SHA-256 prefix `a13d48b78249` completed staged
 AES-256-GCM document enrollment after the issuing pgwire client disconnected.
 
+The clustered storage owner can stage a managed checkpoint under explicit
+successor file and field wrapping keys. It keeps the enrolled file ID and
+policy binding, generates fresh data keys, and imports the authenticated row
+stream at the selected Raft receipt. Before making the candidate available
+to the installer, it cold-opens it with both successor providers and checks
+the receipt, including its conditional outcome. Ordinary checkpoint
+recovery uses the receiving owner's configured providers. The explicit
+successor keys are a storage operation. To use it for fleet-wide rotation,
+the metadata owner must authorize the old and successor custody records,
+fence each retiring owner and publish the matching Raft projection together
+with the new primary. The macOS arm64 native test runner with SHA-256
+prefix `11ab5b1a7f5d` reopened the staged relational primary using only
+the successor wrappers. It verified fresh file and field data keys,
+the original enrollment, row version and committed operation result.
+A mismatched successor key ID left the destination absent.
+[Native checkpoint qualification](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current
 file ID, stages the intended wrapping keys and advances the copy one page per
