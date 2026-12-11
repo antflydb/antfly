@@ -8374,6 +8374,21 @@ test "retained split matrix native lookup benchmark" {
     defer source.deinit();
     refs.external_payloads = &source;
     const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
+    const Directory = @import("source_location_directory.zig").Directory;
+    const hinted = std.c.getenv("ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY") != null;
+    var directory: ?*Directory = null;
+    defer if (directory) |d| {
+        source.source_directory = null;
+        d.deinit();
+    };
+    if (hinted) {
+        const started = readWindowClock({});
+        const d = try Directory.create(alloc);
+        directory = d;
+        try d.update(&source, true);
+        source.source_directory = d;
+        std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
+    }
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
         for (opened.blocks, opened.store.manifest_segments) |block, segment| {
@@ -8443,7 +8458,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("retained_split random_payload={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ sparse_payload, wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        std.debug.print("retained_split source_directory={} random_payload={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
             std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
