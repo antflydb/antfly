@@ -2023,3 +2023,97 @@ def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
     assert (
         json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "source_changed"
     )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("valid", 1, "requires_key"),
+        ("missing", 2, "incomplete_scan"),
+        ("duplicate", 2, "incomplete_scan"),
+        ("changed", 2, "source_changed"),
+        ("cipher", 2, "archive_cipher_unverified"),
+    ],
+)
+def test_physical_generation_requires_complete_stable_wrapper_inventory(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    source = tmp_path / "generation"
+    source.mkdir()
+    member = source / "primary.aflite"
+    member.write_bytes(b"primary")
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    descriptor = {
+        "group": 17,
+        "snapshots": [{"path": "snapshots/state-27-2.snap"}],
+    }
+    digest = "ab" * 32
+    copy = dict(
+        ref="physical",
+        path=source.name,
+        format="raft_physical_generation",
+        sha256=digest,
+        descriptor=descriptor,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    wrappers = [
+        dict(
+            role=role,
+            path=path,
+            wrapping_key_id="old" if role == "primary_field" else "new",
+        )
+        for role, path in sorted(retention.physical_wrapper_locations(descriptor))
+    ]
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-physical-generation",
+            source,
+            str(keyring),
+            str(keyring),
+            str(keyring),
+        ]
+        assert json.loads(kwargs["input"]) == descriptor
+        if scenario == "changed":
+            member.write_bytes(b"replacement")
+        if scenario == "missing":
+            wrappers.pop()
+        if scenario == "duplicate":
+            wrappers.append(wrappers[0])
+        if scenario == "cipher":
+            pytest.fail("cipher retirement must remain unverified")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                dict(
+                    format=copy["format"],
+                    sha256=digest,
+                    descriptor=descriptor,
+                    files=20,
+                    wrappers=wrappers,
+                )
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--field-keyring",
+        str(keyring),
+        "--snapshot-transfer-keyring",
+        str(keyring),
+        "--retiring-key",
+        "old",
+    ]
+    if scenario == "cipher":
+        args.extend(("--retiring-archive-cipher", "aes256-gcm"))
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result.get("reason", result["status"]) == expected

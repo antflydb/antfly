@@ -3431,10 +3431,25 @@ authenticated fence with an invalid committed cut and a capture with a
 damaged primary archive. The packaged server with SHA-256 prefix
 `604ba45725e8` ran both auditors on files from a six-process rotation.
 The selection used the successor file key and the retained capture
-still required the original transfer key. A complete inventory must
-include live WAL and apply storage, unpublished physical successors,
-and all other retained copies. Repeat the rotation drill across platforms,
-larger fleets and rolling versions.
+still required the original transfer key.
+
+For a stopped physical generation with a sealed cohort manifest, the
+retirement audit authenticates the consensus WAL, apply sentinel and
+apply group directory envelopes, both primary wrappers, and the base
+manifest and all listed snapshots. It pins the exact retained bytes
+with a deterministic digest and refuses unrecognized files and
+unlisted snapshots. The macOS arm64 packaged rotation drill with
+server SHA-256 prefix `f979e72e1783` verified a retained document
+generation copied without lock files. It matched an independently
+computed digest and reported successor wrappers for the consensus WAL,
+apply storage and protected primary. The retained transfer manifest
+and archive streams still required the original transfer wrapper.
+After the audit, the rotated voter cold-started with the successor
+primary wrappers and committed another protected write. Complete
+inventory coverage still requires the ordinary live replica roots
+and any retained generations outside the supported layout. Repeat
+the rotation drill across platforms, larger fleets and rolling
+versions.
 [Snapshot retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 [Packaged rotation drill](e2e/antfly/test_managed_enrollment.py)
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a

@@ -87,6 +87,30 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    if (std.mem.eql(u8, kind, "verify-raft-physical-generation")) {
+        const physical = @import("../raft/storage/retained_physical_generation.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const directory_keyring = iterator.next() orelse return error.InvalidArguments;
+        const field_keyring = iterator.next() orelse return error.InvalidArguments;
+        const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
+        const max_bytes = try parseInputLimit(iterator);
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+        const json = try reader.interface.allocRemaining(init.gpa, .limited(physical.descriptor_limit));
+        defer init.gpa.free(json);
+        const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
+        defer parsed.deinit();
+        const report = try physical.verify(init.gpa, init.io, .{
+            .path = path,
+            .descriptor = parsed.value,
+            .directory_keyring = directory_keyring,
+            .field_keyring = field_keyring,
+            .transfer_keyring = transfer_keyring,
+            .max_bytes = max_bytes,
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
     const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
@@ -464,6 +488,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});

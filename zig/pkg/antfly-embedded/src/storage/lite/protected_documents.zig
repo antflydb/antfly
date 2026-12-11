@@ -269,6 +269,83 @@ const FileKeys = struct {
     }
 };
 
+fn protectedFieldScope(relational: bool) []const u8 {
+    return if (relational) "antfly/protected-column/field-key/v1" else "antfly/protected-document/field-key/v1";
+}
+
+fn protectedFieldCatalogKey(relational: bool) []const u8 {
+    return if (relational) "\x00antfly/protected-column/field-key/v1" else "\x00antfly/protected-document/field-key/v1";
+}
+
+fn fieldIdentityId(scope: []const u8, binding: [32]u8, file_id: [16]u8) [64]u8 {
+    var hash = Sha.init(.{});
+    hash.update(scope);
+    hash.update("\x00");
+    hash.update(&binding);
+    hash.update(&file_id);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+pub const ReplicaKeyAudit = struct {
+    binding: [32]u8,
+    file_id: [16]u8,
+    relational: bool,
+    file_keys: record.KeyProvider,
+    field_keys: record.KeyProvider,
+};
+
+pub const ReplicaKeyEvidence = struct {
+    file_key: []u8,
+    file_cipher: @import("file_cipher.zig").Suite,
+    field_key: []u8,
+    field_cipher: record.Cipher,
+
+    pub fn deinit(self: ReplicaKeyEvidence, a: A) void {
+        a.free(self.file_key);
+        a.free(self.field_key);
+    }
+};
+
+/// Open the enrolled replica file read-only and authenticate both wrappers.
+/// The operator provides the owner binding and file ID from trusted metadata.
+/// The audit uses keyring authorization and exposes only the key identifiers.
+pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAudit) !ReplicaKeyEvidence {
+    const native = @import("native.zig");
+    var scoped: FileKeys = .{
+        .alloc = a,
+        .io = io,
+        .provider = input.file_keys,
+        .binding = input.binding,
+        .relational = input.relational,
+        .enrolled_file_id = input.file_id,
+        .signed_enrollment = true,
+    };
+    var file = try native.NativeFile.openClosedCopyWithIo(a, io, path, scoped.scoped());
+    defer file.close();
+    var generation = (try file.captureGenerationKey(a)) orelse return error.LiteFileKeyRequired;
+    defer generation.deinit(a);
+    if (!std.mem.eql(u8, &generation.cipher.file_id, &input.file_id)) return error.InvalidProtectedFieldPolicy;
+
+    const field = (try file.getCatalogRecordAlloc(a, protectedFieldCatalogKey(input.relational))) orelse
+        return error.ProtectedFieldKeyRequired;
+    defer a.free(field);
+    const scope = protectedFieldScope(input.relational);
+    const id = fieldIdentityId(scope, input.binding, input.file_id);
+    var material = try record.open(a, input.field_keys, .{ .scope = scope, .key = &id, .revision = 1 }, field);
+    defer material.deinit(a);
+    if (material.bytes.len != @sizeOf(record.DataKey)) return error.CorruptInput;
+
+    const view = try record.decode(field);
+    const file_key = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+    errdefer a.free(file_key);
+    return .{
+        .file_key = file_key,
+        .file_cipher = generation.cipher.suite,
+        .field_key = try a.dupe(u8, view.key_id),
+        .field_cipher = view.cipher,
+    };
+}
+
 /// Maintenance can transfer key custody. A row-level read, write, or
 /// decrypt credential cannot authorize it.
 pub fn requireOperator(secret: []const u8, supplied: []const u8) !void {
@@ -366,12 +443,7 @@ const State = struct {
 
     fn setFileIdentity(self: *State) !void {
         const cipher = self.connection.backend.native_docstore.?.file.page_cipher orelse return error.InvalidProtectedFieldPolicy;
-        var hash = Sha.init(.{});
-        hash.update(self.keyScope());
-        hash.update("\x00");
-        hash.update(&self.file_keys.binding);
-        hash.update(&cipher.file_id);
-        self.field_id = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        self.field_id = fieldIdentityId(self.keyScope(), self.file_keys.binding, cipher.file_id);
         // Pin the staged file before publishing its path. Reopening after
         // rename must prove control of this same physical file.
         self.config.enrolled_file_id = cipher.file_id;
@@ -379,11 +451,11 @@ const State = struct {
     }
 
     fn keyScope(self: *State) []const u8 {
-        return if (self.column_schema != null) "antfly/protected-column/field-key/v1" else "antfly/protected-document/field-key/v1";
+        return protectedFieldScope(self.column_schema != null);
     }
 
     fn catalogKey(self: *State) []const u8 {
-        return if (self.column_schema != null) "\x00antfly/protected-column/field-key/v1" else "\x00antfly/protected-document/field-key/v1";
+        return protectedFieldCatalogKey(self.column_schema != null);
     }
 
     fn keyIdentity(self: *State) record.Identity {
@@ -3748,6 +3820,24 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const receipt = try owner.signedEnrollment(cfg.signing_secret);
             replica_cfg.enrollment = .{ .confirmed = receipt.tag };
             replica_cfg.enrolled_file_id = receipt.file_id;
+        }
+        {
+            const description = try std.json.Stringify.valueAlloc(scratch, replica_cfg.policy, .{});
+            const binding = try bindingForOwner(replica_cfg.policy, description, cfg.issuer, schema, replica);
+            const audit_input: ReplicaKeyAudit = .{
+                .binding = binding,
+                .file_id = replica_cfg.enrolled_file_id.?,
+                .relational = true,
+                .file_keys = disk.provider(),
+                .field_keys = field.provider(),
+            };
+            const keys = try auditReplicaKeys(a, io, replica_path, audit_input);
+            defer keys.deinit(a);
+            try std.testing.expectEqualStrings("disk", keys.file_key);
+            try std.testing.expectEqualStrings("private", keys.field_key);
+            var wrong_identity = audit_input;
+            wrong_identity.relational = false;
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, auditReplicaKeys(a, io, replica_path, wrong_identity));
         }
         const tracked: ColumnTable.Operation = .{
             .observed_index = 13,

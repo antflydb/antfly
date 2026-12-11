@@ -93,7 +93,7 @@ pub const ManagedApplyKeys = struct {
     /// of the physical-node directory owner and its wrapping authority.
     snapshot_authority: ?apply_snapshot.Authority = null,
 
-    fn directory(self: @This(), alloc: std.mem.Allocator, group: ?u64) !lsm_backend.DirectoryKey {
+    pub fn directory(self: @This(), alloc: std.mem.Allocator, group: ?u64) !lsm_backend.DirectoryKey {
         if (std.mem.allEqual(u8, &self.node_scope, 0)) return error.InvalidManagedApplyIdentity;
         const owner = if (group) |id|
             try std.fmt.allocPrint(alloc, "antfly/data-raft/apply/v1/{x}/group-{d}", .{ &self.node_scope, id })

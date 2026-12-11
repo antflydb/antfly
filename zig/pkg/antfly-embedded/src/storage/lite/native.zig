@@ -7566,6 +7566,7 @@ pub const NativeFile = struct {
     /// power loss can lose its recent commits. It still performs barriers
     /// when sealing another writer's outstanding durability request.
     skip_barriers: bool = false,
+    inspect_closed_copy: bool = false,
     /// When set, durability barriers (`syncIfRequired`) call
     /// `antfly_platform.filesystem.syncData` directly on the raw handle
     /// instead of `self.file.sync(io)`: `fdatasync` on Linux instead of
@@ -7856,20 +7857,20 @@ pub const NativeFile = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !NativeFile {
         var io_impl = threaded_io_limits.initService(allocator);
         errdefer io_impl.deinit();
-        return try openWithRuntime(allocator, path, opts, io_impl, null, null, opts.mounted_file_key);
+        return try openWithRuntime(allocator, path, opts, io_impl, null, null, opts.mounted_file_key, false);
     }
 
     /// Opens a Lite file using a caller-owned std.Io runtime. The runtime must
     /// outlive the returned file. No native thread or host-I/O escape is
     /// created by this path.
     pub fn openWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: OpenOptions) !NativeFile {
-        return try openWithRuntime(allocator, path, opts, undefined, io, null, opts.mounted_file_key);
+        return try openWithRuntime(allocator, path, opts, undefined, io, null, opts.mounted_file_key, false);
     }
 
     /// The registry holds the store generation lock while selecting this
     /// descriptor. NativeFile still owns its own checkpoint and inode grants.
     pub fn openArtifactReader(allocator: Allocator, io: std.Io, shared: *SharedReadHandle) !NativeFile {
-        return openWithRuntime(allocator, shared.path, .{ .read_only = true, .internal_reader = true, .no_sync = true }, undefined, io, shared, null);
+        return openWithRuntime(allocator, shared.path, .{ .read_only = true, .internal_reader = true, .no_sync = true }, undefined, io, shared, null, false);
     }
 
     /// Open an independent reader of this database using the already mounted
@@ -7877,7 +7878,14 @@ pub const NativeFile = struct {
     /// use the key. Its lifetime is independent of the opening handle.
     pub fn openGenerationReader(self: *const NativeFile, allocator: Allocator, io: std.Io, opts: OpenOptions, shared: ?*SharedReadHandle) !NativeFile {
         if (!opts.read_only or opts.file_key_provider != null or opts.mounted_file_key != null) return error.InvalidTransactionState;
-        return openWithRuntime(allocator, if (shared) |reader| reader.path else self.path, opts, undefined, io, shared, self.page_cipher);
+        return openWithRuntime(allocator, if (shared) |reader| reader.path else self.path, opts, undefined, io, shared, self.page_cipher, false);
+    }
+
+    /// Read a stopped, immutable encrypted copy without creating shared
+    /// coordination files or syncing the database. Recovery authenticates
+    /// the on-disk redo frontier under the descriptor's shared lock.
+    pub fn openClosedCopyWithIo(allocator: Allocator, io: std.Io, path: []const u8, provider: FileKeyProvider) !NativeFile {
+        return openWithRuntime(allocator, path, .{ .read_only = true, .file_key_provider = provider }, undefined, io, null, null, true);
     }
 
     fn openWithRuntime(
@@ -7888,6 +7896,7 @@ pub const NativeFile = struct {
         borrowed_io: ?std.Io,
         shared_reader: ?*SharedReadHandle,
         mounted_key: ?*const redo_log.FileCipher,
+        inspect_closed_copy: bool,
     ) !NativeFile {
         if (mounted_key != null and opts.file_key_provider != null) return error.InvalidArgument;
         var owned_io_impl = io_impl;
@@ -7913,11 +7922,11 @@ pub const NativeFile = struct {
         // `openDataFile`; request that uniformly for every read-only open
         // now, and acquire the registry's `.shared` grant explicitly for
         // a plain reader below instead.
-        const plain_reader = opts.read_only and !opts.internal_reader and !opts.externally_locked;
+        const plain_reader = opts.read_only and !opts.internal_reader and !opts.externally_locked and !inspect_closed_copy;
         const file = if (shared_reader) |shared| borrowed: {
             shared.retain();
             break :borrowed shared.file;
-        } else (try openDataFile(io, path, if (opts.read_only) .internal_reader else .writer, opts.wait_for_reader_lock)).file;
+        } else (try openDataFile(io, path, if (inspect_closed_copy) .reader else if (opts.read_only) .internal_reader else .writer, opts.wait_for_reader_lock)).file;
         errdefer if (shared_reader) |shared| shared.release(io) else file.close(io);
 
         const inode_entry = try inode_lock.openForFile(io, path, file);
@@ -7933,7 +7942,7 @@ pub const NativeFile = struct {
         // that can't be set up here just means every later caller's own
         // region-mode fallback engages instead, never a reason to fail
         // this open.
-        inode_lock.warmRegion(inode_entry, io) catch {};
+        if (!inspect_closed_copy) inode_lock.warmRegion(inode_entry, io) catch {};
 
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(file, io, &header_bytes);
@@ -7983,7 +7992,8 @@ pub const NativeFile = struct {
             .header = header,
             .read_only = opts.read_only,
             .no_sync = opts.no_sync and !header.protected_redo,
-            .skip_barriers = opts.no_sync and header.protected_redo,
+            .skip_barriers = inspect_closed_copy or (opts.no_sync and header.protected_redo),
+            .inspect_closed_copy = inspect_closed_copy,
             .page_cache_enabled = .init(true),
             // Only when this open built its own Threaded runtime (not
             // openWithIo, whose caller's Io might be a test/sim wrapper or
@@ -7997,7 +8007,13 @@ pub const NativeFile = struct {
         // §9.5: replay the redo log into a fresh in-memory overlay before
         // anything else touches `result.header`/`result.manifest_commits_enabled`
         // below. Every production opener of a redo-log file reaches this.
-        if (header.redo_log_capacity != 0) try result.recoverRedoLog(allocator, io, false, opts.redo_recovery_base, if (builtin.is_test) opts.test_recovery_mid_scan_hook else {}, if (builtin.is_test) opts.test_recovery_mid_scan_ctx else {});
+        if (header.redo_log_capacity != 0) {
+            if (inspect_closed_copy) {
+                try result.recoverRedoLogFenced(allocator, io, true, null, if (builtin.is_test) null else {}, if (builtin.is_test) null else {}, true, null);
+            } else {
+                try result.recoverRedoLog(allocator, io, false, opts.redo_recovery_base, if (builtin.is_test) opts.test_recovery_mid_scan_hook else {}, if (builtin.is_test) opts.test_recovery_mid_scan_ctx else {});
+            }
+        }
         // `opts.pin_read_checkpoint` (see its own doc comment for why
         // this is opt-in, set only by `docstore.Store.openWithOptions`):
         // pin the checkpoint this open just recovered before this
@@ -13646,6 +13662,7 @@ pub const NativeFile = struct {
     /// `OutOfMemory`) propagates instead of being swallowed into a
     /// fallback that would likely fail the same way.
     pub fn regionForInode(self: *NativeFile) !?*shared_lock_region.Region {
+        if (self.inspect_closed_copy) return null;
         if (builtin.is_test and self.test_region_unusable) return null;
         if (self.region_binding.load(.acquire)) |binding| return &binding.region;
         const io = self.runtime();

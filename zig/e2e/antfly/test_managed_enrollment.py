@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import struct
@@ -3650,9 +3651,10 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     directory_keys = cluster.primary_keyrings / f"{policy}.json"
     transfer_keys = cluster.snapshot_keyrings / f"{policy}.json"
 
-    def verify(*arguments):
+    def verify(*arguments, descriptor=None):
         result = subprocess.run(
             [cluster.binary, "storage", *arguments],
+            input=json.dumps(descriptor).encode() if descriptor is not None else None,
             capture_output=True,
             timeout=30,
             check=True,
@@ -3684,6 +3686,88 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "1",
     )
 
+    (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
+    generation = primary.parent
+    wal_owner = record_key(generation / "raft-log/state-wal/directory.key")
+    apply_owner = record_key(
+        generation / "managed-apply/data-apply-store/directory.key"
+    )
+    with primary.open("rb") as handle:
+        (binding,) = set(
+            re.findall(rb"protected-document-v2/([0-9a-f]{64})", handle.read(65536))
+        )
+    cut = dict(term=intent["cut_term"], index=intent["cut_index"], donor=target)
+    descriptor = dict(
+        group=group,
+        wal_owner=wal_owner,
+        apply_scope=apply_owner.split("/")[-2],
+        primary_binding=binding.decode(),
+        file_id=enrolled_file,
+        kind="document",
+        cohort=cohort,
+        scope=scope,
+        base_cut=cut,
+        snapshots=[
+            dict(path=f"snapshots/state-{cut['index']}-{cut['term']}.snap", cut=cut)
+        ],
+    )
+    field_keys = cluster.root / "managed-fields.json"
+    generation = shutil.copytree(
+        generation,
+        cluster.root / "retained-physical-generation",
+        ignore=shutil.ignore_patterns("*.lock", "*.aflite-lock"),
+    )
+    command = (
+        "verify-raft-physical-generation",
+        generation,
+        directory_keys,
+        field_keys,
+        transfer_keys,
+    )
+    try:
+        physical = verify(*command, descriptor=descriptor)
+    except subprocess.CalledProcessError as exc:
+        pytest.fail(exc.stderr.decode(errors="replace"))
+    assert not list(generation.rglob("*.lock"))
+    assert not list(generation.rglob("*.aflite-lock"))
+    assert physical["descriptor"] == descriptor
+    assert {item["role"]: item["wrapping_key_id"] for item in physical["wrappers"]} == {
+        "consensus_wal": "disk-next",
+        "apply_sentinel": "disk-next",
+        "apply_group": "disk-next",
+        "primary_file": "disk-next",
+        "primary_field": "fields-next",
+        "cohort_manifest": "test",
+        "snapshot": "disk-next",
+        "manifest": "test",
+        "projection": "test",
+        "primary": "test",
+    }
+    digest = hashlib.sha256(b"antfly/raft/retained-physical-generation/v1\x00")
+    files = [
+        path
+        for path in generation.rglob("*")
+        if path.is_file() and not path.name.endswith((".lock", ".aflite-lock"))
+    ]
+    for member in sorted(
+        files, key=lambda path: path.relative_to(generation).as_posix()
+    ):
+        relative = member.relative_to(generation).as_posix().encode()
+        data = member.read_bytes()
+        digest.update(struct.pack(">IQ", len(relative), len(data)))
+        digest.update(relative)
+        digest.update(hashlib.sha256(data).digest())
+    assert physical["files"] == len(files)
+    assert physical["sha256"] == digest.hexdigest()
+
+    unexpected = generation / "snapshots/state-999999-1.snap"
+    unexpected.touch(exist_ok=False)
+    try:
+        with pytest.raises(subprocess.CalledProcessError):
+            verify(*command, descriptor=descriptor)
+    finally:
+        unexpected.unlink()
+
     inventory = cluster.root / "rotation-key-audit.json"
     inventory.write_text(
         json.dumps(
@@ -3713,6 +3797,13 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
                         scope=scope,
                         sequence=1,
                     ),
+                    dict(
+                        ref="physical",
+                        format=physical["format"],
+                        path=str(generation),
+                        sha256=physical["sha256"],
+                        descriptor=descriptor,
+                    ),
                 ],
             }
         )
@@ -3729,6 +3820,8 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
             directory_keys,
             "--snapshot-transfer-keyring",
             transfer_keys,
+            "--field-keyring",
+            field_keys,
             "--retiring-key",
             "test",
         ],
@@ -3736,7 +3829,11 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         timeout=45,
     )
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
-    selector_result, capture_result = json.loads(audit.stdout)["copies"]
+    selector_result, capture_result, physical_result = json.loads(audit.stdout)[
+        "copies"
+    ]
+    assert physical_result["status"] == "requires_key", physical_result
+    assert physical_result["wrappers"] == physical["wrappers"]
     assert selector_result["status"] == "verified_other_key"
     assert capture_result["status"] == "requires_key"
     assert [

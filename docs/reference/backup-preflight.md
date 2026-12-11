@@ -122,7 +122,7 @@ off-site copies and replicas. Stage those versions read-only. Supply a version
 inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
-`raft_rotation_capture` or `native_repository`), and the lowercase
+`raft_rotation_capture`, `raft_physical_generation` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -413,9 +413,48 @@ cut and sealed manifest, then authenticates both archive streams. It
 reports the three actual transfer wrappers. The successor IDs named in
 the intent describe the storage that cutover will select.
 
-Audit the live WAL and apply directories, unpublished physical successor
-generations, and other retained checkpoints according to their own
-storage paths.
+For a stopped physical cohort generation, pass its trusted descriptor on
+standard input. Use the descriptor and the returned `sha256` in a
+`raft_physical_generation` inventory entry. Pin the digest from a trusted
+copy at retention time.
+
+```sh
+antfly storage verify-raft-physical-generation GENERATION DIRECTORY_KEYRING \
+  FIELD_KEYRING TRANSFER_KEYRING < descriptor.json
+```
+
+The descriptor contains the numeric `group`, the consensus directory's
+`wal_owner`, the 32-digit hex `apply_scope`, the 64-digit hex
+`primary_binding`, the 32-digit hex `file_id`, and the primary table
+`kind` (`document` or `relational`). Also supply the 64-digit hex
+`cohort`, the 32-digit hex transfer `scope`, and a `base_cut` containing
+numeric `term`, `index`, and `donor`. List every snapshot as a
+`snapshots` entry containing its relative `path` and own `cut` with those
+three numeric fields. Use the identities recorded by the enrollment and
+checkpoint workflow. Snapshot paths use `snapshots/state-INDEX-TERM.snap`
+or `snapshots/retained/HASH.snap`.
+
+Use `--directory-keyring`, `--field-keyring`, and
+`--snapshot-transfer-keyring` in the inventory audit. The corresponding
+entry overrides are `recovery_profile`, `field_recovery_profile`, and
+`transfer_recovery_profile` in `--keyring-profiles`. The audit reports all
+three directory wrappers, both primary wrappers, the base manifest
+wrapper, and all four wrappers for each snapshot.
+
+The generation digest covers recognized regular files in lexical
+relative-path order. SHA-256 starts with the domain
+`antfly/raft/retained-physical-generation/v1` and one zero byte. Each
+member contributes a four-byte big-endian path length, an eight-byte
+big-endian file size, the relative path bytes and the raw 32-byte
+SHA-256 of that file. Coordination lock files are excluded. Unexpected
+files, symlinks, and incomplete snapshot lists fail the audit.
+
+This evidence checks wrapping-key dependencies and pins the retained
+ciphertext bytes. Use a cold recovery drill to verify WAL replay and
+protected reads. A cipher-retirement audit returns unverified for the
+whole generation because it does not inspect every frame's cipher.
+Account for live WAL and apply directories, ordinary replica roots
+without a cohort manifest, and unrecognized staged layouts separately.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
