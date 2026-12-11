@@ -226,6 +226,7 @@ class ProbeTest(unittest.TestCase):
             )
             self.assertTrue(result["active_verified"])
             self.assertEqual(result["active_reads_overlapping_write"], 0)
+            self.assertEqual(result["active_verified_reads_during_write"], 0)
 
     def test_dispatch_wakes_an_idle_active_reader(self):
         from threading import Event
@@ -238,8 +239,6 @@ class ProbeTest(unittest.TestCase):
             calls += 1
             if calls == 2:  # First periodic read, after the positive preflight.
                 periodic.set()
-            if dispatched.is_set():
-                overlapping.set()
             return response(row)
 
         def targeted():
@@ -251,6 +250,13 @@ class ProbeTest(unittest.TestCase):
 
         class Probes(LifecycleProbes):
             def record(self, probe, **fields):
+                if (
+                    probe == "active"
+                    and calls >= 3
+                    and dispatched.is_set()
+                    and fields["match"]
+                ):
+                    overlapping.set()
                 if probe == "write_dispatch":
                     dispatched.set()
                 return super().record(probe, **fields)
@@ -271,6 +277,7 @@ class ProbeTest(unittest.TestCase):
                 timeout=1,
             )
             self.assertGreaterEqual(result["active_reads_overlapping_write"], 1)
+            self.assertGreaterEqual(result["active_verified_reads_during_write"], 1)
 
     def test_scheduled_reader_counts_arrivals_while_all_eight_requests_are_blocked(
         self,
@@ -323,6 +330,57 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(window["arrivals"], window["successful"] + window["skipped"])
         self.assertLessEqual(window["p95_s"], window["max_s"])
         self.assertFalse(result["active_verified"])
+
+    def test_reads_released_after_ack_cannot_pass_scheduled_write_window(self):
+        from threading import Event
+
+        writing, blocked, acknowledged = Event(), Event(), Event()
+
+        class OneArrival(LifecycleProbes):
+            def run_schedule(self, stop, read, arrival):
+                import time
+
+                if not writing.wait(3):
+                    raise TimeoutError("no write dispatch")
+                read(time.monotonic())
+
+        def active():
+            if writing.is_set():
+                blocked.set()
+                self.assertTrue(acknowledged.wait(3))
+            return response(row)
+
+        def write():
+            writing.set()
+            self.assertTrue(blocked.wait(3))
+
+        def status():
+            if writing.is_set():
+                acknowledged.set()
+            seq = 2 if acknowledged.is_set() else 1
+            return dict(
+                dense_replay_applied_sequence=seq, dense_replay_target_sequence=seq
+            )
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                OneArrival(Path(td) / "events", interval=0.01, scheduled=True),
+                active_query=active,
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=lambda: (
+                    response(row) if writing.is_set() else response()
+                ),
+                replacement_broad=lambda: response(row),
+                index_status=status,
+                write=write,
+                timeout=1,
+            )
+        self.assertTrue(result["active_verified"])
+        self.assertGreater(result["active_reads_overlapping_write"], 0)
+        self.assertEqual(result["active_verified_reads_during_write"], 0)
+        self.assertEqual(result["scheduled_write_window"]["successful"], 1)
+        self.assertFalse(result["scheduled_write_window"]["passed"])
 
     def test_invalid_active_control_blocks_writes(self):
         with TemporaryDirectory() as td:
