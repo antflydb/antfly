@@ -337,6 +337,21 @@ describe("Create index", () => {
     ).toEqual(["fallback_relations", "primary_relations"]);
   });
 
+  it("keeps at least one edge type, and says so where Remove is held", async () => {
+    const server = fakeTablesServer({ orders: ORDERS });
+    server.setArtifactSources({ artifact_sources: false, artifact_sources_state: "unsupported" });
+    renderConsole(ROUTES, "/tables/orders/indexes/new");
+    fireEvent.click(await screen.findByRole("radio", { name: "Graph" }));
+    const only = await screen.findByRole("button", { name: "Remove edge type: edge type 1" });
+    expect(only).toHaveProperty("disabled", true);
+    expect(screen.getByText("A group holds at least 1.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add edge type" }));
+    expect(screen.getAllByPlaceholderText("related")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Remove edge type: edge type 2" }));
+    expect(screen.getAllByPlaceholderText("related")).toHaveLength(1);
+  });
+
   it("holds an index built from artifacts while the server is upgrading, and keeps what was typed", async () => {
     const server = fakeTablesServer({ orders: ORDERS });
     server.setArtifactSources({

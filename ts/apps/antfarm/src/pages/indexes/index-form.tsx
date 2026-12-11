@@ -18,6 +18,7 @@ import {
   Switch,
   Textarea,
 } from "@antfly/design-system";
+import { RepeatingGroup } from "@antfly/design-system/console";
 import {
   artifactEmbeddingIndexConfig,
   artifactFullTextIndexConfig,
@@ -356,6 +357,9 @@ export function buildGraphSourceConfig(source: GraphSourceFormData) {
   };
 }
 
+/** The most sources or edge types one index is built from. */
+const MAX_SOURCES = 64;
+
 /** The index's type: what kind of search it answers. */
 const IndexTypeField: React.FC = () => {
   const { control } = useFormContext<IndexFormData>();
@@ -548,54 +552,47 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                   </FormItem>
                 )}
               />
-              {fullTextArtifacts.fields.map((source, index) => (
-                <div key={source.id} className="flex items-start gap-2">
-                  <FormField
-                    control={control}
-                    name={`fullTextArtifacts.${index}.artifact`}
-                    render={({ field }) => (
-                      <FormItem className="flex-1">
-                        <FormLabel>Artifact</FormLabel>
-                        <FormControl>
-                          <Input placeholder="document_chunks_v1" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={control}
-                    name={`fullTextArtifacts.${index}.field`}
-                    render={({ field }) => (
-                      <FormItem className="flex-1">
-                        <FormLabel>Content field (optional)</FormLabel>
-                        <FormControl>
-                          <Input placeholder="Inherit shared field" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  {fullTextArtifacts.fields.length > 1 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      className="mt-6"
-                      onClick={() => fullTextArtifacts.remove(index)}
-                    >
-                      Remove
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                disabled={fullTextArtifacts.fields.length >= 64}
-                onClick={() => fullTextArtifacts.append({ artifact: "", field: "" })}
+              <RepeatingGroup
+                label="Artifact sources"
+                noun="artifact source"
+                items={fullTextArtifacts.fields}
+                itemKey={(source) => source.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() => fullTextArtifacts.append({ artifact: "", field: "" })}
+                onRemove={(index) => fullTextArtifacts.remove(index)}
               >
-                Add artifact source
-              </Button>
+                {(_source, index) => (
+                  <>
+                    <FormField
+                      control={control}
+                      name={`fullTextArtifacts.${index}.artifact`}
+                      render={({ field }) => (
+                        <FormItem className="flex-1">
+                          <FormLabel>Artifact</FormLabel>
+                          <FormControl>
+                            <Input placeholder="document_chunks_v1" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`fullTextArtifacts.${index}.field`}
+                      render={({ field }) => (
+                        <FormItem className="flex-1">
+                          <FormLabel>Content field (optional)</FormLabel>
+                          <FormControl>
+                            <Input placeholder="Inherit shared field" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </>
+                )}
+              </RepeatingGroup>
             </div>
           ) : (
             <p className="text-xs text-muted-foreground">
@@ -651,8 +648,24 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                 Each edge type reads target document IDs from its field. Leave the field empty to
                 use explicit <code>_edges</code> entries with the matching type.
               </p>
-              {graphEdgeTypes.fields.map((edgeType, index) => (
-                <div key={edgeType.id} className="space-y-3 rounded-md border p-3">
+              <RepeatingGroup
+                label="Edge types"
+                noun="edge type"
+                items={graphEdgeTypes.fields}
+                itemKey={(edgeType) => edgeType.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() =>
+                  graphEdgeTypes.append({
+                    name: "",
+                    field: "",
+                    topology: "graph",
+                    allowSelfLoops: true,
+                  })
+                }
+                onRemove={(index) => graphEdgeTypes.remove(index)}
+              >
+                {(_edgeType, index) => (
                   <div className="grid gap-3 sm:grid-cols-2">
                     <FormField
                       control={control}
@@ -719,32 +732,8 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                       )}
                     />
                   </div>
-                  {graphEdgeTypes.fields.length > 1 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => graphEdgeTypes.remove(index)}
-                    >
-                      Remove edge type
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                disabled={graphEdgeTypes.fields.length >= 64}
-                onClick={() =>
-                  graphEdgeTypes.append({
-                    name: "",
-                    field: "",
-                    topology: "graph",
-                    allowSelfLoops: true,
-                  })
-                }
-              >
-                Add edge type
-              </Button>
+                )}
+              </RepeatingGroup>
             </div>
           ) : (
             <div className="space-y-3">
@@ -752,193 +741,14 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                 Sources are evaluated in order; earlier sources win when multiple artifacts produce
                 the same edge identity.
               </p>
-              {graphSources.fields.map((source, index) => (
-                <div key={source.id} className="space-y-2 rounded-md border p-3">
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.artifact`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Artifact</FormLabel>
-                          <FormControl>
-                            <Input placeholder="relations_v1" {...field} />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.path`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>JSON path</FormLabel>
-                          <FormControl>
-                            <Input placeholder="$.relations[*]" {...field} />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.format`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Format</FormLabel>
-                          <Select value={field.value} onValueChange={field.onChange}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="extraction_relation">
-                                Extraction relation
-                              </SelectItem>
-                              <SelectItem value="extraction_graph">Extraction graph</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.nodeModel`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Node model</FormLabel>
-                          <Select value={field.value} onValueChange={field.onChange}>
-                            <FormControl>
-                              <SelectTrigger>
-                                <SelectValue />
-                              </SelectTrigger>
-                            </FormControl>
-                            <SelectContent>
-                              <SelectItem value="document">Document</SelectItem>
-                              <SelectItem value="external">External</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.mentionEdgeType`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Mention edge type</FormLabel>
-                          <FormControl>
-                            <Input placeholder="mentions" {...field} />
-                          </FormControl>
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.targetNode`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Target node template</FormLabel>
-                          <FormControl>
-                            <Input placeholder="{{ _item.target.text }}" {...field} />
-                          </FormControl>
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.edgeType`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Edge type template</FormLabel>
-                          <FormControl>
-                            <Input placeholder="{{ _item.predicate }}" {...field} />
-                          </FormControl>
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.edgeWeight`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Edge weight</FormLabel>
-                          <FormControl>
-                            <Input placeholder="1.0 or {{ _item.confidence }}" {...field} />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.edgeMetadata`}
-                      render={({ field }) => (
-                        <FormItem className="sm:col-span-2">
-                          <FormLabel>Edge metadata JSON</FormLabel>
-                          <FormControl>
-                            <Textarea
-                              className="min-h-20 font-mono text-xs"
-                              placeholder={'{"evidence":"{{ _item.evidence }}"}'}
-                              {...field}
-                            />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                    <FormField
-                      control={control}
-                      name={`graphSources.${index}.contextFields`}
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Context fields</FormLabel>
-                          <FormControl>
-                            <Input placeholder="title, body" {...field} />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-                  </div>
-                  {graphSources.fields.length > 1 && (
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        disabled={index === 0}
-                        aria-label={`Move graph source ${index + 1} earlier`}
-                        onClick={() => graphSources.move(index, index - 1)}
-                      >
-                        Move earlier
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        disabled={index === graphSources.fields.length - 1}
-                        aria-label={`Move graph source ${index + 1} later`}
-                        onClick={() => graphSources.move(index, index + 1)}
-                      >
-                        Move later
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        onClick={() => graphSources.remove(index)}
-                      >
-                        Remove source
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                disabled={graphSources.fields.length >= 64}
-                onClick={() =>
+              <RepeatingGroup
+                label="Graph sources"
+                noun="graph source"
+                items={graphSources.fields}
+                itemKey={(source) => source.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() =>
                   graphSources.append({
                     artifact: "",
                     path: "",
@@ -952,9 +762,184 @@ const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
                     contextFields: "",
                   })
                 }
+                onRemove={(index) => graphSources.remove(index)}
               >
-                Add graph source
-              </Button>
+                {(_source, index) => (
+                  <div className="w-full space-y-2">
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.artifact`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Artifact</FormLabel>
+                            <FormControl>
+                              <Input placeholder="relations_v1" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.path`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>JSON path</FormLabel>
+                            <FormControl>
+                              <Input placeholder="$.relations[*]" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.format`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Format</FormLabel>
+                            <Select value={field.value} onValueChange={field.onChange}>
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value="extraction_relation">
+                                  Extraction relation
+                                </SelectItem>
+                                <SelectItem value="extraction_graph">Extraction graph</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.nodeModel`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Node model</FormLabel>
+                            <Select value={field.value} onValueChange={field.onChange}>
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value="document">Document</SelectItem>
+                                <SelectItem value="external">External</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.mentionEdgeType`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Mention edge type</FormLabel>
+                            <FormControl>
+                              <Input placeholder="mentions" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.targetNode`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Target node template</FormLabel>
+                            <FormControl>
+                              <Input placeholder="{{ _item.target.text }}" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeType`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Edge type template</FormLabel>
+                            <FormControl>
+                              <Input placeholder="{{ _item.predicate }}" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeWeight`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Edge weight</FormLabel>
+                            <FormControl>
+                              <Input placeholder="1.0 or {{ _item.confidence }}" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeMetadata`}
+                        render={({ field }) => (
+                          <FormItem className="sm:col-span-2">
+                            <FormLabel>Edge metadata JSON</FormLabel>
+                            <FormControl>
+                              <Textarea
+                                className="min-h-20 font-mono text-xs"
+                                placeholder={'{"evidence":"{{ _item.evidence }}"}'}
+                                {...field}
+                              />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.contextFields`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Context fields</FormLabel>
+                            <FormControl>
+                              <Input placeholder="title, body" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </div>
+                    {graphSources.fields.length > 1 && (
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={index === 0}
+                          aria-label={`Move graph source ${index + 1} earlier`}
+                          onClick={() => graphSources.move(index, index - 1)}
+                        >
+                          Move earlier
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={index === graphSources.fields.length - 1}
+                          aria-label={`Move graph source ${index + 1} later`}
+                          onClick={() => graphSources.move(index, index + 1)}
+                        >
+                          Move later
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </RepeatingGroup>
             </div>
           )}
         </div>

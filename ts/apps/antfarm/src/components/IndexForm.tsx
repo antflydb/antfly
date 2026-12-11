@@ -3,7 +3,6 @@ import {
   AccordionContent,
   AccordionItem,
   AccordionTrigger,
-  Button,
   FormControl,
   FormField,
   FormItem,
@@ -18,6 +17,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@antfly/design-system";
+import { RepeatingGroup } from "@antfly/design-system/console";
 import { type IndexEmbedderProvider, indexEmbedderProviders } from "@antfly/sdk";
 import type React from "react";
 import { useMemo } from "react";
@@ -235,72 +235,66 @@ const IndexForm: React.FC<IndexFormProps> = ({
                   Add document- and chunk-level embedding outputs that share this vector space.
                 </p>
               </div>
-              {artifactSources.fields.map((source, index) => (
-                <div key={source.id} className="space-y-2 rounded-md border p-3">
-                  <FormField
-                    control={control}
-                    name={`${prefix}artifactSources.${index}.artifact`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Embedding artifact</FormLabel>
-                        <FormControl>
-                          <Input placeholder="document_dense_v1" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={control}
-                    name={`${prefix}artifactSources.${index}.sourceArtifact`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Upstream artifact (optional)</FormLabel>
-                        <FormControl>
-                          <Input placeholder="document_chunks_v1" {...field} />
-                        </FormControl>
-                        <p className="text-xs text-muted-foreground">
-                          Leave empty for a document-level vector; set a chunk artifact for chunk
-                          vectors.
-                        </p>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={control}
-                    name={`${prefix}artifactSources.${index}.field`}
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Embedding input field</FormLabel>
-                        <FormControl>
-                          <Input placeholder="text" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  {artifactSources.fields.length > 1 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => artifactSources.remove(index)}
-                    >
-                      Remove source
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                disabled={artifactSources.fields.length >= 64}
-                onClick={() =>
+              <RepeatingGroup
+                label="Artifact sources"
+                noun="artifact source"
+                items={artifactSources.fields}
+                itemKey={(source) => source.id}
+                min={1}
+                max={64}
+                onAdd={() =>
                   artifactSources.append({ artifact: "", sourceArtifact: "", field: "text" })
                 }
+                onRemove={(index) => artifactSources.remove(index)}
               >
-                Add artifact source
-              </Button>
+                {(_source, index) => (
+                  <div className="w-full space-y-2">
+                    <FormField
+                      control={control}
+                      name={`${prefix}artifactSources.${index}.artifact`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Embedding artifact</FormLabel>
+                          <FormControl>
+                            <Input placeholder="document_dense_v1" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`${prefix}artifactSources.${index}.sourceArtifact`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Upstream artifact (optional)</FormLabel>
+                          <FormControl>
+                            <Input placeholder="document_chunks_v1" {...field} />
+                          </FormControl>
+                          <p className="text-xs text-muted-foreground">
+                            Leave empty for a document-level vector; set a chunk artifact for chunk
+                            vectors.
+                          </p>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`${prefix}artifactSources.${index}.field`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Embedding input field</FormLabel>
+                          <FormControl>
+                            <Input placeholder="text" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </div>
+                )}
+              </RepeatingGroup>
             </div>
           )}
         </>
