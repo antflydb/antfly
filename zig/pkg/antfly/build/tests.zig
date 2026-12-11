@@ -5283,7 +5283,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
     const passage_replacement_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "passage replacement times final acknowledgement", "dense metadata prefetch includes legacy ordinal" },
+        .filters = &.{ "passage replacement times final acknowledgement", "passage replacement distinguishes a prior primary acknowledgement", "dense metadata prefetch includes legacy ordinal" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_replacement_tests, "install-passage-replacement-bench", "Install the standalone dense catch-up benchmark", "passage-replacement-bench");

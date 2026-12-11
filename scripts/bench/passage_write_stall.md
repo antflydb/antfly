@@ -1486,3 +1486,26 @@ back to the ordinary lookup. The lookup resolves mutable writes first and
 processes immutable generations newest first. Check the
 `passage_delta_metadata_filter` receipt to establish the filter was active,
 and include DB-open time when comparing total latency.
+
+On the stopped pre-write image, two isolated starts of historical binary
+`c254a7ed42` reproduced the old checker's failure before inserting any new
+rows. After a successful primary lookup, the scoped dense query returned
+HTTP and inner status 200 with zero hits 111 and 110 times. Its first
+verified hit arrived at 71.34 and 71.21 s, respectively. Both runs sampled
+applied/target 8485/8560 through their first three verified hits. The second
+start also checked the same API key against the primary document and a
+structured ID-and-tenant query without embeddings. Both returned the expected
+page while dense lookup returned zero hits even with only the ID predicate.
+This reproduces delayed dense visibility for the acknowledged seed; the old
+aggregate receipt cannot identify the response to each of its 406 failures.
+
+The standalone test `passage replacement distinguishes a prior primary
+acknowledgement from a searchable seed` uses three two-dimensional rows.
+It pauses dense replay, acknowledges the pending row, waits for the text
+index, checks the acknowledged primary directly, and requires a zero-hit
+scoped dense lookup. A previously searchable row remains visible and a
+foreign-tenant row with the same coordinates remains excluded. Resuming the
+worker makes the pending row searchable in the same process. Both branches
+passed. Ten backport repetitions took 1.40–1.68 s each including process
+startup. This reproduces the visibility distinction independently of storage
+latency and HTTP routing.
