@@ -426,6 +426,9 @@ test "query joins cold owner recovery and reads its acknowledged document before
     try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
     try handler.expectRecoveryDocumentIsolation(reads, "");
     try std.testing.expect(f.proof_calls >= 6);
+    const previous_log_level = std.testing.log_level;
+    if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
+    defer std.testing.log_level = previous_log_level;
     f.proof_available = false;
     try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
     try std.testing.expect(!f.expired.load(.acquire));
@@ -11401,6 +11404,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             query.effect == null and query.row_request == null and !query.command_control and query.intent_key == null and query.document_revisions == null;
     }
 
+    fn tracePointError(group_id: u64, consistency: read_gate.ReadConsistency, comptime phase: []const u8, err: anyerror) anyerror {
+        if (db_types.write_stall_trace.enabled()) std.log.info("antfly_stall_point group={d} phase={s} consistency={s} err={s} at_ns={d}", .{
+            group_id, phase, @tagName(consistency), @errorName(err), platform_time.monotonicNs(),
+        });
+        return err;
+    }
+
     fn lookupGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -11424,7 +11434,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
             return error.RestoreStagingScopeChanged;
-        try self.prepareLookupRead(group_id, key, opts, consistency);
+        self.prepareLookupRead(group_id, key, opts, consistency) catch |err|
+            return tracePointError(group_id, consistency, "read_barrier", err);
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
         var controls = ReadControls.forLookup(opts);
@@ -11445,7 +11456,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.acquirePreparedOwner(group_id, table_name)
         else
             self.acquireWithControls(group_id, table_name, controls) catch |err| {
-                if (err != error.OpeningPointReadCompleted) return err;
+                if (err != error.OpeningPointReadCompleted) return tracePointError(group_id, consistency, "owner_admission", err);
                 defer if (point.found) point.response.deinit();
                 try controls.check();
                 if (!point.found) return null;
@@ -11455,7 +11466,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try controls.check();
         var response = lease.owner().lookupJson(table_name, request_json) catch |err| switch (err) {
             error.NotFound => return null,
-            else => return err,
+            else => return tracePointError(group_id, consistency, "kernel_lookup", err),
         };
         defer response.deinit();
         if (opts.include_primary_digest and !table_reads.integrityLookupMode(opts) and response.expectedContentDigest() == null) return error.InvalidResponse;
