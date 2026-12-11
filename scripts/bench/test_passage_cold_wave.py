@@ -106,6 +106,8 @@ class ColdWaveTest(unittest.TestCase):
             def score():
                 return compare(paths[:2], paths[2:], oracle, 1, check_warm=True)
 
+            with self.assertRaisesRegex(ValueError, "requires --oracle"):
+                compare(paths[:2], paths[2:], width=1, check_warm=True)
             self.assertTrue(score()["warm_repeats_correct"])
             receipt(paths[-1], 1, "b" * 64)
             result = score()
