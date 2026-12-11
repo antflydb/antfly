@@ -5,6 +5,8 @@
  * which the noun's sentences are chosen by.
  */
 
+import { isExternalAuthMode } from "@/runtime-config";
+
 /** Where requests go and who they are from. `useApiConnection` supplies it. */
 export interface ApiConnection {
   /** The base address of the data API, such as `/db/v1`. */
@@ -28,6 +30,28 @@ export class ApiRequestError extends Error {
 }
 
 /**
+ * The address of the server a data API address belongs to: `/db/v1` is the
+ * data API of the server at the root, and its sign-in API is at `/auth/v1`.
+ */
+export function apiRoot(apiUrl: string): string {
+  return apiUrl
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/(db|auth|ai)\/v1$/, "");
+}
+
+/**
+ * What the browser adds to a request by itself. Where Antfarm handles
+ * sign-in, a request carries the signed-in person's `Authorization` header
+ * and nothing else, so a refusal comes back to the page as a 401 and the
+ * browser does not ask for a password in a prompt of its own. Where sign-in
+ * is handled outside Antfarm, the session that proves it is sent as usual.
+ */
+function ambientCredentials(): RequestCredentials {
+  return isExternalAuthMode() ? "same-origin" : "omit";
+}
+
+/**
  * Sends one request and returns the answer's JSON, or undefined for an answer
  * with no body. `path` follows the base address: `/secrets`.
  */
@@ -48,6 +72,7 @@ export async function apiRequest<T>(
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: ambientCredentials(),
       signal,
     });
   } catch (cause) {

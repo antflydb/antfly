@@ -9,11 +9,15 @@ const api = vi.hoisted(() => ({
   indexes: { list: vi.fn() },
 }));
 vi.mock("@/hooks/use-api-config", () => ({ useApi: () => api }));
+const auth = vi.hoisted(() => ({ isAuthenticated: true, isLoading: false }));
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => auth }));
 vi.mock("@/config/products", () => ({ isProductEnabled: () => true }));
 
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  auth.isAuthenticated = true;
+  auth.isLoading = false;
 });
 function Consumer() {
   const context = useTable();
@@ -125,5 +129,23 @@ describe("table request context", () => {
     expect(state().pathname).toBe("/tables/other/ask");
     expect(state().search).toContain("index=other-embedding");
     expect(api.indexes.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the server for nothing until the person has signed in", async () => {
+    auth.isAuthenticated = false;
+    api.tables.list.mockResolvedValue([{ name: "docs" }]);
+    const tree = () => (
+      <MemoryRouter initialEntries={["/login"]}>
+        <TableProvider>
+          <Consumer />
+        </TableProvider>
+      </MemoryRouter>
+    );
+    const view = render(tree());
+    await act(async () => {});
+    expect(api.tables.list).not.toHaveBeenCalled();
+    auth.isAuthenticated = true;
+    view.rerender(tree());
+    await waitFor(() => expect(api.tables.list).toHaveBeenCalledTimes(1));
   });
 });

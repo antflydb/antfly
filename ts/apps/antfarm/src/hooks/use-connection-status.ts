@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
+import { useApiConnection } from "@/hooks/use-api-connection";
+import { isExternalAuthMode } from "@/runtime-config";
 
 export type ServerStatus =
   | "connected"
@@ -38,6 +40,8 @@ function shouldRetry(status: ServerStatus): boolean {
 
 export function useConnectionStatus(): ConnectionStatus {
   const { apiUrl, inferenceApiUrl } = useApiConfig();
+  // The check is made as the signed-in person, so a server with sign-in on answers it.
+  const { authorization } = useApiConnection();
   const [antflyStatus, setAntflyStatus] = useState<ServerStatus>("checking");
   const [inferenceStatus, setInferenceStatus] = useState<ServerStatus>("checking");
   const isMountedRef = useRef(true);
@@ -52,6 +56,9 @@ export function useConnectionStatus(): ConnectionStatus {
       try {
         const response = await fetch(`${apiUrl}/status`, {
           method: "GET",
+          headers: authorization ? { Authorization: authorization } : undefined,
+          // A refusal is reported in the banner, not in a prompt of the browser's own.
+          credentials: isExternalAuthMode() ? "same-origin" : "omit",
           signal: checkSignal(signal),
         });
         if (isMountedRef.current && !signal?.aborted) {
@@ -63,7 +70,7 @@ export function useConnectionStatus(): ConnectionStatus {
         }
       }
     },
-    [apiUrl]
+    [apiUrl, authorization]
   );
 
   const checkInference = useCallback(

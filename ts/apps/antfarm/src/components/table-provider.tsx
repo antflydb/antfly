@@ -5,12 +5,17 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { isProductEnabled } from "@/config/products";
 import { TableContext } from "@/contexts/table-context";
 import { useApi } from "@/hooks/use-api-config";
+import { useAuth } from "@/hooks/use-auth";
 import { switchTablePath } from "@/lib/navigation";
 import { parseTableRoute, TABLES_PATH } from "@/lib/routes";
 import { normalizeTablesResponse } from "@/lib/table-utils";
 
 export function TableProvider({ children }: { children: ReactNode }) {
   const apiClient = useApi();
+  // Nothing is asked of the server before the person is known to it: a server
+  // with sign-in on refuses, and the browser answers a refusal with a prompt of its own.
+  const { isAuthenticated, isLoading: isCheckingSignIn } = useAuth();
+  const signedIn = isAuthenticated && !isCheckingSignIn;
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -63,7 +68,7 @@ export function TableProvider({ children }: { children: ReactNode }) {
 
   // Fetch tables on mount
   const refreshTables = useCallback(async () => {
-    if (!isProductEnabled("antfly")) return;
+    if (!isProductEnabled("antfly") || !signedIn) return;
     const requestId = ++tableRequestId.current;
     setIsLoadingTables(true);
     try {
@@ -74,7 +79,7 @@ export function TableProvider({ children }: { children: ReactNode }) {
     } finally {
       if (requestId === tableRequestId.current) setIsLoadingTables(false);
     }
-  }, [apiClient]);
+  }, [apiClient, signedIn]);
 
   useEffect(() => {
     void refreshTables();

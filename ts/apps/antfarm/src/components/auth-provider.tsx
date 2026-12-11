@@ -1,10 +1,10 @@
-import { AntflyClient } from "@antfly/sdk";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "../config/products";
 import type { Permission, User } from "../contexts/auth-context";
 import { AuthContext } from "../contexts/auth-context";
 import { useApiConfig } from "../hooks/use-api-config";
+import { readSignedInUser, serverAsksForSignIn, signInErrorMessage } from "../lib/sign-in";
 import { isExternalAuthMode } from "../runtime-config";
 
 interface AuthProviderProps {
@@ -21,8 +21,20 @@ export function AuthProvider({ children }: AuthProviderProps) {
 }
 
 function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl: string }) {
+  const { setClientAuth } = useApiConfig();
   const session = useRef<{ username: string; password: string } | null>(null);
   const request = useRef(0);
+  // The session, and with it the credentials of the client every screen
+  // shares. Both change in one step, so no screen asks as nobody in between.
+  const setSession = useCallback(
+    (next: { username: string; password: string } | null) => {
+      session.current = next;
+      setClientAuth(next);
+    },
+    [setClientAuth]
+  );
+  // Another address has a session of its own.
+  useEffect(() => () => setClientAuth(null), [setClientAuth]);
   useEffect(() => {
     // Remove credentials left by earlier versions.
     try {
@@ -39,17 +51,6 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
 
   const [error, setError] = useState<string | null>(null);
 
-  // Create SDK client instance (memoized to avoid recreating on every render)
-  const createClient = useCallback(
-    (username?: string, password?: string) => {
-      return new AntflyClient({
-        baseUrl: apiUrl,
-        ...(username && password ? { auth: { username, password } } : {}),
-      });
-    },
-    [apiUrl]
-  );
-
   // Check if authentication is enabled
   const checkAuthEnabled = useCallback(async (): Promise<boolean> => {
     if (isExternalAuthMode()) {
@@ -61,34 +62,16 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
       return false;
     }
 
-    try {
-      const client = createClient();
-      const status = await client.getStatus();
-      return status?.auth_enabled ?? true; // Default to true if field is missing
-    } catch {
-      // If we can't reach the server, assume auth is enabled for safety
-      return true;
-    }
-  }, [createClient]);
+    return serverAsksForSignIn(apiUrl);
+  }, [apiUrl]);
 
-  // Fetch current user info
+  // Fetch current user info. A refusal carries its HTTP status.
   const fetchCurrentUser = useCallback(
     async (username: string, password: string): Promise<User> => {
-      try {
-        const client = createClient(username, password);
-        const data = await client.users.getCurrentUser();
-        return {
-          username: data?.username || username,
-          permissions: (data?.permissions as Permission[]) || [],
-        };
-      } catch (err) {
-        if (err instanceof Error && err.message.includes("401")) {
-          throw new Error("Invalid credentials");
-        }
-        throw new Error(`Failed to fetch user info from ${apiUrl}`);
-      }
+      const data = await readSignedInUser(apiUrl, username, password);
+      return { username: data.username, permissions: data.permissions as Permission[] };
     },
-    [apiUrl, createClient]
+    [apiUrl]
   );
 
   // Refresh user info
@@ -104,7 +87,7 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
       setAuthEnabled(isAuthEnabled);
 
       if (!isAuthEnabled) {
-        session.current = null;
+        setSession(null);
         setUser(null);
         setIsLoading(false);
         return;
@@ -121,13 +104,13 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
       if (request.current === pending) setUser(userData);
     } catch (err) {
       if (request.current !== pending) return;
-      setError(err instanceof Error ? err.message : "Authentication failed");
-      session.current = null;
+      setError(signInErrorMessage(err));
+      setSession(null);
       setUser(null);
     } finally {
       if (request.current === pending) setIsLoading(false);
     }
-  }, [fetchCurrentUser, checkAuthEnabled]);
+  }, [fetchCurrentUser, checkAuthEnabled, setSession]);
 
   // Login
   const login = useCallback(
@@ -138,35 +121,37 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
         setError(null);
         const userData = await fetchCurrentUser(username, password);
         if (request.current !== pending) return;
-        session.current = { username, password };
+        setSession({ username, password });
         setUser(userData);
       } catch (err) {
-        if (request.current === pending)
-          setError(err instanceof Error ? err.message : "Login failed");
+        if (request.current === pending) setError(signInErrorMessage(err));
         throw err;
       } finally {
         if (request.current === pending) setIsLoading(false);
       }
     },
-    [fetchCurrentUser]
+    [fetchCurrentUser, setSession]
   );
 
   // Logout
   const logout = useCallback(() => {
     ++request.current;
     setIsLoading(false);
-    session.current = null;
+    setSession(null);
     setUser(null);
     setError(null);
-  }, []);
+  }, [setSession]);
 
   // The signed-in person changed their own password: later requests carry the new one.
-  const replacePassword = useCallback((password: string) => {
-    if (!session.current) return;
-    session.current = { username: session.current.username, password };
-    // The session is held outside React state, so the user is set again to hand it on.
-    setUser((current) => (current ? { ...current } : current));
-  }, []);
+  const replacePassword = useCallback(
+    (password: string) => {
+      if (!session.current) return;
+      setSession({ username: session.current.username, password });
+      // The session is held outside React state, so the user is set again to hand it on.
+      setUser((current) => (current ? { ...current } : current));
+    },
+    [setSession]
+  );
 
   // Check if user has a specific permission
   const hasPermission = useCallback(
@@ -194,7 +179,7 @@ function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl
   // Check authentication on mount
   useEffect(() => {
     refreshUser().catch((err) => {
-      setError(err instanceof Error ? err.message : "Authentication check failed");
+      setError(signInErrorMessage(err));
       setIsLoading(false);
     });
   }, [refreshUser]);

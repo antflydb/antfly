@@ -230,6 +230,7 @@ const meta: Meta<typeof GraphIndexExplorer> = {
           apiUrl: "storybook://fake-antfly",
           setApiUrl: () => undefined,
           client: fakeClient,
+          setClientAuth: () => undefined,
           resetToDefault: () => undefined,
           inferenceApiUrl: "",
           setInferenceApiUrl: () => undefined,

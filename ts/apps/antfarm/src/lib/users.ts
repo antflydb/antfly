@@ -10,6 +10,7 @@ import type { components } from "@antfly/sdk";
 import {
   type ApiConnection,
   apiRequest,
+  apiRoot,
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
@@ -41,8 +42,7 @@ export function addPermissionPath(username: string): string {
 
 /** The sign-in API of the server the data API address belongs to. */
 function signInApi(connection: ApiConnection): ApiConnection {
-  const root = connection.apiUrl.replace(/\/+$/, "").replace(/\/db\/v1$/, "");
-  return { ...connection, apiUrl: `${root}/auth/v1` };
+  return { ...connection, apiUrl: `${apiRoot(connection.apiUrl)}/auth/v1` };
 }
 
 function userAddress(username: string): string {

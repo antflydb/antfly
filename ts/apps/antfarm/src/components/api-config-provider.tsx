@@ -1,6 +1,6 @@
 import { AntflyClient } from "@antfly/sdk";
 import type { ReactNode } from "react";
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { ApiConfigContext } from "@/contexts/api-config-context";
 import { getAntfarmRuntimeConfig } from "@/runtime-config";
 
@@ -42,23 +42,30 @@ export function ApiConfigProvider({ children }: { children: ReactNode }) {
     () => localStorage.getItem(INFERENCE_CONNECTION_STORAGE_KEY) || "local-inference"
   );
 
-  const [client, setClient] = useState<AntflyClient>(() => new AntflyClient({ baseUrl: apiUrl }));
+  // The shared client is made again when the address or the signed-in person changes.
+  const [auth, setClientAuth] = useState<{ username: string; password: string } | null>(null);
+  const username = auth?.username;
+  const password = auth?.password;
+  const client = useMemo(
+    () =>
+      new AntflyClient({
+        baseUrl: apiUrl,
+        ...(username && password ? { auth: { username, password } } : {}),
+      }),
+    [apiUrl, username, password]
+  );
 
   const setApiUrl = (url: string) => {
     if (hasRuntimeApiUrl) return;
     const trimmedUrl = url.trim();
     setApiUrlState(trimmedUrl);
     localStorage.setItem(STORAGE_KEY, trimmedUrl);
-    // Update client when URL changes
-    setClient(new AntflyClient({ baseUrl: trimmedUrl }));
   };
 
   const resetToDefault = () => {
     const defaultUrl = getDefaultApiUrl();
     setApiUrlState(defaultUrl);
     localStorage.removeItem(STORAGE_KEY);
-    // Update client when resetting
-    setClient(new AntflyClient({ baseUrl: defaultUrl }));
   };
 
   const setInferenceApiUrl = (url: string) => {
@@ -95,6 +102,7 @@ export function ApiConfigProvider({ children }: { children: ReactNode }) {
         apiUrl,
         setApiUrl,
         client,
+        setClientAuth,
         resetToDefault,
         inferenceApiUrl,
         setInferenceApiUrl,
