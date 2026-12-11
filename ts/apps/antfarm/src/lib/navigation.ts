@@ -44,6 +44,7 @@ import {
   GRAPH_QUERY_PATH,
   GRAPHS_PATH,
   MODELS_PATH,
+  PLAYGROUND,
   PREFERENCES_PATH,
   parseTableRoute,
   RUNTIME_PROFILE_PATH,
@@ -52,7 +53,6 @@ import {
   TABLE_PAGES,
   TABLES_PATH,
   type TablePage,
-  TOOLS,
   tablePagePath,
   tablePath,
   USERS_PATH,
@@ -119,20 +119,20 @@ export function instanceNav(): NavGroup[] {
 
   if (inference) {
     groups.push({
-      label: "Model tools",
+      label: "Model playground",
       items: [
-        { id: "tool-chunk", label: "Chunk text", href: TOOLS.chunk, icon: Scissors },
-        { id: "tool-extract", label: "Extract", href: TOOLS.extract, icon: Tag },
-        { id: "tool-rerank", label: "Rerank", href: TOOLS.rerank, icon: ArrowUpDown },
+        { id: "tool-chunk", label: "Chunk text", href: PLAYGROUND.chunk, icon: Scissors },
+        { id: "tool-extract", label: "Extract", href: PLAYGROUND.extract, icon: Tag },
+        { id: "tool-rerank", label: "Rerank", href: PLAYGROUND.rerank, icon: ArrowUpDown },
         {
           id: "tool-knowledge-graph",
           label: "Knowledge graph",
-          href: TOOLS.knowledgeGraph,
+          href: PLAYGROUND.knowledgeGraph,
           icon: Network,
         },
-        { id: "tool-embed", label: "Embed", href: TOOLS.embed, icon: Waypoints },
-        { id: "tool-read", label: "Read image", href: TOOLS.read, icon: ScanLine },
-        { id: "tool-transcribe", label: "Transcribe", href: TOOLS.transcribe, icon: Mic },
+        { id: "tool-embed", label: "Embed", href: PLAYGROUND.embed, icon: Waypoints },
+        { id: "tool-read", label: "Read image", href: PLAYGROUND.read, icon: ScanLine },
+        { id: "tool-transcribe", label: "Transcribe", href: PLAYGROUND.transcribe, icon: Mic },
       ],
     });
   }

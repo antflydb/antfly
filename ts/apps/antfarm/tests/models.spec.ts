@@ -155,14 +155,14 @@ test.describe("Models", () => {
     expect(api.errors).toEqual([]);
   });
 
-  test("Open in Rerank opens the tool for the model's type with the model and its connection", async ({
+  test("Open in Rerank opens the playground page for the model's type with the model and its connection", async ({
     page,
   }) => {
     const api = await install(page);
     await page.goto("/models/reranker-local-inference-acme-rerank");
     await content(page).getByRole("button", { name: "More actions" }).click();
     await page.getByRole("menuitem", { name: "Open in Rerank" }).click();
-    await expect(page).toHaveURL(/\/tools\/rerank\?/);
+    await expect(page).toHaveURL(/\/playground\/rerank\?/);
     const url = new URL(page.url());
     expect(url.searchParams.get("model")).toBe("acme/rerank");
     expect(url.searchParams.get("connection")).toBe("local-inference");

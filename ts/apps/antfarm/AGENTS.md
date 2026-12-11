@@ -65,8 +65,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   index are the nouns to copy from for a workbench with a drawn result: a chart with its
   values as a table (`src/lib/time-series.ts`, `src/pages/time-series/`), and a working
   component of another package framed in a result (`src/lib/graph-index.ts`,
-  `src/pages/graph-index/`). The explorers are the pages to copy from for a workbench
-  that runs a model at the inference address: `src/lib/explorers.ts`,
+  `src/pages/graph-index/`). A table's explorers are the pages to copy from for a
+  workbench that runs a model at the inference address: `src/lib/explorers.ts`,
   `src/hooks/use-explorers.ts`, `src/pages/explorers/`, with `useAddressForm` for a form
   that follows the request in the address.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
@@ -157,8 +157,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   A spec takes `test` and `expect` from `tests/fixtures.ts`. A request to the API that
   no mock answers gets a 501 and fails the test with its method and path, so a mock
   answers what the page asks for and passes anything else on with `route.fallback()`.
-  `tests/tables-api.ts` keeps tables and indexes, and `tests/tools-api.ts` adds the
-  model tools.
+  `tests/tables-api.ts` keeps tables and indexes, and `tests/playground-api.ts` adds the
+  model playground.
 - The command palette's matches by meaning come from `src/data/`. Changing a sidebar
   item changes its definition there, and `src/data/README.md` says how to compute the
   embeddings again.

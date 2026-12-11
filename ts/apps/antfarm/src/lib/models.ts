@@ -19,7 +19,7 @@ import {
 } from "@/lib/api-request";
 import { huggingFaceRepoId } from "@/lib/huggingface-model-ref";
 import { INFERENCE_MODEL_GROUP_TYPES, INFERENCE_MODEL_GROUPS } from "@/lib/inference-model-tasks";
-import { GATEWAY_PATH, MODELS_PATH, modelPath, TOOLS } from "@/lib/routes";
+import { GATEWAY_PATH, MODELS_PATH, modelPath, PLAYGROUND } from "@/lib/routes";
 
 export type ModelType =
   | "embedder"
@@ -77,8 +77,8 @@ interface ModelTypeInfo {
   name: string;
   /** One sentence saying what a model of this type does. */
   description: string;
-  /** The tool or page that tries a model of this type. */
-  tool?: string;
+  /** The playground page that tries a model of this type. */
+  playground?: string;
 }
 
 /** The model types, in the order the Type filter lists them. */
@@ -88,27 +88,27 @@ export const MODEL_TYPES: ModelTypeInfo[] = [
     name: "Embedder",
     description:
       "An embedder turns text or an image into a vector, so that documents can be searched by meaning.",
-    tool: TOOLS.embed,
+    playground: PLAYGROUND.embed,
   },
   {
     type: "reranker",
     name: "Reranker",
     description:
       "A reranker reads a query with each document a search found and scores how well the document answers it.",
-    tool: TOOLS.rerank,
+    playground: PLAYGROUND.rerank,
   },
   {
     type: "chunker",
     name: "Chunker",
     description: "A chunker cuts a long document into pieces that each keep one topic.",
-    tool: TOOLS.chunk,
+    playground: PLAYGROUND.chunk,
   },
   {
     type: "extractor",
     name: "Extractor",
     description:
       "An extractor finds entities, relations and answers in text, for the labels a request names.",
-    tool: TOOLS.extract,
+    playground: PLAYGROUND.extract,
   },
   {
     type: "generator",
@@ -119,13 +119,13 @@ export const MODEL_TYPES: ModelTypeInfo[] = [
     type: "reader",
     name: "Reader",
     description: "A reader reads the text of an image or a scanned document.",
-    tool: TOOLS.read,
+    playground: PLAYGROUND.read,
   },
   {
     type: "transcriber",
     name: "Transcriber",
     description: "A transcriber turns speech into text.",
-    tool: TOOLS.transcribe,
+    playground: PLAYGROUND.transcribe,
   },
   {
     type: "decider",
@@ -188,23 +188,23 @@ export function modelsPath(filters: {
   return search ? `${MODELS_PATH}?${search}` : MODELS_PATH;
 }
 
-/** The model tools by their address, with the name the console gives each. */
-const TOOL_NAMES: Record<string, string> = {
-  [TOOLS.chunk]: "Chunk text",
-  [TOOLS.embed]: "Embed",
-  [TOOLS.extract]: "Extract",
-  [TOOLS.knowledgeGraph]: "Knowledge graph",
-  [TOOLS.read]: "Read image",
-  [TOOLS.rerank]: "Rerank",
-  [TOOLS.transcribe]: "Transcribe",
+/** The playground pages by their address, with the name the console gives each. */
+const PLAYGROUND_NAMES: Record<string, string> = {
+  [PLAYGROUND.chunk]: "Chunk text",
+  [PLAYGROUND.embed]: "Embed",
+  [PLAYGROUND.extract]: "Extract",
+  [PLAYGROUND.knowledgeGraph]: "Knowledge graph",
+  [PLAYGROUND.read]: "Read image",
+  [PLAYGROUND.rerank]: "Rerank",
+  [PLAYGROUND.transcribe]: "Transcribe",
 };
 
 /**
  * The pages a model can be run on, each opened with the model and its
- * connection chosen: the tool for its type, Knowledge graph too for an
- * extractor that finds relations, or the gateway for a model of the gateway.
+ * connection chosen: the playground page for its type, Knowledge graph too
+ * for an extractor that finds relations, or the gateway for a model of the gateway.
  */
-export function modelToolLinks(model: Model): Array<{ label: string; href: string }> {
+export function modelPageLinks(model: Model): Array<{ label: string; href: string }> {
   if (model.connectionId === GATEWAY_CONNECTION) {
     return [
       {
@@ -213,17 +213,20 @@ export function modelToolLinks(model: Model): Array<{ label: string; href: strin
       },
     ];
   }
-  const tool = TYPE_INFO.get(model.type)?.tool;
-  if (!tool || !model.inRegistry || model.provider !== "antfly") return [];
-  const tools: string[] = [tool];
+  const playground = TYPE_INFO.get(model.type)?.playground;
+  if (!playground || !model.inRegistry || model.provider !== "antfly") return [];
+  const pages: string[] = [playground];
   if (
     model.type === "extractor" &&
     (!model.capabilities || model.capabilities.includes("relations"))
   ) {
-    tools.push(TOOLS.knowledgeGraph);
+    pages.push(PLAYGROUND.knowledgeGraph);
   }
   const query = `model=${encodeURIComponent(model.source)}&connection=${encodeURIComponent(model.connectionId)}`;
-  return tools.map((path) => ({ label: `Open in ${TOOL_NAMES[path]}`, href: `${path}?${query}` }));
+  return pages.map((path) => ({
+    label: `Open in ${PLAYGROUND_NAMES[path]}`,
+    href: `${path}?${query}`,
+  }));
 }
 
 // What the connections list.

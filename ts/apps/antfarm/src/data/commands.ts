@@ -2,7 +2,7 @@ import type { ProductId } from "@/config/products";
 import rawCommandIndex from "@/data/command-index.json";
 
 export type CommandType = "navigation" | "action";
-export type CommandGroup = "navigation" | "tools" | "quickActions";
+export type CommandGroup = "navigation" | "playground" | "quickActions";
 export type CommandAction = "toggle-theme";
 
 export interface CommandDefinition {

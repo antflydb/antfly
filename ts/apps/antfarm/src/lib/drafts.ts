@@ -1,6 +1,6 @@
 /**
  * Where this browser keeps what a person typed and did not send: the drafts
- * of the model tools and the long texts an address holds only the start of.
+ * of the model playground and the long texts an address holds only the start of.
  * Drafts are kept for one server and one signed-in person. When that person
  * signs out, or another account takes their place, their drafts are removed,
  * as the query cache is emptied.
@@ -8,8 +8,11 @@
 
 const PREFIX = "antfarm.drafts";
 
-/** The keys earlier versions kept drafts under, for no one in particular. */
-const UNOWNED = [/^antfarm\.tools\./, /^antfarm\.chunking\.text$/];
+/**
+ * Keys no page reads: drafts kept for no one in particular, and an owner's
+ * drafts kept under `tools.`, a name no page uses.
+ */
+const UNOWNED = [/^antfarm\.tools\./, /^antfarm\.chunking\.text$/, /^antfarm\.drafts:.*:tools\./];
 
 function ownerKey(apiUrl: string, username: string | null): string {
   return `${PREFIX}:${JSON.stringify([apiUrl, username])}:`;
@@ -59,7 +62,7 @@ export function clearDraftsOf(apiUrl: string, username: string | null): void {
   removeKeys((key) => key.startsWith(prefix));
 }
 
-/** Removes the drafts earlier versions kept without an owner. */
+/** Removes the drafts kept under keys no page reads. */
 export function clearUnownedDrafts(): void {
   removeKeys((key) => UNOWNED.some((pattern) => pattern.test(key)));
 }

@@ -980,11 +980,11 @@
     {
       "id": "tool-chunk",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Chunk text",
       "description": "Split text into chunks for retrieval",
       "icon": "Scissors",
-      "href": "/tools/chunk",
+      "href": "/playground/chunk",
       "product": "inference",
       "embedding": [
         -0.017437109723687172, 0.10130052268505096, 0.016157256439328194, 0.010121166706085205,
@@ -1088,11 +1088,11 @@
     {
       "id": "tool-extract",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Extract",
       "description": "Find named entities and structured fields in text",
       "icon": "Tag",
-      "href": "/tools/extract",
+      "href": "/playground/extract",
       "product": "inference",
       "embedding": [
         -0.003427486401051283, 0.13315030932426453, 0.06409940123558044, 0.017759500071406364,
@@ -1196,11 +1196,11 @@
     {
       "id": "tool-rerank",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Rerank",
       "description": "Order documents by how well each answers a query",
       "icon": "ArrowUpDown",
-      "href": "/tools/rerank",
+      "href": "/playground/rerank",
       "product": "inference",
       "embedding": [
         -0.03435126692056656, 0.01102514285594225, 0.047417670488357544, 0.0711701288819313,
@@ -1304,11 +1304,11 @@
     {
       "id": "tool-knowledge-graph",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Knowledge graph",
       "description": "Find entities and the relations between them in text",
       "icon": "Network",
-      "href": "/tools/knowledge-graph",
+      "href": "/playground/knowledge-graph",
       "product": "inference",
       "embedding": [
         0.03636603429913521, 0.08193615078926086, -0.010854136198759079, 0.04139310121536255,
@@ -1412,11 +1412,11 @@
     {
       "id": "tool-embed",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Embed",
       "description": "Turn text, images or audio into vectors",
       "icon": "Waypoints",
-      "href": "/tools/embed",
+      "href": "/playground/embed",
       "product": "inference",
       "embedding": [
         0.022605977952480316, -0.061522211879491806, -0.012630408629775047, -0.03565211221575737,
@@ -1520,11 +1520,11 @@
     {
       "id": "tool-read",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Read image",
       "description": "Read the text of an image or a scanned document",
       "icon": "ScanLine",
-      "href": "/tools/read",
+      "href": "/playground/read",
       "product": "inference",
       "embedding": [
         0.040076788514852524, 0.06420180946588516, -0.09520943462848663, -0.023865023627877235,
@@ -1628,11 +1628,11 @@
     {
       "id": "tool-transcribe",
       "type": "navigation",
-      "group": "tools",
+      "group": "playground",
       "label": "Transcribe",
       "description": "Turn speech in an audio file into text",
       "icon": "Mic",
-      "href": "/tools/transcribe",
+      "href": "/playground/transcribe",
       "product": "inference",
       "embedding": [
         0.02038308046758175, 0.01788882538676262, -0.06280240416526794, -0.009135817177593708,

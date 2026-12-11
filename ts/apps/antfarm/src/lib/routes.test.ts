@@ -133,13 +133,13 @@ describe("old addresses", () => {
     ["/data/playground/chunk", "?table=docs", "/tables/docs/explore/chunking"],
     ["/inference/models", "", "/models"],
     ["/inference/gateway", "", "/gateway"],
-    ["/inference/playground/chunk", "", "/tools/chunk"],
-    ["/inference/playground/extract", "", "/tools/extract"],
-    ["/inference/playground/rerank", "", "/tools/rerank"],
-    ["/inference/playground/kg", "", "/tools/knowledge-graph"],
-    ["/inference/playground/embed", "", "/tools/embed"],
-    ["/inference/playground/read", "", "/tools/read"],
-    ["/inference/playground/transcribe", "", "/tools/transcribe"],
+    ["/inference/playground/chunk", "", "/playground/chunk"],
+    ["/inference/playground/extract", "", "/playground/extract"],
+    ["/inference/playground/rerank", "", "/playground/rerank"],
+    ["/inference/playground/kg", "", "/playground/knowledge-graph"],
+    ["/inference/playground/embed", "", "/playground/embed"],
+    ["/inference/playground/read", "", "/playground/read"],
+    ["/inference/playground/transcribe", "", "/playground/transcribe"],
   ])("%s%s leads to %s", (pathname, search, expected) => {
     expect(movedAddress(pathname, search)).toBe(expected);
   });
@@ -152,7 +152,7 @@ describe("old addresses", () => {
       "/tables/docs/search?index=semantic"
     );
     expect(movedAddress("/inference/playground/read", "?model=a%2Fb&connection=local")).toBe(
-      "/tools/read?model=a%2Fb&connection=local"
+      "/playground/read?model=a%2Fb&connection=local"
     );
     expect(movedAddress("/inference/gateway", "?model=embedders%2Fnew")).toBe(
       "/gateway?model=embedders%2Fnew"

@@ -37,9 +37,11 @@ A document has no list and no page of its own. Documents are found with Search, 
 document's artifacts are looked up by key on the Artifacts page.
 
 Words that are not nouns here: schema (a table's settings), section (a page), playground
-and explorer (workbench pages), retrieval (a sidebar group), generator (a model used to
-generate, chosen in Preferences or on the page that uses it), reprocess job (an operation
-on the Reprocess table page).
+and explorer (workbench pages: a page of the model playground tries a model on input a
+person enters, and a table's explorer tries one on that table's documents), retrieval (a
+sidebar group),
+generator (a model used to generate, chosen in Preferences or on the page that uses it),
+reprocess job (an operation on the Reprocess table page).
 
 Two things are graphs. A **graph** is a named definition over tables, queried with Cypher.
 A **graph index** is an index of one table, explored by key. "Graph" always means the
@@ -53,7 +55,7 @@ The sidebar is the only navigation, and it is scoped to the instance or to one t
 
 - Data: Tables, Graphs, Graph query, SQL
 - Models: Models, Runtime profile, Connections, Inference gateway
-- Model tools: Chunk text, Extract, Rerank, Knowledge graph, Embed, Read image,
+- Model playground: Chunk text, Extract, Rerank, Knowledge graph, Embed, Read image,
   Transcribe
 - Instance: Cluster, Users, Secrets
 
@@ -94,7 +96,7 @@ Rules for the sidebar:
   their content. Users, on a server with sign-in off, shows one notice saying so.
 - Build flags decide which groups exist. `VITE_PRODUCTS=antfly` builds Data, Connections,
   Instance and the table sidebar. `VITE_PRODUCTS=inference` builds Models, Runtime
-  profile, Inference gateway and Model tools. The default build has both.
+  profile, Inference gateway and Model playground. The default build has both.
 - When sign-in is handled outside Antfarm (`authMode: "external"`), Users and Secrets
   and their routes are absent.
 
@@ -168,13 +170,13 @@ which links to that address. Without them the header shows "Antfarm" alone.
 | `/runtime-profile` | Detail | Runtime profile |
 | `/runtime-profile/settings` | Settings | Runtime profile settings |
 | `/gateway` | Workbench | Inference gateway |
-| `/tools/chunk` | Workbench | Chunk text |
-| `/tools/extract` | Workbench | Extract |
-| `/tools/rerank` | Workbench | Rerank |
-| `/tools/knowledge-graph` | Workbench | Knowledge graph |
-| `/tools/embed` | Workbench | Embed |
-| `/tools/read` | Workbench | Read image |
-| `/tools/transcribe` | Workbench | Transcribe |
+| `/playground/chunk` | Workbench | Chunk text |
+| `/playground/extract` | Workbench | Extract |
+| `/playground/rerank` | Workbench | Rerank |
+| `/playground/knowledge-graph` | Workbench | Knowledge graph |
+| `/playground/embed` | Workbench | Embed |
+| `/playground/read` | Workbench | Read image |
+| `/playground/transcribe` | Workbench | Transcribe |
 | `/connections` | List | Connections |
 | `/connections/{connection}` | Detail | Connection |
 
@@ -248,13 +250,13 @@ query string (`index`, `model`, `connection`, `statement`).
 | `/inference/playground/rewrite` | `/models` |
 | `/inference/models` | `/models` |
 | `/inference/gateway` | `/gateway` |
-| `/inference/playground/chunk` | `/tools/chunk` |
-| `/inference/playground/extract` | `/tools/extract` |
-| `/inference/playground/rerank` | `/tools/rerank` |
-| `/inference/playground/kg` | `/tools/knowledge-graph` |
-| `/inference/playground/embed` | `/tools/embed` |
-| `/inference/playground/read` | `/tools/read` |
-| `/inference/playground/transcribe` | `/tools/transcribe` |
+| `/inference/playground/chunk` | `/playground/chunk` |
+| `/inference/playground/extract` | `/playground/extract` |
+| `/inference/playground/rerank` | `/playground/rerank` |
+| `/inference/playground/kg` | `/playground/knowledge-graph` |
+| `/inference/playground/embed` | `/playground/embed` |
+| `/inference/playground/read` | `/playground/read` |
+| `/inference/playground/transcribe` | `/playground/transcribe` |
 
 An old address of a table page with no `table` in it redirects to Tables with
 `?open={page}`, and Tables asks for a table and opens that page for it. An unknown
@@ -873,8 +875,11 @@ found", with the way back to Eval sets.
   marked, and the chunks in matching tints) / views: Text, Table, Configuration, Raw /
   comparing: none / samples: none.
 
-The explorers run models at the inference address in use, which Preferences sets. When
-the server does not run models for the console, a run says so in its error.
+A table's explorers try a model on that table's documents. The Chunking explorer also
+takes typed text, to set up the chunker of an index. The pages of the model playground try
+a model on input a person enters and read no table. Both run models at the inference
+address in use, which Preferences sets. When the server does not run models for
+the console, a run says so in its error.
 
 ## 5. Instance pages
 
@@ -991,10 +996,10 @@ The address names a model by its type, its connection and its name.
 
 - **Header:** name; status; identity line: source, copyable. Primary action: "Load
   model", for a model of this server's inference server that has no instance. Menu: "Open in
-  {tool}" for each page that runs the model, with the model and its connection chosen
-  (the tool for its type; Knowledge graph too for an extractor that finds relations; the
-  Inference gateway for a model of the gateway), "View on Hugging Face", a link that opens
-  in a new tab. Where "Load model" is absent the header says why in
+  {page}" for each page that runs the model, with the model and its connection chosen
+  (the playground page for its type; Knowledge graph too for an extractor that finds
+  relations; the Inference gateway for a model of the gateway), "View on Hugging Face", a
+  link that opens in a new tab. Where "Load model" is absent the header says why in
   one sentence: a provider loads its own models, the built-in chunking mode loads none,
   and a server without instance controls loads a model when a request first uses it.
 - **Facts:** Type, Connection (a link to the connection), Capabilities, Inputs, Hardware
@@ -1048,13 +1053,15 @@ address (`connection`), and the first connection that lists models is shown with
   one for each operation, named by the operation, and for a deciding model "decisions
   with an image" (when it reads images) and "decisions in a batch".
 
-### Model tools (`/tools/{tool}`, Workbench)
+### Model playground (`/playground/{page}`, Workbench)
 
-Seven pages, each its own sidebar item. The model and connection are kept in the address.
+Seven pages, each its own sidebar item. A playground page tries a model on text, documents,
+images or audio a person enters, and reads no table. A table's explorers try a model on
+that table's documents. The model and connection are kept in the address.
 Extract keeps the lowest confidence shown (`lowest`) and Embed whether the vectors are shown
 (`vectors=hidden`) in the address beside the view, without a run.
 
-| Tool | Request | Run | Result |
+| Page | Request | Run | Result |
 |---|---|---|---|
 | Chunk text | Model, target and overlap tokens, separator, threshold, most chunks, text | "Chunk text" | Chunks, with Chunks, Model, Time, Text and a cache hit in the result bar. Views: Text, Table |
 | Extract | Mode (entities or structured data), model (one the connection lists, or any name typed in), text, labels or schema, and for structured data a threshold and the confidence and spans switches | "Extract entities" or "Extract data" | Views: Text, Table (Entity, Label, Confidence, Position; for structured data Structure, Instance, Field, Value, Confidence, Position), JSON |
@@ -1064,8 +1071,8 @@ Extract keeps the lowest confidence shown (`lowest`) and Embed whether the vecto
 | Read image | Reader (a model, or Apple Vision OCR with recognition and languages), prompt, max tokens, images | "Read images" | Views: Text, Fields, Regions |
 | Transcribe | Model, language, microphone or file, voice detection, cleanup | "Transcribe audio" | Segments, with "Copy transcript" |
 
-The choices each tool declares. A tool keeps what was typed and not sent in the browser,
-as a draft.
+The choices each playground page declares. A playground page keeps what was typed and not
+sent in the browser, as a draft.
 
 - **Chunk text.** runs: on the button / steps: one run / layout: beside / first view: Text
   (the text with each chunk marked, and the chunks listed) / views: Text, Table, Raw /
@@ -1290,9 +1297,9 @@ The code follows the sidebar. Each noun of section 1 has its data module and hoo
 its pages in one folder of `src/pages/`: the table pages under `tables`, `indexes`,
 `documents`, `artifacts`, `privacy`, `search`, `ask`, `time-series`, `graph-index`,
 `evals` and `explorers`; the instance data under `sql` and `graphs`; the models under
-`models`, `runtime-profile`, `connections` and `tools`; the instance under `cluster`,
-`users` and `secrets`; and Sign in and Preferences at the top of `src/pages/`. The routes
-are in `src/App.tsx`, each spelled in `src/lib/routes.ts`.
+`models`, `runtime-profile`, `connections`, `gateway` and `playground`; the instance under
+`cluster`, `users` and `secrets`; and Sign in and Preferences at the top of `src/pages/`. The
+routes are in `src/App.tsx`, each spelled in `src/lib/routes.ts`.
 
 ## 9. What the API needs
 

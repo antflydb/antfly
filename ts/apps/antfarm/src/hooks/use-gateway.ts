@@ -7,7 +7,7 @@ import type { InferenceGatewayModel, InferenceGatewayOperation } from "@antfly/s
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useApiConfig } from "@/hooks/use-api-config";
-import { type GatewayResponse, runGateway } from "@/lib/tools/gateway";
+import { type GatewayResponse, runGateway } from "@/lib/gateway";
 
 const NO_MODELS: InferenceGatewayModel[] = [];
 

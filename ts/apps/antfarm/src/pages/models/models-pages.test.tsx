@@ -204,7 +204,7 @@ describe("Models", () => {
 });
 
 describe("Model", () => {
-  it("opens the model in its tool with the model and its connection chosen", async () => {
+  it("opens the model in its playground page with the model and its connection chosen", async () => {
     fakeServer();
     renderConsole(routes, `/models/${EMBED}`);
     fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }), {
@@ -214,7 +214,7 @@ describe("Model", () => {
     const open = await screen.findByRole("menuitem", { name: "Open in Embed" });
     const link = open.closest("a") ?? open.querySelector("a") ?? open;
     expect(link.getAttribute("href")).toBe(
-      "/tools/embed?model=acme%2Fembed&connection=local-inference"
+      "/playground/embed?model=acme%2Fembed&connection=local-inference"
     );
   });
 

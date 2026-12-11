@@ -158,15 +158,15 @@ export const PREFERENCES_PATH = "/preferences";
 /** The section of Preferences that holds the API addresses. */
 export const PREFERENCES_API_ANCHOR = "api";
 
-/** The model tools, by the last part of their address. */
-export const TOOLS = {
-  chunk: "/tools/chunk",
-  extract: "/tools/extract",
-  rerank: "/tools/rerank",
-  knowledgeGraph: "/tools/knowledge-graph",
-  embed: "/tools/embed",
-  read: "/tools/read",
-  transcribe: "/tools/transcribe",
+/** The pages of the model playground, by the last part of their address. */
+export const PLAYGROUND = {
+  chunk: "/playground/chunk",
+  extract: "/playground/extract",
+  rerank: "/playground/rerank",
+  knowledgeGraph: "/playground/knowledge-graph",
+  embed: "/playground/embed",
+  read: "/playground/read",
+  transcribe: "/playground/transcribe",
 } as const;
 
 // What the router matches. Each pattern names the parameters its page reads.
@@ -264,14 +264,14 @@ const MOVED: Record<string, string> = {
   "/create": CREATE_TABLE_PATH,
   "/inference/models": MODELS_PATH,
   "/inference/gateway": GATEWAY_PATH,
-  "/inference/playground/chunk": TOOLS.chunk,
-  "/inference/playground/extract": TOOLS.extract,
-  "/inference/playground/rerank": TOOLS.rerank,
-  "/inference/playground/kg": TOOLS.knowledgeGraph,
-  "/inference/playground/embed": TOOLS.embed,
-  "/inference/playground/read": TOOLS.read,
-  "/inference/playground/transcribe": TOOLS.transcribe,
-  // Rewriting is done by a model of the Models list, and has no tool of its own.
+  "/inference/playground/chunk": PLAYGROUND.chunk,
+  "/inference/playground/extract": PLAYGROUND.extract,
+  "/inference/playground/rerank": PLAYGROUND.rerank,
+  "/inference/playground/kg": PLAYGROUND.knowledgeGraph,
+  "/inference/playground/embed": PLAYGROUND.embed,
+  "/inference/playground/read": PLAYGROUND.read,
+  "/inference/playground/transcribe": PLAYGROUND.transcribe,
+  // Rewriting is done by a model of the Models list, and has no playground page of its own.
   "/inference/playground/rewrite": MODELS_PATH,
 };
 

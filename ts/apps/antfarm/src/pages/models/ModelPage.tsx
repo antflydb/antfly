@@ -41,8 +41,8 @@ import {
   type ModelInstance,
   type ModelVariant,
   modelErrorMessage,
+  modelPageLinks,
   modelStatus,
-  modelToolLinks,
   modelTypeName,
   modelVariants,
   unloadUnavailable,
@@ -119,7 +119,7 @@ function ModelDetail({ model }: { model: Model }) {
     }
   };
 
-  const menu: MenuAction[] = [...modelToolLinks(model)];
+  const menu: MenuAction[] = [...modelPageLinks(model)];
   if (model.sourceUrl) {
     menu.push({
       label: "View on Hugging Face",

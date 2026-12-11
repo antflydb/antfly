@@ -13,10 +13,10 @@ import {
   type Model,
   type ModelInstance,
   modelErrorMessage,
+  modelPageLinks,
   modelStatus,
   modelsOfConnections,
   modelsPath,
-  modelToolLinks,
   modelVariants,
   unloadUnavailable,
 } from "./models";
@@ -113,11 +113,11 @@ describe("addresses", () => {
     );
   });
 
-  it("opens a model in the tool for its type, with the model and the connection", () => {
-    expect(modelToolLinks(find("acme/embed"))).toEqual([
+  it("opens a model in the playground page for its type, with the model and the connection", () => {
+    expect(modelPageLinks(find("acme/embed"))).toEqual([
       {
         label: "Open in Embed",
-        href: "/tools/embed?model=acme%2Fembed&connection=local-inference",
+        href: "/playground/embed?model=acme%2Fembed&connection=local-inference",
       },
     ]);
   });
@@ -125,22 +125,22 @@ describe("addresses", () => {
   it("opens an extractor that finds relations in Knowledge graph too", () => {
     const extractor = { ...find("acme/embed"), type: "extractor" as const, source: "acme/gliner" };
     expect(
-      modelToolLinks({ ...extractor, capabilities: ["relations"] }).map((link) => link.label)
+      modelPageLinks({ ...extractor, capabilities: ["relations"] }).map((link) => link.label)
     ).toEqual(["Open in Extract", "Open in Knowledge graph"]);
     expect(
-      modelToolLinks({ ...extractor, capabilities: ["entities"] }).map((link) => link.label)
+      modelPageLinks({ ...extractor, capabilities: ["entities"] }).map((link) => link.label)
     ).toEqual(["Open in Extract"]);
   });
 
   it("opens a model of the gateway in the gateway", () => {
-    expect(modelToolLinks(find("team/chat"))).toEqual([
+    expect(modelPageLinks(find("team/chat"))).toEqual([
       { label: "Open in Inference gateway", href: "/gateway?model=team%2Fchat" },
     ]);
   });
 
   it("has no page to open a generator or a provider's model in", () => {
-    expect(modelToolLinks(find("plain"))).toEqual([]);
-    expect(modelToolLinks(find("gpt"))).toEqual([]);
+    expect(modelPageLinks(find("plain"))).toEqual([]);
+    expect(modelPageLinks(find("gpt"))).toEqual([]);
   });
 });
 

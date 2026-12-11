@@ -17,11 +17,12 @@ The pages fall in four groups, which are also the groups of the sidebar:
 - **Tables.** The tables list, Create table, and every page under `/tables/{table}`: the
   table's overview and settings, documents and artifacts, indexes, privacy, Search and
   the search component, Ask and the answer pipeline, time series, the graph index, eval
-  sets and Evaluate, and the embedding, reranking and chunking explorers.
+  sets and Evaluate, and the embedding, reranking and chunking explorers, which try a model
+  on the table's documents.
 - **Instance data.** Graphs, Graph query and SQL.
-- **Models.** Models, Runtime profile, Connections, the inference gateway, and the model
-  tools under `/tools` (Chunk text, Extract, Rerank, Knowledge graph, Embed, Read image,
-  Transcribe).
+- **Models.** Models, Runtime profile, Connections, the inference gateway, and the
+  model playground under `/playground` (Chunk text, Extract, Rerank, Knowledge graph, Embed,
+  Read image, Transcribe), whose pages try a model on input a person enters.
 - **Instance.** Cluster, Users and Secrets.
 
 Sign in (`/login`) and Preferences (`/preferences`) stand apart from the sidebar.

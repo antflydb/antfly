@@ -2,7 +2,7 @@
 
 Antfarm is the web console that ships with Antfly. A standalone server serves it at the
 root of its public port, `http://localhost:8080` by default. It has pages for tables,
-documents, indexes, search, Ask, evals, graphs, SQL, models and the model tools,
+documents, indexes, search, Ask, evals, graphs, SQL, models and the model playground,
 connections, the cluster, users and secrets.
 
 - [ANTFARM.md](ANTFARM.md): how the console is built, its data layer, the runtime

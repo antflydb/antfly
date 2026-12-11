@@ -25,13 +25,13 @@ async function visibleStandaloneSemicolons(page: Page): Promise<string[]> {
 }
 
 const routes = [
-  ["/tools/chunk", "Chunk text"],
-  ["/tools/extract", "Extract"],
-  ["/tools/rerank", "Rerank"],
-  ["/tools/knowledge-graph", "Knowledge graph"],
-  ["/tools/embed", "Embed"],
-  ["/tools/read", "Read image"],
-  ["/tools/transcribe", "Transcribe"],
+  ["/playground/chunk", "Chunk text"],
+  ["/playground/extract", "Extract"],
+  ["/playground/rerank", "Rerank"],
+  ["/playground/knowledge-graph", "Knowledge graph"],
+  ["/playground/embed", "Embed"],
+  ["/playground/read", "Read image"],
+  ["/playground/transcribe", "Transcribe"],
   ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
   ["/tables/docs/evals", "Eval sets"],
@@ -268,7 +268,7 @@ test.describe("AI workflow routes", () => {
 
   test("captures light, dark, and mobile workflow layouts", async ({ page }, testInfo) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await page.goto("/tools/extract");
+    await page.goto("/playground/extract");
     await expect(page.getByRole("heading", { name: "Extract", exact: true })).toBeVisible();
     await testInfo.attach("ai-workflow-light", {
       body: await page.screenshot({ fullPage: true }),
@@ -353,19 +353,19 @@ test.describe("AI workflow routes", () => {
 
   test("direct playgrounds honor second-model and connection deep links", async ({ page }) => {
     const deepLinks = [
-      ["/tools/chunk", "mock-semantic-chunker-second"],
-      ["/tools/extract", "mock-extractor-second"],
-      ["/tools/rerank", "mock-rerank-second"],
-      ["/tools/knowledge-graph", "mock-extractor-second"],
-      ["/tools/embed", "mock-embed-second"],
-      ["/tools/read", "mock-reader-second"],
-      ["/tools/transcribe", "mock-transcriber-second"],
+      ["/playground/chunk", "mock-semantic-chunker-second"],
+      ["/playground/extract", "mock-extractor-second"],
+      ["/playground/rerank", "mock-rerank-second"],
+      ["/playground/knowledge-graph", "mock-extractor-second"],
+      ["/playground/embed", "mock-embed-second"],
+      ["/playground/read", "mock-reader-second"],
+      ["/playground/transcribe", "mock-transcriber-second"],
     ] as const;
 
     for (const [path, model] of deepLinks) {
       await page.goto(`${path}?model=${model}&connection=local-inference`);
       // Extract and Knowledge graph take a typed name, so their model is the value of a field.
-      if (path === "/tools/extract" || path === "/tools/knowledge-graph") {
+      if (path === "/playground/extract" || path === "/playground/knowledge-graph") {
         await expect(page.getByRole("combobox", { name: /model/i })).toHaveValue(model);
       } else {
         await expect(page.getByText(model, { exact: true }).first()).toBeVisible();
@@ -386,7 +386,7 @@ test.describe("AI workflow routes", () => {
     });
     try {
       await page.goto(
-        "/tools/chunk?model=mock-semantic-chunker-second&connection=local-inference&table=docs&index=semantic"
+        "/playground/chunk?model=mock-semantic-chunker-second&connection=local-inference&table=docs&index=semantic"
       );
       await expect(page.getByRole("heading", { name: "Chunk text", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Chunk text", exact: true })).toBeDisabled();
@@ -427,7 +427,7 @@ test.describe("AI workflow routes", () => {
         },
       });
     });
-    await page.goto("/tools/read?model=apple-vision-ocr");
+    await page.goto("/playground/read?model=apple-vision-ocr");
     await expect(page.getByLabel("Recognition")).toBeVisible();
     await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
     await expect(page.getByLabel("Max tokens", { exact: true })).toHaveCount(0);
@@ -452,7 +452,7 @@ test.describe("AI workflow routes", () => {
     await page.route("**/ai/v1/_antfarm/readers", (route) =>
       route.fulfill({ json: { apple_ocr: { available: true } } })
     );
-    await page.goto("/tools/read?connection=remote-inference&model=apple-vision-ocr");
+    await page.goto("/playground/read?connection=remote-inference&model=apple-vision-ocr");
     await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(
       "Remote inference"
     );
@@ -472,7 +472,7 @@ test.describe("AI workflow routes", () => {
     await page.route("**/ai/v1/_antfarm/readers", (route) =>
       route.fulfill({ json: { apple_ocr: { available: false } } })
     );
-    await page.goto("/tools/read");
+    await page.goto("/playground/read");
     await page.getByLabel("Reader", { exact: true }).click();
     await expect(page.getByRole("option", { name: "Apple Vision OCR" })).toHaveCount(0);
     await expect(page.getByRole("option", { name: "mock-reader", exact: true })).toBeVisible();
@@ -495,7 +495,7 @@ test.describe("AI workflow routes", () => {
       });
     });
 
-    await page.goto("/tools/read");
+    await page.goto("/playground/read");
     const imageInput = page.locator('input[type="file"][accept="image/*"]');
     const png = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -547,7 +547,7 @@ test.describe("AI workflow routes", () => {
       });
     });
 
-    await page.goto("/tools/transcribe");
+    await page.goto("/playground/transcribe");
     await page.getByRole("radio", { name: "File" }).click();
     await page.locator('input[type="file"][accept="audio/*"]').setInputFiles({
       name: "long.wav",
@@ -599,7 +599,7 @@ test.describe("AI workflow routes", () => {
         },
       });
     });
-    await page.goto("/tools/transcribe");
+    await page.goto("/playground/transcribe");
     await expect(page.getByLabel("Transcription model")).toContainText("gemma-audio");
     await expect(page.getByLabel("Language")).toBeDisabled();
     await page.getByRole("radio", { name: "File", exact: true }).click();
@@ -652,7 +652,7 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/tools/embed?model=mock-embed&connection=local-inference");
+    await page.goto("/playground/embed?model=mock-embed&connection=local-inference");
     await page.getByRole("textbox", { name: "Query" }).fill("query");
     await page.getByRole("textbox", { name: "Document 1" }).fill("document");
     await page.getByRole("button", { name: "Embed documents" }).click();
@@ -697,7 +697,7 @@ test.describe("AI workflow routes", () => {
       };
     });
 
-    await page.goto("/tools/embed?model=mock-embed&connection=local-inference");
+    await page.goto("/playground/embed?model=mock-embed&connection=local-inference");
     await page.getByRole("textbox", { name: "Query" }).fill("keep this query");
     await page.getByRole("textbox", { name: "Document 1" }).fill("keep this document");
     await page.getByRole("button", { name: "Embed documents" }).click();

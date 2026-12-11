@@ -150,7 +150,7 @@ export function useConnectedModels(): ConnectedModelsState {
   };
 }
 
-/** A model of the inference connection the model tools run on. */
+/** A model of the inference connection the model playground runs on. */
 export interface SelectedInferenceModel {
   audio_read?: { forced_language?: boolean };
   name: string;

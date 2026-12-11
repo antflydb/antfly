@@ -59,7 +59,7 @@ export function useInferenceConnection(): ApiConnection {
 
 /**
  * The inference server of this instance: the address its models are listed
- * at and its instances are loaded at, whichever connection runs the tools.
+ * at and its instances are loaded at, whichever connection runs the model playground.
  */
 export function useLocalInferenceConnection(): ApiConnection {
   const { apiUrl, inferenceApiUrl } = useApiConfig();

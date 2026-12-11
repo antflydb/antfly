@@ -31,6 +31,7 @@ import {
   LOGIN_PATH,
   MODELS_PATH,
   movedAddress,
+  PLAYGROUND,
   PREFERENCES_PATH,
   ROUTES,
   RUNTIME_PROFILE_PATH,
@@ -38,7 +39,6 @@ import {
   SECRETS_PATH,
   SQL_PATH,
   TABLES_PATH,
-  TOOLS,
   tablePageRoute,
   USERS_PATH,
 } from "@/lib/routes";
@@ -65,6 +65,7 @@ import { ImportEvalSetPage } from "./pages/evals/ImportEvalSetPage";
 import { ChunkingExplorerPage } from "./pages/explorers/ChunkingExplorerPage";
 import { EmbeddingExplorerPage } from "./pages/explorers/EmbeddingExplorerPage";
 import { RerankingExplorerPage } from "./pages/explorers/RerankingExplorerPage";
+import { GatewayPage } from "./pages/gateway/GatewayPage";
 import { GraphIndexPage } from "./pages/graph-index/GraphIndexPage";
 import { CreateGraphPage } from "./pages/graphs/CreateGraphPage";
 import { GraphPage } from "./pages/graphs/GraphPage";
@@ -77,6 +78,13 @@ import { IndexPage } from "./pages/indexes/IndexPage";
 import { ModelPage } from "./pages/models/ModelPage";
 import { ModelsPage } from "./pages/models/ModelsPage";
 import { PreferencesPage } from "./pages/PreferencesPage";
+import { ChunkPlaygroundPage } from "./pages/playground/ChunkPlaygroundPage";
+import { EmbedPlaygroundPage } from "./pages/playground/EmbedPlaygroundPage";
+import { ExtractPlaygroundPage } from "./pages/playground/ExtractPlaygroundPage";
+import { KnowledgeGraphPlaygroundPage } from "./pages/playground/KnowledgeGraphPlaygroundPage";
+import { ReadPlaygroundPage } from "./pages/playground/ReadPlaygroundPage";
+import { RerankPlaygroundPage } from "./pages/playground/RerankPlaygroundPage";
+import { TranscribePlaygroundPage } from "./pages/playground/TranscribePlaygroundPage";
 import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
 import { PrivacyPage } from "./pages/privacy/PrivacyPage";
 import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
@@ -95,14 +103,6 @@ import { TablePage } from "./pages/tables/TablePage";
 import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
 import { TablesPage } from "./pages/tables/TablesPage";
 import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
-import { ChunkToolPage } from "./pages/tools/ChunkToolPage";
-import { EmbedToolPage } from "./pages/tools/EmbedToolPage";
-import { ExtractToolPage } from "./pages/tools/ExtractToolPage";
-import { GatewayToolPage } from "./pages/tools/GatewayToolPage";
-import { KnowledgeGraphToolPage } from "./pages/tools/KnowledgeGraphToolPage";
-import { ReadToolPage } from "./pages/tools/ReadToolPage";
-import { RerankToolPage } from "./pages/tools/RerankToolPage";
-import { TranscribeToolPage } from "./pages/tools/TranscribeToolPage";
 import { AddPermissionPage } from "./pages/users/AddPermissionPage";
 import { CreateUserPage } from "./pages/users/CreateUserPage";
 import { UserPage } from "./pages/users/UserPage";
@@ -270,14 +270,17 @@ function AppContent() {
                         path={RUNTIME_PROFILE_SETTINGS_PATH}
                         element={<RuntimeProfileSettingsPage />}
                       />
-                      <Route path={GATEWAY_PATH} element={<GatewayToolPage />} />
-                      <Route path={TOOLS.chunk} element={<ChunkToolPage />} />
-                      <Route path={TOOLS.extract} element={<ExtractToolPage />} />
-                      <Route path={TOOLS.rerank} element={<RerankToolPage />} />
-                      <Route path={TOOLS.knowledgeGraph} element={<KnowledgeGraphToolPage />} />
-                      <Route path={TOOLS.embed} element={<EmbedToolPage />} />
-                      <Route path={TOOLS.read} element={<ReadToolPage />} />
-                      <Route path={TOOLS.transcribe} element={<TranscribeToolPage />} />
+                      <Route path={GATEWAY_PATH} element={<GatewayPage />} />
+                      <Route path={PLAYGROUND.chunk} element={<ChunkPlaygroundPage />} />
+                      <Route path={PLAYGROUND.extract} element={<ExtractPlaygroundPage />} />
+                      <Route path={PLAYGROUND.rerank} element={<RerankPlaygroundPage />} />
+                      <Route
+                        path={PLAYGROUND.knowledgeGraph}
+                        element={<KnowledgeGraphPlaygroundPage />}
+                      />
+                      <Route path={PLAYGROUND.embed} element={<EmbedPlaygroundPage />} />
+                      <Route path={PLAYGROUND.read} element={<ReadPlaygroundPage />} />
+                      <Route path={PLAYGROUND.transcribe} element={<TranscribePlaygroundPage />} />
                     </>
                   )}
 

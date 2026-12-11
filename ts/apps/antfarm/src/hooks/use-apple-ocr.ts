@@ -9,7 +9,7 @@ const LOCAL_INFERENCE = "local-inference";
 /**
  * Whether the inference server of this instance offers Apple Vision OCR. It
  * is the server's answer, never the browser's platform, and it is asked only
- * while the tools run on that server's own connection: another connection
+ * while the model playground runs on that server's own connection: another connection
  * does not pass its readers on. A server that does not answer offers none.
  */
 export function useAppleOcr(): { available: boolean; loading: boolean } {
@@ -17,7 +17,7 @@ export function useAppleOcr(): { available: boolean; loading: boolean } {
   const inference = useLocalInferenceConnection();
   const local = inferenceConnectionId === LOCAL_INFERENCE;
   const query = useQuery({
-    queryKey: [inference.apiUrl, "tools", "read", "readers"] as const,
+    queryKey: [inference.apiUrl, "playground", "read", "readers"] as const,
     queryFn: ({ signal }) =>
       apiRequest<{ apple_ocr?: { available?: boolean } }>(
         inference,

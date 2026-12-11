@@ -24,7 +24,7 @@ function optionValue(name) {
   return value;
 }
 const commandTypes = new Set(["navigation", "action"]);
-const commandGroups = new Set(["navigation", "tools", "quickActions"]);
+const commandGroups = new Set(["navigation", "playground", "quickActions"]);
 const commandActions = new Set(["toggle-theme"]);
 const products = new Set(["antfly", "inference"]);
 

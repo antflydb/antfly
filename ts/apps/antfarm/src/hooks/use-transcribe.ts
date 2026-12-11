@@ -12,7 +12,7 @@ import {
   type TranscribeAudio,
   type TranscribeRun,
   type TranscribeSettings,
-} from "@/lib/tools/transcribe";
+} from "@/lib/playground/transcribe";
 
 interface RunState {
   /** The run in progress, or the last one, with the segments that have arrived. */

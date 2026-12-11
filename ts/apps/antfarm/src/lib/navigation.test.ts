@@ -31,7 +31,7 @@ describe("the instance sidebar", () => {
     expect(labels(instanceNav())).toEqual({
       Data: ["Tables", "Graphs", "Graph query", "SQL"],
       Models: ["Models", "Runtime profile", "Connections", "Inference gateway"],
-      "Model tools": [
+      "Model playground": [
         "Chunk text",
         "Extract",
         "Rerank",
@@ -53,10 +53,10 @@ describe("the instance sidebar", () => {
     });
   });
 
-  it("builds the model pages and tools for the inference product alone", () => {
+  it("builds the model pages and the model playground for the inference product alone", () => {
     flags.products = ["inference"];
     const groups = labels(instanceNav());
-    expect(Object.keys(groups)).toEqual(["Models", "Model tools"]);
+    expect(Object.keys(groups)).toEqual(["Models", "Model playground"]);
     expect(groups.Models).toEqual(["Models", "Runtime profile", "Inference gateway"]);
   });
 
@@ -102,7 +102,7 @@ describe("the highlighted item", () => {
     ["/secrets/openai.api_key/settings", "Secrets"],
     ["/graphs", "Graphs"],
     ["/graph-query", "Graph query"],
-    ["/tools/knowledge-graph", "Knowledge graph"],
+    ["/playground/knowledge-graph", "Knowledge graph"],
   ])("%s keeps %s highlighted", (pathname, label) => {
     expect(activeNavItem(instanceNav(), pathname)?.label).toBe(label);
   });
