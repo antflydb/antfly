@@ -12,7 +12,7 @@ export default defineConfig({
     tsconfigPaths(),
     dts({
       insertTypesEntry: true,
-      exclude: ["**/*.test.tsx", "**/*.test.ts", "**/*.stories.tsx"],
+      exclude: ["**/*.test.tsx", "**/*.test.ts", "**/test-support/**", "**/*.stories.tsx"],
     }),
   ],
   build: {

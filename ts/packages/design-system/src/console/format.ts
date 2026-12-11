@@ -128,7 +128,7 @@ export function humanize(value: string | null | undefined): string {
  * A title or label as it reads in the middle of a sentence: "Keys" becomes
  * "keys". Only the first letter is lowered, and only when the letter after it
  * is lower case, so a name that starts with an acronym is kept as it is
- * written: "OAuth clients", "SCIM tokens", "DNS record".
+ * written: "OAuth clients", "DNS records".
  */
 export function midSentence(title: string): string {
   const first = title.charAt(0);

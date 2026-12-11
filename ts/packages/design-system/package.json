@@ -106,6 +106,8 @@
     "build:styles": "tailwindcss -i ./src/styles.css -o ./dist/index.css",
     "build:css-assets": "mkdir -p dist/tokens/fonts && cp -R src/tokens/* dist/tokens/ && cp -R src/fonts/aeonik dist/tokens/fonts/ && cp src/theme.css dist/theme.css && cp src/base.css dist/base.css && cp src/charts.css dist/charts.css && cp src/dashboard.css dist/dashboard.css",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run --maxWorkers=2",
+    "test:watch": "vitest",
     "dev": "pnpm run build:styles --watch",
     "clean": "rm -rf dist",
     "lint": "biome lint src"
@@ -138,15 +140,22 @@
   },
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.1",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.1",
     "@types/node": "^25.9.3",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.2",
+    "jsdom": "^29.1.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
     "rollup-plugin-preserve-directives": "^0.4.0",
     "tailwindcss": "^4.3.1",
     "typescript": "5.9.3",
     "vite": "^8.0.16",
     "vite-plugin-dts": "^5.0.2",
-    "vite-tsconfig-paths": "^6.1.1"
+    "vite-tsconfig-paths": "^6.1.1",
+    "vitest": "^4.1.9"
   }
 }
