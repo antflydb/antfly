@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { CreatePage, EntryPage, Step } from "./index";
+import { CreatePage, type EntryForm, EntryPage, Step } from "./index";
 
 describe("EntryPage", () => {
   it("says one thing and offers one solid action, with at most one other", () => {
@@ -208,6 +210,188 @@ describe("EntryPage", () => {
     const { rerender } = render(<EntryPage title="Join Acme" alert={null} />);
     rerender(<EntryPage title="Join Acme" alert={{ kind: "error", message: "It failed." }} />);
     expect(screen.getByRole("alert")).toHaveFocus();
+  });
+});
+
+describe("EntryPage with a form", () => {
+  function SignIn({ onSubmit = vi.fn(), ...form }: Partial<EntryForm>) {
+    const [username, setUsername] = useState("");
+    const [password, setPassword] = useState("");
+    return (
+      <EntryPage
+        title="Sign in to Antfly"
+        form={{
+          fields: (
+            <>
+              <label>
+                Username
+                <input value={username} onChange={(event) => setUsername(event.target.value)} />
+              </label>
+              <label>
+                Password
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+              </label>
+            </>
+          ),
+          submit: { label: "Sign in" },
+          onSubmit,
+          ...form,
+        }}
+      />
+    );
+  }
+
+  it("holds one short form whose submit is the page's one solid button", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(<SignIn onSubmit={onSubmit} />);
+    const form = screen.getByRole("form", { name: "Sign in to Antfly" });
+    const submit = within(form).getByRole("button", { name: "Sign in" });
+    expect(submit).toHaveAttribute("type", "submit");
+    expect([...document.querySelectorAll('[data-variant="default"]')]).toEqual([submit]);
+    // The fields come before the button.
+    const password = within(form).getByLabelText("Password");
+    expect(
+      password.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    await user.type(within(form).getByLabelText("Username"), "admin");
+    await user.click(submit);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    // Enter in a field submits, as a short form does.
+    await user.type(password, "secret{Enter}");
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows why a submit was refused above the form, focused, with the form as it was filled in", async () => {
+    const user = userEvent.setup();
+    function Page() {
+      const [error, setError] = useState<string | null>(null);
+      return (
+        <SignIn
+          error={error}
+          onSubmit={() => setError("The username or password is not correct.")}
+        />
+      );
+    }
+    render(<Page />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Username"), "admin");
+    await user.type(screen.getByLabelText("Password"), "wrong");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("The username or password is not correct.");
+    expect(alert).toHaveFocus();
+    const username = screen.getByLabelText("Username");
+    expect(alert.compareDocumentPosition(username) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(username).toHaveValue("admin");
+    expect(screen.getByLabelText("Password")).toHaveValue("wrong");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
+  it("holds the fields and the submit while the submit is under way", () => {
+    const onSubmit = vi.fn();
+    render(<SignIn onSubmit={onSubmit} submit={{ label: "Sign in", pending: true }} />);
+    const submit = screen.getByRole("button", { name: "Sign in" });
+    expect(submit).toBeDisabled();
+    expect(submit).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByLabelText("Username")).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form", { name: "Sign in to Antfly" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("shows the submit disabled with its reason when it cannot be used", () => {
+    const onSubmit = vi.fn();
+    render(
+      <SignIn
+        onSubmit={onSubmit}
+        submit={{ label: "Sign in", unavailableReason: "The server cannot be reached." }}
+      />
+    );
+    const submit = screen.getByRole("button", { name: "Sign in" });
+    expect(submit).toBeDisabled();
+    expect(submit).toHaveAccessibleDescription("The server cannot be reached.");
+    fireEvent.submit(screen.getByRole("form", { name: "Sign in to Antfly" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("says one line under the button when it has a hint", () => {
+    render(<SignIn hint="Default credentials: admin / admin" />);
+    const hint = screen.getByText("Default credentials: admin / admin");
+    const submit = screen.getByRole("button", { name: "Sign in" });
+    expect(submit.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps the one other action beside the submit, as an outline button", () => {
+    render(
+      <EntryPage
+        title="Sign in to Antfly"
+        form={{
+          fields: <input aria-label="Username" />,
+          submit: { label: "Sign in" },
+          onSubmit: vi.fn(),
+        }}
+        secondaryAction={{ label: "Open docs", href: "/docs" }}
+      />
+    );
+    expect(screen.getByRole("link", { name: "Open docs" })).toHaveAttribute(
+      "data-variant",
+      "outline"
+    );
+    expect(document.querySelectorAll('[data-variant="default"]')).toHaveLength(1);
+  });
+
+  it("shows no form while the page finds its state, or when it could not", () => {
+    const { rerender } = render(<SignIn />);
+    expect(screen.getByRole("form", { name: "Sign in to Antfly" })).toBeVisible();
+    const form = {
+      fields: <input aria-label="Username" />,
+      submit: { label: "Sign in" },
+      onSubmit: vi.fn(),
+    };
+    rerender(<EntryPage title="Sign in to Antfly" loading form={form} />);
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+    rerender(
+      <EntryPage
+        title="Sign in to Antfly"
+        loadError={{ title: "Unable to reach the server", message: "Try again.", onRetry: vi.fn() }}
+        form={form}
+      />
+    );
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+  });
+
+  it("refuses a second solid button beside the form's submit", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const form = {
+      fields: <input aria-label="Username" />,
+      submit: { label: "Sign in" },
+      onSubmit: vi.fn(),
+    };
+    expect(() =>
+      render(
+        <EntryPage
+          title="Sign in to Antfly"
+          form={form}
+          primaryAction={{ label: "Continue", href: "/" }}
+        />
+      )
+    ).toThrow(/See DESIGN\.md\.$/);
+    expect(() =>
+      render(
+        <EntryPage
+          title="Sign in to Antfly"
+          form={form}
+          choices={[{ id: "a", label: "Sign in with A", onSelect: vi.fn() }]}
+        />
+      )
+    ).toThrow(/See DESIGN\.md\.$/);
+    error.mockRestore();
   });
 });
 

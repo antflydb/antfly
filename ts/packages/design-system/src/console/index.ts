@@ -73,7 +73,13 @@ export {
   type SectionState,
   timeRangeLabel,
 } from "./detail-page";
-export { type EntryChoice, EntryPage, type EntryPageProps, type EntryRow } from "./entry-page";
+export {
+  type EntryChoice,
+  type EntryForm,
+  EntryPage,
+  type EntryPageProps,
+  type EntryRow,
+} from "./entry-page";
 export {
   JsonEditable,
   type JsonEditableProps,

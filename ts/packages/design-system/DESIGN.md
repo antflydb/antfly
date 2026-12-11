@@ -183,7 +183,11 @@ answering an invitation, or when they are asked to sign in another way.
 - It can list the few things waiting for the person, such as invitations, as stacked rows
   with one link each. It shows the first twenty and says how many more there are. It has
   no filters or pages: an entry page is not a list.
-- It holds no form. Anything to fill in is a create page.
+- It holds no form, with one exception: when the way on needs something from the person
+  (signing in with a username and a password), it holds one short form, and the form's
+  submit is the page's one solid button. A submit that is refused is said in an alert above
+  the form, and the form stays as it was filled in. Anything else to fill in is a create
+  page.
 - A problem the person must fix first is an alert above the actions, with the action that
   fixes it.
 - An entry page shown before the person is inside a scope stands outside the sidebar, in
