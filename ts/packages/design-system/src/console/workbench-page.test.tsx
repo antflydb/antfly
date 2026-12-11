@@ -1304,6 +1304,31 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
   });
 
+  it("announces a run as the person types only once it has settled", () => {
+    const typing = (running: boolean, content?: ReactNode) =>
+      page(
+        { run: { on: "typing", request: "ant", running } },
+        { content, summary: "2 documents match." }
+      );
+    const { rerender } = render(typing(false, hits(["a", "b"])));
+    const line = document.querySelector('[data-slot="workbench-run"]') as HTMLElement;
+    const announced = document.querySelector('[data-slot="workbench-announcement"]') as HTMLElement;
+    // The line changes with each pause, so it is not a live region of its own.
+    expect(line).not.toHaveAttribute("role");
+    expect(line).not.toHaveAttribute("aria-live");
+    expect(announced).toHaveTextContent("2 documents match.");
+
+    // While the next run is out, the previous result stands and nothing is announced.
+    rerender(typing(true));
+    expect(line).toHaveTextContent("Running.");
+    expect(screen.getByText("a")).toBeInTheDocument();
+    expect(announced).toBeEmptyDOMElement();
+
+    rerender(typing(false, hits(["a", "b"])));
+    expect(announced).toHaveTextContent("2 documents match.");
+    expect(document.querySelectorAll('[aria-live], [role="status"]')).toHaveLength(1);
+  });
+
   it("leaves Cmd+Enter alone, having no run button", () => {
     const onRun = vi.fn();
     render(

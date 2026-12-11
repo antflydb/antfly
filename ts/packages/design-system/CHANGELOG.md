@@ -28,6 +28,9 @@
   key is not taken when the request cannot run, or on a workbench with no run button. The
   second click of a double click on the run button is ignored, so a double click starts
   one run and does not cancel it.
+- A `WorkbenchPage` that runs as the person types (`run.on: "typing"`) announces a run
+  only once it has settled. Its status line is not a live region, and a run that is still
+  out is not announced.
 - `ConsoleProvider` moves the focus to the new page's heading and announces the page when
   the path changes. It moves nothing on the first page, when only the query string
   changes, or when the page put the focus in its content itself. Given `product`, it sets

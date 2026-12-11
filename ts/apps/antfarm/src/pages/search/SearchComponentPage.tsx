@@ -61,7 +61,7 @@ import { tableCrumb, useTablePage } from "../tables/use-table-page";
 import { FieldChips, type FieldOffer, RowField } from "./filter-fields";
 
 /** The run of the pages that stand in for this one while it cannot be used. */
-const STANDING_RUN = { on: "change" as const, request: "" };
+const STANDING_RUN = { on: "typing" as const, request: "" };
 
 function Check({
   label,
@@ -704,7 +704,7 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
   const code = spec ? componentCode(spec) : null;
   const typed = useRef("");
 
-  // The form runs as it changes: the address takes each component the form can build.
+  // The form runs as it is filled in, after a pause: the address takes each component the form can build.
   const build = () => {
     if (needs) return;
     const param = componentParam(form);
@@ -729,7 +729,7 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
       description={COMPONENT_DESCRIPTION}
       parents={[tableCrumb(table.name)]}
       reset={{ label: "Reset component", onSelect: reset }}
-      run={{ on: "change", request: componentParam(form), needs }}
+      run={{ on: "typing", request: componentParam(form), needs }}
       onRun={build}
       onCancel={() => {}}
     >

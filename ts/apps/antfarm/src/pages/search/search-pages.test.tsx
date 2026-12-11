@@ -1,5 +1,5 @@
 import { AntflyClient } from "@antfly/sdk";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
@@ -650,6 +650,33 @@ describe("Search component", () => {
         'fields={["words"]}'
       )
     );
+  });
+
+  it("builds the component once a person pauses typing, and announces only the built one", async () => {
+    fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search/component");
+    await screen.findByRole("heading", { level: 1, name: "Search component" });
+    const line = document.querySelector('[data-slot="workbench-run"]') as HTMLElement;
+    expect(line.textContent).toBe("Enter a field to search.");
+    // The line changes as the form is filled in, so it is not read out at each key.
+    expect(line.hasAttribute("role")).toBe(false);
+    vi.useFakeTimers();
+    try {
+      const fields = screen.getByLabelText("Search fields");
+      for (const typed of ["t", "ti", "tit", "titl", "title"]) {
+        fireEvent.change(fields, { target: { value: typed } });
+        act(() => vi.advanceTimersByTime(100));
+      }
+      // Nothing is built while the person is still typing.
+      expect(address()).toBe("/tables/docs/search/component");
+      act(() => vi.advanceTimersByTime(400));
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() => expect(part("Antfly")).toBeTruthy());
+    expect(props("Results")).toMatchObject({ fields: ["title"] });
+    const announced = document.querySelector('[data-slot="workbench-announcement"]');
+    expect(announced?.textContent).toBe("A text search of docs.");
   });
 
   it("keeps what was typed into the preview when the form changes", async () => {

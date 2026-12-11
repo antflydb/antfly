@@ -83,6 +83,11 @@ interface Workbench {
   samples: WorkbenchSample[];
   /** Counts the resets of the page. A reset lets the previous result go at once. */
   resets: number;
+  /**
+   * True for a workbench that runs as the person types. Its runs follow one
+   * another, so only a run that has settled is announced.
+   */
+  quiet: boolean;
 }
 
 const WorkbenchContext = createContext<Workbench | null>(null);
@@ -831,9 +836,10 @@ export function WorkbenchResult({
   // What is announced. An alert announces itself.
   let announcement: ReactNode = null;
   if (running) {
-    announcement = stale ? (
-      <span className="sr-only">Running. The result shown is from the previous run.</span>
-    ) : null;
+    announcement =
+      stale && !workbench.quiet ? (
+        <span className="sr-only">Running. The result shown is from the previous run.</span>
+      ) : null;
   } else if (failed) announcement = null;
   else if (nothing) announcement = <p className="text-sm text-muted-foreground">{empty}</p>;
   else if (extending) announcement = <span className="sr-only">{extending}</span>;
@@ -1405,8 +1411,14 @@ export function WorkbenchPage({
         ) : null}
       </div>
     ) : (
-      // The status line stands where the run button would, and says what the page is doing.
-      <p role="status" className="text-sm text-muted-foreground" data-slot="workbench-run">
+      // The status line stands where the run button would, and says what the
+      // page is doing. As the person types it changes with each pause, so it is
+      // not announced: the result announces each run once it has settled.
+      <p
+        role={on === "typing" ? undefined : "status"}
+        className="text-sm text-muted-foreground"
+        data-slot="workbench-run"
+      >
         {reason ??
           (running
             ? "Running."
@@ -1546,7 +1558,16 @@ export function WorkbenchPage({
     <PageColumn full>
       {header}
       {missingNotice}
-      <WorkbenchContext.Provider value={{ running, onRetry: handleRetry, layout, samples, resets }}>
+      <WorkbenchContext.Provider
+        value={{
+          running,
+          onRetry: handleRetry,
+          layout,
+          samples,
+          resets,
+          quiet: on === "typing",
+        }}
+      >
         <div
           className={cn(
             "flex min-w-0 flex-col gap-8",

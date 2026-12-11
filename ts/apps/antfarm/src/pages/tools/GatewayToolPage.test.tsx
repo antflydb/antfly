@@ -122,6 +122,14 @@ it("shows a streamed response as it arrives", async () => {
   await act(async () => push.enqueue(encoder.encode("data: first part\n\n")));
   await screen.findByText(/first part/);
   expect(screen.getByRole("button", { name: "Cancel request" })).toBeTruthy();
+  // The parts are not read out as they arrive: the workbench's one region
+  // announces the response once it is whole.
+  const result = screen.getByRole("region", { name: "Response" });
+  expect(screen.getByText(/first part/).closest("[aria-live]")).toBeNull();
+  const regions = [...result.querySelectorAll('[role="status"]')];
+  expect(regions.map((region) => region.getAttribute("data-slot"))).toEqual([
+    "workbench-announcement",
+  ]);
   await act(async () => {
     push.enqueue(encoder.encode("data: second part\n\n"));
     push.close();

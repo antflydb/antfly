@@ -286,9 +286,8 @@ export function GatewayToolPage() {
         }
       >
         {arrived !== null ? (
-          <div aria-live="polite">
-            <HighlightedCodeBlock code={arrived} language={gatewayLanguage(arrived)} wrap />
-          </div>
+          // The workbench announces the response once it has arrived whole.
+          <HighlightedCodeBlock code={arrived} language={gatewayLanguage(arrived)} wrap />
         ) : response && !nothing ? (
           response.audio ? (
             audioAddress ? (
