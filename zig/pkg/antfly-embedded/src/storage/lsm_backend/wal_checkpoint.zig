@@ -32,8 +32,11 @@ pub const managed_directory_magic = "AFDMCK02";
 pub const managed_directory_version: u32 = 5;
 const managed_aes_magic = "AFDMCK03";
 pub const managed_aes_version: u32 = 6;
+const directory_aes_magic = "AFDMCK04";
+pub const directory_aes_version: u32 = 7;
 
 pub fn version(prefix: []const u8) u32 {
+    if (std.mem.startsWith(u8, prefix, directory_aes_magic)) return directory_aes_version;
     if (std.mem.startsWith(u8, prefix, managed_aes_magic)) return managed_aes_version;
     if (std.mem.startsWith(u8, prefix, managed_directory_magic)) return managed_directory_version;
     if (std.mem.startsWith(u8, prefix, directory_magic)) return 4;
@@ -46,14 +49,19 @@ pub fn isManagedVersion(value: u32) bool {
     return value == managed_directory_version or value == managed_aes_version;
 }
 
+fn isAesVersion(value: u32) bool {
+    return value == managed_aes_version or value == directory_aes_version;
+}
+
 fn writeMagic(scope: *const Protection) []const u8 {
     if (scope.managed) return if (scope.write_suite == .aes256_gcm) managed_aes_magic else managed_directory_magic;
-    return if (scope.runs != null) directory_magic else magic;
+    if (scope.runs == null) return magic;
+    return if (scope.write_suite == .aes256_gcm) directory_aes_magic else directory_magic;
 }
 fn accepts(scope: *const Protection, prefix: []const u8) bool {
     const v = version(prefix);
     if (scope.managed) return isManagedVersion(v);
-    return if (scope.runs != null) v == 3 or v == 4 else v == 2;
+    return if (scope.runs != null) v == 3 or v == 4 or v == directory_aes_version else v == 2;
 }
 
 pub const max_manifest_bytes = 128 * 1024 * 1024;
@@ -98,7 +106,7 @@ pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []con
     defer std.crypto.secureZero(u8, &key);
     const body = bytes[header_len..][0..plain.len];
     const tag = bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length];
-    if (version(bytes) == managed_aes_version) {
+    if (isAesVersion(version(bytes))) {
         deriveAesKey(&key, nonce);
         Aes.encrypt(body, tag, plain, bytes[0..header_len], aes_nonce, key);
     } else {
@@ -137,7 +145,7 @@ fn decrypt(scope: *const Protection, bytes: []const u8, plain: []u8) !void {
     const body = bytes[header_len..][0..plain.len];
     const salt = bytes[magic.len..][0..Aead.nonce_length];
     const tag = bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length].*;
-    if (version(bytes) == managed_aes_version) {
+    if (isAesVersion(version(bytes))) {
         deriveAesKey(&key, salt);
         try Aes.decrypt(plain, body, tag, bytes[0..header_len], aes_nonce, key);
     } else {

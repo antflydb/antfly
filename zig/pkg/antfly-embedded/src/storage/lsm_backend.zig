@@ -12205,6 +12205,40 @@ fn implementationTests() type {
                 try std.testing.expect(decoded_journal.value.object.get("aes256_gcm_frames").?.integer > 0);
                 journal_request.index_name = "another-index";
                 try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
+
+                var cut = try db.pinNativeCheckpoint();
+                defer cut.deinit();
+                try std.testing.expectEqual(checkpoint_format.directory_aes_version, cut.artifactVersion());
+                try std.testing.expect(cut.directory_key_envelope == null);
+                var other_scope = scope_type.derive(&parent, "another-index");
+                defer other_scope.deinit();
+                try std.testing.expectError(error.AuthenticationFailed, checkpoint_format.open(a, &other_scope, cut.manifest_bytes));
+                try std.testing.expectError(error.LsmProtectionModeMismatch, checkpoint_format.open(a, &parent, cut.manifest_bytes));
+
+                const copy = try std.fs.path.join(a, &.{ root, "cut" });
+                defer a.free(copy);
+                _ = try cut.materialize(io, copy, .none);
+
+                // Earlier writers used XChaCha for the manifest even when the
+                // immutable runs in this index used AES.
+                var historical = scope_type.derive(&parent, "profiles");
+                defer historical.deinit();
+                historical.required_write_suite = null;
+                historical.setWriteSuite(.xchacha20_poly1305);
+                try cut.rebindRestoredWal(&scope, &historical);
+                try std.testing.expectEqual(@as(u32, 4), cut.artifactVersion());
+                const old_copy = try std.fs.path.join(a, &.{ root, "historical-cut" });
+                defer a.free(old_copy);
+                _ = try cut.materialize(io, old_copy, .none);
+
+                for ([_][]const u8{ copy, old_copy }) |path| {
+                    var restored = try Backend.open(a, path, .{ .wal_protection = &scope, .backend = .{ .read_only = true, .create_if_missing = false } });
+                    defer restored.close();
+                    var txn = try restored.beginRead();
+                    defer txn.abort();
+                    try std.testing.expectEqualStrings("private", try txn.get(.{}, "first-run"));
+                    try std.testing.expectEqualStrings("private", try txn.get(.{}, "wal-record"));
+                }
             }
         }
 

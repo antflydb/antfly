@@ -1614,12 +1614,16 @@ checkpoint pages and journal edits. A manifest journal can contain both
 edit formats. Managed native checkpoints use artifact version 6 with
 an authenticated AES-256-GCM manifest. Native backup restore, checkpoint
 transfer between store owners and Raft snapshot extraction accept
-managed versions 5 and 6.
+managed versions 5 and 6. AES-protected index LSM checkpoints inherit
+their parent directory's cipher and use artifact version 7. Their
+manifests are authenticated by the derived index key, and recovery
+obtains that key from the parent directory. Version 7 requires an
+upgraded reader, which also reads earlier XChaCha20-Poly1305 checkpoints.
 
 Upgrade directory readers, recovery tools and Raft peers before enabling
 this profile. Selecting `xchacha20-poly1305` changes subsequent WAL and
 manifest writes. Keep upgraded readers while any AES WAL, manifest
-edits or version 6 checkpoints remain in use or are retained for recovery.
+edits or version 6 or 7 checkpoints remain in use or are retained for recovery.
 
 To require AES-256-GCM for a fresh managed directory, set
 `ANTFLY_LSM_REQUIRED_WAL_CIPHER=aes256-gcm` or supply
