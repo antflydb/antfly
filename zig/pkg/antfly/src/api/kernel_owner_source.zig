@@ -480,33 +480,7 @@ test "query joins cold owner recovery without waiting for an unrelated shard's s
     var source = Source.init(a, bg_path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
 
-    const Fixture = struct {
-        entered: std.Io.Event = .unset,
-        resume_open: std.Io.Event = .unset,
-        closing: std.Io.Event = .unset,
-        resume_close: std.Io.Event = .unset,
-        fn pauseClose(ptr: *anyopaque) void {
-            const f: *@This() = @ptrCast(@alignCast(ptr));
-            f.closing.set(std.testing.io);
-            f.resume_close.waitUncancelable(std.testing.io);
-        }
-        fn release(lease: *Source.Lease) void {
-            lease.deinit();
-        }
-        fn pause(ptr: *anyopaque, group: u64) void {
-            if (group != 2) return;
-            const f: *@This() = @ptrCast(@alignCast(ptr));
-            f.entered.set(std.testing.io);
-            f.resume_open.waitUncancelable(std.testing.io);
-        }
-        fn descriptor(group: u64) descriptor_contract.Descriptor {
-            return .{ .lsm_root_generation = table_reads.backend_current_root_generation, .identity = .{ .table_id = group, .shard_id = group, .range_id = group } };
-        }
-        fn inspect(src: *Source, path: []const u8) !void {
-            var lease = try src.acquireDescriptorOnce(2, "docs", path, descriptor(2), .shared, .transient, .{ .startup_shared_open = true, .allow_deferred_catalog = true });
-            defer lease.deinit();
-        }
-    };
+    const Fixture = ColdOwnerOverlapFixture;
     var transient = try source.acquireDescriptorOnce(1, "docs", fg_path, Fixture.descriptor(1), .shared, .transient, .{});
     defer transient.deinit();
     transient.requestTransientRetirement();
@@ -539,6 +513,81 @@ test "query joins cold owner recovery without waiting for an unrelated shard's s
     defer response.deinit();
     gate.resume_open.set(io);
     try bg.await(io);
+}
+
+const ColdOwnerOverlapFixture = struct {
+    const Source = ProvisionedKernelOwnerSource;
+    entered: std.Io.Event = .unset,
+    resume_open: std.Io.Event = .unset,
+    finished_close: std.Io.Event = .unset,
+    closing: std.Io.Event = .unset,
+    resume_close: std.Io.Event = .unset,
+    fn pauseClose(ptr: *anyopaque) void {
+        const f: *@This() = @ptrCast(@alignCast(ptr));
+        f.closing.set(std.testing.io);
+        f.resume_close.waitUncancelable(std.testing.io);
+    }
+    fn release(lease: *Source.Lease) void {
+        lease.deinit();
+    }
+    fn pause(ptr: *anyopaque, group: u64) void {
+        if (group != 2) return;
+        const f: *@This() = @ptrCast(@alignCast(ptr));
+        f.entered.set(std.testing.io);
+        f.resume_open.waitUncancelable(std.testing.io);
+    }
+    fn descriptor(group: u64) descriptor_contract.Descriptor {
+        return .{ .lsm_root_generation = table_reads.backend_current_root_generation, .identity = .{ .table_id = group, .shard_id = group, .range_id = group } };
+    }
+    fn retireStale(self: *@This(), src: *Source, path: []const u8) !void {
+        defer self.finished_close.set(std.testing.io);
+        var next = descriptor(1);
+        next.identity.range_id += 1;
+        try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, src.acquireDescriptorOnce(1, "docs", path, next, .shared, .resident, .forQuery(.{})));
+    }
+    fn inspect(src: *Source, path: []const u8) !void {
+        var lease = try src.acquireDescriptorOnce(2, "docs", path, descriptor(2), .shared, .transient, .{ .startup_shared_open = true, .allow_deferred_catalog = true });
+        defer lease.deinit();
+    }
+};
+
+test "query joins cold owner recovery after stale descriptor close during peer open" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bg_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/replacement", .{tmp.sub_path});
+    defer a.free(bg_path);
+    const fg_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/serving", .{tmp.sub_path});
+    defer a.free(fg_path);
+    var source = Source.init(a, bg_path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+
+    const Fixture = ColdOwnerOverlapFixture;
+    var seed = try source.acquireDescriptorOnce(1, "docs", fg_path, Fixture.descriptor(1), .shared, .resident, .{});
+    seed.deinit();
+    var gate: Fixture = .{};
+    source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause, .before_close = Fixture.pauseClose };
+    defer source.test_apply_control_hooks = null;
+    var retirement = try io.concurrent(Fixture.retireStale, .{ &gate, &source, fg_path });
+    defer {
+        gate.resume_close.set(io);
+        retirement.await(io) catch {};
+    }
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    try gate.closing.waitTimeout(io, timeout);
+    var inspection = try io.concurrent(Fixture.inspect, .{ &source, bg_path });
+    defer {
+        gate.resume_open.set(io);
+        inspection.await(io) catch {};
+    }
+    try gate.entered.waitTimeout(io, timeout);
+    gate.resume_close.set(io);
+    try gate.finished_close.waitTimeout(io, timeout);
+    try retirement.await(io);
+    gate.resume_open.set(io);
+    try inspection.await(io);
 }
 
 test "query joins cold owner recovery and rechecks admission on wake" {
@@ -5590,7 +5639,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .source = self, .entry = entry, .exclusive = exclusive };
         }
         if (stale_index) |index| {
-            self.destroyEntryAtIndexLocked(index);
+            // This attempt returns after removing its tombstone. Unrelated
+            // reservations may remain active while registry state is updated.
+            self.closeEntryAtIndexLocked(index, .state);
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
