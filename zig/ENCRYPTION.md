@@ -128,6 +128,12 @@ primary and change-journal envelopes on all three stopped voters and
 checked their primary trees for sampled indexed values and row payloads.
 After a cold restart, the secondary-index range query returned all 96
 original rows and payloads through each data endpoint.
+The encrypted relational merge drill also passed on that package. An
+online merge released the source range, and the secondary index returned
+all four rows and their payloads through every data endpoint before and
+after a cold restart. With all voters stopped, the drill authenticated the
+surviving ranges' primary and change-journal key envelopes and found none
+of the sampled indexed values or payload markers in their primary trees.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.

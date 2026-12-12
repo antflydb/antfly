@@ -3468,6 +3468,48 @@ def _indexed_body_schema() -> dict:
     }
 
 
+def _indexed_body_with_payload_schema():
+    schema = _indexed_body_schema()
+    row_schema = schema["document_schemas"]["row"]["schema"]
+    row_schema["properties"]["payload"] = {"type": "string"}
+    row_schema["required"].append("payload")
+    return schema
+
+
+def _assert_indexed_relational_rows(cluster, session, table, schema_version, rows):
+    for api_url in cluster.data_api_urls:
+
+        def indexed_rows_match():
+            try:
+                response = session.post(
+                    f"{api_url}/tables/{table}/rows/query",
+                    json={
+                        "schema_version": schema_version,
+                        "index": "by_body",
+                        "fields": ["body", "payload"],
+                        "limit": 128,
+                        "lower": {"values": ["indexed_"]},
+                        "upper": {"values": ["indexed_z"]},
+                    },
+                    timeout=5,
+                )
+            except requests.RequestException:
+                return False
+            if response.status_code in (404, 409, 503):
+                return False
+            response.raise_for_status()
+            found = [json.loads(line) for line in response.text.splitlines()]
+            return (
+                len(found) == len(rows)
+                and {item["_id"]: item["row"] for item in found} == rows
+            )
+
+        assert wait_until(indexed_rows_match, timeout_s=30, interval_s=0.5), (
+            f"{table} index did not return all rows at {api_url}\n"
+            f"{cluster.debug_logs()}"
+        )
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
@@ -3491,10 +3533,7 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
 ) -> None:
     cluster = three_by_three_backup_cluster
     table = f"relational_split_{time.time_ns()}"
-    schema = _indexed_body_schema()
-    row_schema = schema["document_schemas"]["row"]["schema"]
-    row_schema["properties"]["payload"] = {"type": "string"}
-    row_schema["required"].append("payload")
+    schema = _indexed_body_with_payload_schema()
     rows = {
         f"row:{index:03d}": {
             "body": "indexed_" + secrets.token_hex(24),
@@ -3549,37 +3588,65 @@ def test_encrypted_quepaxa_relational_split_recovers_index(
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
 
-        for api_url in cluster.data_api_urls:
+        _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
 
-            def indexed_rows_match():
-                try:
-                    response = session.post(
-                        f"{api_url}/tables/{table}/rows/query",
-                        json={
-                            "schema_version": schema_version,
-                            "index": "by_body",
-                            "fields": ["body", "payload"],
-                            "limit": 128,
-                            "lower": {"values": ["indexed_"]},
-                            "upper": {"values": ["indexed_z"]},
-                        },
-                        timeout=5,
-                    )
-                except requests.RequestException:
-                    return False
-                if response.status_code in (404, 409, 503):
-                    return False
-                response.raise_for_status()
-                found = [json.loads(line) for line in response.text.splitlines()]
-                return (
-                    len(found) == len(rows)
-                    and {item["_id"]: item["row"] for item in found} == rows
-                )
 
-            assert wait_until(indexed_rows_match, timeout_s=30, interval_s=0.5), (
-                f"split relational index did not return all rows at {api_url}\n"
-                f"{cluster.debug_logs()}"
-            )
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {"backend": "quepaxa", "protect_primary": True},
+            id="quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        )
+    ],
+    indirect=True,
+)
+def test_encrypted_quepaxa_relational_merge_recovers_index(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    cluster = three_by_three_backup_cluster
+    table = f"relational_merge_{time.time_ns()}"
+    rows = {
+        key: {
+            "body": "indexed_" + secrets.token_hex(24),
+            "payload": "row_" + secrets.token_hex(24),
+        }
+        for key in ("0:large", "0:small", "8:base", "z:untouched")
+    }
+    rows["0:large"]["payload"] += "x" * (2 * 1024 * 1024)
+    _exercise_online_document_merge(
+        cluster,
+        table_name=table,
+        schema=_indexed_body_with_payload_schema(),
+        documents=rows,
+    )
+    merged = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=2),
+        timeout_s=90,
+    )
+    assert merged is not None, cluster.debug_logs()
+    with requests.Session() as session:
+        url = f"{cluster.data_api_urls[0]}/tables/{table}"
+        schema_version = _check_response(session.get(url, timeout=10))["schema"][
+            "version"
+        ]
+        _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
+
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        markers = tuple(
+            value[:52].encode() for row in rows.values() for value in row.values()
+        )
+        _assert_quepaxa_table_protection(cluster, merged[1], markers)
+        for index in range(len(cluster.data_procs)):
+            cluster.restart_crashed_node(metadata=False, index=index)
+        _assert_indexed_relational_rows(cluster, session, table, schema_version, rows)
 
 
 @pytest.mark.skipif(
