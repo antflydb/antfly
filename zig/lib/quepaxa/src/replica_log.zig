@@ -336,6 +336,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (archive.compaction) |compaction| {
                 try self.verifyArchiveSnapshot(compaction.snapshot, archive.cut);
                 var index = compaction.snapshot.index;
+                if (archive.kind == .voter) {
+                    // Native projections may still refer to the exact command
+                    // at this checkpoint. An imported snapshot can already
+                    // lack that payload and instead certify its image by hash.
+                    const boundary = self.decisions.get(index).?;
+                    if (self.payloads.get(boundary).?.lsn != 0)
+                        try suffix.put(a, boundary, {});
+                }
                 while (index < archive.cut.index) {
                     index += 1;
                     try suffix.put(a, self.decisions.get(index).?, {});

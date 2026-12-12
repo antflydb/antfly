@@ -1320,6 +1320,9 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     var rewritten = try Log.recoverCompactedVoter(a, &next_wal, config, next_cut, updated);
     defer rewritten.deinit();
     try rewritten.confirmCompactedApplication(updated.snapshot);
+    const boundary = (try rewritten.next(a, updated.snapshot.index - 1)).?;
+    defer boundary.content.deinit(a);
+    try std.testing.expectEqualStrings("later vote", boundary.content.bytes());
     try std.testing.expectEqual(@as(?u64, 1), try rewritten.receipt(1, pruned));
     try std.testing.expectEqual(@as(?u64, 4), try rewritten.receipt(4, retained));
     try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));

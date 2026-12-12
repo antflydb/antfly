@@ -114,11 +114,12 @@ This protocol pauses new writes between the terminal decision and activation of 
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. Learner pre-copy and compaction for continuously active voters remain release work.
 
 `ReplicaLog.writeCompactedVoter` prepares a private WAL for the same ordered
-voter and epoch. It keeps request receipts, the replay suffix, unresolved
-recorder transitions, and payloads already retained for other voters. An
-authenticated completion record covers every staged frame. Recovery checks the
-committed cut and requires a durable application checkpoint before accepting
-new votes. Old slots retain their decisions and reject delayed proposals. The
+voter and epoch. It keeps request receipts, the replay suffix, any available
+command at the snapshot cut, unresolved recorder transitions, and payloads
+already retained for other voters. An authenticated completion record covers
+every staged frame. Recovery checks the committed cut and requires a durable
+application checkpoint before accepting new votes. Old slots retain their
+decisions and reject delayed proposals. The
 host still needs atomic publication of the WAL and application image and a
 catch-up path for followers that need pruned bytes.
 
@@ -313,7 +314,7 @@ The storage-client compatibility check linked the provider and client from oppos
 | Reads and work ownership | Linearizability histories cover reads during partitions and restarts. Committed per-group ownership epochs fence publication at the shard and any external effect destination. Metadata reconciliation, enrichment and transaction recovery pass handoff tests. |
 | Membership, snapshots and bounds | A configuration transition preserves quorum intersection or seals the old configuration before activating the successor. Snapshot restore, compaction, learner catch-up, rolling restarts and disk exhaustion preserve all acknowledged writes. Memory, queues and retained WAL have tested bounds. |
 | Host integration | Both metadata and data exercise real transport, storage, application and operational diagnostics. Run the existing split, merge, transaction, backup, restore and disaster-recovery suites against both engines. |
-| Compatibility and release | Verify mixed-version operation within each engine and fail closed on unsupported formats or features. Compare p99, longest commit gap, throughput, bytes, fsync cost and resource use under the same workload. Change defaults only after this evidence and operational review. |
+| Compatibility and release | Preserve Raft upgrade coverage, recover QuePaxa state written by the release build, and fail closed on unsupported formats or features. Compare p99, longest commit gap, throughput, bytes, fsync cost and resource use under the same workload. Change defaults only after this evidence and operational review. |
 
 Replacement covers the full Antfly data and metadata API surface. Use the existing distributed suites through the normal server entry points with each engine. The workloads below identify which consensus-dependent guarantees those suites need to exercise.
 
@@ -322,11 +323,13 @@ Replacement covers the full Antfly data and metadata API surface. Use the existi
 | Data mutations and queries | Document and SQL writes, conditional writes, deletes, bulk requests, lookups, scans, query and index visibility. Verify request deadlines, cancellation, results after retry, and consistency across writer loss. The [row benchmark](../../bench/consensus/README.md#server-side-batch-limit-sweep) covers the first throughput workload. |
 | Metadata catalog and topology | Table, schema and index lifecycle, system catalog transitions, node and store registration, replica placement, split, merge and retirement. Verify read barriers, exact transition receipts, concurrent changes and reconciliation after an ownership handoff. The [hosted catalog adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig) and [Raft metadata service](../../pkg/antfly/src/metadata/service.zig) are the two server paths under qualification. |
 | Distributed coordination | Cross-shard transactions, recovery and cleanup, enrichment and index work, agent jobs and changefeeds. Pause workers between obtaining authority and publishing, move ownership, then verify that destinations reject stale publications. The [agent voter host](../../pkg/antfly/src/metadata/agent_voter_host.zig) and [transaction recovery adapter](../../pkg/antfly/src/data/quepaxa_recovery.zig) give starting points for the shared host tests. |
-| Operations and recovery | Replica addition and removal, rolling upgrades, catch-up, backup and disaster recovery. Verify the application image, retained request outcomes and ownership fences at the same cut using the [data server's QuePaxa table mount](../../pkg/antfly/src/data/quepaxa_table.zig). |
+| Operations and recovery | Replica addition and removal, rolling restarts, catch-up, backup and disaster recovery. Verify the application image, retained request outcomes and ownership fences at the same cut using the [data server's QuePaxa table mount](../../pkg/antfly/src/data/quepaxa_table.zig). |
 
-This is the first release of QuePaxa. Qualify fresh clusters and recovery of
-clusters created by the release build. Replication-mode migration is outside
-this release qualification.
+This is the first release of QuePaxa. Qualify fresh clusters, rolling restarts,
+and recovery from WALs, snapshots and backups written by the release build.
+That build establishes the QuePaxa compatibility baseline for future rolling
+upgrades. Prerelease QuePaxa formats and migration between replication modes
+are outside this release qualification.
 
 Compare both engines on matched acknowledged outcomes and consistency settings. Measure independent and contended data writes, mixed reads and writes, catalog changes under data load, and the duration of interruptions during topology and ownership changes.
 
