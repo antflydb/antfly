@@ -31,9 +31,11 @@ import requests
 from helpers import wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
+    _quepaxa_backend,
     both_replication_backends,
     three_by_three_backup_cluster as _cluster_fixture,
 )
+from test_online_merge_recovery import owner_link_fault as _owner_link_fault_fixture
 
 
 # Transaction commits can return while durable propagation and recovery continue.
@@ -43,6 +45,7 @@ pytestmark = pytest.mark.fresh_antfly_process
 
 
 three_by_three_backup_cluster = _cluster_fixture
+owner_link_fault = _owner_link_fault_fixture
 
 
 NUM_SHARDS = 4
@@ -578,6 +581,46 @@ def test_replicated_occ_cross_table_commit(
             raise AssertionError(
                 f"{exc}\n{frontend_log}\n{cluster.debug_logs()}"
             ) from exc
+
+
+@pytest.mark.parametrize("owner_link_fault", ["history-owner-reply"], indirect=True)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_quepaxa_remote_occ_retries_unavailable_owner_probe(
+    owner_link_fault, three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    owner_link_fault.heal()
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    api = request.getfixturevalue("stateful_api")
+    tables = _create_replicated_occ_tables(cluster, api.s)
+
+    probes = []
+    observe = owner_link_fault.observe_response
+
+    def lose_first_owner_reply(index, body, response):
+        path = body.get("_fault_path", "")
+        observe(index, body, response)
+        if not path.endswith("/history/owner-v1"):
+            return
+        with owner_link_fault.lock:
+            probes.append((path, index))
+            if len(probes) == 1:
+                raise requests.ConnectionError(
+                    "drop the first owner qualification reply"
+                )
+
+    monkeypatch.setattr(owner_link_fault, "observe_response", lose_first_owner_reply)
+    with cluster.additional_data_frontend() as (url, _, _):
+        frontend = type(api)(api.s, url, None)
+        _assert_occ_cross_table_commit(
+            frontend, *tables, sync_level="write", seed_api=api
+        )
+
+    assert len(probes) >= 2, probes
+    assert probes[0][0] == probes[1][0] and probes[0][1] != probes[1][1], probes
 
 
 @both_replication_backends

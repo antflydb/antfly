@@ -20354,9 +20354,6 @@ pub const DataServer = struct {
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
         const peers = try metadata.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = try self.historyRouteTarget(peers, group, quepaxa_history, observed);
-        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
-        defer alloc.free(uri);
         try context.ensureActive();
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, clock.deadline_ns.?, .{ .discovery = .cached, .cancellation = &cancellation });
@@ -20365,6 +20362,11 @@ pub const DataServer = struct {
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        if (kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+            return readQuePaxaHistoryOwner(alloc, &client, peers, fence, table, input, context, clock);
+        const target = try self.historyRouteTarget(peers, group, quepaxa_history, observed);
+        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
+        defer alloc.free(uri);
         return switch (kind) {
             .control => client.fetchGroupHistoryControl(uri, group, table, input, fence, context),
             .page => client.fetchGroupHistoryPage(uri, group, table, input, fence, context),
@@ -20389,6 +20391,27 @@ pub const DataServer = struct {
             .source_checkpoint_observe => client.fetchGroupSourceCheckpointObservation(uri, group, table, input, fence, context),
             .source_plan_chunk => client.fetchGroupSourcePlanChunk(uri, group, table, input, fence, context),
         };
+    }
+
+    fn readQuePaxaHistoryOwner(alloc: std.mem.Allocator, client: *antfly.public_api.ApiHttpClient, peers: *const ControlReadGeneration, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, input: historyRequestType(.owner), context: antfly.public_api.operation.RequestContext, clock: antfly.public_api.table_catalog.RoutingBudget) !historyResultType(.owner) {
+        const group = fence.route.group_id;
+        const candidates = try peers.readingNodes(alloc, group);
+        defer alloc.free(candidates);
+        // Qualification does not mutate a participant. Each attempt asks a
+        // serving voter to establish its own quorum proof for the same fence.
+        for (candidates, 0..) |target, index| {
+            try context.ensureActive();
+            const uri = (try peers.nodeUri(alloc, target)) orelse continue;
+            defer alloc.free(uri);
+            var attempt = context;
+            attempt.deadline_ns = catalogRoutingAttemptDeadline(clock.nowNs(), clock.deadline_ns.?, candidates.len - index);
+            return client.fetchGroupHistoryOwner(uri, group, table, input, fence, attempt) catch |err| switch (err) {
+                error.ReadUnavailable, error.DeadlineExceeded => continue,
+                else => return err,
+            };
+        }
+        try context.ensureActive();
+        return error.ReadUnavailable;
     }
 
     const HistoryRouteOwner = struct {
