@@ -11580,6 +11580,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = (try indexes_api.encodeSingleIndex(
             arena,
             &snapshot,
@@ -17390,6 +17391,7 @@ pub const ApiHttpServer = struct {
         }
         var local_statuses = self.localTableRuntimeStatusesWithSnapshot(table_name, &snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const artifacts = (indexes_api.encodeIndexList(
             alloc,
             &snapshot,
@@ -17533,6 +17535,7 @@ pub const ApiHttpServer = struct {
         };
         var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, &snapshot) catch return error.InternalFailure;
         defer if (local_statuses) |*status| status.deinit(self.alloc);
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         return indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             &snapshot,

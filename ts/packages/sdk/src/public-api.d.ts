@@ -20548,7 +20548,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21013,7 +21026,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21263,7 +21289,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;
@@ -21453,7 +21492,20 @@ export interface components {
             fresh_groups?: number;
             /** Format: uint64 */
             stale_groups?: number;
-            /** Format: uint64 */
+            /**
+             * Format: uint64
+             * @description Expected local groups opening storage without an index report. Check readiness.queryable for index serving.
+             */
+            recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+             */
+            primary_readable_recovering_groups?: number;
+            /**
+             * Format: uint64
+             * @description Expected groups with neither an index report nor an observed local recovery.
+             */
             missing_groups?: number;
             /** Format: uint64 */
             unknown_remote_groups?: number;

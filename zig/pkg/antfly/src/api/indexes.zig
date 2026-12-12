@@ -1253,12 +1253,54 @@ pub fn expectedTableGroupIds(
     return group_ids;
 }
 
+test "query joins cold owner recovery and reads status without inheriting cached queryability" {
+    const a = std.testing.allocator;
+    const table = metadata_table_manager.TableRecord{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" };
+    var indexes = [_]db_mod.types.DBIndexStats{.{ .name = "dense", .kind = .dense_vector }};
+    var reports = [_]runtime_status.LocalTableRuntimeStatus{.{
+        .group_id = 2,
+        .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+        .stats = .{ .indexes = &indexes },
+    }};
+    const statuses = runtime_status.LocalTableRuntimeStatuses{
+        .items = &reports,
+        .opening = .{ .slots = .{
+            .{ .id = 2, .primary_readable = false },
+            .{ .id = 4, .primary_readable = true },
+        } },
+    };
+    const Response = struct {
+        status: struct {
+            reported_groups: usize,
+            recovering_groups: usize,
+            primary_readable_recovering_groups: usize,
+            missing_groups: usize,
+            readiness: struct { queryable: bool },
+        },
+    };
+    // Group 6 is genuinely missing. A topology change removing 4 must
+    // immediately stop counting its primary even if its lease has not drained.
+    for ([_][]const u64{ &.{ 2, 6 }, &.{ 2, 4, 6 } }, 0..) |ids, i| {
+        const encoded = (try encodeSingleIndexForTableWithTopology(a, &table, "dense", ids, &statuses)).?;
+        defer a.free(encoded);
+        var parsed = try std.json.parseFromSlice(Response, a, encoded, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const status = parsed.value.status;
+        try std.testing.expectEqual(0, status.reported_groups);
+        try std.testing.expectEqual(1 + i, status.recovering_groups);
+        try std.testing.expectEqual(i, status.primary_readable_recovering_groups);
+        try std.testing.expectEqual(1, status.missing_groups);
+        try std.testing.expect(!status.readiness.queryable);
+    }
+}
+
 const RuntimeStatusLookup = struct {
     const IndexMap = std.StringHashMapUnmanaged(*const db_mod.types.DBIndexStats);
 
     alloc: std.mem.Allocator,
     expected_group_indexes: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     runtime_indexes: []IndexMap = &.{},
+    opening: runtime_status.OpeningGroups = .{},
 
     fn init(
         alloc: std.mem.Allocator,
@@ -1272,11 +1314,16 @@ const RuntimeStatusLookup = struct {
             lookup.expected_group_indexes.putAssumeCapacity(group_id, i);
         }
 
+        if (local_statuses) |runtime| lookup.opening = runtime.opening;
         const statuses = if (local_statuses) |runtime| runtime.items else &.{};
         if (statuses.len == 0) return lookup;
         lookup.runtime_indexes = try alloc.alloc(IndexMap, statuses.len);
         @memset(lookup.runtime_indexes, .empty);
         for (statuses, 0..) |*status, runtime_index| {
+            // A recovering local owner cannot inherit the previous owner's
+            // cached queryability. A currently reporting remote owner still
+            // supplies its own independent runtime facts.
+            if (lookup.opening.find(status.group_id) != null and status.metadata.source != .remote_store) continue;
             const map = &lookup.runtime_indexes[runtime_index];
             try map.ensureTotalCapacity(alloc, @intCast(status.stats.indexes.len));
             for (status.stats.indexes) |*item| map.putAssumeCapacity(item.name, item);
@@ -1931,10 +1978,11 @@ fn appendIndexRuntimeStatus(
             }
         }
         if (expected_group_ids.len > 0) {
-            var missing = missingAggregateIndexStatus(1);
-            canonicalizeConfiguredSourceReplay(&missing, configured_sources);
             for (expected_group_ids, 0..) |group_id, i| {
                 if (emitted_expected[i]) continue;
+                var missing = missingAggregateIndexStatus(1);
+                canonicalizeConfiguredSourceReplay(&missing, configured_sources);
+                if (status_lookup.opening.find(group_id)) |opening| recordOpening(&missing, opening);
                 if (emitted) try out.append(alloc, ',');
                 emitted = true;
                 const key = try std.fmt.allocPrint(alloc, "{d}", .{group_id});
@@ -1962,6 +2010,17 @@ fn appendIndexRuntimeStatus(
         try appendMinimalIndexRuntimeStatus(alloc, out, index_type, configured_sources);
         return;
     };
+    for (status_lookup.opening.slots) |slot| {
+        const opening = slot orelse continue;
+        if (status_lookup.expectedGroupIndex(expected_group_ids, opening.id) == null) continue;
+        if (local_statuses) |runtime| {
+            const reported = for (runtime.items, 0..) |entry, i| {
+                if (entry.group_id == opening.id and status_lookup.findIndex(i, index_name) != null and runtime_status.statusHasRuntimeFacts(entry)) break true;
+            } else false;
+            if (reported) continue;
+        }
+        recordOpening(&item, opening);
+    }
     canonicalizeConfiguredSourceReplay(&item, configured_sources);
     try appendSingleIndexRuntimeStatusWithGraphMetricRuntime(alloc, out, index_type, item, item.table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash, item.async_indexing, if (index_type == .embeddings) item.enrichment else null, item.graph_metric_runtime, item.resolution, item.promotion, item.resolver_replay, null, item.runtime_present);
 }
@@ -2282,6 +2341,8 @@ const AggregatedIndexStatus = struct {
     target_observation_group_count: u64 = 0,
     stale_group_count: u64 = 0,
     missing_group_count: u64 = 0,
+    recovering_group_count: u64 = 0,
+    primary_readable_recovering_group_count: u64 = 0,
     remote_unknown_group_count: u64 = 0,
     unknown_group_count: u64 = 0,
     runtime_present: bool = false,
@@ -2361,6 +2422,14 @@ fn expectedGroupIndex(expected_group_ids: []const u64, group_id: u64) ?usize {
 fn expectedGroupAllowsStatus(expected_group_ids: []const u64, group_id: u64) bool {
     if (expected_group_ids.len == 0) return true;
     return expectedGroupIndex(expected_group_ids, group_id) != null;
+}
+
+// Keep missing_group_count as the conservative internal coverage deficit.
+// Splitting its public explanation must never upgrade readiness.
+fn recordOpening(item: *AggregatedIndexStatus, opening: runtime_status.OpeningGroups.Group) void {
+    if (item.recovering_group_count >= item.missing_group_count) return;
+    item.recovering_group_count += 1;
+    if (opening.primary_readable) item.primary_readable_recovering_group_count += 1;
 }
 
 fn missingAggregateIndexStatus(expected_group_count: usize) AggregatedIndexStatus {
@@ -3572,8 +3641,10 @@ fn appendCoverageIncompleteReasons(
     if (!runtime_present) reasons.insert(.runtime_unavailable);
     if (runtime_present and !authority.convergence_authoritative)
         reasons.insert(.target_observation);
-    if (@hasField(Item, "missing_group_count") and item.missing_group_count > 0)
-        reasons.insert(.missing_group);
+    if (@hasField(Item, "missing_group_count")) {
+        if (item.missing_group_count > item.recovering_group_count) reasons.insert(.missing_group);
+        if (item.recovering_group_count != 0) reasons.insert(.runtime_unavailable);
+    }
     if ((@hasField(Item, "unknown_group_count") and item.unknown_group_count > 0) or
         (metadata != null and metadata.?.freshness == .unknown))
         reasons.insert(.unknown_group);
@@ -4412,7 +4483,11 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         try out.appendSlice(alloc, ",\"stale_groups\":");
         try appendIntValue(alloc, out, item.stale_group_count);
         try out.appendSlice(alloc, ",\"missing_groups\":");
-        try appendIntValue(alloc, out, item.missing_group_count);
+        try appendIntValue(alloc, out, item.missing_group_count - item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"recovering_groups\":");
+        try appendIntValue(alloc, out, item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"primary_readable_recovering_groups\":");
+        try appendIntValue(alloc, out, item.primary_readable_recovering_group_count);
         try out.appendSlice(alloc, ",\"unknown_remote_groups\":");
         try appendIntValue(alloc, out, item.remote_unknown_group_count);
     }

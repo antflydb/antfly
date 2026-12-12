@@ -26,6 +26,7 @@ pub fn Reservations(comptime Lookup: type) type {
             group: u64,
             path: []const u8,
             background_inspection: bool,
+            table_id: u64 = 0,
             lookup: ?*Lookup = null,
         };
 

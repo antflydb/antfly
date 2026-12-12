@@ -317,20 +317,34 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
             return snapshot;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-        fn reportedGroups(self: *@This(), cache: *runtime_status.TableRuntimeSnapshotCache) !usize {
+        fn reportedGroups(self: *@This(), cache: *runtime_status.TableRuntimeSnapshotCache, source: table_read_source.TableReadSource) !usize {
             const alloc = std.testing.allocator;
             const snapshot = try admin(self);
             var statuses = try cache.snapshot(alloc, "docs");
+            source.observeOpeningGroups("docs", 1, &statuses);
             defer if (statuses) |*list| list.deinit(alloc);
             const raw = (try @import("indexes.zig").encodeSingleIndex(alloc, &snapshot, "docs", "dense", if (statuses) |*list| list else null)) orelse return error.MissingIndex;
             defer alloc.free(raw);
-            const Counts = struct { expected_groups: usize, reported_groups: usize, missing_groups: usize };
+            const Counts = struct {
+                expected_groups: usize,
+                reported_groups: usize,
+                missing_groups: usize,
+                recovering_groups: usize,
+                primary_readable_recovering_groups: usize,
+                readiness: struct { queryable: bool },
+            };
             var parsed = try std.json.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.status.expected_groups);
             const reported = parsed.value.status.reported_groups;
             try std.testing.expect(reported <= 1);
-            try std.testing.expectEqual(1 - reported, parsed.value.status.missing_groups);
+            const status = parsed.value.status;
+            try std.testing.expectEqual(1 - reported, status.missing_groups + status.recovering_groups);
+            if (!self.done.isSet()) {
+                try std.testing.expectEqual(1, status.recovering_groups);
+                try std.testing.expectEqual(1, status.primary_readable_recovering_groups);
+                try std.testing.expect(!status.readiness.queryable);
+            }
             return reported;
         }
         fn waitReadSafe(ptr: *anyopaque, group: u64, _: []const u8) !void {
@@ -419,12 +433,12 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
     defer std.testing.log_level = previous_log_level;
     Source.publishRuntimeStatuses(&reader);
-    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache));
+    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
     try probe.check("?consistency=stale", false);
     try std.testing.expectEqual(@as(usize, 0), f.proof_calls);
     try probe.check("", false);
     try std.testing.expect(f.proof_calls >= 6);
-    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache));
+    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
     // The retained start served the document once before both read modes
     // failed about five seconds later. Keep dense open paused across that window.
     const probe_until = platform_time.monotonicNs() + 6 * std.time.ns_per_s;
@@ -432,7 +446,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
         try std.Io.sleep(io, .fromMilliseconds(500), .awake);
         try probe.check("", false);
         try probe.check("?consistency=stale", false);
-        try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache));
+        try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
         try std.testing.expect(!f.expired.load(.acquire));
     }
     // Keep the original API keys and primary reader across a policy revision.
@@ -450,7 +464,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     try probe.check("?consistency=stale", false);
     try std.testing.expectEqual(failed_calls, f.proof_calls);
     try std.testing.expectError(error.ReadIndexTimeout, Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{}, .read_index));
-    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache));
+    try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
     try std.testing.expect(!f.expired.load(.acquire));
     f.proof_available = true;
     if (publish_restore) {
@@ -517,7 +531,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     const report_deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
     while (true) {
         Source.publishRuntimeStatuses(&reader);
-        if (try f.reportedGroups(&cache) == 1) break;
+        if (try f.reportedGroups(&cache, routed.source()) == 1) break;
         if (platform_time.monotonicNs() >= report_deadline) return error.RecoveredGroupDidNotReport;
         try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
@@ -1806,8 +1820,29 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     }
 
+    fn openingGroups(ptr: *anyopaque, table: []const u8, table_id: u64) runtime_status.OpeningGroups {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        var result: runtime_status.OpeningGroups = .{};
+        // Status cannot wait for an owner transition or initiate a cold open.
+        if (table_id == 0 or !self.mutex.state.tryLock()) return result;
+        defer self.mutex.unlock();
+        if (self.quiescing) return result;
+        for (self.mutex.reservations.openings, &result.slots) |slot, *out| {
+            const active = slot orelse continue;
+            if (active.table_id != table_id) continue;
+            out.* = .{ .id = active.group, .primary_readable = false };
+            const opening = active.lookup orelse continue;
+            const current = self.catalog_observations.get(active.group) orelse continue;
+            if (opening.observation.eql(current) and std.mem.eql(u8, opening.table, table) and
+                !self.publicationPendingLocked(active.group, table))
+                out.*.?.primary_readable = true;
+        }
+        return result;
+    }
+
     pub fn readSource(self: *ProvisionedKernelOwnerSource) table_read_source.TableReadSource {
         return .{
+            .opening_observer = .{ .ptr = self, .sample = openingGroups },
             .ptr = self,
             .strict_read_index_absence = true,
             .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
@@ -6036,6 +6071,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer self.cold_open.finish(group_id);
         const reservation = self.mutex.reservations.freeSlot();
         reservation.* = .{
+            .table_id = descriptor.identity.table_id,
             .group = group_id,
             .path = path,
             .background_inspection = !shared_query and controls.startup_shared_open and OpeningLookup.ordinary(raw_descriptor),
