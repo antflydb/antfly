@@ -3221,6 +3221,123 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
 
 
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_quepaxa_encrypted_wal_survives_cold_restart(tmp_path, monkeypatch):
+    def write_keyring(name):
+        path = tmp_path / name
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                {
+                    "active": "journal",
+                    "keys": [{"id": "journal", "key": secrets.token_hex(32)}],
+                }
+            )
+        )
+        return path
+
+    ring = write_keyring("journal.json")
+    wrong_ring = write_keyring("wrong.json")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_WAL_KEYRING", str(ring))
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa")
+    try:
+        table = f"encrypted_journal_{time.time_ns()}"
+        marker = "quepaxa-private-" + secrets.token_hex(32)
+        row = {"body": marker}
+        with requests.Session() as session:
+            _create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90.0,
+            )
+            assert topology is not None, cluster.debug_logs()
+            (group,) = topology[1]
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts={"retained": row}
+            )
+
+            catalog_id = (1 << 63) | 1
+            catalog_kind = int.from_bytes(b"AFMCATL1", "big")
+            scope = cluster.catalog_incarnation.encode().hex()
+            for node in range(1, 4):
+                journal = cluster.root / f"metadata-{node}-replicas" / "wal"
+                owner = f"quepaxa-wal/{scope}/{catalog_kind}/{catalog_id}/1/{node}"
+                command = [
+                    binary,
+                    "storage",
+                    "verify-directory-key",
+                    journal / "directory.key",
+                    owner,
+                ]
+                verified = subprocess.run(
+                    [*command, ring], capture_output=True, timeout=10
+                )
+                assert verified.returncode == 0, verified.stderr.decode(
+                    errors="replace"
+                )
+                assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
+
+            cluster.metadata_procs[0].kill()
+            cluster.metadata_procs[0].wait(timeout=10)
+            recovery_command = debuggable_command(
+                cluster._metadata_command(1, recover=True)
+            )
+            for unavailable_ring in (None, wrong_ring):
+                env = dict(cluster.process_env)
+                if unavailable_ring is None:
+                    del env["ANTFLY_QUEPAXA_WAL_KEYRING"]
+                else:
+                    env["ANTFLY_QUEPAXA_WAL_KEYRING"] = str(unavailable_ring)
+                rejected = subprocess.run(
+                    recovery_command,
+                    env=env,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert rejected.returncode != 0
+            cluster.restart_crashed_node(metadata=True, index=0)
+
+            for process in cluster.data_procs:
+                process.kill()
+            for process in cluster.data_procs:
+                process.wait(timeout=10)
+            for node in range(4, 7):
+                journal = (
+                    cluster.root
+                    / f"data-{node}-replicas"
+                    / f"group-{group}"
+                    / f"node-{node}"
+                    / "wal"
+                )
+                assert (journal / "directory.key").is_file()
+                assert (journal / "wal.protection").is_file()
+                segments = list((journal / "wal").glob("*.log"))
+                assert segments
+                assert all(
+                    marker.encode() not in path.read_bytes() for path in segments
+                )
+
+            for index in range(3):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            for api_url in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: _lookup_doc_from_url(session, api_url, table, "retained"),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30.0,
+                ), cluster.debug_logs()
+    finally:
+        cluster.stop()
+
+
 @both_replication_backends
 def test_three_by_three_restore_recovers_after_coordinator_crash(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,

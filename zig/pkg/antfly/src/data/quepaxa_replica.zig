@@ -21,6 +21,7 @@ const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
 const managed_host = @import("../raft/managed_host.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const state_machine = @import("../raft/state_machine/mod.zig");
 const placement = @import("../metadata/initial_placement.zig");
 const successor_plan = @import("../metadata/quepaxa_successor_plan.zig");
@@ -143,7 +144,7 @@ pub fn Replica(comptime voters: usize) type {
             defer genesis.deinit();
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{layout.root_dir}, 0);
             defer a.free(path);
-            var journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            var journal = try replica_wal.open(path.ptr, config, genesis.pending);
             defer journal.close();
             var log = try genesis.openLog(a, &journal);
             defer log.deinit();
@@ -407,7 +408,7 @@ pub fn Replica(comptime voters: usize) type {
             }
             const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
-            self.journal = try wal.WAL.open(wal_path.ptr, wal.WalOptions{ .backend = .lsm });
+            self.journal = try replica_wal.open(wal_path.ptr, config, self.genesis.pending);
             errdefer self.journal.close();
             self.log = self.genesis.openLog(a, &self.journal) catch |err| recover: {
                 const input = successor orelse return err;

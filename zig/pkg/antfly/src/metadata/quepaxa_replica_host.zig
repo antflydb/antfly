@@ -19,6 +19,7 @@ const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
@@ -75,7 +76,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer self.genesis.deinit();
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
             defer a.free(path);
-            self.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            self.journal = try replica_wal.open(path.ptr, cfg, self.genesis.pending);
             errdefer self.journal.close();
             self.log = try self.genesis.openLog(a, &self.journal);
             errdefer self.log.deinit();

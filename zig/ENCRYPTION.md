@@ -5,12 +5,13 @@
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
 The upstream QuePaxa backend is opt-in. Raft remains the production
-default and the scope of the managed encryption qualification below.
+default and the scope of the managed table encryption qualification below.
 The merge preserves the upstream QuePaxa command and capability IDs
 and assigns new IDs to conflicting commands from the encryption draft.
-Replaying a pre-merge encryption draft metadata WAL and qualifying
-encrypted QuePaxa storage, peer transport, and cross-backend recovery
-require separate upgrade and recovery evidence.
+Replaying a pre-merge encryption draft metadata WAL requires separate
+upgrade evidence. The [QuePaxa journal setting](#quepaxa-consensus-journals)
+protects consensus records. QuePaxa application storage, peer transport,
+and cross-backend recovery require separate encryption qualification.
 
 The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
 `-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
@@ -31,6 +32,17 @@ existing shard still checks every voter before committing a higher
 decoder floor. The runtime classifies merge write results before
 returning them to the HTTP listener, so an unsupported decoder
 produces an explicit upgrade response.
+
+The stripped macOS arm64 package `781bd7d51059` passed a six-node
+QuePaxa cold-recovery drill. It authenticated the catalog voters' key
+envelopes, rejected a metadata restart with a missing or wrong keyring,
+and recovered a committed document after restarting all three data
+replicas. The test checked the data journal segments for the original
+document marker. The existing QuePaxa backup and restore and encrypted
+Raft rotation cases passed on the same package in a 61.98-second run.
+With `ANTFLY_QUEPAXA_WAL_KEYRING` enabled, the package passed QuePaxa
+online merge, automatic shard split, and backup and restore in 44.10 seconds.
+[QuePaxa recovery test](e2e/antfly/test_backup_restore.py)
 
 ## Implementation coverage
 
@@ -4018,6 +4030,22 @@ Use a reviewed authenticated-encryption implementation with a data-encryption ke
 Authenticate the identity and position of encrypted records or archive chunks so that moving ciphertext between scopes, reordering chunks or truncating an archive is detected. Design nonce allocation to survive crashes, replica promotion and restoration of older snapshots. An earlier valid snapshot can still authenticate under the same file key. Detecting rollback requires a trusted checkpoint retained independently of the file. Rotating a wrapping key can rewrap existing data keys. Replacing a compromised data key requires rewriting the affected ciphertext. Retain historical key versions needed by surviving backups and test their recovery before retiring a key.
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
+
+### QuePaxa consensus journals
+
+Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
+on each metadata and data server before provisioning fresh QuePaxa replica
+roots. The catalog, agent, and data replicas use the local keyring. Each
+journal gets an independent data key. The authenticated envelope binds that
+key to the application, group, incarnation, initial epoch, and local voter.
+Keep the keyring and retained wrapping keys available when reopening the same
+root. A published replica requires its original envelope. Setting this
+variable on an existing plaintext replica is not an in-place migration.
+
+The setting covers the consensus journal's WAL, sorted runs, and manifests.
+Use encrypted volumes for QuePaxa application state, checkpoint staging, and
+other local files. A retained journal needs its envelope and wrapping key in
+addition to its ciphertext. [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig)
 
 ### Managed directory primaries
 
