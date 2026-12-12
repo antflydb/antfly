@@ -1006,20 +1006,26 @@ export class InferenceWeb {
     }
     this._parakeetLoading = true;
     this._releaseParakeetSelection();
+    // destroy() and a later init can replace the worker while this load waits.
+    const worker = this._worker, session = this._parakeet;
+    const owned = () => worker === this._worker && session === this._parakeet;
+    const cancelled = () => new DOMException('Parakeet bundle load was cancelled', 'AbortError');
     let model;
     try {
-      if (this._worker) {
+      if (worker) {
         await this.gpu?.enableParakeetKernels();
+        if (!owned()) throw cancelled();
         const map = files instanceof Map ? files : new Map(Object.entries(files));
         model = (await this._workerCall('parakeet-load', { files: map, precision }, [], { onProgress })).model;
       } else {
-        model = await this._parakeet.load(files, precision, onProgress);
+        model = await session.load(files, precision, onProgress);
       }
+      if (!owned()) throw cancelled();
     } catch (error) {
       // The session may have released the old model before failing.
-      try {
-        if (this._worker) await this._workerCall('parakeet-unload');
-        else this._parakeet?.unload();
+      if (owned()) try {
+        if (worker) await this._workerCall('parakeet-unload');
+        else session.unload();
       } catch { /* The worker is gone or already empty. */ }
       throw error;
     } finally {
@@ -1048,6 +1054,8 @@ export class InferenceWeb {
   // Only the generic transcribe() route is cancelled when the default model changes.
   async _transcribeParakeet({ audio, max_tokens, prompt, dictionary }, maxDuration, generic) {
     validateParakeetRequest({ max_tokens, prompt, dictionary });
+    // Also covers a replacement still loading, which would otherwise run this request on the new model.
+    if (!generic && !this._parakeetLoaded) throw new Error('Load a Parakeet bundle before transcribing');
     const worker = this._worker, session = this._parakeet, generation = this._parakeetGeneration;
     const pcm = await this._decodeAudioSource(audio, maxDuration, this._parakeetSampleRate);
     if (worker !== this._worker || session !== this._parakeet || generation !== this._parakeetGeneration ||

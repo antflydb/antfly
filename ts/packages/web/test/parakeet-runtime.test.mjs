@@ -273,13 +273,14 @@ test("replacing Parakeet cancels transcription awaiting browser audio decoding",
 });
 
 // Stands in for the worker: records each call and answers like the real one.
-function fakeWorker(runtime, { failParakeetLoad = () => false } = {}) {
+function fakeWorker(runtime, { failParakeetLoad = () => false, parakeetLoadGate = () => undefined } = {}) {
   const calls = [];
-  runtime._worker = {};
+  runtime._worker = { terminate() {} };
   runtime._decodeAudioSource = async () => pcm;
   runtime._workerCall = async (type) => {
     calls.push(type);
     if (type === "parakeet-load") {
+      await parakeetLoadGate();
       await Promise.resolve();
       if (failParakeetLoad()) throw new Error("Parakeet bundle is missing tokenizer.json");
       return { model: { sampleRate: 16000 } };
@@ -316,4 +317,32 @@ test("transcribeParakeet keeps using Parakeet after Whisper becomes the default"
   await runtime.loadWhisperBundle(new Map());
   assert.equal((await runtime.transcribe({ audio: new Blob(["audio"]) })).value.text, "whisper");
   assert.equal((await runtime.transcribeParakeet({ audio: new Blob(["audio"]) })).text, "parakeet");
+});
+
+test("transcribeParakeet rejects while a replacement is still loading", async () => {
+  const runtime = new InferenceWeb();
+  let gate, release;
+  const calls = fakeWorker(runtime, { parakeetLoadGate: () => gate });
+  await runtime.loadParakeetBundle(new Map());
+  gate = new Promise(resolve => { release = resolve; });
+  const replacing = runtime.loadParakeetBundle(new Map());
+  await assert.rejects(runtime.transcribeParakeet({ audio: new Blob(["audio"]) }), /Load a Parakeet bundle before transcribing/);
+  assert.equal(calls.includes("parakeet-run"), false);
+  release();
+  await replacing;
+  assert.equal((await runtime.transcribeParakeet({ audio: new Blob(["audio"]) })).text, "parakeet");
+});
+
+test("a Parakeet load cancelled by destroy() never reaches the next worker", async () => {
+  const runtime = new InferenceWeb();
+  let release;
+  runtime.gpu = { enableParakeetKernels: () => new Promise(resolve => { release = resolve; }) };
+  fakeWorker(runtime);
+  const loading = runtime.loadParakeetBundle(new Map());
+  runtime.destroy();
+  const calls = fakeWorker(runtime);
+  release();
+  await assert.rejects(loading, { name: "AbortError" });
+  assert.deepEqual(calls, []);
+  assert.equal(runtime._parakeetLoaded, false);
 });
