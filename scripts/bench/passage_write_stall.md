@@ -3427,7 +3427,9 @@ exclude foreground writes, partitioning, publication and HTTP.
 For new source checkpoints the optional writer collects byte matches
 from the float32 output page before flushing it, including during
 base rewrites, resharding and WAL delta merges. It retains up to 256
-initial distinct samples and allows eight more per match, capped at
+initial distinct samples and allows eight more for each distinct
+sample that repeats. Further hits on the same sample add no growth
+credit. The limits are
 65,536 samples and 131,072 matches per builder. The process-wide 96 MiB
 scratch cap includes sample copies, hash buckets, sparse hit lists and
 overlapping allocations during growth. Each allocation is rounded up
@@ -3595,6 +3597,7 @@ measure serial storage access, excluding HBC traversal and HTTP.
 | 8,192 rows, 64 values | 2,443 | 474 | 8.112 / 8.114 | 1.527 / 1.528 | 1.302 / 0.903 | 0.831 / 0.875 |
 | 65,536 mixed | 4,128 | 3,651 | 13.714 / 13.719 | 12.119 / 12.121 | 4.962 / 3.379 | 3.746 / 4.563 |
 
+These measurements predate the distinct-sample growth limit.
 On both mixed trials scratch pressure stopped further dictionary
 growth at 92,565,824 charged bytes. The writer retained 16,320 matches
 and installed 524,288 directory bytes. The unique workload used 815,744
