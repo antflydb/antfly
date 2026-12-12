@@ -39,6 +39,7 @@ pub const metal_native_provider = if (build_options.enable_metal) @import("backe
 pub const metal_tensor = if (build_options.enable_metal) @import("backends/metal_tensor.zig") else struct {};
 pub const graph = @import("graph/root.zig");
 pub const native_transnetv2 = @import("native_transnetv2.zig");
+pub const plan = @import("plan/root.zig");
 pub const io = @import("io/io.zig");
 pub const ops = @import("ops/ops.zig");
 pub const run = @import("run/root.zig");
@@ -222,6 +223,10 @@ test "model aware media audio projector declarations" {
 test "transnetv2 shot detection declarations" {
     _ = pipelines.shot_boundaries;
     _ = native_transnetv2;
+}
+
+test "plan compute declarations" {
+    _ = plan;
 }
 
 test {

@@ -34,6 +34,7 @@ const compute_factory = @import("backends/compute_factory.zig");
 const model_weights = @import("models/transnetv2.zig");
 const arch = @import("architectures/transnetv2.zig");
 const shots = @import("pipelines/shot_boundaries.zig");
+const plan_mod = @import("plan/root.zig");
 const embedding_video = @import("pipelines/embedding_gemma2_video.zig");
 const Control = @import("execution_control.zig").InferenceExecutionControl;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
@@ -74,21 +75,36 @@ const BackendOwner = union(Backend) {
 };
 
 /// A loaded model and its backend. One caller detects at a time.
+pub const ModelOptions = struct {
+    /// Run forwards through plan execution (`plan/compute.zig`): calls are
+    /// deferred into segments between readbacks and rewritten per backend.
+    /// Off runs every call eagerly, as written.
+    plan: bool = true,
+};
+
 pub const Model = struct {
     allocator: std.mem.Allocator,
     backend_owner: BackendOwner,
     compute: ops.ComputeBackend,
+    /// Plan execution over `compute`, when enabled.
+    plan: ?*plan_mod.PlanCompute = null,
+    /// The backend forwards run on: the plan backend, or `compute`.
+    forward: ops.ComputeBackend,
     resident: arch.Resident,
     weight_bytes: usize,
 
     /// Load `path` (the ONNX export, or a directory holding
     /// `transnetv2.onnx`) onto `backend`.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, path: []const u8, backend: Backend) !Model {
+        return loadWith(allocator, io, path, backend, .{});
+    }
+
+    pub fn loadWith(allocator: std.mem.Allocator, io: ?std.Io, path: []const u8, backend: Backend, options: ModelOptions) !Model {
         const weights_path = try weightsPathAlloc(allocator, path);
         defer allocator.free(weights_path);
         var weights = try model_weights.Weights.load(allocator, weights_path);
         defer weights.deinit();
-        return fromWeights(allocator, io, &weights, backend);
+        return fromWeightsWith(allocator, io, &weights, backend, options);
     }
 
     /// Load the ONNX export held in `bytes` onto `backend`.
@@ -99,6 +115,10 @@ pub const Model = struct {
     }
 
     pub fn fromWeights(allocator: std.mem.Allocator, io: ?std.Io, weights: *const model_weights.Weights, backend: Backend) !Model {
+        return fromWeightsWith(allocator, io, weights, backend, .{});
+    }
+
+    pub fn fromWeightsWith(allocator: std.mem.Allocator, io: ?std.Io, weights: *const model_weights.Weights, backend: Backend, options: ModelOptions) !Model {
         const opened: OpenedBackend = switch (backend) {
             .native => try openNative(allocator, io),
             .metal => try openMetal(allocator, io),
@@ -109,10 +129,29 @@ pub const Model = struct {
             .allocator = allocator,
             .backend_owner = opened.owner,
             .compute = opened.compute,
+            .forward = opened.compute,
             .resident = undefined,
             .weight_bytes = weights.byteSize(),
         };
-        self.resident = try arch.Resident.init(&self.compute, allocator, weights);
+        if (options.plan) planned: {
+            const plan = try plan_mod.PlanCompute.create(allocator, opened.compute, .{});
+            errdefer plan.destroy();
+            self.forward = plan.backend();
+            self.resident = arch.Resident.init(&self.forward, allocator, weights) catch |err| switch (err) {
+                // The backend has an entry plans cannot represent: run eagerly.
+                error.PlanUnsupportedOp => {
+                    plan.destroy();
+                    self.forward = opened.compute;
+                    break :planned;
+                },
+                else => return err,
+            };
+            errdefer self.resident.deinit(&self.forward, allocator);
+            try plan.flush();
+            self.plan = plan;
+            return self;
+        }
+        self.resident = try arch.Resident.init(&self.forward, allocator, weights);
         return self;
     }
 
@@ -151,13 +190,29 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
-        self.resident.deinit(&self.compute, self.allocator);
+        self.resident.deinit(&self.forward, self.allocator);
+        if (self.plan) |plan| plan.destroy();
         self.backend_owner.deinit(self.allocator, self.compute);
     }
 
     /// Probabilities `[frames][2]` of one window of 48x27 RGB frames.
     pub fn window(self: *Model, allocator: std.mem.Allocator, pixels: []const u8, frames: usize) ![][2]f32 {
-        return arch.window(&self.compute, allocator, &self.resident, pixels, frames);
+        const plan = self.plan orelse return arch.window(&self.forward, allocator, &self.resident, pixels, frames);
+        // One plan per window length: the forward's calls depend on nothing else.
+        const key = plan_mod.key("transnetv2", &.{frames});
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            plan.begin(key);
+            const result = arch.window(&self.forward, allocator, &self.resident, pixels, frames) catch |err| {
+                plan.abandon();
+                // A recorded outcome no longer holds; the plan was dropped.
+                if (err == error.PlanDiverged and attempt == 0) continue;
+                return err;
+            };
+            errdefer allocator.free(result);
+            try plan.end();
+            return result;
+        }
     }
 
     fn runWindow(context: *anyopaque, allocator: std.mem.Allocator, pixels: []const u8, frames: usize) anyerror![][2]f32 {
@@ -369,6 +424,7 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     var backend: Backend = .native;
     var threshold: f32 = shots.default_threshold;
     var step_ms: i64 = @divExact(shots.default_step_ns, std.time.ns_per_ms);
+    var options = ModelOptions{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -389,14 +445,17 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         } else if (std.mem.eql(u8, arg, "--step-ms")) {
             step_ms = try std.fmt.parseInt(i64, try value(args, &i), 10);
             if (step_ms <= 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--no-plan")) {
+            options.plan = false;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Usage: antfly-inference shots <video>... --model <transnetv2.onnx|dir> [--backend native|metal|cuda]
-                \\         [--threshold 0.5] [--step-ms 40]
+                \\         [--threshold 0.5] [--step-ms 40] [--no-plan]
                 \\
                 \\Shot-boundary detection with TransNet V2. Prints one JSON object per video with
                 \\the start time of every shot after the first ("cuts") and the shots as
-                \\[start, end) intervals in seconds.
+                \\[start, end) intervals in seconds. Forwards run through plan execution unless
+                \\--no-plan is given; "plan" reports what the executor did.
                 \\
             , .{});
             return;
@@ -408,7 +467,7 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     if (paths.items.len == 0) return error.InvalidArguments;
 
     const load_start = platform.time.monotonicNs();
-    var model = try Model.load(allocator, io, path, backend);
+    var model = try Model.loadWith(allocator, io, path, backend, options);
     defer model.deinit();
     const load_ms = msSince(load_start);
 
@@ -436,7 +495,12 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             if (index != 0) try out.writeAll(",");
             try out.print("[{d:.3},{d:.3}]", .{ seconds(interval[0]), seconds(interval[1]) });
         }
-        try out.writeAll("]}\n");
+        try out.writeAll("]");
+        if (model.plan) |plan| {
+            const stats = plan.stats;
+            try out.print(",\"plan\":{{\"forwards\":{d},\"guided\":{d},\"segments\":{d},\"nodes\":{d},\"eager_calls\":{d},\"dead_nodes\":{d},\"fused_nodes\":{d},\"early_frees\":{d},\"peak_live_bytes\":{d},\"arena_bytes\":{d},\"total_bytes\":{d}}}", .{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.eager_calls, stats.dead_nodes, stats.fused_nodes, stats.early_frees, stats.peak_live_bytes, stats.arena_bytes, stats.total_bytes });
+        }
+        try out.writeAll("}\n");
         try out.flush();
     }
 }
@@ -605,4 +669,45 @@ test "transnetv2 incremental analysis matches whole-source detection" {
     try std.testing.expect(analysis.finished);
     try std.testing.expectEqual(summary.frames, analysis.timeline.frames);
     try std.testing.expectEqualSlices(i64, whole.cuts.items, analysis.timeline.cuts.items);
+}
+
+test "transnetv2 plan execution matches eager calls" {
+    const a = std.testing.allocator;
+    const path = (try testModelPath(a)) orelse return error.SkipZigTest;
+    defer a.free(path);
+    const pixels = try syntheticWindow(a);
+    defer a.free(pixels);
+    var eager = try Model.loadWith(a, null, path, .native, .{ .plan = false });
+    defer eager.deinit();
+    try std.testing.expect(eager.plan == null);
+    const expected = try eager.window(a, pixels, model_weights.window_frames);
+    defer a.free(expected);
+
+    var planned = try Model.load(a, null, path, .native);
+    defer planned.deinit();
+    const plan = planned.plan.?;
+    const loaded = plan.stats;
+    const first = try planned.window(a, pixels, model_weights.window_frames);
+    defer a.free(first);
+    const second = try planned.window(a, pixels, model_weights.window_frames);
+    defer a.free(second);
+    for (expected, first, second) |e, x, y| {
+        try std.testing.expectEqual(e, x);
+        try std.testing.expectEqual(e, y);
+    }
+    // The second window follows the first one's recorded calls.
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.forwards);
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    // A window is a few segments: its readbacks are the only host decisions.
+    const segments = plan.stats.segments - loaded.segments;
+    try std.testing.expect(segments >= 2 and segments <= 8);
+    try std.testing.expect(plan.stats.nodes - loaded.nodes > 100);
+    try std.testing.expect(plan.stats.early_frees > 0);
+    // Planned activation memory: an arena no larger than the sum of every
+    // activation, and at least the most that is alive at once.
+    try std.testing.expect(plan.stats.peak_live_bytes > 0);
+    try std.testing.expect(plan.stats.arena_bytes >= plan.stats.peak_live_bytes);
+    try std.testing.expect(plan.stats.arena_bytes < plan.stats.total_bytes);
+    std.log.info("transnetv2 plan: {d} segments, {d} nodes, {d} early frees, live peak {d} B, arena {d} B, total {d} B", .{ segments, plan.stats.nodes - loaded.nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
 }
