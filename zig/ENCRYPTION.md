@@ -4615,6 +4615,27 @@ protected primaries for the test values, and verified document search
 and relational index reads on each endpoint.
 [Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
 
+#### Migrating a plaintext QuePaxa table to encrypted QuePaxa
+
+Use the encrypted portable workflow above with a fresh QuePaxa destination.
+Export through a data endpoint of the plaintext cluster, then rewrap the
+archive for the recovery identity. Enable the journal, metadata, data apply,
+snapshot and table-primary keyrings on the destination before admitting its
+replicas. Hold source writes from the final export through cutover and track
+the old source replicas and repositories under the retention policy.
+
+Qualification with the stripped macOS arm64 CLI (SHA-256 prefix
+`5a927311c5e7`) exercised separate three-shard document and relational
+tables. The source had plaintext row bytes on disk. The drill removed that
+cluster, the backup repository, and the writer key before recovery. It
+rejected an incorrect recovery key before publication. After restore and a
+new write, it authenticated 18 distinct store IDs for the primaries and
+change journals across the three destination voters, and scanned their
+table files for plaintext row markers. After removing the recovery key
+and archive and cold-restarting all data voters, the drill verified
+ranked full-text search or relational index reads on every endpoint.
+[Packaged migration drill](e2e/antfly/test_backup_restore.py)
+
 #### Recovering an encrypted QuePaxa table into Raft
 
 Use the same encrypted portable export format for the reverse direction.
@@ -4642,7 +4663,9 @@ cases on encrypted APFS. After detaching and remounting the volume, all
 three Raft metadata voters and all three data voters restarted. The drill
 confirmed full replication of each restored three-shard table and checked
 the restored values and the new write through ranked document search or
-relational index queries on every data endpoint.
+relational index queries on every data endpoint. Both reverse cases also
+passed on encrypted APFS with the stripped CLI at SHA-256 prefix
+`5a927311c5e7`.
 [Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
 
 ### Managed directory primaries

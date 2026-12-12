@@ -30,6 +30,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -56,6 +57,47 @@ from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 
 BACKUP_CONNECTION = "e2e-backups"
+
+
+def _quepaxa_table_stores(root, group, identity):
+    group_root = root / f"group-{group}"
+    primary = group_root / "table-db"
+    assert (group_root / "table-directory-key.enrolled").is_file()
+    primary_owner = hashlib.sha256(
+        b"antfly/embedded/directory-table-owner/v1\x00"
+        + b"antfly/quepaxa/table-root/v1/"
+        + identity[12:28].hex().encode()
+        + group.to_bytes(8, "little")
+    ).hexdigest()
+    journal_owner = hashlib.sha256(
+        b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
+    ).hexdigest()
+    return (
+        (primary, primary_owner),
+        (primary / "change_journal", journal_owner),
+    )
+
+
+def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
+    verified = subprocess.run(
+        [
+            binary,
+            "storage",
+            "verify-directory-key",
+            root / "directory.key",
+            owner,
+            keyring,
+        ],
+        capture_output=True,
+        timeout=10,
+    )
+    if expected_id is None:
+        assert verified.returncode > 0, verified.stderr.decode(errors="replace")
+        return None
+    assert verified.returncode == 0, verified.stderr.decode(errors="replace")
+    report = json.loads(verified.stdout)
+    assert report["wrapping_key_id"] == expected_id
+    return report
 
 
 def _file_location(path: str | Path) -> str:
@@ -3473,30 +3515,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             catalog_kind = int.from_bytes(b"AFMCATL1", "big")
             scope = cluster.catalog_incarnation.encode().hex()
 
-            def verify_key(root, owner, keyring, expected_id="journal"):
-                verified = subprocess.run(
-                    [
-                        binary,
-                        "storage",
-                        "verify-directory-key",
-                        root / "directory.key",
-                        owner,
-                        keyring,
-                    ],
-                    capture_output=True,
-                    timeout=10,
-                )
-                if expected_id is None:
-                    assert verified.returncode > 0, verified.stderr.decode(
-                        errors="replace"
-                    )
-                    return None
-                assert verified.returncode == 0, verified.stderr.decode(
-                    errors="replace"
-                )
-                report = json.loads(verified.stdout)
-                assert report["wrapping_key_id"] == expected_id
-                return report
+            verify_key = partial(_verify_directory_key, binary)
 
             for node in range(1, 4):
                 root = cluster.root / f"metadata-{node}-replicas"
@@ -3575,24 +3594,6 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             for process in cluster.data_procs:
                 process.wait(timeout=10)
 
-            def table_stores(root, group, identity):
-                group_root = root / f"group-{group}"
-                primary = group_root / "table-db"
-                assert (group_root / "table-directory-key.enrolled").is_file()
-                primary_owner = hashlib.sha256(
-                    b"antfly/embedded/directory-table-owner/v1\x00"
-                    + b"antfly/quepaxa/table-root/v1/"
-                    + identity[12:28].hex().encode()
-                    + group.to_bytes(8, "little")
-                ).hexdigest()
-                journal_owner = hashlib.sha256(
-                    b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
-                ).hexdigest()
-                return (
-                    (primary, primary_owner),
-                    (primary / "change_journal", journal_owner),
-                )
-
             primary_stores = []
             original_store_ids = set()
             for node in range(4, 7):
@@ -3606,7 +3607,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
                 verify_key(root / "data-apply-store", owner + "/root", data_ring)
                 verify_key(projection, f"{owner}/group-{group}", data_ring)
-                stores = table_stores(root, group, identity)
+                stores = _quepaxa_table_stores(root, group, identity)
                 primary = stores[0][0]
                 primary_stores.append(stores)
                 for path, directory_owner in stores:
@@ -3861,7 +3862,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
-                stores = table_stores(root, restored_group, identity)
+                stores = _quepaxa_table_stores(root, restored_group, identity)
                 retirement_roots.append(stores[0][0].resolve())
                 for path, directory_owner in stores:
                     receipt = verify_key(
@@ -4771,21 +4772,41 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 @pytest.mark.parametrize(
-    ("source_backend", "backup_format"),
+    ("source_backend", "target_backend", "backup_format", "source_encrypted"),
     [
-        pytest.param("raft", "portable", id="raft-portable"),
-        pytest.param("raft", "native", id="raft-native"),
-        pytest.param("raft", "encrypted-portable", id="raft-encrypted-portable"),
-        pytest.param("quepaxa", "encrypted-portable", id="quepaxa-encrypted-portable"),
+        pytest.param("raft", "quepaxa", "portable", False, id="raft-portable"),
+        pytest.param("raft", "quepaxa", "native", False, id="raft-native"),
+        pytest.param(
+            "raft", "quepaxa", "encrypted-portable", False, id="raft-encrypted-portable"
+        ),
+        pytest.param(
+            "quepaxa",
+            "raft",
+            "encrypted-portable",
+            True,
+            id="quepaxa-encrypted-portable",
+        ),
+        pytest.param(
+            "quepaxa",
+            "quepaxa",
+            "encrypted-portable",
+            False,
+            id="quepaxa-plaintext-to-encrypted",
+        ),
     ],
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_cross_backend_table_recovery(
-    tmp_path, monkeypatch, source_backend, backup_format, storage_mode
+    tmp_path,
+    monkeypatch,
+    source_backend,
+    target_backend,
+    backup_format,
+    source_encrypted,
+    storage_mode,
 ):
     from encrypted_volumes import encrypted_disk
 
-    target_backend = "raft" if source_backend == "quepaxa" else "quepaxa"
     with (
         encrypted_disk("cross-backend-recovery")
         if target_backend == "raft"
@@ -4797,6 +4818,7 @@ def test_cross_backend_table_recovery(
             source_backend,
             target_backend,
             backup_format,
+            source_encrypted,
             storage_mode,
             volume_offline,
         )
@@ -4808,6 +4830,7 @@ def _cross_backend_table_recovery(
     source_backend,
     target_backend,
     backup_format,
+    source_encrypted,
     storage_mode,
     volume_offline,
 ):
@@ -4831,6 +4854,7 @@ def _cross_backend_table_recovery(
             path = keyring(work / f"{setting}.json", "migration")
             monkeypatch.setenv(setting, str(path))
         monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
+        return Path(os.environ["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
 
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
@@ -4860,7 +4884,7 @@ def _cross_backend_table_recovery(
         definition["schema"] = _indexed_body_schema()
 
     with requests.Session() as session:
-        if source_backend == "quepaxa":
+        if source_encrypted:
             configure_quepaxa()
         source = ThreeByThreeBackupCluster(
             binary, backend=source_backend, root_parent=work
@@ -4877,9 +4901,18 @@ def _cross_backend_table_recovery(
             source_primaries = list(source.root.rglob("table-db"))
             assert len(source_primaries) == 3 * shard_count, source.debug_logs()
             assert all(
-                (path / "directory.key").is_file() == (source_backend == "quepaxa")
+                (path / "directory.key").is_file() == source_encrypted
                 for path in source_primaries
             )
+            if source_backend == target_backend and not source_encrypted:
+                markers = [row["body"].encode() for row in documents.values()]
+                assert any(
+                    any(marker in data for marker in markers)
+                    for root in source_primaries
+                    for path in root.rglob("*")
+                    if path.is_file()
+                    for data in [path.read_bytes()]
+                )
             if encrypted_export:
                 writer = work / "archive-writer.json"
                 keyring(writer, "writer")
@@ -4942,7 +4975,7 @@ def _cross_backend_table_recovery(
         assert not source.root.exists()
 
         if target_backend == "quepaxa":
-            configure_quepaxa()
+            target_primary_keyring = configure_quepaxa()
         else:
             for setting in keyrings:
                 Path(os.environ[setting]).unlink()
@@ -5044,19 +5077,25 @@ def _cross_backend_table_recovery(
             values = [
                 row["body"].encode() for row in (*documents.values(), later_document)
             ]
+            store_ids = set()
             for node in range(4, 7):
+                replica = target.root / f"data-{node}-replicas"
                 for group in topology[1]:
-                    primary = (
-                        target.root
-                        / f"data-{node}-replicas"
-                        / f"group-{group}"
-                        / "table-db"
-                    )
+                    primary = replica / f"group-{group}" / "table-db"
                     if target_backend == "quepaxa":
-                        assert (
-                            primary.parent / "table-directory-key.enrolled"
-                        ).is_file()
-                        assert (primary / "directory.key").is_file()
+                        identity = (replica / "root_identity.checkpoint").read_bytes()
+                        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                        for store, owner in _quepaxa_table_stores(
+                            replica, group, identity
+                        ):
+                            receipt = _verify_directory_key(
+                                binary,
+                                store,
+                                owner,
+                                target_primary_keyring,
+                                "migration",
+                            )
+                            store_ids.add(receipt["store_id"])
                         assert list((primary / "wal").glob("*.log")), primary
                         for path in primary.rglob("*"):
                             if path.is_file():
@@ -5067,6 +5106,8 @@ def _cross_backend_table_recovery(
                     else:
                         assert work.is_mount()
                         assert primary.stat().st_dev == work.stat().st_dev
+            if target_backend == "quepaxa":
+                assert len(store_ids) == 2 * 3 * shard_count
 
             if volume_offline is not None:
                 # The fixture holds diagnostic streams open between restarts.
