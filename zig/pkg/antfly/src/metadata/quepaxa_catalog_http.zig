@@ -1342,6 +1342,8 @@ fn AdapterFor(comptime Group: type) type {
 
         fn restoreStagingAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
             const self: *Group = @ptrCast(@alignCast(raw));
+            if (input.rewrite_donor != null)
+                return runRequest(restore_staging.AuthorityResponse, self, request, Group.rewriteDonorAuthority, .{ self, a, input }) catch |err| return readAvailabilityError(err);
             var session = CatalogMutation.init(self, request);
             return http.AdminSource.captureRestoreStagingAuthorityFenced(&session, a, request, input, restoreAuthorityScope, restoreAuthorityHead);
         }

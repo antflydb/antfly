@@ -566,6 +566,68 @@ pub fn Group(comptime Peer: type) type {
             return self.workToken(holder);
         }
 
+        pub fn rewriteDonorAuthority(self: *Self, a: std.mem.Allocator, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
+            const staging = @import("restore_staging.zig");
+            try input.validate();
+            const donor = input.rewrite_donor orelse return error.InvalidArgument;
+            const Capture = struct {
+                ownership: Ownership,
+                a: std.mem.Allocator,
+                input: staging.AuthorityRequest,
+                donor: staging.RewriteDonorAuthority,
+                progress: staging.Progress = undefined,
+                metadata_epoch: u64 = undefined,
+
+                pub fn open(capture: *@This(), index: u64) !void {
+                    try capture.ownership.open(index);
+                    const self_group = capture.ownership.group;
+                    const holder = capture.ownership.current() orelse return error.RestoreStagingScopeChanged;
+                    const token = self_group.workToken(holder);
+                    if (!std.meta.eql(token, capture.donor.worker)) return error.RestoreStagingScopeChanged;
+                    var job = (try self_group.store.loadRestoreStaging(capture.a, token.group, capture.input.plan_id)) orelse return error.RestoreStagingScopeChanged;
+                    defer job.deinit();
+                    try capture.donor.requireJob(job.value, capture.input.plan_id);
+                    if (job.value.state == .importing) {
+                        const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, capture.donor.scope.fence.transition_id);
+                        defer capture.a.free(key);
+                        const checkpoint = (try self_group.store.getRestoreJobRecord(capture.a, token.group, key)) orelse return error.RestoreStagingScopeChanged;
+                        defer capture.a.free(checkpoint);
+                        try capture.donor.requireImportCheckpoint(capture.a, checkpoint, capture.input.plan_id);
+                    }
+
+                    const fence = capture.donor.scope.fence;
+                    const range = (try self_group.store.getRange(capture.a, token.group, fence.owner_group_id)) orelse return error.RestoreStagingScopeChanged;
+                    const tables = @import("table_manager.zig");
+                    defer tables.freeRange(capture.a, range);
+                    if (!fence.namespace.eql(.{
+                        .table_id = range.table_id,
+                        .shard_id = tables.rangeDocIdentityShardId(range),
+                        .range_id = tables.rangeDocIdentityRangeId(range),
+                    })) return error.RestoreStagingScopeChanged;
+                    const placements = try self_group.store.listLocalPlacementIntents(capture.a, token.group, capture.input.node_id);
+                    defer self_group.store.freePlacementIntents(capture.a, placements);
+                    for (placements) |intent| {
+                        if (intent.record.group_id == range.group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
+                            intent.serving_state == .serving and intent.record.metadata_version == capture.donor.placement_version) break;
+                    } else return error.RestoreStagingScopeChanged;
+                    capture.metadata_epoch = (try self_group.store.captureCatalogCursor(token.group)).revision;
+                    capture.progress = .{ .state = job.value.state, .revision = job.value.revision, .completed_owners = job.value.completed_owners, .published_owners = job.value.published_owners };
+                }
+            };
+            var capture: Capture = .{ .ownership = .{ .group = self }, .a = a, .input = input, .donor = donor };
+            const cut = try self.captureReadCut(&capture);
+            const result: staging.AuthorityResponse = .{
+                .node_id = input.node_id,
+                .plan_id = input.plan_id,
+                .metadata_group_id = cut.group,
+                .metadata_incarnation = cut.incarnation,
+                .metadata_epoch = capture.metadata_epoch,
+                .progress = capture.progress,
+            };
+            try result.validate(input);
+            return result;
+        }
+
         pub fn acquireWork(self: *Self) !jobs.WorkToken {
             return self.requireWork(try self.readOwnership());
         }

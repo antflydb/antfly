@@ -389,11 +389,11 @@ test "QuePaxa HTTP split certificate binds the source epoch and retains the orig
     const legacy_json = try std.json.Stringify.valueAlloc(alloc, scope, .{});
     defer alloc.free(legacy_json);
     try std.testing.expect(std.mem.indexOf(u8, legacy_json, "source_epoch") == null);
-    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_cutover_version, scope.decoderVersion());
+    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_cutover_version, scope.decoderVersion(3));
     try original.verify(scope, .source, cut, root);
 
     scope.source_epoch = 2;
-    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_successor_cutover_version, scope.decoderVersion());
+    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_successor_cutover_version, scope.decoderVersion(3));
     try std.testing.expectError(error.SignatureVerificationFailed, original.verify(scope, .source, cut, root));
     const replacement = try protocol.Receipt.sign(scope, .source, cut, root, .{
         .root_incarnation = root.root_incarnation,
@@ -536,10 +536,12 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table, .start_key = "" } });
 
-        var publication: protocol.Command = .{
+        var source_receipts: [2]protocol.Receipt = undefined;
+        var destination_receipts: [2]protocol.Receipt = undefined;
+        const publication: protocol.Command = .{
             .scope = scope,
-            .source = .{ .cut = .{ .index = 40, .digest = @splat(1) }, .receipts = undefined },
-            .destination = .{ .cut = .{ .index = 38, .digest = @splat(2) }, .receipts = undefined },
+            .source = .{ .cut = .{ .index = 40, .digest = @splat(1) }, .receipts = &source_receipts },
+            .destination = .{ .cut = .{ .index = 38, .digest = @splat(2) }, .receipts = &destination_receipts },
         };
         for (fixture.members, 0..) |node, i| {
             const seed: [32]u8 = @splat(@intCast(node));
@@ -564,8 +566,9 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             } });
             if (i < 2) {
                 for ([_]protocol.Role{ .source, .destination }) |role| {
-                    const quorum = if (role == .source) &publication.source else &publication.destination;
-                    quorum.receipts[i] = try protocol.Receipt.sign(scope, role, quorum.cut, member, .{
+                    const cut = if (role == .source) publication.source.cut else publication.destination.cut;
+                    const receipts = if (role == .source) &source_receipts else &destination_receipts;
+                    receipts[i] = try protocol.Receipt.sign(scope, role, cut, member, .{
                         .root_incarnation = member.root_incarnation,
                         .public_key = member.root_public_key,
                         .seed = seed,
@@ -1836,7 +1839,7 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
 
 test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engine root" {
     const runtime = antfly.metadata.quepaxa_catalog_runtime;
-    const Server = runtime.Server;
+    const Server = runtime.Server(3);
     const host_module = antfly.metadata.quepaxa_catalog_host;
     const group = 42;
     const io = std.testing.io;
@@ -2883,6 +2886,151 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer canceled_genesis.deinit();
     try std.testing.expectEqual(restore_id, canceled_genesis.value.restore_reservation.?.plan_id);
 
+    const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3 };
+    const source_range: antfly.metadata.RangeRecord = .{ .group_id = 902, .table_id = source_table.table_id, .range_id = 902, .start_key = "" };
+    var destination = source_table;
+    destination.table_id = 903;
+    const destination_range: antfly.metadata.RangeRecord = .{ .group_id = 904, .table_id = destination.table_id, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" };
+    const source_create = try survivor.propose(1310, .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = source_table,
+        .ranges = &.{source_range},
+    } } });
+    _ = try survivor.waitForApplied(source_create);
+    const source_placement = placement: {
+        for (0..20) |_| {
+            _ = try survivor.reconcileInitialPlacements(null, .quepaxa);
+            const intents = try survivor.store.listPlacementIntents(tmp, group);
+            for (intents) |intent| {
+                if (intent.record.group_id == source_range.group_id) break :placement intent;
+            }
+        }
+        return error.RestorePlacementMissing;
+    };
+    const donor_id: [16]u8 = .{ 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 };
+    const Donor = @typeInfo(@FieldType(RestoreAuthorityRequest, "rewrite_donor")).optional.child;
+    const donor_scope: @FieldType(Donor, "scope") = .{
+        .fence = .{
+            .role = .rewrite_source,
+            .transition_id = 8,
+            .attempt = 1,
+            .admission_epoch = 1,
+            .owner_group_id = source_range.group_id,
+            .peer_group_id = destination_range.group_id,
+            .namespace = .{ .table_id = source_table.table_id, .shard_id = source_range.group_id, .range_id = source_range.range_id },
+            .catalog_digest = @splat(4),
+        },
+        .receiver_namespace = .{ .table_id = destination.table_id, .shard_id = destination_range.group_id, .range_id = destination_range.range_id },
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+    };
+    const draft = try std.json.Stringify.valueAlloc(tmp, .{
+        .id = donor_id,
+        .action = "reserve",
+        .plan = .{
+            .id = donor_id,
+            .expected_incarnation = profile.incarnation,
+            .cohort_digest = @as([32]u8, @splat(7)),
+            .preparing_sources = true,
+            .targets = .{.{
+                .source_table_id = source_table.table_id,
+                .table = destination,
+                .ranges = &.{destination_range},
+                .replace = .{ .table = source_table, .ranges = &.{source_range}, .fences = &.{donor_scope.fence} },
+                .rewrite_sources = &.{donor_scope},
+                .rewrite = .{
+                    .preserve_document = true,
+                    .target_schema = destination.schema_json,
+                    .source_schemas = &.{source_table.schema_json},
+                    .program_digest = @as([32]u8, @splat(6)),
+                },
+                .generation_handoffs = &.{.{
+                    .source_group_id = source_range.group_id,
+                    .target_group_id = destination_range.group_id,
+                    .source_namespace = donor_scope.fence.namespace,
+                    .admissions = &.{},
+                    .admissions_digest = try antfly.portable_backup.sourceGenerationAdmissionSummaryDigest(donor_scope.fence.namespace, &.{}),
+                    .retired_digest = @as([32]u8, @splat(8)),
+                    .retired_count = @as(u64, 0),
+                }},
+            }},
+        },
+    }, .{});
+    const admitted_donor = try client.forwardSystemCatalog(peer_uri, .{ .restore_worker_apply = .{
+        .owner = restore_owner,
+        .command_json = draft,
+    } }, forwarding, true);
+    defer a.free(admitted_donor);
+
+    var donor_authority: RestoreAuthorityRequest = .{
+        .node_id = source_placement.record.local_node_id,
+        .plan_id = donor_id,
+        .owner_group = source_range.group_id,
+        .rewrite_donor = .{ .scope = donor_scope, .worker = restore_owner, .placement_version = source_placement.record.metadata_version, .action = .admit },
+    };
+    var donor_proof = try client.fetchRestoreStagingAuthority(follower_uri, donor_authority, null);
+    defer donor_proof.deinit();
+    try std.testing.expectEqual(.preparing_sources, donor_proof.value.progress.?.state);
+    try std.testing.expect(donor_proof.value.job_json == null);
+    const donor_authority_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/restore-staging-authority", .{follower_uri});
+    var unsigned_donor = try transport.executor().execute(a, .{
+        .method = .POST,
+        .uri = donor_authority_uri,
+        .body = try std.json.Stringify.valueAlloc(tmp, donor_authority, .{}),
+        .content_type = "application/json",
+    });
+    defer unsigned_donor.deinit(a);
+    try std.testing.expectEqual(403, unsigned_donor.status);
+    var invalid_donor = donor_authority;
+    invalid_donor.rewrite_donor.?.scope.fence.catalog_digest[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, invalid_donor, null));
+    invalid_donor = donor_authority;
+    invalid_donor.rewrite_donor.?.placement_version += 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, invalid_donor, null));
+    invalid_donor = donor_authority;
+    invalid_donor.rewrite_donor.?.action = .release;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, invalid_donor, null));
+
+    invalid_donor = donor_authority;
+    invalid_donor.node_id = 9999;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, invalid_donor, null));
+
+    const successor = try survivor.claimWork(restore_owner.generation);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(follower_uri, donor_authority, null));
+    donor_authority.rewrite_donor.?.worker = successor;
+    var successor_proof = try client.fetchRestoreStagingAuthority(peer_uri, donor_authority, null);
+    defer successor_proof.deinit();
+    try std.testing.expectEqualDeep(donor_proof.value.progress, successor_proof.value.progress);
+    var importing_donor = donor_authority.rewrite_donor.?;
+    importing_donor.action = .begin_fence;
+    var checkpoint: struct {
+        job_id: u64 = 8,
+        staging_attempt_id: u64 = 1,
+        source_kind: []const u8 = "schema_rewrite",
+        phase: []const u8 = "running",
+        rewrite_progress: struct { phase: []const u8 } = .{ .phase = "snapshot" },
+    } = .{};
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireImportCheckpoint(tmp, try std.json.Stringify.valueAlloc(tmp, checkpoint, .{}), donor_id));
+    checkpoint.rewrite_progress.phase = "fencing";
+    try importing_donor.requireImportCheckpoint(tmp, try std.json.Stringify.valueAlloc(tmp, checkpoint, .{}), donor_id);
+    checkpoint.staging_attempt_id += 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireImportCheckpoint(tmp, try std.json.Stringify.valueAlloc(tmp, checkpoint, .{}), donor_id));
+    const cancel_draft = try std.json.Stringify.valueAlloc(tmp, .{
+        .id = donor_id,
+        .action = "begin_cancel",
+        .expected_revision = successor_proof.value.progress.?.revision,
+    }, .{});
+    const canceled_draft = try client.forwardSystemCatalog(follower_uri, .{ .restore_worker_apply = .{
+        .owner = successor,
+        .command_json = cancel_draft,
+    } }, forwarding, true);
+    defer a.free(canceled_draft);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, donor_authority, null));
+    donor_authority.rewrite_donor.?.action = .release;
+    var cleanup_proof = try client.fetchRestoreStagingAuthority(peer_uri, donor_authority, null);
+    defer cleanup_proof.deinit();
+    try std.testing.expectEqual(.canceling, cleanup_proof.value.progress.?.state);
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
@@ -2903,6 +3051,14 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, credentials.primary);
     defer no_restore_quorum.deinit(a);
     try std.testing.expectEqual(503, no_restore_quorum.status);
+    var no_donor_quorum = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = donor_authority_uri,
+        .body = try std.json.Stringify.valueAlloc(tmp, donor_authority, .{}),
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer no_donor_quorum.deinit(a);
+    try std.testing.expect(no_donor_quorum.status == 503 or no_donor_quorum.status == 504);
     const provision_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/provisioning", .{follower_uri});
     var no_provision_quorum = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
         .method = .POST,
